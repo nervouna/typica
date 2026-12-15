@@ -3,12 +3,23 @@ import TypicaFFI
 
 public final class TypicaWorkspaceBridge: @unchecked Sendable {
     private let workspace: TypicaWorkspace
+    public let databaseURL: URL?
+    public let blobsDirectoryURL: URL
+
+    public var localWorkspaceIdentifier: String {
+        if let databaseURL {
+            return databaseURL.standardizedFileURL.path
+        }
+        return "in-memory:\(blobsDirectoryURL.standardizedFileURL.path)"
+    }
 
     public init(
         databaseURL: URL,
         blobsDirectoryURL: URL,
         blobMaxBytes: UInt64 = 128 * 1024 * 1024
     ) throws {
+        self.databaseURL = databaseURL
+        self.blobsDirectoryURL = blobsDirectoryURL
         self.workspace = try Self.mapFfiCall {
             try TypicaWorkspace.open(
                 dbPath: databaseURL.path,
@@ -19,13 +30,17 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     }
 
     public init(inMemoryBlobsDirectoryURL: URL) throws {
+        self.databaseURL = nil
+        self.blobsDirectoryURL = inMemoryBlobsDirectoryURL
         self.workspace = try Self.mapFfiCall {
             try TypicaWorkspace.openInMemory(blobsDir: inMemoryBlobsDirectoryURL.path)
         }
     }
 
-    private init(workspace: TypicaWorkspace) {
+    private init(workspace: TypicaWorkspace, databaseURL: URL?, blobsDirectoryURL: URL) {
         self.workspace = workspace
+        self.databaseURL = databaseURL
+        self.blobsDirectoryURL = blobsDirectoryURL
     }
 
     private static func mapFfiCall<T>(_ block: () throws -> T) throws -> T {
@@ -71,7 +86,11 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
             try workspace.coldStartSnapshot(recentLimit: recentLimit)
         }
         let elapsedMs = elapsedMilliseconds(since: start)
-        let bridge = TypicaWorkspaceBridge(workspace: workspace)
+        let bridge = TypicaWorkspaceBridge(
+            workspace: workspace,
+            databaseURL: databaseURL,
+            blobsDirectoryURL: blobsDirectoryURL
+        )
         let timing = ColdStartTiming(
             snapshot: WorkspaceColdStartSnapshot(ffi: ffiSnapshot),
             elapsedMilliseconds: elapsedMs

@@ -1,14 +1,24 @@
 import Foundation
+import TypicaAuth
 import TypicaCore
 
 @MainActor
 public struct WorkspaceCommandDispatcher {
     private let store: TypicaWorkspaceStore
     private let layout: WorkspaceLayoutState
+    private let authStore: TypicaAuthStore?
+    private let shareFlushCoordinator: ShareBlobFlushCoordinator?
 
-    public init(store: TypicaWorkspaceStore, layout: WorkspaceLayoutState) {
+    public init(
+        store: TypicaWorkspaceStore,
+        layout: WorkspaceLayoutState,
+        authStore: TypicaAuthStore? = nil,
+        shareFlushCoordinator: ShareBlobFlushCoordinator? = nil
+    ) {
         self.store = store
         self.layout = layout
+        self.authStore = authStore
+        self.shareFlushCoordinator = shareFlushCoordinator
         store.addObserver(layout)
     }
 
@@ -199,8 +209,14 @@ public struct WorkspaceCommandDispatcher {
             }
         case "sync.trigger":
             let storeRef = store
+            let authRef = authStore
+            let flushRef = shareFlushCoordinator
             Task { @MainActor in
-                await storeRef.triggerSync()
+                if let flushRef, let authRef {
+                    await flushRef.syncWithPendingShareFlush(store: storeRef, authStore: authRef)
+                } else {
+                    await storeRef.triggerSync()
+                }
             }
         case "app.lock_vault":
             store.lockVault()

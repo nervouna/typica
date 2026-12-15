@@ -682,4 +682,118 @@ final class TypicaAuthAndPinGateTests: XCTestCase {
         XCTAssertTrue(try authStore.unlockVault(passphrase: "server-winning-pass"))
         XCTAssertTrue(store.vaultUnlocked)
     }
+
+    func testNormalizeEndpointRejectsRemoteCleartextHTTPAndAllowsLoopbackAndHTTPS() throws {
+        XCTAssertEqual(
+            try TypicaAuthAPIClient.normalizeEndpoint("https://notes.example.com/").absoluteString,
+            "https://notes.example.com"
+        )
+        XCTAssertEqual(
+            try TypicaAuthAPIClient.normalizeEndpoint("http://localhost:8787/").absoluteString,
+            "http://localhost:8787"
+        )
+        XCTAssertEqual(
+            try TypicaAuthAPIClient.normalizeEndpoint("http://127.0.0.1:8787").absoluteString,
+            "http://127.0.0.1:8787"
+        )
+        XCTAssertEqual(
+            try TypicaAuthAPIClient.normalizeEndpoint("http://[::1]:8787").absoluteString,
+            "http://[::1]:8787"
+        )
+
+        XCTAssertThrowsError(try TypicaAuthAPIClient.normalizeEndpoint("http://notes.example.com")) { error in
+            XCTAssertEqual(error as? AuthFlowError, .invalidEndpoint)
+        }
+        XCTAssertThrowsError(try TypicaAuthAPIClient.normalizeEndpoint("http://192.168.1.50:8787")) { error in
+            XCTAssertEqual(error as? AuthFlowError, .invalidEndpoint)
+        }
+    }
+
+    @MainActor
+    func testPinUnlockRateLimitingPersistsCooldownEscalatesAndResetsOnSuccess() async throws {
+        let seeder = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        try seeder.setLocalPin("246810")
+
+        let suiteName = "typica-pin-ratelimit-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var currentNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge, defaults: defaults, now: { currentNow })
+        try store.bootstrapColdStart()
+        XCTAssertTrue(store.isAppLocked)
+
+        for attempt in 1...4 {
+            XCTAssertFalse(try store.unlockAppWithPin("000000"))
+            XCTAssertEqual(store.pinFailedAttempts, attempt)
+            XCTAssertEqual(store.pinLockoutRemainingSeconds, 0)
+        }
+
+        XCTAssertFalse(try store.unlockAppWithPin("000000"))
+        XCTAssertEqual(store.pinFailedAttempts, 5)
+        XCTAssertEqual(store.pinLockoutRemainingSeconds, 5)
+
+        XCTAssertThrowsError(try store.unlockAppWithPin("246810")) { error in
+            guard case WorkspaceError.invalidInput(let message) = error else {
+                XCTFail("Expected invalidInput lockout error, got \(error)")
+                return
+            }
+            XCTAssertTrue(message.contains("5 seconds"))
+        }
+        XCTAssertTrue(store.isAppLocked)
+        XCTAssertEqual(store.pinFailedAttempts, 5)
+
+        let reopenedBridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let restartedStore = TypicaWorkspaceStore(bridge: reopenedBridge, defaults: defaults, now: { currentNow })
+        try restartedStore.bootstrapColdStart()
+        XCTAssertEqual(restartedStore.pinFailedAttempts, 5)
+        XCTAssertEqual(restartedStore.pinLockoutRemainingSeconds, 5)
+        XCTAssertThrowsError(try restartedStore.unlockAppWithPin("246810"))
+
+        let expectedCooldowns = [15, 30, 60, 120, 300, 300]
+        var previousCooldown = 5
+        for expected in expectedCooldowns {
+            currentNow = currentNow.addingTimeInterval(TimeInterval(previousCooldown))
+            XCTAssertEqual(restartedStore.pinLockoutRemainingSeconds, 0)
+            XCTAssertFalse(try restartedStore.unlockAppWithPin("111111"))
+            XCTAssertEqual(restartedStore.pinLockoutRemainingSeconds, expected)
+            previousCooldown = expected
+        }
+
+        currentNow = currentNow.addingTimeInterval(300)
+        XCTAssertTrue(try restartedStore.unlockAppWithPin("246810"))
+        XCTAssertFalse(restartedStore.isAppLocked)
+        XCTAssertEqual(restartedStore.pinFailedAttempts, 0)
+        XCTAssertEqual(restartedStore.pinLockoutRemainingSeconds, 0)
+
+        let verifiedResetStore = TypicaWorkspaceStore(
+            bridge: try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL),
+            defaults: defaults,
+            now: { currentNow }
+        )
+        try verifiedResetStore.bootstrapColdStart()
+        XCTAssertEqual(verifiedResetStore.pinFailedAttempts, 0)
+        XCTAssertEqual(verifiedResetStore.pinLockoutRemainingSeconds, 0)
+
+        for _ in 1...5 {
+            XCTAssertFalse(try verifiedResetStore.unlockAppWithPin("000000"))
+        }
+        XCTAssertEqual(verifiedResetStore.pinLockoutRemainingSeconds, 5)
+        let bioResult = try await verifiedResetStore.unlockAppWithBiometrics(
+            using: MockBiometricEvaluator(available: true, result: true)
+        )
+        XCTAssertTrue(bioResult)
+        XCTAssertEqual(verifiedResetStore.pinFailedAttempts, 0)
+        XCTAssertEqual(verifiedResetStore.pinLockoutRemainingSeconds, 0)
+
+        try verifiedResetStore.lockApp()
+        for _ in 1...5 {
+            XCTAssertFalse(try verifiedResetStore.unlockAppWithPin("000000"))
+        }
+        XCTAssertEqual(verifiedResetStore.pinLockoutRemainingSeconds, 5)
+        try verifiedResetStore.setLocalPin("654321")
+        XCTAssertEqual(verifiedResetStore.pinFailedAttempts, 0)
+        XCTAssertEqual(verifiedResetStore.pinLockoutRemainingSeconds, 0)
+    }
 }

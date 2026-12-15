@@ -14,6 +14,10 @@ private final class MockShareUploadTransport: ShareBlobUploadTransport, @uncheck
     private var uploadedBytesBySha: [String: Data] = [:]
     private var uploadedURLsBySha: [String: URL] = [:]
     private var committedShas: Set<String> = []
+    private var recordedEvents: [String] = []
+    var failPresignStatusCode: Int?
+    var presignUploadURLOverride: String?
+    var delayNanoseconds: UInt64 = 0
 
     func uploadedData(for sha256: String) -> Data? {
         lock.lock()
@@ -33,18 +37,46 @@ private final class MockShareUploadTransport: ShareBlobUploadTransport, @uncheck
         return committedShas.contains(sha256)
     }
 
+    func events() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedEvents
+    }
+
+    func recordExternalEvent(_ name: String) {
+        lock.withLock {
+            recordedEvents.append(name)
+        }
+    }
+
+    func resetEvents() {
+        lock.withLock {
+            recordedEvents.removeAll()
+        }
+    }
+
     func send(_ request: URLRequest, body: Data?) async throws -> (Data, HTTPURLResponse) {
+        let delay = lock.withLock { delayNanoseconds }
+        if delay > 0 {
+            try await Task.sleep(nanoseconds: delay)
+        }
         let url = request.url!
         let path = url.path
         if path == "/v1/blobs/presign" {
+            lock.withLock { recordedEvents.append("blob.presign") }
+            if let failStatus = lock.withLock({ failPresignStatusCode }) {
+                return (Data("{\"error\":\"presign failed\"}".utf8), HTTPURLResponse(url: url, statusCode: failStatus, httpVersion: nil, headerFields: nil)!)
+            }
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let sha = (obj?["sha256"] as? String) ?? ""
-            let responseJson = "{\"exists\":false,\"method\":\"PUT\",\"upload_url\":\"/v1/blobs/upload/\(sha)\"}"
+            let uploadPath = lock.withLock { presignUploadURLOverride } ?? "/v1/blobs/upload/\(sha)"
+            let responseJson = "{\"exists\":false,\"method\":\"PUT\",\"upload_url\":\"\(uploadPath)\"}"
             return (Data(responseJson.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
         if path.hasPrefix("/v1/blobs/upload/") {
             let sha = String(path.dropFirst("/v1/blobs/upload/".count))
             lock.withLock {
+                recordedEvents.append("blob.upload")
                 uploadedBytesBySha[sha] = body ?? Data()
                 uploadedURLsBySha[sha] = url
             }
@@ -55,6 +87,7 @@ private final class MockShareUploadTransport: ShareBlobUploadTransport, @uncheck
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let sha = (obj?["sha256"] as? String) ?? ""
             lock.withLock {
+                recordedEvents.append("blob.commit")
                 _ = committedShas.insert(sha)
             }
             let responseJson = "{\"sha256\":\"\(sha)\",\"committed\":true}"
@@ -340,5 +373,273 @@ final class ShareExtensionIngestionTests: XCTestCase {
 
         let putURL = transport.uploadURL(for: expectedSha)
         XCTAssertEqual(putURL?.absoluteString, "http://127.0.0.1:9/v1/blobs/upload/\(expectedSha)")
+    }
+
+    @MainActor
+    func testShareBackgroundUploaderRejectsRemoteCleartextHTTPAndAcceptsLoopbackAndHTTPS() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let blobData = Data("endpoint-validation-payload".utf8)
+        _ = try coordinator.ingest(
+            .file(data: blobData, filename: "doc.pdf", mimeType: "application/pdf", notes: "")
+        )
+        let transport = MockShareUploadTransport()
+        let uploader = try ShareBackgroundUploader(containerBaseURL: containerBaseURL, transport: transport)
+
+        do {
+            _ = try await uploader.uploadPendingBlobs(
+                endpointURL: "http://notes.example.com",
+                bearerToken: "tok_test"
+            )
+            XCTFail("Expected remote cleartext http:// endpoint to be rejected")
+        } catch let error as WorkspaceError {
+            guard case .invalidInput = error else {
+                XCTFail("Expected invalidInput, got \(error)")
+                return
+            }
+        }
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+
+        let uploadedIPv6 = try await uploader.uploadPendingBlobs(
+            endpointURL: "http://[::1]:8787",
+            bearerToken: "tok_test"
+        )
+        XCTAssertEqual(uploadedIPv6, 1)
+
+        _ = try coordinator.ingest(
+            .file(data: Data("https-payload".utf8), filename: "https.pdf", mimeType: "application/pdf", notes: "")
+        )
+        let uploadedHTTPS = try await uploader.uploadPendingBlobs(
+            endpointURL: "https://notes.example.com",
+            bearerToken: "tok_test"
+        )
+        XCTAssertEqual(uploadedHTTPS, 1)
+
+        _ = try coordinator.ingest(
+            .file(data: Data("localhost-payload".utf8), filename: "local.pdf", mimeType: "application/pdf", notes: "")
+        )
+        let uploadedLocalhost = try await uploader.uploadPendingBlobs(
+            endpointURL: "http://localhost:8787",
+            bearerToken: "tok_test"
+        )
+        XCTAssertEqual(uploadedLocalhost, 1)
+
+        _ = try coordinator.ingest(
+            .file(data: Data("bad-upload-url-payload".utf8), filename: "bad.pdf", mimeType: "application/pdf", notes: "")
+        )
+        transport.presignUploadURLOverride = "http://remote.example.com/upload"
+        do {
+            _ = try await uploader.uploadPendingBlobs(
+                endpointURL: "https://notes.example.com",
+                bearerToken: "tok_test"
+            )
+            XCTFail("Expected remote cleartext upload_url to be rejected")
+        } catch let error as WorkspaceError {
+            guard case .invalidInput = error else {
+                XCTFail("Expected invalidInput, got \(error)")
+                return
+            }
+        }
+    }
+
+    @MainActor
+    func testActivateUnlockedWorkspaceCommitsStagedBlobsBeforeSyncAndSkipsSyncOnFailure() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let blobData = Data("ordered-blob-upload-payload".utf8)
+        let ingested = try coordinator.ingest(
+            .image(data: blobData, filename: "pending.png", mimeType: "image/png", caption: nil)
+        )
+
+        let transport = MockShareUploadTransport()
+        transport.failPresignStatusCode = 500
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
+        let bridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL
+        )
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                transport.recordExternalEvent("sync.trigger")
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let suiteName = "typica-share-order-sync-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("https://notes.example.com", forKey: "typica.auth.endpoint_url")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_order_test", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            settingsDefaults: defaults
+        )
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: containerBaseURL,
+            transport: transport
+        )
+
+        let failedCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(failedCount, 0)
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+        XCTAssertTrue(store.items.contains(where: { $0.id == ingested.item.item.id }))
+        XCTAssertFalse(transport.events().contains("sync.trigger"))
+        XCTAssertNotNil(store.syncStatus.lastError)
+
+        transport.failPresignStatusCode = nil
+        transport.resetEvents()
+        let succeededCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(succeededCount, 1)
+        XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
+        XCTAssertEqual(
+            transport.events(),
+            ["blob.presign", "blob.upload", "blob.commit", "sync.trigger"]
+        )
+    }
+
+    @MainActor
+    func testManualSyncTriggerFlushesStagedBlobsBeforeSyncAndSkipsOnFailure() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
+        let bridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL
+        )
+        let transport = MockShareUploadTransport()
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                transport.recordExternalEvent("sync.trigger")
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 2,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let suiteName = "typica-manual-sync-flush-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("https://notes.example.com", forKey: "typica.auth.endpoint_url")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_manual_sync", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            settingsDefaults: defaults
+        )
+        authStore.loadPersistedSessionIfUnlocked()
+
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: containerBaseURL,
+            transport: transport
+        )
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        let dispatcher = WorkspaceCommandDispatcher(
+            store: store,
+            layout: layout,
+            authStore: authStore,
+            shareFlushCoordinator: flushCoordinator
+        )
+
+        _ = try coordinator.ingest(
+            .image(data: Data("manual-sync-blob".utf8), filename: "manual.png", mimeType: "image/png", caption: nil)
+        )
+        transport.failPresignStatusCode = 503
+        dispatcher.execute(commandId: "sync.trigger")
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+        XCTAssertFalse(transport.events().contains("sync.trigger"))
+        XCTAssertNotNil(store.syncStatus.lastError)
+
+        transport.failPresignStatusCode = nil
+        transport.resetEvents()
+        dispatcher.execute(commandId: "sync.trigger")
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
+        XCTAssertEqual(
+            transport.events(),
+            ["blob.presign", "blob.upload", "blob.commit", "sync.trigger"]
+        )
+    }
+
+    @MainActor
+    func testScenePhaseActiveFlushesNewlyStagedSharesAndDeduplicatesConcurrentTasks() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
+        let bridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL
+        )
+        let transport = MockShareUploadTransport()
+        transport.delayNanoseconds = 30_000_000
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                transport.recordExternalEvent("sync.trigger")
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 3,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let suiteName = "typica-scene-active-flush-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("https://notes.example.com", forKey: "typica.auth.endpoint_url")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_scene_active", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            settingsDefaults: defaults
+        )
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: containerBaseURL,
+            transport: transport
+        )
+
+        XCTAssertNil(flushCoordinator.handleScenePhaseActive(isActive: false, store: store, authStore: authStore))
+
+        let ingested = try coordinator.ingest(
+            .image(data: Data("foreground-share-blob".utf8), filename: "fg.png", mimeType: "image/png", caption: nil)
+        )
+        XCTAssertFalse(store.items.contains(where: { $0.id == ingested.item.item.id }))
+
+        async let firstRun = flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        let secondTask = flushCoordinator.handleScenePhaseActive(isActive: true, store: store, authStore: authStore)
+        let firstCount = await firstRun
+        let secondCount = await secondTask?.value
+
+        XCTAssertEqual(firstCount, 1)
+        XCTAssertEqual(secondCount, 1)
+        XCTAssertTrue(store.items.contains(where: { $0.id == ingested.item.item.id }))
+        XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
+        XCTAssertEqual(transport.events().filter { $0 == "blob.presign" }.count, 1)
+        XCTAssertEqual(transport.events().filter { $0 == "blob.upload" }.count, 1)
+        XCTAssertEqual(transport.events().filter { $0 == "blob.commit" }.count, 1)
     }
 }

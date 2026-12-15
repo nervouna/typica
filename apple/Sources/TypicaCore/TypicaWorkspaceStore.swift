@@ -1,5 +1,11 @@
+import CryptoKit
 import Foundation
 import Observation
+
+private struct PinRateLimitState: Codable {
+    var failedAttempts: Int
+    var lockedUntilEpochSeconds: TimeInterval?
+}
 
 @MainActor
 public protocol TypicaWorkspaceStoreObserver: AnyObject {
@@ -55,6 +61,8 @@ public final class TypicaWorkspaceStore {
     public private(set) var vaultUnlocked: Bool = false
     public private(set) var pinConfigured: Bool = false
     public private(set) var isAppLocked: Bool = false
+    public private(set) var pinFailedAttempts: Int = 0
+    public private(set) var pinLockedUntil: Date?
     public private(set) var syncStatus: WorkspaceSyncStatus = WorkspaceSyncStatus()
     public private(set) var coldStartLatencyMs: Double?
     public private(set) var searchQuery: String = ""
@@ -65,10 +73,34 @@ public final class TypicaWorkspaceStore {
     private var refreshTask: Task<Void, Never>?
     private var hasAuthenticatedPinGateThisSession: Bool = false
     private var lockedSnapshot: WorkspaceColdStartSnapshot?
+    private let defaults: UserDefaults
+    private let now: () -> Date
+    private let syncExecutor: @Sendable () async throws -> WorkspaceSyncReport
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
-    public init(bridge: TypicaWorkspaceBridge) {
+    private static let maxUnthrottledPinAttempts = 5
+    private static let pinCooldownScheduleSeconds: [TimeInterval] = [5, 15, 30, 60, 120, 300]
+
+    public init(
+        bridge: TypicaWorkspaceBridge,
+        defaults: UserDefaults = .standard,
+        now: @escaping () -> Date = { Date() },
+        syncExecutor: (@Sendable () async throws -> WorkspaceSyncReport)? = nil
+    ) {
         self.bridge = bridge
+        self.defaults = defaults
+        self.now = now
+        self.syncExecutor = syncExecutor ?? {
+            try await bridge.triggerSyncAsync()
+        }
+        loadPersistedPinRateLimitState()
+    }
+
+    public var pinLockoutRemainingSeconds: Int {
+        guard let lockedUntil = activePinLockoutDate(at: now()) else {
+            return 0
+        }
+        return max(1, Int(ceil(lockedUntil.timeIntervalSince(now()))))
     }
 
     public func addObserver(_ observer: any TypicaWorkspaceStoreObserver) {
@@ -79,6 +111,7 @@ public final class TypicaWorkspaceStore {
     }
 
     public func bootstrapColdStart(recentLimit: UInt32 = 50) throws {
+        loadPersistedPinRateLimitState()
         let timing = try bridge.loadColdStartSnapshot(recentLimit: recentLimit)
         applySnapshot(timing.snapshot, allowInitialPinGate: true)
         coldStartLatencyMs = timing.elapsedMilliseconds
@@ -477,6 +510,7 @@ public final class TypicaWorkspaceStore {
             throw WorkspaceError.invalidInput("Local PIN must be at least 4 characters")
         }
         try bridge.setLocalPin(trimmed)
+        resetPinRateLimitState()
         pinConfigured = true
         hasAuthenticatedPinGateThisSession = true
         isAppLocked = false
@@ -484,14 +518,24 @@ public final class TypicaWorkspaceStore {
     }
 
     public func unlockAppWithPin(_ pin: String) throws -> Bool {
+        let currentNow = now()
+        if let lockedUntil = activePinLockoutDate(at: currentNow) {
+            let remaining = max(1, Int(ceil(lockedUntil.timeIntervalSince(currentNow))))
+            let unit = remaining == 1 ? "second" : "seconds"
+            let message = "Too many failed PIN attempts. Try again in \(remaining) \(unit)."
+            lastError = message
+            throw WorkspaceError.invalidInput(message)
+        }
         let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return false
         }
         let verified = try bridge.verifyLocalPin(trimmed)
         guard verified else {
+            recordFailedPinAttempt(at: currentNow)
             return false
         }
+        resetPinRateLimitState()
         try completeAppUnlock()
         return true
     }
@@ -592,6 +636,10 @@ public final class TypicaWorkspaceStore {
         syncStatus.lastError = nil
     }
 
+    public func recordSyncError(_ message: String) {
+        syncStatus.lastError = message
+    }
+
     public func triggerSync() async {
         if syncStatus.isSyncing {
             return
@@ -601,7 +649,7 @@ public final class TypicaWorkspaceStore {
         defer { syncStatus.isSyncing = false }
 
         do {
-            let report = try await bridge.triggerSyncAsync()
+            let report = try await syncExecutor()
             syncStatus.lastReport = report
             syncStatus.outboxPending = report.outboxPending
             syncStatus.lastSyncedSeq = report.lastSyncedSeq
@@ -616,6 +664,7 @@ public final class TypicaWorkspaceStore {
     }
 
     private func completeAppUnlock() throws {
+        resetPinRateLimitState()
         hasAuthenticatedPinGateThisSession = true
         isAppLocked = false
         let snapshot = try lockedSnapshot ?? bridge.loadColdStartSnapshot().snapshot
@@ -769,5 +818,77 @@ public final class TypicaWorkspaceStore {
                 limit: UInt32(displayLimit)
             )
         )
+    }
+
+    private var pinRateLimitDefaultsKey: String {
+        let digest = SHA256.hash(data: Data(bridge.localWorkspaceIdentifier.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "typica.pin_rate_limit.\(hex)"
+    }
+
+    private func loadPersistedPinRateLimitState() {
+        guard let data = defaults.data(forKey: pinRateLimitDefaultsKey),
+              let state = try? JSONDecoder().decode(PinRateLimitState.self, from: data) else {
+            pinFailedAttempts = 0
+            pinLockedUntil = nil
+            return
+        }
+        pinFailedAttempts = max(0, state.failedAttempts)
+        if let epoch = state.lockedUntilEpochSeconds {
+            let date = Date(timeIntervalSince1970: epoch)
+            pinLockedUntil = date > now() ? date : nil
+        } else {
+            pinLockedUntil = nil
+        }
+    }
+
+    private func activePinLockoutDate(at currentNow: Date) -> Date? {
+        if let pinLockedUntil, pinLockedUntil > currentNow {
+            return pinLockedUntil
+        }
+        if let data = defaults.data(forKey: pinRateLimitDefaultsKey),
+           let state = try? JSONDecoder().decode(PinRateLimitState.self, from: data),
+           let epoch = state.lockedUntilEpochSeconds {
+            let date = Date(timeIntervalSince1970: epoch)
+            if date > currentNow {
+                pinLockedUntil = date
+                pinFailedAttempts = max(pinFailedAttempts, state.failedAttempts)
+                return date
+            }
+        }
+        pinLockedUntil = nil
+        return nil
+    }
+
+    private func recordFailedPinAttempt(at currentNow: Date) {
+        let nextAttempts = pinFailedAttempts + 1
+        pinFailedAttempts = nextAttempts
+        if nextAttempts >= Self.maxUnthrottledPinAttempts {
+            let scheduleIndex = min(
+                nextAttempts - Self.maxUnthrottledPinAttempts,
+                Self.pinCooldownScheduleSeconds.count - 1
+            )
+            let cooldown = Self.pinCooldownScheduleSeconds[scheduleIndex]
+            pinLockedUntil = currentNow.addingTimeInterval(cooldown)
+        } else {
+            pinLockedUntil = nil
+        }
+        persistPinRateLimitState()
+    }
+
+    private func persistPinRateLimitState() {
+        let state = PinRateLimitState(
+            failedAttempts: pinFailedAttempts,
+            lockedUntilEpochSeconds: pinLockedUntil?.timeIntervalSince1970
+        )
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: pinRateLimitDefaultsKey)
+        }
+    }
+
+    private func resetPinRateLimitState() {
+        pinFailedAttempts = 0
+        pinLockedUntil = nil
+        defaults.removeObject(forKey: pinRateLimitDefaultsKey)
     }
 }

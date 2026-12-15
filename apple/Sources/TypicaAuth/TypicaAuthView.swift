@@ -5,7 +5,6 @@ public struct DeviceLockGateView: View {
     @Bindable var workspaceStore: TypicaWorkspaceStore
     @Bindable var authStore: TypicaAuthStore
     @State private var pinInput: String = ""
-    @State private var failedAttempts: Int = 0
     @State private var errorMessage: String?
     @State private var isEvaluatingBiometrics: Bool = false
 
@@ -87,14 +86,20 @@ public struct DeviceLockGateView: View {
             let unlocked = try authStore.unlockAppWithPin(pinInput)
             if unlocked {
                 pinInput = ""
-                failedAttempts = 0
                 errorMessage = nil
             } else {
-                failedAttempts += 1
                 pinInput = ""
-                errorMessage = "Incorrect PIN (\(failedAttempts) failed attempt\(failedAttempts == 1 ? "" : "s"))."
+                let attempts = workspaceStore.pinFailedAttempts
+                let remaining = workspaceStore.pinLockoutRemainingSeconds
+                if remaining > 0 {
+                    let unit = remaining == 1 ? "second" : "seconds"
+                    errorMessage = "Incorrect PIN. Too many failed attempts. Try again in \(remaining) \(unit)."
+                } else {
+                    errorMessage = "Incorrect PIN (\(attempts) failed attempt\(attempts == 1 ? "" : "s"))."
+                }
             }
         } catch {
+            pinInput = ""
             errorMessage = error.localizedDescription
         }
     }

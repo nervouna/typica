@@ -15,6 +15,7 @@ public struct TypicaWorkspaceView: View {
     private let shareFlushCoordinator: ShareBlobFlushCoordinator
     @FocusState private var isDetailEditorFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         store: TypicaWorkspaceStore,
@@ -33,7 +34,12 @@ public struct TypicaWorkspaceView: View {
     }
 
     private var dispatcher: WorkspaceCommandDispatcher {
-        WorkspaceCommandDispatcher(store: store, layout: layout)
+        WorkspaceCommandDispatcher(
+            store: store,
+            layout: layout,
+            authStore: authStore,
+            shareFlushCoordinator: shareFlushCoordinator
+        )
     }
 
     private var splitVisibilityBinding: Binding<NavigationSplitViewVisibility> {
@@ -153,6 +159,13 @@ public struct TypicaWorkspaceView: View {
                 isLocked: locked,
                 store: store,
                 layout: layout,
+                authStore: authStore
+            )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            _ = shareFlushCoordinator.handleScenePhaseActive(
+                isActive: newPhase == .active,
+                store: store,
                 authStore: authStore
             )
         }
@@ -337,7 +350,10 @@ public struct TypicaWorkspaceView: View {
                     Spacer()
                     Button("Sync") {
                         Task {
-                            await store.triggerSync()
+                            await shareFlushCoordinator.syncWithPendingShareFlush(
+                                store: store,
+                                authStore: authStore
+                            )
                         }
                     }
                     .buttonStyle(.borderless)

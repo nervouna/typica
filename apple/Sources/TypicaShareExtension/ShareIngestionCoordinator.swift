@@ -228,9 +228,20 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         )
     }
 
-    public func pendingStagedBlobs() throws -> [StagedShareBlobDescriptor] {
+    public static func pendingStagedBlobs(
+        containerBaseURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> [StagedShareBlobDescriptor] {
+        let resolvedBase = TypicaAppIdentity.resolveStorageBaseURL(
+            overrideBaseURL: containerBaseURL,
+            fileManager: fileManager
+        )
+        let stagedDir = resolvedBase.appendingPathComponent("staged-blobs", isDirectory: true)
+        guard fileManager.fileExists(atPath: stagedDir.path) else {
+            return []
+        }
         let urls = try fileManager.contentsOfDirectory(
-            at: stagedBlobsDirectoryURL,
+            at: stagedDir,
             includingPropertiesForKeys: nil
         )
         let decoder = JSONDecoder()
@@ -242,6 +253,10 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
             }
         }
         return results.sorted { $0.createdAtMs < $1.createdAtMs }
+    }
+
+    public func pendingStagedBlobs() throws -> [StagedShareBlobDescriptor] {
+        try Self.pendingStagedBlobs(containerBaseURL: containerBaseURL, fileManager: fileManager)
     }
 
     public func stagedBlobData(for descriptor: StagedShareBlobDescriptor) throws -> Data {
@@ -343,13 +358,7 @@ public struct ShareBackgroundUploader: Sendable {
 
     @discardableResult
     public func uploadPendingBlobs(endpointURL: String, bearerToken: String) async throws -> Int {
-        var trimmedEndpoint = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmedEndpoint.hasSuffix("/") {
-            trimmedEndpoint.removeLast()
-        }
-        guard let baseURL = URL(string: trimmedEndpoint),
-              let scheme = baseURL.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let baseURL = TypicaEndpointValidator.normalizedEndpointURL(endpointURL) else {
             throw WorkspaceError.invalidInput("Invalid sync endpoint URL")
         }
 
@@ -364,7 +373,7 @@ public struct ShareBackgroundUploader: Sendable {
                 descriptor: descriptor
             )
             if !presignResponse.exists {
-                let uploadURL = Self.resolveUploadURL(
+                let uploadURL = try Self.resolveUploadURL(
                     rawUploadURL: presignResponse.uploadUrl,
                     baseURL: baseURL,
                     sha256: descriptor.sha256
@@ -390,14 +399,13 @@ public struct ShareBackgroundUploader: Sendable {
         rawUploadURL: String?,
         baseURL: URL,
         sha256: String
-    ) -> URL {
+    ) throws -> URL {
         if let trimmed = rawUploadURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !trimmed.isEmpty,
-           let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
-           let scheme = resolved.scheme?.lowercased(),
-           scheme == "http" || scheme == "https",
-           let host = resolved.host,
-           !host.isEmpty {
+           !trimmed.isEmpty {
+            guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+                  TypicaEndpointValidator.isAllowed(resolved) else {
+                throw WorkspaceError.invalidInput("Invalid blob upload endpoint URL")
+            }
             return resolved
         }
         return baseURL.appendingPathComponent("v1/blobs/upload/\(sha256)")

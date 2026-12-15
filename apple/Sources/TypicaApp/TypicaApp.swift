@@ -106,9 +106,14 @@ struct TypicaApp: App {
                 .disabled(store == nil || store?.isAppLocked == true)
 
                 Button("Sync Now") {
-                    if let store, !store.isAppLocked {
-                        WorkspaceCommandDispatcher(store: store, layout: layout)
-                            .execute(commandId: "sync.trigger")
+                    if let store, let authStore, !store.isAppLocked {
+                        WorkspaceCommandDispatcher(
+                            store: store,
+                            layout: layout,
+                            authStore: authStore,
+                            shareFlushCoordinator: shareFlushCoordinator
+                        )
+                        .execute(commandId: "sync.trigger")
                     }
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])

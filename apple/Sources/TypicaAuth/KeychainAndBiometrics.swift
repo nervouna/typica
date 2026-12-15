@@ -25,7 +25,7 @@ public enum AuthFlowError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidEndpoint:
-            return "Enter a valid HTTP or HTTPS server endpoint URL."
+            return "Enter a valid HTTPS server endpoint URL (or HTTP for localhost)."
         case .invalidInput(let message):
             return message
         case .httpError(let status, let message):

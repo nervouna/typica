@@ -1,4 +1,5 @@
 import Foundation
+import TypicaCore
 
 public protocol AuthHTTPTransport: Sendable {
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
@@ -237,15 +238,7 @@ public struct TypicaAuthAPIClient: Sendable {
     }
 
     public static func normalizeEndpoint(_ raw: String) throws -> URL {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              (scheme == "https" || scheme == "http"),
-              let host = url.host,
-              !host.isEmpty else {
+        guard let url = TypicaEndpointValidator.normalizedEndpointURL(raw) else {
             throw AuthFlowError.invalidEndpoint
         }
         return url
