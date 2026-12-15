@@ -286,6 +286,7 @@ fn handle_tools_call(state: &mut McpState, req_id: Value, params: &Value) -> Val
         Err(ToolDispatchError::UnknownTool(t)) => {
             jsonrpc_err(req_id, -32601, &format!("Unknown tool: {t}"))
         }
+        Err(ToolDispatchError::InvalidArgs(msg)) => jsonrpc_err(req_id, -32602, &msg),
         Err(ToolDispatchError::Exec(err)) => jsonrpc_ok(
             req_id,
             json!({
@@ -298,6 +299,7 @@ fn handle_tools_call(state: &mut McpState, req_id: Value, params: &Value) -> Val
 
 enum ToolDispatchError {
     UnknownTool(String),
+    InvalidArgs(String),
     Exec(CliError),
 }
 
@@ -929,11 +931,12 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
 }
 
 fn tool_delete_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDispatchError> {
+    if args.get("permanent").is_some() {
+        return Err(ToolDispatchError::InvalidArgs(
+            "permanent deletion is disallowed via MCP".to_string(),
+        ));
+    }
     let item_id = req_str(args, "item_id")?;
-    let permanent = args
-        .get("permanent")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let existing = state
         .storage
         .get_item(item_id)?
@@ -941,18 +944,16 @@ fn tool_delete_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     state.ensure_item_accessible(&existing)?;
 
     let ts = now_ms();
-    state
-        .storage
-        .delete_item(item_id, permanent, MCP_ACTOR, ts)?;
+    state.storage.delete_item(item_id, false, MCP_ACTOR, ts)?;
     if let Some(idx) = state.vault_index.as_mut() {
         idx.remove_item(item_id)?;
     }
-    enqueue_item_delete(&state.storage, item_id, existing.revision, permanent, ts)?;
+    enqueue_item_delete(&state.storage, item_id, existing.revision, false, ts)?;
 
     Ok(json!({
         "deleted": true,
         "item_id": item_id,
-        "permanent": permanent
+        "permanent": false
     }))
 }
 
@@ -1425,14 +1426,13 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delete_item",
-            "description": "Soft-delete an item (move to trash) or permanently delete when permanent=true",
-            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true },
+            "description": "Soft-deletes a non-E2EE item (recoverable via UI/API; permanent deletion is disallowed via MCP).",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
             "inputSchema": {
                 "type": "object",
                 "required": ["item_id"],
                 "properties": {
-                    "item_id": { "type": "string" },
-                    "permanent": { "type": "boolean", "default": false }
+                    "item_id": { "type": "string" }
                 }
             }
         }),

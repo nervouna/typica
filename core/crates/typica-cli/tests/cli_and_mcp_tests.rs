@@ -845,9 +845,21 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
     assert!(ping["result"].is_object());
 
     let tools_list = mcp.request(3, "tools/list", None);
-    let mut names: Vec<String> = tools_list["result"]["tools"]
+    let tools = tools_list["result"]["tools"]
         .as_array()
-        .expect("tools array")
+        .expect("tools array");
+    let delete_tool = tools
+        .iter()
+        .find(|t| t["name"] == "delete_item")
+        .expect("delete_item tool definition");
+    assert!(
+        delete_tool["inputSchema"]["properties"]
+            .get("permanent")
+            .is_none(),
+        "delete_item must not expose permanent property"
+    );
+    assert_eq!(delete_tool["annotations"]["destructiveHint"], false);
+    let mut names: Vec<String> = tools
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_string))
         .collect();
@@ -1040,13 +1052,47 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
             .contains(&target_id)
     );
 
-    let (is_err, deleted) = mcp.call_tool(22, "delete_item", json!({ "item_id": source_id }));
-    assert!(!is_err);
+    let (perm_err, perm_resp) = mcp.call_tool(
+        22,
+        "delete_item",
+        json!({ "item_id": source_id, "permanent": true }),
+    );
+    assert!(
+        perm_err,
+        "permanent deletion must be rejected via MCP: {perm_resp}"
+    );
+
+    let (still_exists_err, still_exists) =
+        mcp.call_tool(23, "get_item", json!({ "item_id": source_id }));
+    assert!(
+        !still_exists_err,
+        "rejected permanent delete must leave item untouched: {still_exists}"
+    );
+    assert_eq!(still_exists["id"], source_id);
+
+    let (is_err, deleted) = mcp.call_tool(24, "delete_item", json!({ "item_id": source_id }));
+    assert!(!is_err, "soft delete failed: {deleted}");
     assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["permanent"], false);
 
     mcp.close();
 
     let storage = Storage::open(env.db_path()).expect("open db");
+    let deleted_item = storage
+        .get_item(&source_id)
+        .expect("get soft-deleted item")
+        .expect("soft-deleted item must remain in storage");
+    assert!(
+        deleted_item.deleted_at.is_some(),
+        "delete_item must set deleted_at instead of purging"
+    );
+    let revisions = storage
+        .list_item_revisions(&source_id)
+        .expect("list revisions for soft-deleted item");
+    assert!(
+        revisions.len() >= 2,
+        "revision history must remain recoverable after soft delete"
+    );
     let pending = storage.count_outbox_pending().expect("outbox");
     assert!(
         pending >= 6,
