@@ -10,9 +10,9 @@ use typica_model::{
     MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
-    BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, OutboxStatus, Storage, StorageError,
-    VaultSearchIndex, augment_text_with_cjk_bigrams, build_fts_match_query, exponential_backoff_ms,
-    extract_cjk_bigrams,
+    BlobCache, CURRENT_SCHEMA_VERSION, DateFilterField, ItemFilter, LocalSearchQuery, OutboxStatus,
+    Storage, StorageError, VaultSearchIndex, augment_text_for_fts, augment_text_with_cjk_bigrams,
+    build_fts_match_query, exponential_backoff_ms, extract_cjk_bigrams, extract_cjk_fts_tokens,
 };
 
 #[test]
@@ -1220,5 +1220,588 @@ fn search_with_vault_filters_by_tag_id_and_name_consistently() {
             .unwrap()
             .total,
         0
+    );
+}
+
+#[test]
+fn trailing_cjk_single_char_search_succeeds_while_preserving_bigram_compat() {
+    assert_eq!(
+        extract_cjk_bigrams("中文筆記"),
+        vec!["中文", "文筆", "筆記"]
+    );
+    assert_eq!(
+        augment_text_with_cjk_bigrams("中文筆記"),
+        "中文筆記 中文 文筆 筆記"
+    );
+    assert_eq!(
+        augment_text_with_cjk_bigrams("日本語テスト"),
+        "日本語テスト 日本 本語 語テ テス スト"
+    );
+    assert_eq!(
+        extract_cjk_fts_tokens("中文筆記"),
+        vec!["中文", "文筆", "筆記", "記"]
+    );
+    assert_eq!(
+        augment_text_for_fts("日本語テスト"),
+        "日本語テスト 日本 本語 語テ テス スト ト"
+    );
+    assert_eq!(augment_text_for_fts("Rust記"), "Rust記 記");
+    assert_eq!(
+        build_fts_match_query("中文筆記"),
+        Some("((\"中文\" AND \"文筆\" AND \"筆記\") OR \"中文筆記\"*)".to_owned())
+    );
+    assert_eq!(build_fts_match_query("記"), Some("\"記\"*".to_owned()));
+
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JTRLCJK00000000000000001".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("中文筆記".to_owned()),
+                content_inline: Some("日本語テスト and Rust記".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: Some("한국어검색".to_owned()),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: Some(vec!["標籤".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+
+    for q in [
+        "記",
+        "ト",
+        "색",
+        "籤",
+        "中文",
+        "筆記",
+        "テスト",
+        "검색",
+        "標籤",
+    ] {
+        let res = storage.search_fts(&LocalSearchQuery::new(q)).unwrap();
+        assert_eq!(res.total, 1, "expected 1 persistent hit for query {q}");
+    }
+    for miss in ["龙", "記筆"] {
+        let res = storage.search_fts(&LocalSearchQuery::new(miss)).unwrap();
+        assert_eq!(res.total, 0, "expected 0 persistent hits for query {miss}");
+    }
+
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("trailing-cjk-vault", &salt).unwrap();
+    let vault_item_id = "01JTRLCJK00000000000000002";
+    let encrypted =
+        encrypt_inline_item(&vmk, "k1", vault_item_id, "秘密筆記", Some("日本語テスト")).unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(vault_item_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: encrypted.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&encrypted.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            2_000,
+        )
+        .unwrap();
+
+    assert_eq!(storage.raw_fts_count_for_item(vault_item_id).unwrap(), 0);
+    let vault_idx = VaultSearchIndex::unlock_from_storage(&storage, &vmk).unwrap();
+
+    let hit_gi = storage
+        .search_with_vault(&LocalSearchQuery::new("記"), Some(&vault_idx))
+        .unwrap();
+    assert_eq!(hit_gi.total, 2);
+    let hit_to = storage
+        .search_with_vault(&LocalSearchQuery::new("ト"), Some(&vault_idx))
+        .unwrap();
+    assert_eq!(hit_to.total, 2);
+    let hit_secret = storage
+        .search_with_vault(&LocalSearchQuery::new("秘密筆記"), Some(&vault_idx))
+        .unwrap();
+    assert_eq!(hit_secret.total, 1);
+    assert_eq!(hit_secret.results[0].item_id, vault_item_id);
+}
+
+#[test]
+fn reopening_legacy_fts_db_backfills_trailing_cjk_tokens_without_leaking_encrypted_or_deleted() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_fts.db");
+
+    let active_item_id = "01JLEGACYCJK00000000000001";
+    let deleted_item_id = "01JLEGACYCJK00000000000002";
+    let encrypted_item_id = "01JLEGACYCJK00000000000003";
+
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("legacy-backfill-vault", &salt).unwrap();
+
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(active_item_id.to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some("中文筆記".to_owned()),
+                    content_inline: Some("日本語テスト and Rust記".to_owned()),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: Some("한국어검색".to_owned()),
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: Some(vec!["標籤".to_owned(), "舊籤".to_owned()]),
+                    tag_ids: None,
+                },
+                "owner",
+                1_000,
+            )
+            .unwrap();
+        let gone_tag = storage.get_tag_by_name("舊籤").unwrap().unwrap();
+        storage.delete_tag(&gone_tag.id, false, 1_500).unwrap();
+
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(deleted_item_id.to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some("已刪除筆記".to_owned()),
+                    content_inline: Some("已刪除內容".to_owned()),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                2_000,
+            )
+            .unwrap();
+        storage
+            .delete_item(deleted_item_id, false, "owner", 2_500)
+            .unwrap();
+
+        let encrypted =
+            encrypt_inline_item(&vmk, "k1", encrypted_item_id, "秘密筆記", Some("秘密內容"))
+                .unwrap();
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(encrypted_item_id.to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                    content_inline: encrypted.content_inline,
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::E2eeV1,
+                    encryption_meta: Some(
+                        serde_json::to_value(&encrypted.encryption_meta).unwrap(),
+                    ),
+                    ai_index_status: Some(AiIndexStatus::Disabled),
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                3_000,
+            )
+            .unwrap();
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM schema_migrations WHERE version > 1", [])
+            .unwrap();
+        conn.execute("DELETE FROM items_fts", []).unwrap();
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                active_item_id,
+                augment_text_with_cjk_bigrams("中文筆記"),
+                augment_text_with_cjk_bigrams("日本語テスト and Rust記"),
+                augment_text_with_cjk_bigrams("한국어검색"),
+                augment_text_with_cjk_bigrams("標籤"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                deleted_item_id,
+                augment_text_with_cjk_bigrams("已刪除筆記"),
+                augment_text_with_cjk_bigrams("已刪除內容"),
+                "",
+                "",
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![encrypted_item_id, "秘密筆記", "秘密內容", "", ""],
+        )
+        .unwrap();
+
+        let pre_gi: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH ?1",
+                [build_fts_match_query("記").unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_gi, 0);
+        let pre_bigram: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH ?1",
+                [build_fts_match_query("筆記").unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_bigram, 2);
+    }
+
+    {
+        let reopened = Storage::open(&db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 2);
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        for q in [
+            "記",
+            "ト",
+            "색",
+            "籤",
+            "中文",
+            "筆記",
+            "テスト",
+            "검색",
+            "標籤",
+        ] {
+            let res = reopened.search_fts(&LocalSearchQuery::new(q)).unwrap();
+            assert_eq!(res.total, 1, "expected 1 backfilled hit for query {q}");
+            assert_eq!(res.results[0].item_id, active_item_id);
+        }
+
+        for isolated in ["舊籤", "已刪除", "除", "秘密"] {
+            let res = reopened
+                .search_fts(&LocalSearchQuery::new(isolated))
+                .unwrap();
+            assert_eq!(res.total, 0, "expected 0 persistent hits for {isolated}");
+        }
+
+        assert_eq!(reopened.raw_fts_count_for_item(active_item_id).unwrap(), 1);
+        assert_eq!(reopened.raw_fts_count_for_item(deleted_item_id).unwrap(), 0);
+        assert_eq!(
+            reopened.raw_fts_count_for_item(encrypted_item_id).unwrap(),
+            0
+        );
+    }
+
+    let reopened_again = Storage::open(&db_path).unwrap();
+    assert_eq!(
+        reopened_again.schema_version().unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        reopened_again
+            .raw_fts_count_for_item(active_item_id)
+            .unwrap(),
+        1
+    );
+    let persistent_gi = reopened_again
+        .search_fts(&LocalSearchQuery::new("記"))
+        .unwrap();
+    assert_eq!(persistent_gi.total, 1);
+    assert_eq!(persistent_gi.results[0].item_id, active_item_id);
+
+    let vault_idx = VaultSearchIndex::unlock_from_storage(&reopened_again, &vmk).unwrap();
+    let combined_gi = reopened_again
+        .search_with_vault(&LocalSearchQuery::new("記"), Some(&vault_idx))
+        .unwrap();
+    assert_eq!(combined_gi.total, 2);
+}
+
+#[test]
+fn search_with_vault_preserves_exact_totals_and_pagination_above_10000_matches() {
+    let storage = Storage::open_in_memory().unwrap();
+    let persistent_count = 10_050usize;
+    for i in 0..persistent_count {
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(format!("01JPERSIST{i:016}")),
+                    folder_id: None,
+                    kind: ItemKind::Plaintext,
+                    mime_type: None,
+                    title: Some(format!("Persistent Match {i:05}")),
+                    content_inline: Some("paginationbenchmarktoken".to_owned()),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                1_000_000 + i as i64,
+            )
+            .unwrap();
+    }
+
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("pagination-vault", &salt).unwrap();
+    let mut vault_idx = VaultSearchIndex::new().unwrap();
+    let vault_count = 10usize;
+    for j in 0..vault_count {
+        let item_id = format!("01JVAULTPT{j:016}");
+        let ts = if j < 5 {
+            2_000_000 + j as i64
+        } else {
+            500_000 + j as i64
+        };
+        let item = typica_model::Item {
+            id: item_id.clone(),
+            folder_id: None,
+            kind: ItemKind::Plaintext,
+            mime_type: "text/plain".to_owned(),
+            title: ENCRYPTED_TITLE_PLACEHOLDER.to_owned(),
+            content_inline: None,
+            blob_sha256: None,
+            blob_url: None,
+            byte_size: 0,
+            metadata: json!({}),
+            extracted_text: None,
+            encryption_mode: EncryptionMode::E2eeV1,
+            encryption_meta: None,
+            ai_index_status: AiIndexStatus::Disabled,
+            revision: 1,
+            pinned: false,
+            created_at: ts,
+            updated_at: ts,
+            deleted_at: None,
+        };
+        let decrypted = typica_crypto::DecryptedItemData {
+            title: format!("Vault Match {j:05}"),
+            content_inline: Some("paginationbenchmarktoken".to_owned()),
+        };
+        vault_idx
+            .upsert_decrypted_item(&item, &decrypted, &[])
+            .unwrap();
+    }
+
+    let expected_total = persistent_count + vault_count;
+
+    let mut q_head = LocalSearchQuery::new("paginationbenchmarktoken");
+    q_head.offset = 0;
+    q_head.limit = 5;
+    let res_head = storage
+        .search_with_vault(&q_head, Some(&vault_idx))
+        .unwrap();
+    assert_eq!(res_head.total, expected_total);
+    assert_eq!(res_head.results.len(), 5);
+    assert_eq!(
+        res_head
+            .results
+            .iter()
+            .map(|h| h.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "01JVAULTPT0000000000000004",
+            "01JVAULTPT0000000000000003",
+            "01JVAULTPT0000000000000002",
+            "01JVAULTPT0000000000000001",
+            "01JVAULTPT0000000000000000",
+        ]
+    );
+
+    let mut q_cross = LocalSearchQuery::new("paginationbenchmarktoken");
+    q_cross.offset = 10_045;
+    q_cross.limit = 15;
+    let res_cross = storage
+        .search_with_vault(&q_cross, Some(&vault_idx))
+        .unwrap();
+    assert_eq!(res_cross.total, expected_total);
+    assert_eq!(res_cross.results.len(), 15);
+    assert_eq!(
+        res_cross
+            .results
+            .iter()
+            .map(|h| h.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "01JPERSIST0000000000000009",
+            "01JPERSIST0000000000000008",
+            "01JPERSIST0000000000000007",
+            "01JPERSIST0000000000000006",
+            "01JPERSIST0000000000000005",
+            "01JPERSIST0000000000000004",
+            "01JPERSIST0000000000000003",
+            "01JPERSIST0000000000000002",
+            "01JPERSIST0000000000000001",
+            "01JPERSIST0000000000000000",
+            "01JVAULTPT0000000000000009",
+            "01JVAULTPT0000000000000008",
+            "01JVAULTPT0000000000000007",
+            "01JVAULTPT0000000000000006",
+            "01JVAULTPT0000000000000005",
+        ]
+    );
+
+    let mut q_zero = LocalSearchQuery::new("paginationbenchmarktoken");
+    q_zero.offset = 0;
+    q_zero.limit = 0;
+    let res_zero = storage
+        .search_with_vault(&q_zero, Some(&vault_idx))
+        .unwrap();
+    assert_eq!(res_zero.total, expected_total);
+    assert!(res_zero.results.is_empty());
+
+    let mut q_past = LocalSearchQuery::new("paginationbenchmarktoken");
+    q_past.offset = expected_total;
+    q_past.limit = 10;
+    let res_past = storage
+        .search_with_vault(&q_past, Some(&vault_idx))
+        .unwrap();
+    assert_eq!(res_past.total, expected_total);
+    assert!(res_past.results.is_empty());
+
+    drop(vmk);
+    let mut big_vault = VaultSearchIndex::new().unwrap();
+    let big_vault_count = 10_050usize;
+    for k in 0..big_vault_count {
+        let item_id = format!("01JBIGVLT0{k:016}");
+        let ts = 10_000_000 + k as i64;
+        let item = typica_model::Item {
+            id: item_id,
+            folder_id: None,
+            kind: ItemKind::Plaintext,
+            mime_type: "text/plain".to_owned(),
+            title: ENCRYPTED_TITLE_PLACEHOLDER.to_owned(),
+            content_inline: None,
+            blob_sha256: None,
+            blob_url: None,
+            byte_size: 0,
+            metadata: json!({}),
+            extracted_text: None,
+            encryption_mode: EncryptionMode::E2eeV1,
+            encryption_meta: None,
+            ai_index_status: AiIndexStatus::Disabled,
+            revision: 1,
+            pinned: false,
+            created_at: ts,
+            updated_at: ts,
+            deleted_at: None,
+        };
+        let decrypted = typica_crypto::DecryptedItemData {
+            title: format!("Big Vault {k:05}"),
+            content_inline: Some("vaultonlypaginationtoken".to_owned()),
+        };
+        big_vault
+            .upsert_decrypted_item(&item, &decrypted, &[])
+            .unwrap();
+    }
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JPERSISTLOW0000000000000".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Plaintext,
+                mime_type: None,
+                title: Some("Persistent Low".to_owned()),
+                content_inline: Some("vaultonlypaginationtoken".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+
+    let mut q_vault_head = LocalSearchQuery::new("vaultonlypaginationtoken");
+    q_vault_head.offset = 0;
+    q_vault_head.limit = 5;
+    let res_vault_head = storage
+        .search_with_vault(&q_vault_head, Some(&big_vault))
+        .unwrap();
+    assert_eq!(res_vault_head.total, big_vault_count + 1);
+    assert_eq!(
+        res_vault_head
+            .results
+            .iter()
+            .map(|h| h.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "01JPERSISTLOW0000000000000",
+            "01JBIGVLT00000000000010049",
+            "01JBIGVLT00000000000010048",
+            "01JBIGVLT00000000000010047",
+            "01JBIGVLT00000000000010046",
+        ]
+    );
+
+    let mut q_vault_tail = LocalSearchQuery::new("vaultonlypaginationtoken");
+    q_vault_tail.offset = 10_045;
+    q_vault_tail.limit = 10;
+    let res_vault_tail = storage
+        .search_with_vault(&q_vault_tail, Some(&big_vault))
+        .unwrap();
+    assert_eq!(res_vault_tail.total, big_vault_count + 1);
+    assert_eq!(
+        res_vault_tail
+            .results
+            .iter()
+            .map(|h| h.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "01JBIGVLT00000000000000005",
+            "01JBIGVLT00000000000000004",
+            "01JBIGVLT00000000000000003",
+            "01JBIGVLT00000000000000002",
+            "01JBIGVLT00000000000000001",
+            "01JBIGVLT00000000000000000",
+        ]
     );
 }
