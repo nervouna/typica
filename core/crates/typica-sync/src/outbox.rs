@@ -21,18 +21,33 @@ pub async fn push_outbox_once(
     now_ms: i64,
 ) -> Result<OutboxPushReport, SyncError> {
     let limit = config.batch_size.clamp(1, 100);
-    let entries = storage.peek_outbox(limit, now_ms)?;
-    if entries.is_empty() {
+    let pending = storage.peek_outbox(limit, i64::MAX)?;
+    let due_len = pending
+        .iter()
+        .take_while(|entry| entry.next_retry_at <= now_ms)
+        .count();
+    if due_len == 0 {
         return Ok(OutboxPushReport::default());
     }
+    let entries = &pending[..due_len];
 
     let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
     storage.mark_outbox_in_flight(&ids, now_ms)?;
 
     let mut report = OutboxPushReport::default();
-    if push_single_batch(client, storage, config, &entries, now_ms, &mut report).await? {
-        for entry in &entries {
-            push_single_batch(
+    let should_fallback =
+        match push_single_batch(client, storage, config, entries, now_ms, &mut report).await {
+            Ok(fallback) => fallback,
+            Err(err) => {
+                let _ = storage.requeue_in_flight(now_ms);
+                return Err(err);
+            }
+        };
+
+    if should_fallback {
+        for entry in entries {
+            let prev_retried = report.retried_count;
+            if let Err(err) = push_single_batch(
                 client,
                 storage,
                 config,
@@ -40,7 +55,15 @@ pub async fn push_outbox_once(
                 now_ms,
                 &mut report,
             )
-            .await?;
+            .await
+            {
+                let _ = storage.requeue_in_flight(now_ms);
+                return Err(err);
+            }
+            if report.retried_count > prev_retried {
+                storage.requeue_in_flight(now_ms)?;
+                break;
+            }
         }
     }
     Ok(report)
@@ -67,7 +90,9 @@ pub async fn push_outbox_all(
         aggregate.latest_seq = aggregate.latest_seq.max(batch.latest_seq);
         aggregate.outcomes.extend(batch.outcomes);
 
-        if batch.applied_count == 0 && batch.conflict_count == 0 && batch.failed_count == 0 {
+        if batch.retried_count > 0
+            || (batch.applied_count == 0 && batch.conflict_count == 0 && batch.failed_count == 0)
+        {
             break;
         }
     }

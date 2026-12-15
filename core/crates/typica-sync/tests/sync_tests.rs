@@ -120,8 +120,10 @@ struct MockState {
     external_upload_url: Option<String>,
     requests: Vec<RecordedRequest>,
     ws_connections: usize,
+    ws_attempts: usize,
     drop_next_ws: bool,
     force_http_409: bool,
+    reject_ws_status: Option<u16>,
 }
 
 impl MockState {
@@ -142,8 +144,10 @@ impl MockState {
             external_upload_url: None,
             requests: Vec::new(),
             ws_connections: 0,
+            ws_attempts: 0,
             drop_next_ws: false,
             force_http_409: false,
+            reject_ws_status: None,
         }
     }
 
@@ -271,6 +275,23 @@ async fn handle_connection(
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
     if is_ws {
+        let reject_status = {
+            let mut guard = state.lock().unwrap();
+            guard.ws_attempts += 1;
+            guard.reject_ws_status
+        };
+        if let Some(status) = reject_status {
+            let reason = match status {
+                503 => "Service Unavailable",
+                403 => "Forbidden",
+                _ => "Error",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
         let expected_auth = {
             let guard = state.lock().unwrap();
             format!("Bearer {}", guard.expected_token)
@@ -776,6 +797,17 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         .get("folder_id")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
+                    if let Some(ref fid) = folder_id
+                        && !state
+                            .folders
+                            .get(fid)
+                            .is_some_and(|f| f.deleted_at.is_none())
+                    {
+                        return MockHttpResponse::json(
+                            404,
+                            &json!({ "error": "Folder not found" }),
+                        );
+                    }
                     let byte_size = content_inline.as_deref().map_or(0, str::len) as u64;
                     let created = ItemDetail {
                         item: Item {
@@ -3299,5 +3331,663 @@ async fn linkless_delta_and_push_reconciliation_preserve_local_outgoing_links_an
     assert_eq!(links_after_push[0].target_item_id, "item-b");
     assert!(storage.get_backlinks("item-c").unwrap().is_empty());
 
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn outbox_preserves_fifo_order_across_retry_backoff_and_409_fallback() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            500,
+            &json!({ "error": "transient folder creation failure" }),
+        ));
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-fld-fifo".to_owned(),
+                entity_type: SyncEntityType::Folder,
+                entity_id: Some("fld-fifo".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "name": "Offline Folder" })),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-item-fifo".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-fifo".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "folder_id": "fld-fifo",
+                    "kind": "markdown",
+                    "title": "Dependent Note",
+                    "content_inline": "must wait for folder"
+                })),
+                payload: None,
+            },
+            1_001,
+        )
+        .unwrap();
+
+    let batch_one_cfg = OutboxPushConfig {
+        batch_size: 1,
+        base_backoff_ms: 500,
+        max_backoff_ms: 5_000,
+        max_attempts: None,
+        prune_acked: false,
+    };
+
+    let first_attempt = push_outbox_once(&client, &storage, &batch_one_cfg, 1_100)
+        .await
+        .unwrap();
+    assert_eq!(first_attempt.retried_count, 1);
+    assert_eq!(first_attempt.failed_count, 0);
+
+    let folder_entry = storage.get_outbox_entry("mut-fld-fifo").unwrap().unwrap();
+    assert_eq!(folder_entry.status, OutboxStatus::Pending);
+    assert_eq!(folder_entry.next_retry_at, 1_600);
+
+    let early_attempt = push_outbox_once(&client, &storage, &batch_one_cfg, 1_500)
+        .await
+        .unwrap();
+    assert_eq!(early_attempt.batches_sent, 0);
+    assert_eq!(early_attempt.mutations_processed, 0);
+    assert_eq!(early_attempt.failed_count, 0);
+
+    let item_before_deadline = storage.get_outbox_entry("mut-item-fifo").unwrap().unwrap();
+    assert_eq!(item_before_deadline.status, OutboxStatus::Pending);
+    assert_eq!(item_before_deadline.attempt_count, 0);
+
+    {
+        let s = server.state.lock().unwrap();
+        let push_reqs = s
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/sync/push")
+            .count();
+        assert_eq!(push_reqs, 1);
+    }
+
+    let folder_retry_ok = push_outbox_once(&client, &storage, &batch_one_cfg, 1_600)
+        .await
+        .unwrap();
+    assert_eq!(folder_retry_ok.applied_count, 1);
+    assert_eq!(folder_retry_ok.failed_count, 0);
+
+    let item_after_folder = push_outbox_once(&client, &storage, &batch_one_cfg, 1_601)
+        .await
+        .unwrap();
+    assert_eq!(item_after_folder.applied_count, 1);
+    assert_eq!(item_after_folder.failed_count, 0);
+
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+    assert_eq!(
+        storage.get_folder("fld-fifo").unwrap().unwrap().name,
+        "Offline Folder"
+    );
+    assert_eq!(
+        storage
+            .get_item("item-fifo")
+            .unwrap()
+            .unwrap()
+            .folder_id
+            .as_deref(),
+        Some("fld-fifo")
+    );
+
+    {
+        let s = server.state.lock().unwrap();
+        let push_reqs: Vec<&RecordedRequest> = s
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/sync/push")
+            .collect();
+        assert_eq!(push_reqs.len(), 3);
+        let req2_body: Value = serde_json::from_slice(&push_reqs[1].body).unwrap();
+        let req3_body: Value = serde_json::from_slice(&push_reqs[2].body).unwrap();
+        assert_eq!(
+            req2_body["mutations"][0]["client_mutation_id"],
+            json!("mut-fld-fifo")
+        );
+        assert_eq!(
+            req3_body["mutations"][0]["client_mutation_id"],
+            json!("mut-item-fifo")
+        );
+    }
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            409,
+            &json!({ "error": "batch conflict fallback trigger" }),
+        ));
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            500,
+            &json!({ "error": "transient error during per-entry fallback" }),
+        ));
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-fld-409".to_owned(),
+                entity_type: SyncEntityType::Folder,
+                entity_id: Some("fld-409".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "name": "Fallback Folder" })),
+                payload: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-item-409".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-409".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "folder_id": "fld-409",
+                    "kind": "markdown",
+                    "title": "Fallback Child",
+                    "content_inline": "must stay pending behind folder"
+                })),
+                payload: None,
+            },
+            2_001,
+        )
+        .unwrap();
+
+    let batch_ten_cfg = OutboxPushConfig {
+        batch_size: 10,
+        base_backoff_ms: 500,
+        max_backoff_ms: 5_000,
+        max_attempts: None,
+        prune_acked: false,
+    };
+
+    let fallback_report = push_outbox_once(&client, &storage, &batch_ten_cfg, 2_100)
+        .await
+        .unwrap();
+    assert_eq!(fallback_report.retried_count, 1);
+    assert_eq!(fallback_report.failed_count, 0);
+
+    let fld_409_entry = storage.get_outbox_entry("mut-fld-409").unwrap().unwrap();
+    assert_eq!(fld_409_entry.status, OutboxStatus::Pending);
+    assert_eq!(fld_409_entry.next_retry_at, 2_600);
+
+    let item_409_entry = storage.get_outbox_entry("mut-item-409").unwrap().unwrap();
+    assert_eq!(item_409_entry.status, OutboxStatus::Pending);
+    assert_eq!(item_409_entry.attempt_count, 0);
+
+    let early_fallback = push_outbox_once(&client, &storage, &batch_ten_cfg, 2_500)
+        .await
+        .unwrap();
+    assert_eq!(early_fallback.batches_sent, 0);
+    assert_eq!(early_fallback.mutations_processed, 0);
+
+    let after_fallback_deadline = push_outbox_once(&client, &storage, &batch_ten_cfg, 2_600)
+        .await
+        .unwrap();
+    assert_eq!(after_fallback_deadline.applied_count, 2);
+    assert_eq!(after_fallback_deadline.failed_count, 0);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn background_engine_defers_dependent_mutation_behind_head_backoff_without_spinning() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            500,
+            &json!({ "error": "transient folder error" }),
+        ));
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig {
+                    batch_size: 1,
+                    base_backoff_ms: 250,
+                    max_backoff_ms: 1_000,
+                    max_attempts: None,
+                    prune_acked: false,
+                },
+                ws: WsListenerConfig {
+                    ping_interval: None,
+                    pong_timeout: None,
+                    reconnect_base_delay_ms: 30,
+                    reconnect_max_delay_ms: 100,
+                    sync_on_connect: false,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut rx = engine.subscribe();
+    let handle = engine.start_background();
+
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(connect_deadline, rx.recv()).await {
+            Ok(Ok(SyncNotification::Connected { .. })) => break,
+            Ok(Ok(_)) => continue,
+            other => panic!("timed out waiting for Connected: {other:?}"),
+        }
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-engine-fld".to_owned(),
+                entity_type: SyncEntityType::Folder,
+                entity_id: Some("fld-engine-dep".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "name": "Engine Folder" })),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    handle.notify_outbox();
+
+    let retry_recorded_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage
+        .get_outbox_entry("mut-engine-fld")
+        .unwrap()
+        .unwrap()
+        .attempt_count
+        < 1
+    {
+        assert!(tokio::time::Instant::now() < retry_recorded_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-engine-item".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-engine-dep".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "folder_id": "fld-engine-dep",
+                    "kind": "markdown",
+                    "title": "Dependent Engine Note",
+                    "content_inline": "must wait for head folder backoff"
+                })),
+                payload: None,
+            },
+            1_010,
+        )
+        .unwrap();
+    handle.notify_outbox();
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let s = server.state.lock().unwrap();
+        let push_reqs = s
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/sync/push")
+            .count();
+        assert_eq!(
+            push_reqs, 1,
+            "dependent item must not push or spin while head folder is in backoff"
+        );
+    }
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-engine-item")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Pending
+    );
+
+    let finish_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.count_outbox_pending().unwrap() > 0 {
+        assert!(
+            tokio::time::Instant::now() < finish_deadline,
+            "timed out waiting for head + dependent item to complete"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-engine-fld")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Acked
+    );
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-engine-item")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Acked
+    );
+    assert_eq!(
+        storage
+            .get_item("item-engine-dep")
+            .unwrap()
+            .unwrap()
+            .folder_id
+            .as_deref(),
+        Some("fld-engine-dep")
+    );
+
+    handle.shutdown().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn background_engine_polls_and_pushes_over_http_while_ws_is_disconnected() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.reject_ws_status = Some(503);
+        let seq1 = s.next_seq();
+        s.items.insert(
+            "item-http-poll-1".to_owned(),
+            make_item(
+                "item-http-poll-1",
+                None,
+                "HTTP Poll 1",
+                "pulled without ws",
+                1,
+                None,
+            ),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq1,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-http-poll-1".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_000,
+        });
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig {
+                    batch_size: 10,
+                    base_backoff_ms: 40,
+                    max_backoff_ms: 200,
+                    max_attempts: None,
+                    prune_acked: false,
+                },
+                ws: WsListenerConfig {
+                    ping_interval: None,
+                    pong_timeout: None,
+                    reconnect_base_delay_ms: 35,
+                    reconnect_max_delay_ms: 100,
+                    sync_on_connect: true,
+                },
+                poll_interval: Some(Duration::from_millis(45)),
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut rx = engine.subscribe();
+    let handle = engine.start_background();
+
+    let poll1_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.last_synced_seq().unwrap() < 1 {
+        assert!(
+            tokio::time::Instant::now() < poll1_deadline,
+            "timed out waiting for HTTP poll while WS rejected"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        storage.get_item("item-http-poll-1").unwrap().unwrap().title,
+        "HTTP Poll 1"
+    );
+    assert_eq!(server.state.lock().unwrap().ws_connections, 0);
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            500,
+            &json!({ "error": "transient http push failure while ws down" }),
+        ));
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-http-no-ws".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-http-pushed".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "kind": "markdown",
+                    "title": "HTTP Push Without WS",
+                    "content_inline": "pushed over http"
+                })),
+                payload: None,
+            },
+            1_500,
+        )
+        .unwrap();
+    handle.notify_outbox();
+
+    let push_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.count_outbox_pending().unwrap() > 0 || storage.last_synced_seq().unwrap() < 2 {
+        assert!(
+            tokio::time::Instant::now() < push_deadline,
+            "timed out waiting for HTTP outbox push/retry while WS rejected"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-http-no-ws")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Acked
+    );
+    assert_eq!(
+        storage.get_item("item-http-pushed").unwrap().unwrap().title,
+        "HTTP Push Without WS"
+    );
+    assert_eq!(server.state.lock().unwrap().ws_connections, 0);
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq3 = s.next_seq();
+        s.items.insert(
+            "item-http-poll-2".to_owned(),
+            make_item(
+                "item-http-poll-2",
+                None,
+                "HTTP Poll 2",
+                "second periodic poll without ws",
+                1,
+                None,
+            ),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq3,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-http-poll-2".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 2_000,
+        });
+    }
+
+    let poll2_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.last_synced_seq().unwrap() < 3 {
+        assert!(
+            tokio::time::Instant::now() < poll2_deadline,
+            "timed out waiting for second HTTP poll while WS rejected"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        storage.get_item("item-http-poll-2").unwrap().unwrap().title,
+        "HTTP Poll 2"
+    );
+
+    let ws_attempts_before_unblock = server.state.lock().unwrap().ws_attempts;
+    assert!(
+        ws_attempts_before_unblock >= 2,
+        "expected ongoing WS reconnect attempts, saw {ws_attempts_before_unblock}"
+    );
+    assert_eq!(server.state.lock().unwrap().ws_connections, 0);
+
+    server.state.lock().unwrap().reject_ws_status = None;
+
+    let ws_connect_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(ws_connect_deadline, rx.recv()).await {
+            Ok(Ok(SyncNotification::Connected { reconnect_attempt })) => {
+                assert_eq!(reconnect_attempt, 0);
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            other => panic!("timed out waiting for WS connect after 503 cleared: {other:?}"),
+        }
+    }
+    assert!(server.state.lock().unwrap().ws_connections >= 1);
+
+    handle.shutdown().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn background_engine_handles_notify_pull_while_ws_is_disconnected_without_poll_interval() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.reject_ws_status = Some(503);
+        let seq1 = s.next_seq();
+        s.items.insert(
+            "item-manual-pull".to_owned(),
+            make_item(
+                "item-manual-pull",
+                None,
+                "Manual Pull",
+                "pulled via notify_pull while ws down",
+                1,
+                None,
+            ),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq1,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-manual-pull".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_000,
+        });
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig::default(),
+                ws: WsListenerConfig {
+                    ping_interval: None,
+                    pong_timeout: None,
+                    reconnect_base_delay_ms: 40,
+                    reconnect_max_delay_ms: 120,
+                    sync_on_connect: true,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let handle = engine.start_background();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(storage.last_synced_seq().unwrap(), 0);
+    assert_eq!(server.state.lock().unwrap().ws_connections, 0);
+
+    handle.notify_pull();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.last_synced_seq().unwrap() < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        storage.get_item("item-manual-pull").unwrap().unwrap().title,
+        "Manual Pull"
+    );
+    assert_eq!(server.state.lock().unwrap().ws_connections, 0);
+
+    handle.shutdown().await;
     server.shutdown();
 }
