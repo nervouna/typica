@@ -1,0 +1,2638 @@
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::broadcast;
+use tokio_tungstenite::accept_hdr_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use typica_model::{
+    AiIndexPolicy, AiIndexStatus, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder,
+    Item, ItemDetail, ItemKind, MAX_INLINE_CONTENT_BYTES, ModelError, PushMutation,
+    SyncDeltaEntities, SyncDeltaResponse, SyncEntityType, SyncLogEntry, SyncOp, SyncPushResponse,
+    Tag, TagSummary,
+};
+use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
+use typica_sync::{
+    ByteRange, ContentRange, DeltaPullConfig, OutboxPushConfig, PushOutcomeKind, SyncClientConfig,
+    SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent,
+    SyncWsMessage, WsListenerConfig, apply_delta_page, pull_delta_all, pull_delta_once,
+    push_outbox_all, push_outbox_once, sha256_hex,
+};
+
+struct PrefixedStream {
+    prefix: Vec<u8>,
+    offset: usize,
+    inner: TcpStream,
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.offset < self.prefix.len() {
+            let remaining = &self.prefix[self.offset..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.offset += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone)]
+struct MockHttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl MockHttpResponse {
+    fn json(status: u16, value: &Value) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: serde_json::to_vec(value).unwrap(),
+        }
+    }
+
+    fn bytes(status: u16, content_type: &str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".to_owned(), content_type.to_owned())],
+            body,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    query: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct MockState {
+    expected_token: String,
+    seq: u64,
+    sync_log: Vec<SyncLogEntry>,
+    items: HashMap<String, ItemDetail>,
+    folders: HashMap<String, Folder>,
+    tags: HashMap<String, Tag>,
+    configs: HashMap<String, ConfigEntry>,
+    blobs: HashMap<String, (Vec<u8>, String)>,
+    staged_r2: HashMap<String, (Vec<u8>, String)>,
+    applied_mutations: HashMap<String, Value>,
+    queued_push_failures: VecDeque<MockHttpResponse>,
+    queued_delta_responses: VecDeque<SyncDeltaResponse>,
+    external_upload_url: Option<String>,
+    requests: Vec<RecordedRequest>,
+    ws_connections: usize,
+    drop_next_ws: bool,
+    force_http_409: bool,
+}
+
+impl MockState {
+    fn new(expected_token: &str) -> Self {
+        Self {
+            expected_token: expected_token.to_owned(),
+            seq: 0,
+            sync_log: Vec::new(),
+            items: HashMap::new(),
+            folders: HashMap::new(),
+            tags: HashMap::new(),
+            configs: HashMap::new(),
+            blobs: HashMap::new(),
+            staged_r2: HashMap::new(),
+            applied_mutations: HashMap::new(),
+            queued_push_failures: VecDeque::new(),
+            queued_delta_responses: VecDeque::new(),
+            external_upload_url: None,
+            requests: Vec::new(),
+            ws_connections: 0,
+            drop_next_ws: false,
+            force_http_409: false,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+}
+
+struct MockServer {
+    base_url: String,
+    state: Arc<Mutex<MockState>>,
+    ws_tx: broadcast::Sender<WsControl>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone)]
+enum WsControl {
+    Text(String),
+    DropAll,
+}
+
+impl MockServer {
+    async fn start(expected_token: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(MockState::new(expected_token)));
+        let (ws_tx, _) = broadcast::channel(64);
+        let state_clone = Arc::clone(&state);
+        let ws_tx_clone = ws_tx.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state_clone);
+                let ws_tx = ws_tx_clone.clone();
+                tokio::spawn(async move {
+                    handle_connection(stream, state, ws_tx).await;
+                });
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{}", addr.port()),
+            state,
+            ws_tx,
+            task,
+        }
+    }
+
+    fn broadcast_event(&self, event: &SyncWsEvent) {
+        let _ = self
+            .ws_tx
+            .send(WsControl::Text(serde_json::to_string(event).unwrap()));
+    }
+
+    fn drop_ws_connections(&self) {
+        let _ = self.ws_tx.send(WsControl::DropAll);
+    }
+
+    fn shutdown(self) {
+        self.task.abort();
+    }
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Some((buf, pos + 4));
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    }
+}
+
+fn parse_headers(head_bytes: &[u8]) -> Option<(String, String, String, HashMap<String, String>)> {
+    let text = std::str::from_utf8(head_bytes).ok()?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), q.to_owned()),
+        None => (target, String::new()),
+    };
+    let mut headers = HashMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    Some((method, path, query, headers))
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<Mutex<MockState>>,
+    ws_tx: broadcast::Sender<WsControl>,
+) {
+    let Some((raw, head_end)) = read_http_head(&mut stream).await else {
+        return;
+    };
+    let Some((method, path, query, headers)) = parse_headers(&raw[..head_end]) else {
+        return;
+    };
+
+    let is_ws = method == "GET"
+        && path == "/v1/sync/ws"
+        && headers
+            .get("upgrade")
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+
+    if is_ws {
+        let expected_auth = {
+            let guard = state.lock().unwrap();
+            format!("Bearer {}", guard.expected_token)
+        };
+        let auth_ok = headers
+            .get("authorization")
+            .is_some_and(|v| v == &expected_auth);
+        if !auth_ok {
+            let resp =
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            return;
+        }
+
+        let prefixed = PrefixedStream {
+            prefix: raw,
+            offset: 0,
+            inner: stream,
+        };
+        let ws_stream = match accept_hdr_async(prefixed, |_req: &Request, resp: Response| {
+            Ok::<Response, ErrorResponse>(resp)
+        })
+        .await
+        {
+            Ok(ws) => ws,
+            Err(_) => return,
+        };
+
+        let should_drop_immediately = {
+            let mut guard = state.lock().unwrap();
+            guard.ws_connections += 1;
+            let drop_flag = guard.drop_next_ws;
+            guard.drop_next_ws = false;
+            drop_flag
+        };
+        if should_drop_immediately {
+            return;
+        }
+
+        let mut ws_rx = ws_tx.subscribe();
+        let (mut write, mut read) = ws_stream.split();
+
+        loop {
+            tokio::select! {
+                incoming = read.next() => {
+                    match incoming {
+                        Some(Ok(Message::Text(text))) => {
+                            if text.as_str() == "ping" || text.contains("\"ping\"") {
+                                let last_seq = state.lock().unwrap().seq;
+                                let pong = json!({ "type": "pong", "last_seq": last_seq }).to_string();
+                                if write.send(Message::Text(pong.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => {}
+                    }
+                }
+                ctrl = ws_rx.recv() => {
+                    match ctrl {
+                        Ok(WsControl::Text(txt)) => {
+                            if write.send(Message::Text(txt.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(WsControl::DropAll) => {
+                            let _ = write.close().await;
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = raw[head_end..].to_vec();
+    while body.len() < content_length {
+        let mut extra = vec![0u8; content_length - body.len()];
+        let Ok(n) = stream.read(&mut extra).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        body.extend_from_slice(&extra[..n]);
+    }
+    body.truncate(content_length);
+
+    let req = RecordedRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    };
+
+    let response = dispatch_http_request(&state, req);
+    let reason = match response.status {
+        200 => "OK",
+        201 => "Created",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        416 => "Range Not Satisfiable",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Status",
+    };
+
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        reason,
+        response.body.len()
+    );
+    for (k, v) in response.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&response.body).await;
+    let _ = stream.flush().await;
+}
+
+fn parse_query_params(query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            out.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    out
+}
+
+fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) -> MockHttpResponse {
+    let mut guard = state.lock().unwrap();
+    guard.requests.push(req.clone());
+
+    let expected_auth = format!("Bearer {}", guard.expected_token);
+    if req.headers.get("authorization") != Some(&expected_auth) {
+        return MockHttpResponse::json(401, &json!({ "error": "Unauthorized" }));
+    }
+
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/sync/delta") => handle_delta(&mut guard, &req.query),
+        ("POST", "/v1/sync/push") => handle_push(&mut guard, &req.body),
+        ("POST", "/v1/blobs/presign") => handle_blob_presign(&mut guard, &req.body),
+        ("POST", "/v1/blobs/commit") => handle_blob_commit(&mut guard, &req.body),
+        ("PUT", path) if path.starts_with("/v1/blobs/upload/") => {
+            let sha = path.trim_start_matches("/v1/blobs/upload/");
+            handle_blob_upload(&mut guard, sha, &req.headers, &req.body)
+        }
+        ("GET", path) if path.starts_with("/v1/blobs/") => {
+            let sha = path.trim_start_matches("/v1/blobs/");
+            handle_blob_get(&guard, sha, req.headers.get("range").map(String::as_str))
+        }
+        _ => MockHttpResponse::json(404, &json!({ "error": "Not found" })),
+    }
+}
+
+fn handle_delta(state: &mut MockState, query: &str) -> MockHttpResponse {
+    if let Some(queued) = state.queued_delta_responses.pop_front() {
+        return MockHttpResponse::json(200, &serde_json::to_value(queued).unwrap());
+    }
+    let params = parse_query_params(query);
+    let since_seq = params
+        .get("since_seq")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200);
+    let folder_filter = params.get("folder_id").cloned();
+
+    let mut matching: Vec<SyncLogEntry> = state
+        .sync_log
+        .iter()
+        .filter(|e| e.seq > since_seq)
+        .filter(|e| {
+            if let Some(ref fid) = folder_filter {
+                match e.entity_type {
+                    SyncEntityType::Folder => &e.entity_id == fid,
+                    SyncEntityType::Item => {
+                        state
+                            .items
+                            .get(&e.entity_id)
+                            .and_then(|i| i.item.folder_id.as_ref())
+                            == Some(fid)
+                    }
+                    SyncEntityType::Tag => true,
+                    SyncEntityType::Config => false,
+                }
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+    matching.sort_by_key(|e| e.seq);
+
+    let has_more = matching.len() > limit;
+    let page_entries: Vec<SyncLogEntry> = matching.into_iter().take(limit).collect();
+    let latest_seq = page_entries.last().map_or(state.seq, |e| e.seq);
+
+    let mut items = Vec::new();
+    let mut folders = Vec::new();
+    let mut tags = Vec::new();
+    let mut config = Vec::new();
+    let mut seen_items = std::collections::HashSet::new();
+    let mut seen_folders = std::collections::HashSet::new();
+    let mut seen_tags = std::collections::HashSet::new();
+    let mut seen_configs = std::collections::HashSet::new();
+
+    for entry in &page_entries {
+        match entry.entity_type {
+            SyncEntityType::Item => {
+                if seen_items.insert(entry.entity_id.clone())
+                    && let Some(item) = state.items.get(&entry.entity_id)
+                {
+                    items.push(item.clone());
+                }
+            }
+            SyncEntityType::Folder => {
+                if seen_folders.insert(entry.entity_id.clone())
+                    && let Some(folder) = state.folders.get(&entry.entity_id)
+                {
+                    folders.push(folder.clone());
+                }
+            }
+            SyncEntityType::Tag => {
+                if seen_tags.insert(entry.entity_id.clone())
+                    && let Some(tag) = state.tags.get(&entry.entity_id)
+                {
+                    tags.push(tag.clone());
+                }
+            }
+            SyncEntityType::Config => {
+                if seen_configs.insert(entry.entity_id.clone())
+                    && let Some(cfg) = state.configs.get(&entry.entity_id)
+                {
+                    config.push(cfg.clone());
+                }
+            }
+        }
+    }
+
+    let resp = SyncDeltaResponse {
+        since_seq,
+        latest_seq,
+        has_more,
+        entries: page_entries,
+        entities: SyncDeltaEntities {
+            items,
+            folders,
+            tags,
+            config,
+        },
+    };
+    MockHttpResponse::json(200, &serde_json::to_value(resp).unwrap())
+}
+
+fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
+    if let Some(fail) = state.queued_push_failures.pop_front() {
+        return fail;
+    }
+
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid JSON" }));
+    };
+    let mutations: Vec<PushMutation> =
+        serde_json::from_value(parsed.get("mutations").cloned().unwrap_or(Value::Null)).unwrap();
+
+    let mut results = Vec::new();
+    let mut conflicts = Vec::new();
+
+    for m in mutations {
+        if let Some(prev) = state.applied_mutations.get(&m.client_mutation_id) {
+            let mut replay = prev.clone();
+            replay["replayed"] = json!(true);
+            if replay.get("status").and_then(Value::as_str) == Some("conflict") {
+                conflicts.push(replay.clone());
+            }
+            results.push(replay);
+            continue;
+        }
+
+        let data = m.data.clone().unwrap_or_else(|| json!({}));
+        let entity_id = m
+            .entity_id
+            .clone()
+            .unwrap_or_else(|| format!("gen-{}", state.seq + 1));
+
+        match m.entity_type {
+            SyncEntityType::Item => {
+                if entity_id == "missing-item-id" {
+                    return MockHttpResponse::json(404, &json!({ "error": "Item not found" }));
+                }
+                if m.op == SyncOp::Delete {
+                    let permanent = m.permanent.unwrap_or(false);
+                    let existing = state.items.get(&entity_id).cloned();
+                    let Some(mut item_detail) = existing else {
+                        return MockHttpResponse::json(404, &json!({ "error": "Item not found" }));
+                    };
+                    if let Some(base_rev) = m.base_revision
+                        && base_rev != item_detail.item.revision
+                    {
+                        let res = json!({
+                            "client_mutation_id": m.client_mutation_id,
+                            "status": "conflict",
+                            "replayed": false,
+                            "entity_type": "item",
+                            "entity_id": entity_id,
+                            "op": "delete",
+                            "seq": Value::Null,
+                            "base_revision": base_rev,
+                            "current_revision": item_detail.item.revision,
+                            "current_item": item_detail,
+                            "conflict": {
+                                "reason": "revision_mismatch",
+                                "base_revision": base_rev,
+                                "current_revision": item_detail.item.revision,
+                                "current_item": item_detail,
+                            }
+                        });
+                        state
+                            .applied_mutations
+                            .insert(m.client_mutation_id.clone(), res.clone());
+                        conflicts.push(res.clone());
+                        results.push(res);
+                        continue;
+                    }
+                    let seq = state.next_seq();
+                    if permanent {
+                        state.items.remove(&entity_id);
+                    } else {
+                        item_detail.item.revision += 1;
+                        item_detail.item.deleted_at = Some(9_999);
+                        item_detail.item.updated_at = 9_999;
+                        state.items.insert(entity_id.clone(), item_detail.clone());
+                    }
+                    state.sync_log.push(SyncLogEntry {
+                        seq,
+                        entity_type: SyncEntityType::Item,
+                        entity_id: entity_id.clone(),
+                        op: SyncOp::Delete,
+                        payload: Some(json!({ "permanent": permanent })),
+                        created_at: 9_999,
+                    });
+                    let res = json!({
+                        "client_mutation_id": m.client_mutation_id,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "item",
+                        "entity_id": entity_id,
+                        "op": "delete",
+                        "seq": seq,
+                        "revision": if permanent { Value::Null } else { json!(item_detail.item.revision) },
+                        "permanent": permanent,
+                        "deleted_at": 9_999
+                    });
+                    state
+                        .applied_mutations
+                        .insert(m.client_mutation_id.clone(), res.clone());
+                    results.push(res);
+                } else if let Some(existing) = state.items.get(&entity_id).cloned() {
+                    let base_rev = m.base_revision.unwrap_or(0);
+                    if base_rev != existing.item.revision {
+                        let conflict_id = format!("{entity_id}-conflict-{}", state.seq + 1);
+                        let mut conflict_item = existing.clone();
+                        conflict_item.item.id = conflict_id.clone();
+                        conflict_item.item.title = format!(
+                            "{} (Conflict 2026-12-15 12:00)",
+                            data.get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or(&existing.item.title)
+                        );
+                        conflict_item.item.content_inline = data
+                            .get("content_inline")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .or_else(|| existing.item.content_inline.clone());
+                        conflict_item.item.revision = 1;
+                        conflict_item.item.updated_at = 5_000;
+                        state
+                            .items
+                            .insert(conflict_id.clone(), conflict_item.clone());
+                        let seq = state.next_seq();
+                        state.sync_log.push(SyncLogEntry {
+                            seq,
+                            entity_type: SyncEntityType::Item,
+                            entity_id: conflict_id.clone(),
+                            op: SyncOp::Upsert,
+                            payload: Some(json!({ "conflict_of": entity_id })),
+                            created_at: 5_000,
+                        });
+                        let res = json!({
+                            "client_mutation_id": m.client_mutation_id,
+                            "status": "conflict",
+                            "replayed": false,
+                            "entity_type": "item",
+                            "entity_id": entity_id,
+                            "op": "upsert",
+                            "seq": seq,
+                            "base_revision": base_rev,
+                            "current_revision": existing.item.revision,
+                            "conflict_item_id": conflict_id,
+                            "conflict_item": conflict_item,
+                            "current_item": existing,
+                            "conflict": {
+                                "reason": "revision_mismatch",
+                                "base_revision": base_rev,
+                                "current_revision": existing.item.revision,
+                                "conflict_item_id": conflict_id,
+                                "conflict_item": conflict_item,
+                                "current_item": existing,
+                            }
+                        });
+                        state
+                            .applied_mutations
+                            .insert(m.client_mutation_id.clone(), res.clone());
+                        conflicts.push(res.clone());
+                        results.push(res);
+                        if state.force_http_409 {
+                            let body = SyncPushResponse {
+                                results,
+                                conflicts,
+                                latest_seq: state.seq,
+                            };
+                            return MockHttpResponse::json(
+                                409,
+                                &serde_json::to_value(body).unwrap(),
+                            );
+                        }
+                    } else {
+                        let mut updated = existing;
+                        if let Some(title) = data.get("title").and_then(Value::as_str) {
+                            updated.item.title = title.to_owned();
+                        }
+                        if let Some(content) = data.get("content_inline").and_then(Value::as_str) {
+                            updated.item.content_inline = Some(content.to_owned());
+                            updated.item.byte_size = content.len() as u64;
+                        }
+                        updated.item.revision += 1;
+                        updated.item.updated_at = 4_000;
+                        let seq = state.next_seq();
+                        state.items.insert(entity_id.clone(), updated.clone());
+                        state.sync_log.push(SyncLogEntry {
+                            seq,
+                            entity_type: SyncEntityType::Item,
+                            entity_id: entity_id.clone(),
+                            op: SyncOp::Upsert,
+                            payload: Some(json!({ "revision": updated.item.revision })),
+                            created_at: 4_000,
+                        });
+                        let res = json!({
+                            "client_mutation_id": m.client_mutation_id,
+                            "status": "applied",
+                            "replayed": false,
+                            "entity_type": "item",
+                            "entity_id": entity_id,
+                            "op": "upsert",
+                            "seq": seq,
+                            "revision": updated.item.revision,
+                            "item": updated
+                        });
+                        state
+                            .applied_mutations
+                            .insert(m.client_mutation_id.clone(), res.clone());
+                        results.push(res);
+                    }
+                } else {
+                    let kind_str = data
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("markdown");
+                    let kind: ItemKind =
+                        serde_json::from_value(Value::String(kind_str.to_owned())).unwrap();
+                    let title = data
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let content_inline = data
+                        .get("content_inline")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let folder_id = data
+                        .get("folder_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let byte_size = content_inline.as_deref().map_or(0, str::len) as u64;
+                    let created = ItemDetail {
+                        item: Item {
+                            id: entity_id.clone(),
+                            folder_id,
+                            kind,
+                            mime_type: kind.default_mime_type().to_owned(),
+                            title,
+                            content_inline,
+                            blob_sha256: None,
+                            blob_url: None,
+                            byte_size,
+                            metadata: json!({}),
+                            extracted_text: None,
+                            encryption_mode: EncryptionMode::None,
+                            encryption_meta: None,
+                            ai_index_status: AiIndexStatus::Pending,
+                            revision: 1,
+                            pinned: false,
+                            created_at: 1_000,
+                            updated_at: 1_000,
+                            deleted_at: None,
+                        },
+                        tags: Vec::new(),
+                        backlinks: Vec::new(),
+                        outgoing_links: Vec::new(),
+                    };
+                    let seq = state.next_seq();
+                    state.items.insert(entity_id.clone(), created.clone());
+                    state.sync_log.push(SyncLogEntry {
+                        seq,
+                        entity_type: SyncEntityType::Item,
+                        entity_id: entity_id.clone(),
+                        op: SyncOp::Upsert,
+                        payload: Some(json!({ "revision": 1 })),
+                        created_at: 1_000,
+                    });
+                    let res = json!({
+                        "client_mutation_id": m.client_mutation_id,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "item",
+                        "entity_id": entity_id,
+                        "op": "upsert",
+                        "seq": seq,
+                        "revision": 1,
+                        "item": created
+                    });
+                    state
+                        .applied_mutations
+                        .insert(m.client_mutation_id.clone(), res.clone());
+                    results.push(res);
+                }
+            }
+            SyncEntityType::Folder => {
+                let name = data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Folder")
+                    .to_owned();
+                let folder = Folder {
+                    id: entity_id.clone(),
+                    parent_id: data
+                        .get("parent_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    name,
+                    icon: None,
+                    sort_order: 0,
+                    is_vault: false,
+                    ai_index_policy: AiIndexPolicy::Inherit,
+                    created_at: 1_000,
+                    updated_at: 1_000,
+                    deleted_at: None,
+                };
+                let seq = state.next_seq();
+                state.folders.insert(entity_id.clone(), folder.clone());
+                state.sync_log.push(SyncLogEntry {
+                    seq,
+                    entity_type: SyncEntityType::Folder,
+                    entity_id: entity_id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_000,
+                });
+                let res = json!({
+                    "client_mutation_id": m.client_mutation_id,
+                    "status": "applied",
+                    "replayed": false,
+                    "entity_type": "folder",
+                    "entity_id": entity_id,
+                    "op": "upsert",
+                    "seq": seq,
+                    "folder": folder
+                });
+                state
+                    .applied_mutations
+                    .insert(m.client_mutation_id.clone(), res.clone());
+                results.push(res);
+            }
+            SyncEntityType::Tag => {
+                let name = data
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tag")
+                    .to_owned();
+                let tag = Tag {
+                    id: entity_id.clone(),
+                    name,
+                    color: None,
+                    created_at: 1_000,
+                    deleted_at: None,
+                };
+                let seq = state.next_seq();
+                state.tags.insert(entity_id.clone(), tag.clone());
+                state.sync_log.push(SyncLogEntry {
+                    seq,
+                    entity_type: SyncEntityType::Tag,
+                    entity_id: entity_id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_000,
+                });
+                let res = json!({
+                    "client_mutation_id": m.client_mutation_id,
+                    "status": "applied",
+                    "replayed": false,
+                    "entity_type": "tag",
+                    "entity_id": entity_id,
+                    "op": "upsert",
+                    "seq": seq,
+                    "tag": tag
+                });
+                state
+                    .applied_mutations
+                    .insert(m.client_mutation_id.clone(), res.clone());
+                results.push(res);
+            }
+            SyncEntityType::Config => {
+                if let Some(existing) = state.configs.get(&entity_id).cloned() {
+                    let base_rev = m.base_revision.unwrap_or(0);
+                    if base_rev != existing.revision {
+                        let res = json!({
+                            "client_mutation_id": m.client_mutation_id,
+                            "status": "conflict",
+                            "replayed": false,
+                            "entity_type": "config",
+                            "entity_id": entity_id,
+                            "op": "upsert",
+                            "seq": Value::Null,
+                            "base_revision": base_rev,
+                            "current_revision": existing.revision,
+                            "current_entry": existing,
+                            "conflict": {
+                                "reason": "revision_mismatch",
+                                "base_revision": base_rev,
+                                "current_revision": existing.revision,
+                                "current_entry": existing
+                            }
+                        });
+                        state
+                            .applied_mutations
+                            .insert(m.client_mutation_id.clone(), res.clone());
+                        conflicts.push(res.clone());
+                        results.push(res);
+                        continue;
+                    }
+                }
+                let value = data.get("value").cloned().unwrap_or(Value::Null);
+                let next_rev = state.configs.get(&entity_id).map_or(1, |c| c.revision + 1);
+                let entry = ConfigEntry {
+                    key: entity_id.clone(),
+                    value,
+                    revision: next_rev,
+                    updated_at: 2_000,
+                };
+                let seq = state.next_seq();
+                state.configs.insert(entity_id.clone(), entry.clone());
+                state.sync_log.push(SyncLogEntry {
+                    seq,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: entity_id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 2_000,
+                });
+                let res = json!({
+                    "client_mutation_id": m.client_mutation_id,
+                    "status": "applied",
+                    "replayed": false,
+                    "entity_type": "config",
+                    "entity_id": entity_id,
+                    "op": "upsert",
+                    "seq": seq,
+                    "revision": next_rev,
+                    "entry": entry
+                });
+                state
+                    .applied_mutations
+                    .insert(m.client_mutation_id.clone(), res.clone());
+                results.push(res);
+            }
+        }
+    }
+
+    let resp = SyncPushResponse {
+        results,
+        conflicts,
+        latest_seq: state.seq,
+    };
+    MockHttpResponse::json(200, &serde_json::to_value(resp).unwrap())
+}
+
+fn handle_blob_presign(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
+    let parsed: Value = serde_json::from_slice(body).unwrap();
+    let sha = parsed["sha256"].as_str().unwrap().to_owned();
+    let mime_type = parsed["mime_type"]
+        .as_str()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let byte_size = parsed["byte_size"].as_u64().unwrap_or(0);
+    let r2_key = format!("blobs/{}/{}/{sha}", &sha[0..2], &sha[2..4]);
+
+    if let Some((bytes, stored_mime)) = state.blobs.get(&sha) {
+        return MockHttpResponse::json(
+            200,
+            &json!({
+                "exists": true,
+                "deduplicated": true,
+                "sha256": sha,
+                "r2_key": r2_key,
+                "upload_method": Value::Null,
+                "upload_url": Value::Null,
+                "commit_url": "/v1/blobs/commit",
+                "blob": {
+                    "sha256": sha,
+                    "r2_key": r2_key,
+                    "mime_type": stored_mime,
+                    "byte_size": bytes.len(),
+                    "is_encrypted": false,
+                    "thumb_r2_key": Value::Null,
+                    "created_at": 1_000
+                }
+            }),
+        );
+    }
+
+    let upload_url = state
+        .external_upload_url
+        .clone()
+        .unwrap_or_else(|| format!("/v1/blobs/upload/{sha}"));
+    MockHttpResponse::json(
+        200,
+        &json!({
+            "exists": false,
+            "deduplicated": false,
+            "sha256": sha,
+            "r2_key": r2_key,
+            "mime_type": mime_type,
+            "byte_size": byte_size,
+            "upload_method": "PUT",
+            "upload_url": upload_url,
+            "commit_url": "/v1/blobs/commit"
+        }),
+    )
+}
+
+fn handle_blob_upload(
+    state: &mut MockState,
+    sha: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> MockHttpResponse {
+    let actual = sha256_hex(body);
+    if actual != sha {
+        return MockHttpResponse::json(
+            422,
+            &json!({ "error": "SHA-256 mismatch", "expected": sha, "actual": actual }),
+        );
+    }
+    let mime = headers
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let r2_key = format!("blobs/{}/{}/{sha}", &sha[0..2], &sha[2..4]);
+    let dedup = state.staged_r2.contains_key(sha);
+    state
+        .staged_r2
+        .insert(sha.to_owned(), (body.to_vec(), mime.clone()));
+    MockHttpResponse::json(
+        if dedup { 200 } else { 201 },
+        &json!({
+            "sha256": sha,
+            "r2_key": r2_key,
+            "byte_size": body.len(),
+            "mime_type": mime,
+            "deduplicated": dedup
+        }),
+    )
+}
+
+fn handle_blob_commit(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
+    let parsed: Value = serde_json::from_slice(body).unwrap();
+    let sha = parsed["sha256"].as_str().unwrap().to_owned();
+    let mime_type = parsed["mime_type"]
+        .as_str()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let is_encrypted = parsed["is_encrypted"].as_bool().unwrap_or(false);
+    let thumb_r2_key = parsed
+        .get("thumb_r2_key")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let r2_key = format!("blobs/{}/{}/{sha}", &sha[0..2], &sha[2..4]);
+
+    let Some((staged_bytes, _)) = state.staged_r2.get(&sha).cloned() else {
+        return MockHttpResponse::json(
+            404,
+            &json!({ "error": "Uploaded blob object not found in R2" }),
+        );
+    };
+    if let Some(expected_len) = parsed.get("byte_size").and_then(Value::as_u64)
+        && expected_len != staged_bytes.len() as u64
+    {
+        return MockHttpResponse::json(422, &json!({ "error": "Blob byte_size mismatch" }));
+    }
+    let dedup = state.blobs.contains_key(&sha);
+    state
+        .blobs
+        .insert(sha.clone(), (staged_bytes.clone(), mime_type.clone()));
+    MockHttpResponse::json(
+        if dedup { 200 } else { 201 },
+        &json!({
+            "sha256": sha,
+            "r2_key": r2_key,
+            "mime_type": mime_type,
+            "byte_size": staged_bytes.len(),
+            "is_encrypted": is_encrypted,
+            "thumb_r2_key": thumb_r2_key,
+            "created_at": 1_000,
+            "deduplicated": dedup
+        }),
+    )
+}
+
+fn handle_blob_get(state: &MockState, sha: &str, range_header: Option<&str>) -> MockHttpResponse {
+    let Some((bytes, mime)) = state.blobs.get(sha) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Blob not found" }));
+    };
+
+    if let Some(range) = range_header {
+        let total = bytes.len();
+        if total == 0 {
+            return MockHttpResponse {
+                status: 416,
+                headers: vec![
+                    ("Content-Range".to_owned(), "bytes */0".to_owned()),
+                    ("Accept-Ranges".to_owned(), "bytes".to_owned()),
+                ],
+                body: Vec::new(),
+            };
+        }
+        let spec = range.trim().strip_prefix("bytes=").unwrap_or("");
+        let (start_str, end_str) = spec.split_once('-').unwrap_or(("", ""));
+        let parsed = if start_str.is_empty() {
+            end_str.parse::<usize>().ok().and_then(|suffix| {
+                if suffix == 0 {
+                    None
+                } else {
+                    Some((total.saturating_sub(suffix), total - 1))
+                }
+            })
+        } else {
+            start_str.parse::<usize>().ok().and_then(|start| {
+                if start >= total {
+                    None
+                } else if end_str.is_empty() {
+                    Some((start, total - 1))
+                } else {
+                    end_str.parse::<usize>().ok().and_then(|raw_end| {
+                        if raw_end < start {
+                            None
+                        } else {
+                            Some((start, raw_end.min(total - 1)))
+                        }
+                    })
+                }
+            })
+        };
+        let Some((start, end)) = parsed else {
+            return MockHttpResponse {
+                status: 416,
+                headers: vec![
+                    ("Content-Range".to_owned(), format!("bytes */{total}")),
+                    ("Accept-Ranges".to_owned(), "bytes".to_owned()),
+                ],
+                body: Vec::new(),
+            };
+        };
+        let slice = bytes[start..=end].to_vec();
+        return MockHttpResponse {
+            status: 206,
+            headers: vec![
+                ("Content-Type".to_owned(), mime.clone()),
+                (
+                    "Content-Range".to_owned(),
+                    format!("bytes {start}-{end}/{total}"),
+                ),
+                ("Accept-Ranges".to_owned(), "bytes".to_owned()),
+                ("ETag".to_owned(), format!("\"{sha}\"")),
+            ],
+            body: slice,
+        };
+    }
+
+    let mut resp = MockHttpResponse::bytes(200, mime, bytes.clone());
+    resp.headers
+        .push(("Accept-Ranges".to_owned(), "bytes".to_owned()));
+    resp.headers.push(("ETag".to_owned(), format!("\"{sha}\"")));
+    resp
+}
+
+fn make_item(
+    id: &str,
+    folder_id: Option<&str>,
+    title: &str,
+    body: &str,
+    rev: u64,
+    deleted_at: Option<i64>,
+) -> ItemDetail {
+    ItemDetail {
+        item: Item {
+            id: id.to_owned(),
+            folder_id: folder_id.map(ToOwned::to_owned),
+            kind: ItemKind::Markdown,
+            mime_type: "text/markdown".to_owned(),
+            title: title.to_owned(),
+            content_inline: Some(body.to_owned()),
+            blob_sha256: None,
+            blob_url: None,
+            byte_size: body.len() as u64,
+            metadata: json!({}),
+            extracted_text: None,
+            encryption_mode: EncryptionMode::None,
+            encryption_meta: None,
+            ai_index_status: AiIndexStatus::Pending,
+            revision: rev,
+            pinned: false,
+            created_at: 1_000,
+            updated_at: 1_000 + rev as i64,
+            deleted_at,
+        },
+        tags: Vec::new(),
+        backlinks: Vec::new(),
+        outgoing_links: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn delta_pull_paginates_handles_entities_fk_order_and_advances_seq_atomically() {
+    let server = MockServer::start("test-token").await;
+    let storage = Storage::open_in_memory().unwrap();
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let parent_folder = Folder {
+        id: "fld-parent".to_owned(),
+        parent_id: None,
+        name: "Parent".to_owned(),
+        icon: None,
+        sort_order: 0,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    let child_folder = Folder {
+        id: "fld-child".to_owned(),
+        parent_id: Some("fld-parent".to_owned()),
+        name: "Child".to_owned(),
+        icon: None,
+        sort_order: 1,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_001,
+        updated_at: 1_001,
+        deleted_at: None,
+    };
+    let tag = Tag {
+        id: "tag-rust".to_owned(),
+        name: "rust".to_owned(),
+        color: Some("#aa5500".to_owned()),
+        created_at: 1_002,
+        deleted_at: None,
+    };
+
+    let blob_bytes = b"binary media attachment".to_vec();
+    let blob_sha = sha256_hex(&blob_bytes);
+    let mut item_with_blob =
+        make_item("item-1", Some("fld-child"), "Note 1", "hello sync", 1, None);
+    item_with_blob.item.blob_sha256 = Some(blob_sha.clone());
+    item_with_blob.item.blob_url = Some(format!("/v1/blobs/{blob_sha}"));
+    item_with_blob.tags = vec![TagSummary {
+        id: tag.id.clone(),
+        name: tag.name.clone(),
+        color: tag.color.clone(),
+    }];
+
+    let item_soft_del = make_item(
+        "item-soft-del",
+        Some("fld-parent"),
+        "Soft Del",
+        "gone to trash",
+        2,
+        Some(2_500),
+    );
+
+    let cfg = ConfigEntry {
+        key: "theme.active".to_owned(),
+        value: json!("nord"),
+        revision: 1,
+        updated_at: 1_500,
+    };
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 0,
+            latest_seq: 2,
+            has_more: true,
+            entries: vec![
+                SyncLogEntry {
+                    seq: 1,
+                    entity_type: SyncEntityType::Folder,
+                    entity_id: child_folder.id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_001,
+                },
+                SyncLogEntry {
+                    seq: 2,
+                    entity_type: SyncEntityType::Folder,
+                    entity_id: parent_folder.id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_000,
+                },
+            ],
+            entities: SyncDeltaEntities {
+                items: vec![],
+                folders: vec![child_folder.clone(), parent_folder.clone()],
+                tags: vec![],
+                config: vec![],
+            },
+        });
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 2,
+            latest_seq: 6,
+            has_more: false,
+            entries: vec![
+                SyncLogEntry {
+                    seq: 3,
+                    entity_type: SyncEntityType::Tag,
+                    entity_id: tag.id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_002,
+                },
+                SyncLogEntry {
+                    seq: 4,
+                    entity_type: SyncEntityType::Item,
+                    entity_id: item_with_blob.item.id.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_003,
+                },
+                SyncLogEntry {
+                    seq: 5,
+                    entity_type: SyncEntityType::Item,
+                    entity_id: item_soft_del.item.id.clone(),
+                    op: SyncOp::Delete,
+                    payload: Some(json!({ "permanent": false })),
+                    created_at: 2_500,
+                },
+                SyncLogEntry {
+                    seq: 6,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: cfg.key.clone(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 1_500,
+                },
+            ],
+            entities: SyncDeltaEntities {
+                items: vec![item_with_blob.clone(), item_soft_del.clone()],
+                folders: vec![],
+                tags: vec![tag.clone()],
+                config: vec![cfg.clone()],
+            },
+        });
+        s.seq = 6;
+    }
+
+    let report = pull_delta_all(
+        &client,
+        &storage,
+        &DeltaPullConfig {
+            page_limit: 2,
+            folder_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.pages_fetched, 2);
+    assert_eq!(report.latest_seq, 6);
+    assert_eq!(storage.last_synced_seq().unwrap(), 6);
+    assert_eq!(
+        storage
+            .get_folder("fld-child")
+            .unwrap()
+            .unwrap()
+            .parent_id
+            .as_deref(),
+        Some("fld-parent")
+    );
+    let stored_item = storage.get_item_detail("item-1").unwrap().unwrap();
+    assert_eq!(
+        stored_item.item.blob_sha256.as_deref(),
+        Some(blob_sha.as_str())
+    );
+    assert_eq!(stored_item.tags.len(), 1);
+    assert!(storage.get_blob_meta(&blob_sha).unwrap().is_some());
+    assert!(
+        storage
+            .get_item("item-soft-del")
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+    assert_eq!(
+        storage.get_config("theme.active").unwrap().unwrap().value,
+        json!("nord")
+    );
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 6,
+            latest_seq: 8,
+            has_more: false,
+            entries: vec![
+                SyncLogEntry {
+                    seq: 7,
+                    entity_type: SyncEntityType::Item,
+                    entity_id: "item-1".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: Some(json!({ "permanent": true })),
+                    created_at: 3_000,
+                },
+                SyncLogEntry {
+                    seq: 8,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "theme.active".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: None,
+                    created_at: 3_001,
+                },
+            ],
+            entities: SyncDeltaEntities::default(),
+        });
+        s.seq = 8;
+    }
+
+    let (page3, has_more) = pull_delta_once(&client, &storage, &DeltaPullConfig::default(), 3_000)
+        .await
+        .unwrap();
+    assert!(!has_more);
+    assert_eq!(page3.items_deleted, 1);
+    assert_eq!(page3.configs_deleted, 1);
+    assert_eq!(storage.last_synced_seq().unwrap(), 8);
+    assert!(storage.get_item("item-1").unwrap().is_none());
+    assert!(storage.get_config("theme.active").unwrap().is_none());
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn outbox_push_batches_replays_reconciles_conflicts_and_backs_off_on_transient_errors() {
+    let server = MockServer::start("test-token").await;
+    let storage = Storage::open_in_memory().unwrap();
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items.insert(
+            "item-conflict".to_owned(),
+            make_item(
+                "item-conflict",
+                None,
+                "Server Title",
+                "server winning body",
+                2,
+                None,
+            ),
+        );
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            503,
+            &json!({ "error": "Service unavailable" }),
+        ));
+        s.queued_push_failures.push_back(MockHttpResponse {
+            status: 429,
+            headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Retry-After".to_owned(), "2".to_owned()),
+            ],
+            body: serde_json::to_vec(&json!({ "error": "Rate limited" })).unwrap(),
+        });
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-create-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-new".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "kind": "markdown",
+                    "title": "Offline Created",
+                    "content_inline": "offline content"
+                })),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-conflict-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-conflict".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({
+                    "title": "Offline Draft",
+                    "content_inline": "offline local edit"
+                })),
+                payload: None,
+            },
+            1_001,
+        )
+        .unwrap();
+
+    let cfg = OutboxPushConfig {
+        batch_size: 10,
+        base_backoff_ms: 500,
+        max_backoff_ms: 10_000,
+        max_attempts: None,
+        prune_acked: false,
+    };
+
+    let fail_503 = push_outbox_once(&client, &storage, &cfg, 1_100)
+        .await
+        .unwrap();
+    assert_eq!(fail_503.retried_count, 2);
+    let e1 = storage.get_outbox_entry("mut-create-1").unwrap().unwrap();
+    assert_eq!(e1.status, OutboxStatus::Pending);
+    assert_eq!(e1.attempt_count, 1);
+    assert_eq!(e1.next_retry_at, 1_600);
+
+    let early = push_outbox_once(&client, &storage, &cfg, 1_500)
+        .await
+        .unwrap();
+    assert_eq!(early.mutations_processed, 0);
+
+    let fail_429 = push_outbox_once(&client, &storage, &cfg, 1_600)
+        .await
+        .unwrap();
+    assert_eq!(fail_429.retried_count, 2);
+    let e2 = storage.get_outbox_entry("mut-create-1").unwrap().unwrap();
+    assert_eq!(e2.attempt_count, 2);
+    assert_eq!(e2.next_retry_at, 3_600);
+
+    let ok_report = push_outbox_once(&client, &storage, &cfg, 3_600)
+        .await
+        .unwrap();
+    assert_eq!(ok_report.applied_count, 1);
+    assert_eq!(ok_report.conflict_count, 1);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-create-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Acked
+    );
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-conflict-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Failed
+    );
+
+    let created_local = storage.get_item("item-new").unwrap().unwrap();
+    assert_eq!(created_local.title, "Offline Created");
+    assert_eq!(created_local.revision, 1);
+
+    let server_winner = storage.get_item("item-conflict").unwrap().unwrap();
+    assert_eq!(server_winner.revision, 2);
+    assert_eq!(
+        server_winner.content_inline.as_deref(),
+        Some("server winning body")
+    );
+
+    let conflict_id = ok_report
+        .outcomes
+        .iter()
+        .find_map(|o| match &o.kind {
+            PushOutcomeKind::Conflict {
+                conflict_item_id, ..
+            } => conflict_item_id.clone(),
+            _ => None,
+        })
+        .expect("conflict_item_id must be present");
+    let conflict_copy = storage.get_item(&conflict_id).unwrap().unwrap();
+    assert!(conflict_copy.title.starts_with("Offline Draft (Conflict "));
+    assert_eq!(
+        conflict_copy.content_inline.as_deref(),
+        Some("offline local edit")
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn outbox_push_isolates_partial_4xx_batch_and_handles_http_409_and_401() {
+    let server = MockServer::start("test-token").await;
+    let storage = Storage::open_in_memory().unwrap();
+    let client =
+        SyncHttpClient::new(SyncClientConfig::new(&server.base_url).with_bearer_token("bad-token"))
+            .unwrap();
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-good-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-good".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "kind": "markdown", "title": "Good", "content_inline": "ok" })),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-bad-2".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("missing-item-id".to_owned()),
+                op: SyncOp::Delete,
+                base_revision: Some(1),
+                permanent: None,
+                data: None,
+                payload: None,
+            },
+            1_001,
+        )
+        .unwrap();
+
+    let cfg = OutboxPushConfig::default();
+    let unauth = push_outbox_once(&client, &storage, &cfg, 1_100)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unauth,
+        SyncError::Unauthorized { status: 401, .. }
+    ));
+    assert_eq!(storage.count_outbox_pending().unwrap(), 2);
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-good-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Pending
+    );
+
+    client.set_bearer_token(Some("test-token".to_owned()));
+    let isolated = push_outbox_all(&client, &storage, &cfg).await.unwrap();
+    assert_eq!(isolated.applied_count, 1);
+    assert_eq!(isolated.failed_count, 1);
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-good-1")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Acked
+    );
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-bad-2")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Failed
+    );
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.force_http_409 = true;
+        let mut updated = s.items.get("item-good").unwrap().clone();
+        updated.item.revision = 2;
+        updated.item.content_inline = Some("server v2".to_owned());
+        s.items.insert("item-good".to_owned(), updated);
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-http-409".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-good".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({ "title": "Good", "content_inline": "client stale edit" })),
+                payload: None,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    let conflict_409 = push_outbox_once(&client, &storage, &cfg, 2_100)
+        .await
+        .unwrap();
+    assert_eq!(conflict_409.conflict_count, 1);
+    assert_eq!(
+        storage
+            .get_item("item-good")
+            .unwrap()
+            .unwrap()
+            .content_inline
+            .as_deref(),
+        Some("server v2")
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn r2_presign_upload_commit_dedup_range_chunked_and_blob_cache_flows() {
+    let server = MockServer::start("test-token").await;
+    let ext_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ext_addr = ext_listener.local_addr().unwrap();
+    let ext_auth_seen = Arc::new(Mutex::new(None::<String>));
+    let ext_auth_clone = Arc::clone(&ext_auth_seen);
+    let server_state = Arc::clone(&server.state);
+
+    let ext_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = ext_listener.accept().await {
+            let ext_auth = Arc::clone(&ext_auth_clone);
+            let server_state = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                let Some((raw, head_end)) = read_http_head(&mut stream).await else {
+                    return;
+                };
+                let Some((_method, path, _query, headers)) = parse_headers(&raw[..head_end]) else {
+                    return;
+                };
+                let len = headers
+                    .get("content-length")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = raw[head_end..].to_vec();
+                while body.len() < len {
+                    let mut extra = vec![0u8; len - body.len()];
+                    let Ok(n) = stream.read(&mut extra).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    body.extend_from_slice(&extra[..n]);
+                }
+                body.truncate(len);
+                *ext_auth.lock().unwrap() = headers.get("authorization").cloned();
+                let sha = path.rsplit('/').next().unwrap().to_owned();
+                let mime = headers
+                    .get("content-type")
+                    .cloned()
+                    .unwrap_or_else(|| "application/octet-stream".to_owned());
+                server_state
+                    .lock()
+                    .unwrap()
+                    .staged_r2
+                    .insert(sha, (body, mime));
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("meta.db")).unwrap();
+    let cache = BlobCache::new(dir.path().join("blobs"), 4096).unwrap();
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
+    let sha = sha256_hex(&payload);
+
+    let first = client
+        .upload_blob(&payload, "application/octet-stream", false, None)
+        .await
+        .unwrap();
+    assert!(first.uploaded);
+    assert!(!first.deduplicated);
+    assert_eq!(first.blob.sha256, sha);
+    assert_eq!(first.blob.byte_size, payload.len() as u64);
+
+    let second = client
+        .upload_blob(&payload, "application/octet-stream", false, None)
+        .await
+        .unwrap();
+    assert!(!second.uploaded);
+    assert!(second.deduplicated);
+    assert_eq!(second.blob.sha256, sha);
+
+    let ext_payload = b"external-presigned-r2-object-payload".to_vec();
+    let ext_sha = sha256_hex(&ext_payload);
+    {
+        let mut s = server.state.lock().unwrap();
+        s.external_upload_url = Some(format!(
+            "http://127.0.0.1:{}/r2-put/{ext_sha}?X-Amz-Signature=sig",
+            ext_addr.port()
+        ));
+    }
+    let ext_res = client
+        .upload_blob(&ext_payload, "text/plain", false, None)
+        .await
+        .unwrap();
+    assert!(ext_res.uploaded);
+    assert!(ext_auth_seen.lock().unwrap().is_none());
+
+    let range1 = client
+        .download_blob_range(&sha, ByteRange::Inclusive { start: 2, end: 6 })
+        .await
+        .unwrap();
+    assert_eq!(range1.status, 206);
+    assert_eq!(range1.bytes, b"23456");
+    assert_eq!(range1.total_size, Some(payload.len() as u64));
+
+    let range2 = client
+        .download_blob_range(&sha, ByteRange::From { start: 30 })
+        .await
+        .unwrap();
+    assert_eq!(range2.bytes, b"UVWXYZ");
+
+    let range3 = client
+        .download_blob_range(&sha, ByteRange::Suffix { length: 4 })
+        .await
+        .unwrap();
+    assert_eq!(range3.bytes, b"WXYZ");
+
+    let oob_err = client
+        .download_blob_range(
+            &sha,
+            ByteRange::Inclusive {
+                start: 999,
+                end: 1005,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(oob_err, SyncError::HttpStatus { status: 416, .. }));
+
+    let chunked = client.download_blob_chunked(&sha, 7).await.unwrap();
+    assert_eq!(chunked.bytes, payload);
+
+    let cached_first = client
+        .download_blob_cached(&storage, &cache, &sha, true, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(cached_first, payload);
+    let req_count_after_first = server.state.lock().unwrap().requests.len();
+
+    let cached_second = client
+        .download_blob_cached(&storage, &cache, &sha, true, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(cached_second, payload);
+    assert_eq!(
+        server.state.lock().unwrap().requests.len(),
+        req_count_after_first
+    );
+
+    let bad_sha = "f".repeat(64);
+    {
+        let mut s = server.state.lock().unwrap();
+        s.blobs.insert(
+            bad_sha.clone(),
+            (
+                b"corrupted bytes".to_vec(),
+                "application/octet-stream".to_owned(),
+            ),
+        );
+    }
+    let mismatch = client.download_blob(&bad_sha).await.unwrap_err();
+    assert!(matches!(mismatch, SyncError::Sha256Mismatch { .. }));
+
+    ext_task.abort();
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn ws_listener_handles_events_triggers_delta_on_gaps_and_catches_up_on_reconnect() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq1 = s.next_seq();
+        s.items.insert(
+            "item-init".to_owned(),
+            make_item("item-init", None, "Init", "before ws", 1, None),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq1,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-init".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_000,
+        });
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig::default(),
+                ws: WsListenerConfig {
+                    ping_interval: Some(Duration::from_millis(40)),
+                    pong_timeout: Some(Duration::from_millis(500)),
+                    reconnect_base_delay_ms: 25,
+                    reconnect_max_delay_ms: 100,
+                    sync_on_connect: true,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut rx = engine.subscribe();
+    let handle = engine.start_background();
+
+    let wait_until = |target_seq: u64| {
+        let storage = Arc::clone(&storage);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if storage.last_synced_seq().unwrap() >= target_seq {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for seq {target_seq}, current={}",
+                    storage.last_synced_seq().unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }
+    };
+
+    wait_until(1).await;
+    assert_eq!(
+        storage.get_item("item-init").unwrap().unwrap().title,
+        "Init"
+    );
+
+    let seq2;
+    {
+        let mut s = server.state.lock().unwrap();
+        seq2 = s.next_seq();
+        s.items.insert(
+            "item-live".to_owned(),
+            make_item("item-live", None, "Live", "ws pushed", 1, None),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq2,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-live".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 2_000,
+        });
+    }
+    server.broadcast_event(&SyncWsEvent {
+        seq: seq2,
+        entity_type: SyncEntityType::Item,
+        entity_id: "item-live".to_owned(),
+        op: SyncOp::Upsert,
+    });
+    wait_until(2).await;
+    assert_eq!(
+        storage.get_item("item-live").unwrap().unwrap().title,
+        "Live"
+    );
+
+    let seq4;
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq3 = s.next_seq();
+        s.items.insert(
+            "item-gap-3".to_owned(),
+            make_item("item-gap-3", None, "Gap 3", "missed event", 1, None),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq3,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-gap-3".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 3_000,
+        });
+
+        seq4 = s.next_seq();
+        s.items.insert(
+            "item-gap-4".to_owned(),
+            make_item("item-gap-4", None, "Gap 4", "after gap", 1, None),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq4,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-gap-4".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 4_000,
+        });
+    }
+    server.broadcast_event(&SyncWsEvent {
+        seq: seq4,
+        entity_type: SyncEntityType::Item,
+        entity_id: "item-gap-4".to_owned(),
+        op: SyncOp::Upsert,
+    });
+    wait_until(4).await;
+    assert_eq!(
+        storage.get_item("item-gap-3").unwrap().unwrap().title,
+        "Gap 3"
+    );
+    assert_eq!(
+        storage.get_item("item-gap-4").unwrap().unwrap().title,
+        "Gap 4"
+    );
+
+    server.drop_ws_connections();
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq5 = s.next_seq();
+        s.items.insert(
+            "item-reconn".to_owned(),
+            make_item(
+                "item-reconn",
+                None,
+                "Reconnected",
+                "missed while down",
+                1,
+                None,
+            ),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq5,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-reconn".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 5_000,
+        });
+    }
+    wait_until(5).await;
+    assert_eq!(
+        storage.get_item("item-reconn").unwrap().unwrap().title,
+        "Reconnected"
+    );
+
+    let mut saw_gap = false;
+    let mut saw_reconnect = false;
+    while let Ok(note) = rx.try_recv() {
+        match note {
+            SyncNotification::GapDetected {
+                expected_min_seq: 3,
+                received_seq: 4,
+            } => saw_gap = true,
+            SyncNotification::Connected { reconnect_attempt } if reconnect_attempt >= 1 => {
+                saw_reconnect = true
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_gap);
+    assert!(saw_reconnect);
+
+    let conn_count = AtomicUsize::new(server.state.lock().unwrap().ws_connections);
+    assert!(conn_count.load(Ordering::Relaxed) >= 2);
+
+    handle.shutdown().await;
+    server.shutdown();
+    let _ = Bytes::new();
+}
+
+#[tokio::test]
+async fn delta_apply_rejects_invalid_item_before_mutating_storage_or_seq() {
+    let storage = Storage::open_in_memory().unwrap();
+    storage.set_last_synced_seq(5, 100).unwrap();
+
+    let valid_item = make_item("item-ok", None, "Valid", "ok", 1, None);
+    let mut oversized_item = make_item("item-bad", None, "TooBig", "x", 1, None);
+    oversized_item.item.content_inline = Some("a".repeat(MAX_INLINE_CONTENT_BYTES + 1));
+
+    let delta = SyncDeltaResponse {
+        since_seq: 5,
+        latest_seq: 7,
+        has_more: false,
+        entries: vec![
+            SyncLogEntry {
+                seq: 6,
+                entity_type: SyncEntityType::Item,
+                entity_id: "item-ok".to_owned(),
+                op: SyncOp::Upsert,
+                payload: None,
+                created_at: 200,
+            },
+            SyncLogEntry {
+                seq: 7,
+                entity_type: SyncEntityType::Item,
+                entity_id: "item-bad".to_owned(),
+                op: SyncOp::Upsert,
+                payload: None,
+                created_at: 201,
+            },
+        ],
+        entities: SyncDeltaEntities {
+            items: vec![valid_item, oversized_item],
+            folders: Vec::new(),
+            tags: Vec::new(),
+            config: Vec::new(),
+        },
+    };
+
+    let err = apply_delta_page(&storage, &delta, 300).unwrap_err();
+    assert!(matches!(
+        err,
+        SyncError::Model(ModelError::InlineContentTooLarge { .. })
+    ));
+    assert_eq!(storage.last_synced_seq().unwrap(), 5);
+    assert!(storage.get_item("item-ok").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn outbox_e2ee_vault_conflict_and_delete_and_config_conflict_reconcile_without_data_loss() {
+    let server = MockServer::start("test-token").await;
+    let storage = Storage::open_in_memory().unwrap();
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let mut vault_server = make_item(
+        "item-vault",
+        None,
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        "cipher-server-v2",
+        2,
+        None,
+    );
+    vault_server.item.encryption_mode = EncryptionMode::E2eeV1;
+    vault_server.item.encryption_meta = Some(json!({ "nonce": "n2", "key_id": "k1" }));
+    vault_server.item.ai_index_status = AiIndexStatus::Disabled;
+
+    let mut vault_conflict_copy = make_item(
+        "item-vault-conflict",
+        None,
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        "cipher-client-offline",
+        1,
+        None,
+    );
+    vault_conflict_copy.item.encryption_mode = EncryptionMode::E2eeV1;
+    vault_conflict_copy.item.encryption_meta =
+        Some(json!({ "nonce": "n1", "key_id": "k1", "source_item_id": "item-vault" }));
+    vault_conflict_copy.item.ai_index_status = AiIndexStatus::Disabled;
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items
+            .insert("item-vault".to_owned(), vault_server.clone());
+        s.items.insert(
+            "item-del-target".to_owned(),
+            make_item(
+                "item-del-target",
+                None,
+                "Updated On Server",
+                "keep me",
+                3,
+                None,
+            ),
+        );
+        s.configs.insert(
+            "keymap.mode".to_owned(),
+            ConfigEntry {
+                key: "keymap.mode".to_owned(),
+                value: json!("emacs"),
+                revision: 2,
+                updated_at: 2_000,
+            },
+        );
+        let push_resp = SyncPushResponse {
+            results: vec![
+                json!({
+                    "client_mutation_id": "mut-vault-c",
+                    "status": "conflict",
+                    "replayed": false,
+                    "entity_type": "item",
+                    "entity_id": "item-vault",
+                    "op": "upsert",
+                    "seq": 10,
+                    "base_revision": 1,
+                    "current_revision": 2,
+                    "conflict_item_id": "item-vault-conflict",
+                    "conflict_item": vault_conflict_copy,
+                    "current_item": vault_server
+                }),
+                json!({
+                    "client_mutation_id": "mut-del-c",
+                    "status": "conflict",
+                    "replayed": false,
+                    "entity_type": "item",
+                    "entity_id": "item-del-target",
+                    "op": "delete",
+                    "seq": Value::Null,
+                    "base_revision": 1,
+                    "current_revision": 3,
+                    "current_item": s.items.get("item-del-target").unwrap()
+                }),
+                json!({
+                    "client_mutation_id": "mut-cfg-c",
+                    "status": "conflict",
+                    "replayed": false,
+                    "entity_type": "config",
+                    "entity_id": "keymap.mode",
+                    "op": "upsert",
+                    "seq": Value::Null,
+                    "base_revision": 1,
+                    "current_revision": 2,
+                    "current_entry": s.configs.get("keymap.mode").unwrap()
+                }),
+            ],
+            conflicts: vec![],
+            latest_seq: 10,
+        };
+        s.applied_mutations.clear();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            200,
+            &serde_json::to_value(push_resp).unwrap(),
+        ));
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-vault-c".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-vault".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({ "content_inline": "cipher-client-offline" })),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-del-c".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-del-target".to_owned()),
+                op: SyncOp::Delete,
+                base_revision: Some(1),
+                permanent: None,
+                data: None,
+                payload: None,
+            },
+            1_001,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-cfg-c".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("keymap.mode".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({ "value": "vim" })),
+                payload: None,
+            },
+            1_002,
+        )
+        .unwrap();
+
+    let report = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 2_000)
+        .await
+        .unwrap();
+    assert_eq!(report.conflict_count, 3);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    let local_vault = storage.get_item("item-vault").unwrap().unwrap();
+    assert_eq!(local_vault.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(local_vault.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(
+        local_vault.content_inline.as_deref(),
+        Some("cipher-server-v2")
+    );
+    assert_eq!(storage.raw_fts_count_for_item("item-vault").unwrap(), 0);
+
+    let local_vault_copy = storage.get_item("item-vault-conflict").unwrap().unwrap();
+    assert_eq!(local_vault_copy.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(
+        local_vault_copy.content_inline.as_deref(),
+        Some("cipher-client-offline")
+    );
+    assert_eq!(
+        storage
+            .raw_fts_count_for_item("item-vault-conflict")
+            .unwrap(),
+        0
+    );
+
+    let del_target = storage.get_item("item-del-target").unwrap().unwrap();
+    assert_eq!(del_target.revision, 3);
+    assert_eq!(del_target.content_inline.as_deref(), Some("keep me"));
+    assert_eq!(
+        storage
+            .search_fts(&LocalSearchQuery::new("keep"))
+            .unwrap()
+            .total,
+        1
+    );
+
+    let cfg = storage.get_config("keymap.mode").unwrap().unwrap();
+    assert_eq!(cfg.value, json!("emacs"));
+    assert_eq!(cfg.revision, 2);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn outbox_max_attempts_caps_retries_and_engine_notify_outbox_and_pong_catch_up() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures
+            .push_back(MockHttpResponse::json(500, &json!({ "error": "fail 1" })));
+        s.queued_push_failures
+            .push_back(MockHttpResponse::json(500, &json!({ "error": "fail 2" })));
+    }
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-max-try".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("k.fail".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "value": 1 })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let capped_cfg = OutboxPushConfig {
+        batch_size: 10,
+        base_backoff_ms: 10,
+        max_backoff_ms: 100,
+        max_attempts: Some(2),
+        prune_acked: false,
+    };
+    let r1 = push_outbox_once(&client, &storage, &capped_cfg, 200)
+        .await
+        .unwrap();
+    assert_eq!(r1.retried_count, 1);
+    let r2 = push_outbox_once(&client, &storage, &capped_cfg, 250)
+        .await
+        .unwrap();
+    assert_eq!(r2.failed_count, 1);
+    assert_eq!(
+        storage
+            .get_outbox_entry("mut-max-try")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::Failed
+    );
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig {
+                    page_limit: 50,
+                    folder_id: Some("fld-scope".to_owned()),
+                },
+                outbox: OutboxPushConfig::default(),
+                ws: WsListenerConfig {
+                    ping_interval: Some(Duration::from_millis(30)),
+                    pong_timeout: Some(Duration::from_millis(500)),
+                    reconnect_base_delay_ms: 20,
+                    reconnect_max_delay_ms: 50,
+                    sync_on_connect: true,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq1 = s.next_seq();
+        s.folders.insert(
+            "fld-scope".to_owned(),
+            Folder {
+                id: "fld-scope".to_owned(),
+                parent_id: Some("unscoped-missing-parent".to_owned()),
+                name: "Scoped".to_owned(),
+                icon: None,
+                sort_order: 0,
+                is_vault: false,
+                ai_index_policy: AiIndexPolicy::Inherit,
+                created_at: 1_000,
+                updated_at: 1_000,
+                deleted_at: None,
+            },
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq1,
+            entity_type: SyncEntityType::Folder,
+            entity_id: "fld-scope".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_000,
+        });
+    }
+
+    let mut rx = engine.subscribe();
+    let handle = engine.start_background();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while storage.last_synced_seq().unwrap() < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        storage
+            .get_folder("fld-scope")
+            .unwrap()
+            .unwrap()
+            .parent_id
+            .is_none()
+    );
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-bg-push".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-bg".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "folder_id": "fld-scope",
+                    "kind": "plaintext",
+                    "title": "BG",
+                    "content_inline": "pushed via notify"
+                })),
+                payload: None,
+            },
+            1_500,
+        )
+        .unwrap();
+    handle.notify_outbox();
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while storage.count_outbox_pending().unwrap() > 0 || storage.last_synced_seq().unwrap() < 2 {
+        assert!(tokio::time::Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(storage.get_item("item-bg").unwrap().unwrap().title, "BG");
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq3 = s.next_seq();
+        s.items.insert(
+            "item-pong-catchup".to_owned(),
+            make_item(
+                "item-pong-catchup",
+                Some("fld-scope"),
+                "Pong Catchup",
+                "discovered via pong",
+                1,
+                None,
+            ),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq3,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-pong-catchup".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 2_000,
+        });
+    }
+
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while storage.last_synced_seq().unwrap() < 3 {
+        assert!(tokio::time::Instant::now() < deadline3);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        storage
+            .get_item("item-pong-catchup")
+            .unwrap()
+            .unwrap()
+            .title,
+        "Pong Catchup"
+    );
+
+    let mut saw_pong_behind = false;
+    while let Ok(note) = rx.try_recv() {
+        if matches!(note, SyncNotification::PongSeqBehind { .. }) {
+            saw_pong_behind = true;
+        }
+    }
+    assert!(saw_pong_behind);
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|r| r.path == "/v1/sync/delta" && r.query.contains("folder_id=fld-scope"))
+    );
+
+    handle.shutdown().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn http_client_url_range_ws_message_and_empty_blob_edge_cases() {
+    let https_client =
+        SyncHttpClient::new(SyncClientConfig::new("https://sync.example.com")).unwrap();
+    assert_eq!(
+        https_client.ws_url().unwrap().as_str(),
+        "wss://sync.example.com/v1/sync/ws"
+    );
+
+    assert_eq!(
+        ByteRange::Inclusive { start: 0, end: 9 }
+            .to_header_value()
+            .unwrap(),
+        "bytes=0-9"
+    );
+    assert!(
+        ByteRange::Inclusive { start: 5, end: 2 }
+            .to_header_value()
+            .is_err()
+    );
+    assert!(ByteRange::Suffix { length: 0 }.to_header_value().is_err());
+
+    let parsed_cr = ContentRange::parse("bytes 2-6/16").unwrap();
+    assert_eq!(parsed_cr.start, 2);
+    assert_eq!(parsed_cr.end, 6);
+    assert_eq!(parsed_cr.total_size, Some(16));
+    assert_eq!(ContentRange::parse("bytes 0-3/*").unwrap().total_size, None);
+
+    assert!(matches!(
+        SyncWsMessage::parse_text("{\"type\":\"pong\",\"last_seq\":9}").unwrap(),
+        SyncWsMessage::Pong(p) if p.last_seq == 9
+    ));
+    assert!(matches!(
+        SyncWsMessage::parse_text(
+            "{\"seq\":4,\"entity_type\":\"item\",\"entity_id\":\"i1\",\"op\":\"upsert\"}"
+        )
+        .unwrap(),
+        SyncWsMessage::Event(ev) if ev.seq == 4 && ev.entity_id == "i1"
+    ));
+
+    let server = MockServer::start("test-token").await;
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let empty_sha = sha256_hex(b"");
+    let uploaded = client
+        .upload_blob(b"", "application/octet-stream", false, None)
+        .await
+        .unwrap();
+    assert_eq!(uploaded.blob.sha256, empty_sha);
+    assert_eq!(uploaded.blob.byte_size, 0);
+
+    let chunked_empty = client.download_blob_chunked(&empty_sha, 64).await.unwrap();
+    assert!(chunked_empty.bytes.is_empty());
+
+    server.shutdown();
+}

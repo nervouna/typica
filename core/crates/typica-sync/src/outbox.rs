@@ -1,0 +1,412 @@
+use crate::client::SyncHttpClient;
+use crate::config::OutboxPushConfig;
+use crate::delta::current_epoch_ms;
+use crate::error::SyncError;
+use crate::reconcile::{
+    delete_folder_permanent_idempotent, delete_item_permanent_idempotent,
+    delete_tag_permanent_idempotent, upsert_folders_topological, upsert_item_detail_safely,
+    upsert_tag_reconciled,
+};
+use crate::types::{
+    OutboxPushReport, PushMutationOutcome, PushMutationResult, PushMutationStatus, PushOutcomeKind,
+};
+use std::collections::HashMap;
+use typica_model::{PushMutation, SyncEntityType, SyncOp, SyncPushResponse};
+use typica_storage::{OutboxEntry, Storage, exponential_backoff_ms};
+
+pub async fn push_outbox_once(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &OutboxPushConfig,
+    now_ms: i64,
+) -> Result<OutboxPushReport, SyncError> {
+    let limit = config.batch_size.clamp(1, 100);
+    let entries = storage.peek_outbox(limit, now_ms)?;
+    if entries.is_empty() {
+        return Ok(OutboxPushReport::default());
+    }
+
+    let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
+    storage.mark_outbox_in_flight(&ids, now_ms)?;
+
+    let mut report = OutboxPushReport::default();
+    if push_single_batch(client, storage, config, &entries, now_ms, &mut report).await? {
+        for entry in &entries {
+            push_single_batch(
+                client,
+                storage,
+                config,
+                std::slice::from_ref(entry),
+                now_ms,
+                &mut report,
+            )
+            .await?;
+        }
+    }
+    Ok(report)
+}
+
+pub async fn push_outbox_all(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &OutboxPushConfig,
+) -> Result<OutboxPushReport, SyncError> {
+    let mut aggregate = OutboxPushReport::default();
+    loop {
+        let now_ms = current_epoch_ms();
+        let batch = push_outbox_once(client, storage, config, now_ms).await?;
+        if batch.mutations_processed == 0 {
+            break;
+        }
+        aggregate.batches_sent += batch.batches_sent;
+        aggregate.mutations_processed += batch.mutations_processed;
+        aggregate.applied_count += batch.applied_count;
+        aggregate.conflict_count += batch.conflict_count;
+        aggregate.retried_count += batch.retried_count;
+        aggregate.failed_count += batch.failed_count;
+        aggregate.latest_seq = aggregate.latest_seq.max(batch.latest_seq);
+        aggregate.outcomes.extend(batch.outcomes);
+
+        if batch.applied_count == 0 && batch.conflict_count == 0 && batch.failed_count == 0 {
+            break;
+        }
+    }
+    Ok(aggregate)
+}
+
+async fn push_single_batch(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &OutboxPushConfig,
+    entries: &[OutboxEntry],
+    now_ms: i64,
+    report: &mut OutboxPushReport,
+) -> Result<bool, SyncError> {
+    let mutations: Vec<PushMutation> = entries.iter().map(OutboxEntry::to_push_mutation).collect();
+    report.batches_sent += 1;
+
+    match client.push_mutations(&mutations).await {
+        Ok(resp) => {
+            apply_push_response(storage, config, entries, &resp, now_ms, report)?;
+            Ok(false)
+        }
+        Err(err @ SyncError::Unauthorized { .. }) => {
+            storage.requeue_in_flight(now_ms)?;
+            Err(err)
+        }
+        Err(SyncError::HttpStatus {
+            status: 409,
+            body: Some(ref body_val),
+            ..
+        }) => {
+            if let Ok(resp) = serde_json::from_value::<SyncPushResponse>(body_val.clone()) {
+                apply_push_response(storage, config, entries, &resp, now_ms, report)?;
+                return Ok(false);
+            }
+            if entries.len() == 1
+                && let Ok(single) = serde_json::from_value::<PushMutationResult>(body_val.clone())
+            {
+                let synth = SyncPushResponse {
+                    results: vec![serde_json::to_value(single)?],
+                    conflicts: vec![],
+                    latest_seq: 0,
+                };
+                apply_push_response(storage, config, entries, &synth, now_ms, report)?;
+                return Ok(false);
+            }
+            if entries.len() > 1 {
+                return Ok(true);
+            }
+            let reason = body_val.to_string();
+            mark_entry_terminal_failure(storage, &entries[0], &reason, now_ms, report)?;
+            Ok(false)
+        }
+        Err(err) if err.is_transient() => {
+            let err_msg = err.to_string();
+            let retry_after = err.retry_after_ms();
+            for entry in entries {
+                let backoff = exponential_backoff_ms(
+                    entry.attempt_count,
+                    config.base_backoff_ms,
+                    config.max_backoff_ms,
+                );
+                let delay_ms = retry_after.map_or(backoff, |ra| backoff.max(ra));
+                let exceeded = config
+                    .max_attempts
+                    .is_some_and(|max| entry.attempt_count.saturating_add(1) >= max);
+                if exceeded {
+                    mark_entry_terminal_failure(storage, entry, &err_msg, now_ms, report)?;
+                } else {
+                    let updated = storage.mark_outbox_retry(
+                        &entry.client_mutation_id,
+                        &err_msg,
+                        now_ms,
+                        delay_ms,
+                    )?;
+                    report.mutations_processed += 1;
+                    report.retried_count += 1;
+                    report.outcomes.push(PushMutationOutcome {
+                        client_mutation_id: entry.client_mutation_id.clone(),
+                        entity_type: entry.entity_type,
+                        entity_id: entry.entity_id.clone(),
+                        op: entry.op,
+                        kind: PushOutcomeKind::Retried {
+                            attempt_count: updated.attempt_count,
+                            next_retry_at: updated.next_retry_at,
+                            error: err_msg.clone(),
+                        },
+                    });
+                }
+            }
+            Ok(false)
+        }
+        Err(err) => {
+            if entries.len() > 1 {
+                return Ok(true);
+            }
+            let err_msg = err.to_string();
+            mark_entry_terminal_failure(storage, &entries[0], &err_msg, now_ms, report)?;
+            Ok(false)
+        }
+    }
+}
+
+fn mark_entry_terminal_failure(
+    storage: &Storage,
+    entry: &OutboxEntry,
+    reason: &str,
+    now_ms: i64,
+    report: &mut OutboxPushReport,
+) -> Result<(), SyncError> {
+    storage.mark_outbox_failed(&entry.client_mutation_id, reason, now_ms)?;
+    report.mutations_processed += 1;
+    report.failed_count += 1;
+    report.outcomes.push(PushMutationOutcome {
+        client_mutation_id: entry.client_mutation_id.clone(),
+        entity_type: entry.entity_type,
+        entity_id: entry.entity_id.clone(),
+        op: entry.op,
+        kind: PushOutcomeKind::Failed {
+            error: reason.to_owned(),
+        },
+    });
+    Ok(())
+}
+
+fn apply_push_response(
+    storage: &Storage,
+    config: &OutboxPushConfig,
+    entries: &[OutboxEntry],
+    resp: &SyncPushResponse,
+    now_ms: i64,
+    report: &mut OutboxPushReport,
+) -> Result<(), SyncError> {
+    report.latest_seq = report.latest_seq.max(resp.latest_seq);
+
+    let mut by_id: HashMap<String, PushMutationResult> = HashMap::with_capacity(resp.results.len());
+    for raw in &resp.results {
+        if let Ok(parsed) = serde_json::from_value::<PushMutationResult>(raw.clone()) {
+            by_id.insert(parsed.client_mutation_id.clone(), parsed);
+        }
+    }
+
+    for entry in entries {
+        let Some(res) = by_id.remove(&entry.client_mutation_id) else {
+            let delay = exponential_backoff_ms(
+                entry.attempt_count,
+                config.base_backoff_ms,
+                config.max_backoff_ms,
+            );
+            let msg = "missing mutation result in push response";
+            let updated =
+                storage.mark_outbox_retry(&entry.client_mutation_id, msg, now_ms, delay)?;
+            report.mutations_processed += 1;
+            report.retried_count += 1;
+            report.outcomes.push(PushMutationOutcome {
+                client_mutation_id: entry.client_mutation_id.clone(),
+                entity_type: entry.entity_type,
+                entity_id: entry.entity_id.clone(),
+                op: entry.op,
+                kind: PushOutcomeKind::Retried {
+                    attempt_count: updated.attempt_count,
+                    next_retry_at: updated.next_retry_at,
+                    error: msg.to_owned(),
+                },
+            });
+            continue;
+        };
+
+        match res.status {
+            PushMutationStatus::Applied => {
+                persist_applied_result(storage, &res, now_ms)?;
+                storage.mark_outbox_acked(&entry.client_mutation_id, now_ms)?;
+                report.mutations_processed += 1;
+                report.applied_count += 1;
+                report.outcomes.push(PushMutationOutcome {
+                    client_mutation_id: entry.client_mutation_id.clone(),
+                    entity_type: entry.entity_type,
+                    entity_id: Some(res.entity_id),
+                    op: res.op,
+                    kind: PushOutcomeKind::Applied {
+                        seq: res.seq,
+                        replayed: res.replayed,
+                    },
+                });
+            }
+            PushMutationStatus::Conflict => {
+                let (conflict_item_id, reason) = persist_conflict_result(storage, &res, now_ms)?;
+                storage.mark_outbox_failed(&entry.client_mutation_id, &reason, now_ms)?;
+                report.mutations_processed += 1;
+                report.conflict_count += 1;
+                report.outcomes.push(PushMutationOutcome {
+                    client_mutation_id: entry.client_mutation_id.clone(),
+                    entity_type: entry.entity_type,
+                    entity_id: Some(res.entity_id),
+                    op: res.op,
+                    kind: PushOutcomeKind::Conflict {
+                        conflict_item_id,
+                        reason,
+                    },
+                });
+            }
+        }
+    }
+
+    if config.prune_acked && report.applied_count > 0 {
+        storage.prune_acked_outbox(None)?;
+    }
+
+    Ok(())
+}
+
+fn persist_applied_result(
+    storage: &Storage,
+    res: &PushMutationResult,
+    now_ms: i64,
+) -> Result<(), SyncError> {
+    if let Some(ref detail) = res.item {
+        upsert_item_detail_safely(storage, detail, now_ms)?;
+        return Ok(());
+    }
+    if let Some(ref folder) = res.folder {
+        upsert_folders_topological(storage, std::slice::from_ref(folder))?;
+        return Ok(());
+    }
+    if let Some(ref tag) = res.tag {
+        upsert_tag_reconciled(storage, tag, now_ms)?;
+        return Ok(());
+    }
+    if let Some(ref entry) = res.entry {
+        storage.upsert_config_from_sync(entry)?;
+        return Ok(());
+    }
+
+    if res.op == SyncOp::Delete {
+        let permanent = res.permanent.unwrap_or(false);
+        let deleted_at = res.deleted_at.unwrap_or(now_ms);
+        match res.entity_type {
+            SyncEntityType::Item => {
+                if permanent {
+                    delete_item_permanent_idempotent(storage, &res.entity_id, now_ms)?;
+                } else if let Some(mut detail) = storage.get_item_detail(&res.entity_id)? {
+                    detail.item.deleted_at = Some(deleted_at);
+                    detail.item.updated_at = deleted_at;
+                    if let Some(rev) = res.revision {
+                        detail.item.revision = rev;
+                    }
+                    let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
+                    storage.upsert_item(&detail.item, &tag_ids, &[])?;
+                }
+            }
+            SyncEntityType::Folder => {
+                if permanent {
+                    delete_folder_permanent_idempotent(storage, &res.entity_id, now_ms)?;
+                } else if let Some(mut folder) = storage.get_folder(&res.entity_id)? {
+                    folder.deleted_at = Some(deleted_at);
+                    folder.updated_at = deleted_at;
+                    storage.upsert_folder(&folder)?;
+                }
+            }
+            SyncEntityType::Tag => {
+                if permanent {
+                    delete_tag_permanent_idempotent(storage, &res.entity_id, now_ms)?;
+                } else if let Some(mut tag) = storage.get_tag(&res.entity_id)? {
+                    tag.deleted_at = Some(deleted_at);
+                    storage.upsert_tag(&tag)?;
+                }
+            }
+            SyncEntityType::Config => {
+                storage.delete_config(&res.entity_id)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn persist_conflict_result(
+    storage: &Storage,
+    res: &PushMutationResult,
+    now_ms: i64,
+) -> Result<(Option<String>, String), SyncError> {
+    let nested = res.conflict.as_ref();
+    let current_item = res
+        .current_item
+        .as_ref()
+        .or_else(|| nested.and_then(|c| c.current_item.as_ref()));
+    let conflict_item = res
+        .conflict_item
+        .as_ref()
+        .or_else(|| nested.and_then(|c| c.conflict_item.as_ref()));
+    let conflict_item_id = res
+        .conflict_item_id
+        .clone()
+        .or_else(|| nested.and_then(|c| c.conflict_item_id.clone()))
+        .or_else(|| conflict_item.map(|i| i.item.id.clone()));
+    let current_entry = res
+        .current_entry
+        .as_ref()
+        .or_else(|| nested.and_then(|c| c.current_entry.as_ref()));
+
+    match res.entity_type {
+        SyncEntityType::Item => {
+            if let Some(curr) = current_item {
+                upsert_item_detail_safely(storage, curr, now_ms)?;
+            }
+            if let Some(conf) = conflict_item {
+                upsert_item_detail_safely(storage, conf, now_ms)?;
+            }
+            if current_item.is_none() && (conflict_item.is_some() || res.op == SyncOp::Delete) {
+                delete_item_permanent_idempotent(storage, &res.entity_id, now_ms)?;
+            }
+        }
+        SyncEntityType::Config => {
+            if let Some(entry) = current_entry {
+                storage.upsert_config_from_sync(entry)?;
+            } else {
+                storage.delete_config(&res.entity_id)?;
+            }
+        }
+        SyncEntityType::Folder | SyncEntityType::Tag => {}
+    }
+
+    let base_rev = res
+        .base_revision
+        .or_else(|| nested.and_then(|c| c.base_revision))
+        .unwrap_or(0);
+    let curr_rev = res
+        .current_revision
+        .or_else(|| nested.and_then(|c| c.current_revision))
+        .unwrap_or(0);
+    let reason = nested
+        .and_then(|c| c.reason.as_deref())
+        .unwrap_or("revision_mismatch");
+    let description = match &conflict_item_id {
+        Some(cid) => {
+            format!("conflict ({reason}): base={base_rev}, server={curr_rev}, conflict_item={cid}")
+        }
+        None => format!("conflict ({reason}): base={base_rev}, server={curr_rev}"),
+    };
+
+    Ok((conflict_item_id, description))
+}
