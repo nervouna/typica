@@ -1,14 +1,24 @@
 import Foundation
+import TypicaAuth
 import TypicaCore
 
 @MainActor
 public struct WorkspaceCommandDispatcher {
     private let store: TypicaWorkspaceStore
     private let layout: WorkspaceLayoutState
+    private let authStore: TypicaAuthStore?
+    private let shareFlushCoordinator: ShareBlobFlushCoordinator?
 
-    public init(store: TypicaWorkspaceStore, layout: WorkspaceLayoutState) {
+    public init(
+        store: TypicaWorkspaceStore,
+        layout: WorkspaceLayoutState,
+        authStore: TypicaAuthStore? = nil,
+        shareFlushCoordinator: ShareBlobFlushCoordinator? = nil
+    ) {
         self.store = store
         self.layout = layout
+        self.authStore = authStore
+        self.shareFlushCoordinator = shareFlushCoordinator
         store.addObserver(layout)
     }
 
@@ -42,6 +52,9 @@ public struct WorkspaceCommandDispatcher {
 
     @discardableResult
     public func saveCurrentDraft() -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
         guard let detail = store.selectedItemDetail,
               layout.selectedItemId == detail.item.id,
               !detail.item.decryptionLocked,
@@ -69,6 +82,9 @@ public struct WorkspaceCommandDispatcher {
 
     @discardableResult
     public func selectItem(_ itemId: String?) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
         if itemId == layout.selectedItemId && store.selectedItemId == itemId {
             if let detail = store.selectedItemDetail {
                 layout.reconcile(with: detail)
@@ -90,12 +106,18 @@ public struct WorkspaceCommandDispatcher {
     }
 
     public func selectFolder(_ folderId: String?) {
+        guard !store.isAppLocked else {
+            return
+        }
         store.selectFolder(folderId)
         layout.selectFolder(folderId)
     }
 
     @discardableResult
     public func submitQuickCapture(text: String, kind: ItemKind = .markdown) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return false
         }
@@ -118,11 +140,21 @@ public struct WorkspaceCommandDispatcher {
     }
 
     public func execute(commandId: String) {
+        guard !store.isAppLocked else {
+            return
+        }
         layout.lastDispatchedCommandId = commandId
 
         switch commandId {
         case "nav.command_palette", "emacs.execute_extended_command":
             layout.openCommandPalette()
+            return
+        case "app.settings":
+            layout.isSettingsPresented = true
+        case "app.auth":
+            layout.isAuthPresented = true
+        case "app.lock_app":
+            try? store.lockApp()
             return
         case "nav.toggle_sidebar":
             layout.toggleSidebar()
@@ -177,8 +209,14 @@ public struct WorkspaceCommandDispatcher {
             }
         case "sync.trigger":
             let storeRef = store
+            let authRef = authStore
+            let flushRef = shareFlushCoordinator
             Task { @MainActor in
-                await storeRef.triggerSync()
+                if let flushRef, let authRef {
+                    await flushRef.syncWithPendingShareFlush(store: storeRef, authStore: authRef)
+                } else {
+                    await storeRef.triggerSync()
+                }
             }
         case "app.lock_vault":
             store.lockVault()

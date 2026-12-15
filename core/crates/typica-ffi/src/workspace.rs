@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use typica_crypto::{
     DecryptedItemData, KdfParams, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
     hash_pin, setup_vault_credentials, verify_pin, verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
-    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, Item, ItemCreate,
-    ItemDetail, ItemLink, ItemPatch, PushMutation, SyncEntityType, SyncOp,
+    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, Item,
+    ItemCreate, ItemDetail, ItemLink, ItemPatch, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -484,6 +485,96 @@ impl TypicaWorkspace {
     fn refresh_vault_index_if_unlocked(&self) -> Result<(), FfiError> {
         self.install_vault_index(None)
     }
+
+    fn create_item_inner(
+        &self,
+        input: FfiItemCreate,
+        blob_sha256: Option<String>,
+        mime_type: Option<String>,
+        actor: String,
+    ) -> Result<FfiItemDetail, FfiError> {
+        let ts = now_ms();
+        let item_id = match input.id {
+            Some(id) => id,
+            None => new_uuid()?,
+        };
+        let kind: typica_model::ItemKind = input.kind.into();
+        let folder_is_vault = self.is_vault_folder(input.folder_id.as_deref())?;
+        let should_encrypt = input.encrypt || folder_is_vault;
+        if should_encrypt && blob_sha256.is_some() {
+            return Err(FfiError::InvalidInput {
+                message: "cannot create unencrypted blob-backed item in vault or E2EE mode"
+                    .to_string(),
+            });
+        }
+        let tag_ids = self.resolve_or_create_tag_ids(&input.tag_names, ts)?;
+        let resolved_mime_type = mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| kind.default_mime_type().to_string());
+
+        let (stored_title, stored_content, enc_mode, enc_meta, stored_tags) = if should_encrypt {
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                &item_id,
+                &input.title,
+                input.content_inline.as_deref(),
+                "vault must be unlocked before creating E2EE items",
+            )?;
+            (
+                Some(ph),
+                enc_content,
+                EncryptionMode::E2eeV1,
+                Some(meta_val),
+                None,
+            )
+        } else {
+            (
+                Some(input.title.clone()),
+                input.content_inline.clone(),
+                EncryptionMode::None,
+                None,
+                if input.tag_names.is_empty() {
+                    None
+                } else {
+                    Some(input.tag_names.clone())
+                },
+            )
+        };
+
+        let detail = self.storage.create_item(
+            ItemCreate {
+                id: Some(item_id.clone()),
+                kind,
+                title: stored_title,
+                content_inline: stored_content,
+                blob_sha256,
+                mime_type: Some(resolved_mime_type),
+                metadata: None,
+                extracted_text: None,
+                folder_id: input.folder_id,
+                encryption_mode: enc_mode,
+                encryption_meta: enc_meta,
+                ai_index_status: None,
+                pinned: Some(input.pinned),
+                tags: stored_tags,
+                tag_ids: if tag_ids.is_empty() {
+                    None
+                } else {
+                    Some(tag_ids.clone())
+                },
+            },
+            &actor,
+            ts,
+        )?;
+
+        self.sync_links_for_item(&detail.item)?;
+        self.update_vault_index_for_detail(&detail, input.title, input.content_inline)?;
+        self.enqueue_item_upsert(&detail, None, ts)?;
+        let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
+        self.to_ffi_detail(reloaded)
+    }
 }
 
 #[uniffi::export]
@@ -690,72 +781,51 @@ impl TypicaWorkspace {
         input: FfiItemCreate,
         actor: String,
     ) -> Result<FfiItemDetail, FfiError> {
+        self.create_item_inner(input, None, None, actor)
+    }
+
+    pub fn create_item_with_blob(
+        &self,
+        input: FfiItemCreate,
+        blob_sha256: Option<String>,
+        mime_type: Option<String>,
+        actor: String,
+    ) -> Result<FfiItemDetail, FfiError> {
+        self.create_item_inner(input, blob_sha256, mime_type, actor)
+    }
+
+    pub fn register_local_blob(
+        &self,
+        mime_type: String,
+        bytes: Vec<u8>,
+        pinned: bool,
+    ) -> Result<String, FfiError> {
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let sha = hex::encode(hasher.finalize());
         let ts = now_ms();
-        let item_id = input.id.unwrap_or(new_uuid()?);
-        let kind: typica_model::ItemKind = input.kind.into();
-        let folder_is_vault = self.is_vault_folder(input.folder_id.as_deref())?;
-        let should_encrypt = input.encrypt || folder_is_vault;
-        let tag_ids = self.resolve_or_create_tag_ids(&input.tag_names, ts)?;
-
-        let (stored_title, stored_content, enc_mode, enc_meta, stored_tags) = if should_encrypt {
-            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
-                &item_id,
-                &input.title,
-                input.content_inline.as_deref(),
-                "vault must be unlocked before creating E2EE items",
-            )?;
-            (
-                Some(ph),
-                enc_content,
-                EncryptionMode::E2eeV1,
-                Some(meta_val),
-                None,
-            )
-        } else {
-            (
-                Some(input.title.clone()),
-                input.content_inline.clone(),
-                EncryptionMode::None,
-                None,
-                if input.tag_names.is_empty() {
-                    None
-                } else {
-                    Some(input.tag_names.clone())
-                },
-            )
+        let resolved_mime = {
+            let trimmed = mime_type.trim();
+            if trimmed.is_empty() {
+                "application/octet-stream".to_string()
+            } else {
+                trimmed.to_string()
+            }
         };
-
-        let detail = self.storage.create_item(
-            ItemCreate {
-                id: Some(item_id.clone()),
-                kind,
-                title: stored_title,
-                content_inline: stored_content,
-                blob_sha256: None,
-                mime_type: Some(kind.default_mime_type().to_string()),
-                metadata: None,
-                extracted_text: None,
-                folder_id: input.folder_id,
-                encryption_mode: enc_mode,
-                encryption_meta: enc_meta,
-                ai_index_status: None,
-                pinned: Some(input.pinned),
-                tags: stored_tags,
-                tag_ids: if tag_ids.is_empty() {
-                    None
-                } else {
-                    Some(tag_ids.clone())
-                },
-            },
-            &actor,
-            ts,
-        )?;
-
-        self.sync_links_for_item(&detail.item)?;
-        self.update_vault_index_for_detail(&detail, input.title, input.content_inline)?;
-        self.enqueue_item_upsert(&detail, None, ts)?;
-        let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
-        self.to_ffi_detail(reloaded)
+        {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            let _ = guard.put(&self.storage, Some(&sha), &bytes, pinned, ts)?;
+        }
+        self.storage.upsert_blob_meta(&BlobMeta {
+            sha256: sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&sha)?,
+            mime_type: resolved_mime,
+            byte_size: bytes.len() as u64,
+            is_encrypted: false,
+            thumb_r2_key: None,
+            created_at: ts,
+        })?;
+        Ok(sha)
     }
 
     pub fn get_item(&self, id: String) -> Result<Option<FfiItemDetail>, FfiError> {
@@ -1189,11 +1259,43 @@ impl TypicaWorkspace {
         vault_kdf_salt: String,
         vault_key_check: String,
     ) -> Result<(), FfiError> {
+        let salt = vault_kdf_salt.trim();
+        let check = vault_key_check.trim();
+        if salt.is_empty() || check.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "vault parameters must not be empty".to_string(),
+            });
+        }
+        let existing_salt = self.storage.get_sync_state(SYNC_STATE_VAULT_SALT)?;
+        let existing_check = self.storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?;
+        let params_unchanged =
+            existing_salt.as_deref() == Some(salt) && existing_check.as_deref() == Some(check);
+        if !params_unchanged && (existing_salt.is_some() || existing_check.is_some()) {
+            let has_encrypted = !self
+                .storage
+                .list_items(&ItemFilter {
+                    encryption_mode: Some(EncryptionMode::E2eeV1),
+                    include_deleted: true,
+                    limit: 1,
+                    offset: 0,
+                    ..Default::default()
+                })?
+                .is_empty();
+            if has_encrypted {
+                return Err(FfiError::Conflict {
+                    message: "cannot overwrite vault parameters when encrypted items already exist"
+                        .to_string(),
+                });
+            }
+        }
+        if !params_unchanged {
+            self.lock_vault();
+        }
         let ts = now_ms();
         self.storage
-            .set_sync_state(SYNC_STATE_VAULT_SALT, &vault_kdf_salt, ts)?;
+            .set_sync_state(SYNC_STATE_VAULT_SALT, salt, ts)?;
         self.storage
-            .set_sync_state(SYNC_STATE_VAULT_CHECK, &vault_key_check, ts)?;
+            .set_sync_state(SYNC_STATE_VAULT_CHECK, check, ts)?;
         Ok(())
     }
 

@@ -3,12 +3,23 @@ import TypicaFFI
 
 public final class TypicaWorkspaceBridge: @unchecked Sendable {
     private let workspace: TypicaWorkspace
+    public let databaseURL: URL?
+    public let blobsDirectoryURL: URL
+
+    public var localWorkspaceIdentifier: String {
+        if let databaseURL {
+            return databaseURL.standardizedFileURL.path
+        }
+        return "in-memory:\(blobsDirectoryURL.standardizedFileURL.path)"
+    }
 
     public init(
         databaseURL: URL,
         blobsDirectoryURL: URL,
         blobMaxBytes: UInt64 = 128 * 1024 * 1024
     ) throws {
+        self.databaseURL = databaseURL
+        self.blobsDirectoryURL = blobsDirectoryURL
         self.workspace = try Self.mapFfiCall {
             try TypicaWorkspace.open(
                 dbPath: databaseURL.path,
@@ -19,13 +30,17 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     }
 
     public init(inMemoryBlobsDirectoryURL: URL) throws {
+        self.databaseURL = nil
+        self.blobsDirectoryURL = inMemoryBlobsDirectoryURL
         self.workspace = try Self.mapFfiCall {
             try TypicaWorkspace.openInMemory(blobsDir: inMemoryBlobsDirectoryURL.path)
         }
     }
 
-    private init(workspace: TypicaWorkspace) {
+    private init(workspace: TypicaWorkspace, databaseURL: URL?, blobsDirectoryURL: URL) {
         self.workspace = workspace
+        self.databaseURL = databaseURL
+        self.blobsDirectoryURL = blobsDirectoryURL
     }
 
     private static func mapFfiCall<T>(_ block: () throws -> T) throws -> T {
@@ -71,7 +86,11 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
             try workspace.coldStartSnapshot(recentLimit: recentLimit)
         }
         let elapsedMs = elapsedMilliseconds(since: start)
-        let bridge = TypicaWorkspaceBridge(workspace: workspace)
+        let bridge = TypicaWorkspaceBridge(
+            workspace: workspace,
+            databaseURL: databaseURL,
+            blobsDirectoryURL: blobsDirectoryURL
+        )
         let timing = ColdStartTiming(
             snapshot: WorkspaceColdStartSnapshot(ffi: ffiSnapshot),
             elapsedMilliseconds: elapsedMs
@@ -143,10 +162,20 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
 
     public func createItem(
         _ input: WorkspaceItemCreate,
+        blobSha256: String? = nil,
+        mimeType: String? = nil,
         actor: String = "owner"
     ) throws -> WorkspaceItemDetail {
         let detail = try Self.mapFfiCall {
-            try workspace.createItem(input: input.ffiValue, actor: actor)
+            if blobSha256 == nil && mimeType == nil {
+                return try workspace.createItem(input: input.ffiValue, actor: actor)
+            }
+            return try workspace.createItemWithBlob(
+                input: input.ffiValue,
+                blobSha256: blobSha256,
+                mimeType: mimeType,
+                actor: actor
+            )
         }
         return WorkspaceItemDetail(ffi: detail)
     }
@@ -247,6 +276,15 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         workspace.isVaultUnlocked()
     }
 
+    public func importVaultParams(vaultKdfSalt: String, vaultKeyCheck: String) throws {
+        try Self.mapFfiCall {
+            try workspace.importVaultParams(
+                vaultKdfSalt: vaultKdfSalt,
+                vaultKeyCheck: vaultKeyCheck
+            )
+        }
+    }
+
     public func setLocalPin(_ pin: String) throws {
         try Self.mapFfiCall {
             try workspace.setLocalPin(pin: pin)
@@ -308,6 +346,20 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public func registerLocalBlob(
+        mimeType: String,
+        bytes: Data,
+        pinned: Bool = false
+    ) throws -> String {
+        try Self.mapFfiCall {
+            try workspace.registerLocalBlob(
+                mimeType: mimeType,
+                bytes: bytes,
+                pinned: pinned
+            )
+        }
+    }
+
     public func getCachedBlob(sha256: String) throws -> Data? {
         try Self.mapFfiCall {
             try workspace.getCachedBlob(sha256: sha256)
@@ -353,5 +405,89 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
             try TypicaFFI.resolveTheme(id: id)
         }
         return WorkspaceTheme(ffi: theme)
+    }
+
+    public static func resolveCustomTheme(json: String) throws -> WorkspaceTheme {
+        let theme = try mapFfiCall {
+            try TypicaFFI.resolveCustomThemeJson(json: json)
+        }
+        return WorkspaceTheme(ffi: theme)
+    }
+
+    public static let builtinThemeIDs: Set<String> = ["light", "dark", "high-contrast"]
+    public static let customThemeIndexConfigKey = "theme.custom.index"
+    public static let activeThemeConfigKey = "theme.active"
+    public static let keymapModeConfigKey = "editor.keymap_mode"
+
+    public static func customThemeConfigKey(id: String) -> String {
+        "theme.custom.\(id)"
+    }
+
+    public func resolveConfiguredActiveTheme(fallback: WorkspaceTheme) -> WorkspaceTheme {
+        guard let rawActive = try? getConfig(key: Self.activeThemeConfigKey),
+              let data = rawActive.data(using: .utf8),
+              let activeId = try? JSONDecoder().decode(String.self, from: data) else {
+            return fallback
+        }
+        if Self.builtinThemeIDs.contains(activeId) {
+            if activeId == fallback.id {
+                return fallback
+            }
+            return (try? Self.resolveTheme(id: activeId)) ?? fallback
+        }
+        if let customJson = try? getConfig(key: Self.customThemeConfigKey(id: activeId)),
+           let resolved = try? Self.resolveCustomTheme(json: customJson) {
+            return resolved
+        }
+        return fallback
+    }
+
+    public func listCustomThemeIDs() throws -> [String] {
+        guard let raw = try getConfig(key: Self.customThemeIndexConfigKey),
+              let data = raw.data(using: .utf8) else {
+            return []
+        }
+        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    }
+
+    public func loadCustomThemeJSON(id: String) throws -> String? {
+        try getConfig(key: Self.customThemeConfigKey(id: id))
+    }
+
+    public func loadCustomThemes() throws -> [WorkspaceTheme] {
+        var resolved: [WorkspaceTheme] = []
+        for id in try listCustomThemeIDs() {
+            if let json = try loadCustomThemeJSON(id: id),
+               let theme = try? Self.resolveCustomTheme(json: json) {
+                resolved.append(theme)
+            }
+        }
+        return resolved
+    }
+
+    public func saveCustomThemeJSON(
+        id: String,
+        json: String,
+        activate: Bool
+    ) throws -> WorkspaceTheme {
+        let resolved = try Self.resolveCustomTheme(json: json)
+        let canonicalID = resolved.id
+        guard canonicalID == id else {
+            throw WorkspaceError.invalidInput("Custom theme id mismatch")
+        }
+        _ = try setConfig(key: Self.customThemeConfigKey(id: canonicalID), valueJson: json)
+        var ids = try listCustomThemeIDs()
+        if !ids.contains(canonicalID) {
+            ids.append(canonicalID)
+            let indexData = try JSONEncoder().encode(ids)
+            let indexJson = String(data: indexData, encoding: .utf8) ?? "[]"
+            _ = try setConfig(key: Self.customThemeIndexConfigKey, valueJson: indexJson)
+        }
+        if activate {
+            let activeData = try JSONEncoder().encode(canonicalID)
+            let activeJson = String(data: activeData, encoding: .utf8) ?? "\"\(canonicalID)\""
+            _ = try setConfig(key: Self.activeThemeConfigKey, valueJson: activeJson)
+        }
+        return resolved
     }
 }

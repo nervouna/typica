@@ -1,0 +1,525 @@
+import Foundation
+import Observation
+import TypicaCore
+
+@MainActor
+@Observable
+public final class TypicaAuthStore {
+    private enum DefaultsKeys {
+        static let endpointURL = "typica.auth.endpoint_url"
+        static let username = "typica.auth.username"
+        static let biometricAppUnlock = "typica.auth.biometric_app_unlock"
+        static let biometricVaultUnlock = "typica.auth.biometric_vault_unlock"
+        static let vaultServerSyncPending = "typica.auth.vault_server_sync_pending"
+        static let pendingVaultSalt = "typica.auth.pending_vault_salt"
+        static let pendingVaultKeyCheck = "typica.auth.pending_vault_key_check"
+    }
+
+    public let workspaceStore: TypicaWorkspaceStore
+    public let keychain: any KeychainStoring
+    public let biometrics: any TypicaBiometricEvaluating
+    private let apiClient: TypicaAuthAPIClient
+    private let passkeyCoordinator: PasskeyCoordinator
+    private let defaults: UserDefaults
+
+    public var endpointURL: String = ""
+    public private(set) var signedInUsername: String?
+    public private(set) var isSignedIn: Bool = false
+    public private(set) var tokens: [AuthTokenRecord] = []
+    public private(set) var lastCreatedRawToken: String?
+    public private(set) var biometricAppUnlockEnabled: Bool = true
+    public private(set) var biometricVaultUnlockEnabled: Bool = false
+    public private(set) var pendingRecoverySetup: WorkspaceVaultSetup?
+    public private(set) var vaultServerSyncPending: Bool = false
+    public private(set) var isBusy: Bool = false
+    public var statusMessage: String?
+    public var errorMessage: String?
+
+    public var normalizedEndpointURL: String {
+        (try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL).absoluteString) ?? endpointURL
+    }
+
+    public var canUseBiometrics: Bool {
+        biometrics.canEvaluateBiometrics()
+    }
+
+    public init(
+        workspaceStore: TypicaWorkspaceStore,
+        keychain: any KeychainStoring = SystemKeychainStore(),
+        biometrics: any TypicaBiometricEvaluating = SystemBiometricAuthenticator(),
+        passkeyAuthorizer: any PasskeyAuthorizing = SystemPasskeyAuthorizer(),
+        transport: any AuthHTTPTransport = URLSessionAuthTransport(),
+        settingsDefaults: UserDefaults = .standard
+    ) {
+        self.workspaceStore = workspaceStore
+        self.keychain = keychain
+        self.biometrics = biometrics
+        let client = TypicaAuthAPIClient(transport: transport)
+        self.apiClient = client
+        self.passkeyCoordinator = PasskeyCoordinator(apiClient: client, authorizer: passkeyAuthorizer)
+        self.defaults = settingsDefaults
+
+        self.endpointURL = settingsDefaults.string(forKey: DefaultsKeys.endpointURL) ?? ""
+        self.signedInUsername = settingsDefaults.string(forKey: DefaultsKeys.username)
+        if settingsDefaults.object(forKey: DefaultsKeys.biometricAppUnlock) != nil {
+            self.biometricAppUnlockEnabled = settingsDefaults.bool(forKey: DefaultsKeys.biometricAppUnlock)
+        }
+        self.biometricVaultUnlockEnabled = settingsDefaults.bool(forKey: DefaultsKeys.biometricVaultUnlock)
+        self.vaultServerSyncPending = settingsDefaults.bool(forKey: DefaultsKeys.vaultServerSyncPending)
+    }
+
+    public func loadPersistedSessionIfUnlocked() {
+        guard !workspaceStore.isAppLocked else {
+            return
+        }
+        guard let url = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
+              let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+              !token.isEmpty else {
+            isSignedIn = false
+            return
+        }
+        isSignedIn = true
+        try? workspaceStore.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: url.absoluteString,
+                bearerToken: token,
+                deviceId: "apple-client"
+            )
+        )
+    }
+
+    public func configureManualPAT(endpoint: String, token: String) throws {
+        let normalized = try TypicaAuthAPIClient.normalizeEndpoint(endpoint)
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw AuthFlowError.invalidInput("Bearer token must not be empty.")
+        }
+        try applyAuthenticatedSession(
+            endpoint: normalized,
+            token: trimmedToken,
+            username: signedInUsername ?? "PAT Owner"
+        )
+        statusMessage = "Sync endpoint and PAT configured."
+        errorMessage = nil
+    }
+
+    public func loginWithPassword(
+        username: String,
+        password: String,
+        deviceName: String? = "Typica Apple"
+    ) async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        isBusy = true
+        defer { isBusy = false }
+        let response = try await apiClient.loginWithPassword(
+            endpoint: endpoint,
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: password,
+            deviceName: deviceName
+        )
+        try applyAuthenticatedSession(
+            endpoint: endpoint,
+            token: response.token,
+            username: response.owner.username
+        )
+        statusMessage = "Signed in as \(response.owner.username)."
+        errorMessage = nil
+    }
+
+    public func setupOwner(
+        username: String,
+        password: String,
+        bootstrapSecret: String?,
+        deviceName: String? = "Typica Apple"
+    ) async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        isBusy = true
+        defer { isBusy = false }
+        let response = try await apiClient.setupOwner(
+            endpoint: endpoint,
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: password,
+            bootstrapSecret: bootstrapSecret,
+            deviceName: deviceName
+        )
+        try applyAuthenticatedSession(
+            endpoint: endpoint,
+            token: response.token,
+            username: response.owner.username
+        )
+        statusMessage = "Initialized owner \(response.owner.username)."
+        errorMessage = nil
+    }
+
+    @discardableResult
+    public func registerPasskey(deviceName: String) async throws -> PasskeyRegisterVerifyResponse {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        isBusy = true
+        defer { isBusy = false }
+        let response = try await passkeyCoordinator.registerPasskey(
+            endpoint: endpoint,
+            token: token,
+            deviceName: deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Apple Passkey"
+                : deviceName
+        )
+        statusMessage = "Registered passkey \(response.deviceName)."
+        errorMessage = nil
+        return response
+    }
+
+    public func loginWithPasskey() async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        isBusy = true
+        defer { isBusy = false }
+        let response = try await passkeyCoordinator.signInWithPasskey(endpoint: endpoint)
+        try applyAuthenticatedSession(
+            endpoint: endpoint,
+            token: response.token,
+            username: response.owner.username
+        )
+        statusMessage = "Signed in with passkey as \(response.owner.username)."
+        errorMessage = nil
+    }
+
+    public func logout() async throws {
+        isBusy = true
+        defer { isBusy = false }
+        if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
+           let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+           !token.isEmpty {
+            try? await apiClient.logout(endpoint: endpoint, token: token)
+        }
+        try keychain.deleteSecret(account: TypicaKeychainAccounts.bearerToken)
+        workspaceStore.clearSyncConfiguration()
+        signedInUsername = nil
+        isSignedIn = false
+        tokens = []
+        lastCreatedRawToken = nil
+        defaults.removeObject(forKey: DefaultsKeys.username)
+        statusMessage = "Signed out."
+        errorMessage = nil
+    }
+
+    public func refreshTokens() async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        tokens = try await apiClient.listTokens(endpoint: endpoint, token: token)
+        errorMessage = nil
+    }
+
+    @discardableResult
+    public func createScopedToken(
+        name: String,
+        tokenType: AuthTokenType,
+        scopes: [AuthTokenScope],
+        folderScope: [String]? = nil,
+        expiresInSeconds: Int? = nil
+    ) async throws -> CreatedTokenResponse {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        let created = try await apiClient.createToken(
+            endpoint: endpoint,
+            token: token,
+            name: name,
+            tokenType: tokenType,
+            scopes: scopes,
+            folderScope: folderScope,
+            expiresInSeconds: expiresInSeconds
+        )
+        lastCreatedRawToken = created.token
+        statusMessage = "Created \(created.tokenType.uppercased()) token \(created.name)."
+        errorMessage = nil
+        return created
+    }
+
+    public func revokeToken(id: String) async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        try await apiClient.revokeToken(endpoint: endpoint, token: token, id: id)
+        tokens.removeAll { $0.id == id }
+        statusMessage = "Revoked token \(id)."
+        errorMessage = nil
+    }
+
+    public func setLocalPin(pin: String, confirmation: String) throws {
+        guard pin == confirmation else {
+            throw AuthFlowError.invalidInput("PIN and confirmation do not match.")
+        }
+        try workspaceStore.setLocalPin(pin)
+        statusMessage = "Local device PIN configured."
+        errorMessage = nil
+    }
+
+    public func unlockAppWithPin(_ pin: String) throws -> Bool {
+        let ok = try workspaceStore.unlockAppWithPin(pin)
+        if ok {
+            loadPersistedSessionIfUnlocked()
+            errorMessage = nil
+        }
+        return ok
+    }
+
+    public func unlockAppWithBiometrics() async throws -> Bool {
+        guard biometricAppUnlockEnabled else {
+            return false
+        }
+        let ok = try await workspaceStore.unlockAppWithBiometrics(
+            using: biometrics,
+            reason: "Unlock Typica Workspace"
+        )
+        if ok {
+            loadPersistedSessionIfUnlocked()
+            errorMessage = nil
+        }
+        return ok
+    }
+
+    public func setBiometricAppUnlockEnabled(_ enabled: Bool) {
+        biometricAppUnlockEnabled = enabled
+        defaults.set(enabled, forKey: DefaultsKeys.biometricAppUnlock)
+    }
+
+    public func lockApp() throws {
+        try workspaceStore.lockApp()
+    }
+
+    @discardableResult
+    public func setupPrivacyVault(
+        passphrase: String,
+        syncToServer: Bool = true
+    ) async throws -> WorkspaceVaultSetup {
+        guard passphrase.count >= 8 else {
+            throw AuthFlowError.invalidInput("Vault passphrase must be at least 8 characters.")
+        }
+        isBusy = true
+        defer { isBusy = false }
+
+        let syncCredentials: (endpoint: URL, token: String)?
+        if syncToServer {
+            if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
+               let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+               !token.isEmpty {
+                do {
+                    let existingParams = try await apiClient.fetchVaultParams(
+                        endpoint: endpoint,
+                        token: token
+                    )
+                    if existingParams.configured {
+                        let conflictError = AuthFlowError.vaultAlreadyConfiguredOnServer
+                        errorMessage = conflictError.localizedDescription
+                        throw conflictError
+                    }
+                    syncCredentials = (endpoint, token)
+                } catch {
+                    errorMessage = error.localizedDescription
+                    throw error
+                }
+            } else if isSignedIn {
+                let authError = AuthFlowError.notSignedIn
+                errorMessage = authError.localizedDescription
+                throw authError
+            } else {
+                syncCredentials = nil
+            }
+        } else {
+            syncCredentials = nil
+        }
+
+        let setup = try workspaceStore.setupVault(passphrase: passphrase)
+        pendingRecoverySetup = setup
+
+        if let syncCredentials {
+            setVaultServerSyncPending(
+                true,
+                salt: setup.vaultKdfSalt,
+                check: setup.vaultKeyCheck
+            )
+            do {
+                _ = try await apiClient.setupVaultParams(
+                    endpoint: syncCredentials.endpoint,
+                    token: syncCredentials.token,
+                    vaultKdfSalt: setup.vaultKdfSalt,
+                    vaultKeyCheck: setup.vaultKeyCheck,
+                    overwrite: false
+                )
+                setVaultServerSyncPending(false)
+            } catch {
+                errorMessage = error.localizedDescription
+                throw error
+            }
+        } else {
+            setVaultServerSyncPending(false)
+        }
+
+        statusMessage = "Privacy Vault created. Save your 24-word recovery key."
+        errorMessage = nil
+        return setup
+    }
+
+    public func retrySyncVaultParamsToServer(
+        salt: String? = nil,
+        check: String? = nil
+    ) async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        let resolvedSalt = salt
+            ?? pendingRecoverySetup?.vaultKdfSalt
+            ?? defaults.string(forKey: DefaultsKeys.pendingVaultSalt)
+        let resolvedCheck = check
+            ?? pendingRecoverySetup?.vaultKeyCheck
+            ?? defaults.string(forKey: DefaultsKeys.pendingVaultKeyCheck)
+        guard let resolvedSalt, !resolvedSalt.isEmpty,
+              let resolvedCheck, !resolvedCheck.isEmpty else {
+            throw AuthFlowError.invalidInput("No pending Privacy Vault parameters to sync.")
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            _ = try await apiClient.setupVaultParams(
+                endpoint: endpoint,
+                token: token,
+                vaultKdfSalt: resolvedSalt,
+                vaultKeyCheck: resolvedCheck,
+                overwrite: false
+            )
+            setVaultServerSyncPending(false)
+            statusMessage = "Synced Privacy Vault parameters to server."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func syncVaultParamsFromServer() async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let params = try await apiClient.fetchVaultParams(endpoint: endpoint, token: token)
+            guard params.configured,
+                  let salt = params.vaultKdfSalt,
+                  let check = params.vaultKeyCheck else {
+                throw AuthFlowError.vaultNotConfigured
+            }
+            try workspaceStore.importVaultParams(vaultKdfSalt: salt, vaultKeyCheck: check)
+            if let pending = pendingRecoverySetup,
+               pending.vaultKdfSalt != salt || pending.vaultKeyCheck != check {
+                pendingRecoverySetup = nil
+            }
+            setVaultServerSyncPending(false)
+            statusMessage = "Imported Privacy Vault parameters from server."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func acknowledgeRecoveryKeySaved() {
+        pendingRecoverySetup = nil
+    }
+
+    public func unlockVault(passphrase: String) throws -> Bool {
+        let ok = try workspaceStore.unlockVault(passphrase: passphrase)
+        if !ok {
+            errorMessage = "Incorrect Privacy Vault passphrase."
+        } else {
+            statusMessage = "Privacy Vault unlocked."
+            errorMessage = nil
+        }
+        return ok
+    }
+
+    public func enableBiometricVaultUnlock(passphrase: String) throws {
+        let verified = try workspaceStore.unlockVault(passphrase: passphrase)
+        guard verified else {
+            throw AuthFlowError.invalidInput("Passphrase could not verify Privacy Vault.")
+        }
+        try keychain.saveString(
+            passphrase,
+            account: TypicaKeychainAccounts.vaultPassphrase,
+            requireBiometry: true
+        )
+        biometricVaultUnlockEnabled = true
+        defaults.set(true, forKey: DefaultsKeys.biometricVaultUnlock)
+        statusMessage = "Enabled biometric unlock for Privacy Vault."
+        errorMessage = nil
+    }
+
+    public func disableBiometricVaultUnlock() throws {
+        try keychain.deleteSecret(account: TypicaKeychainAccounts.vaultPassphrase)
+        biometricVaultUnlockEnabled = false
+        defaults.set(false, forKey: DefaultsKeys.biometricVaultUnlock)
+    }
+
+    public func unlockVaultWithBiometrics() async throws -> Bool {
+        guard biometricVaultUnlockEnabled else {
+            throw AuthFlowError.biometricsUnavailable
+        }
+        guard biometrics.canEvaluateBiometrics() else {
+            throw AuthFlowError.biometricsUnavailable
+        }
+        let passed = try await biometrics.evaluateBiometrics(reason: "Unlock Typica Privacy Vault")
+        guard passed else {
+            return false
+        }
+        guard let passphrase = try keychain.readString(account: TypicaKeychainAccounts.vaultPassphrase),
+              !passphrase.isEmpty else {
+            throw AuthFlowError.invalidInput("No cached vault passphrase found in Keychain.")
+        }
+        return try unlockVault(passphrase: passphrase)
+    }
+
+    public func lockVault() {
+        workspaceStore.lockVault()
+        statusMessage = "Privacy Vault locked."
+    }
+
+    private func applyAuthenticatedSession(endpoint: URL, token: String, username: String) throws {
+        try keychain.saveString(token, account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        endpointURL = endpoint.absoluteString
+        signedInUsername = username
+        isSignedIn = true
+        defaults.set(endpoint.absoluteString, forKey: DefaultsKeys.endpointURL)
+        defaults.set(username, forKey: DefaultsKeys.username)
+        try workspaceStore.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: endpoint.absoluteString,
+                bearerToken: token,
+                deviceId: "apple-client"
+            )
+        )
+    }
+
+    private func setVaultServerSyncPending(
+        _ pending: Bool,
+        salt: String? = nil,
+        check: String? = nil
+    ) {
+        vaultServerSyncPending = pending
+        defaults.set(pending, forKey: DefaultsKeys.vaultServerSyncPending)
+        if pending {
+            if let salt, !salt.isEmpty {
+                defaults.set(salt, forKey: DefaultsKeys.pendingVaultSalt)
+            }
+            if let check, !check.isEmpty {
+                defaults.set(check, forKey: DefaultsKeys.pendingVaultKeyCheck)
+            }
+        } else {
+            defaults.removeObject(forKey: DefaultsKeys.pendingVaultSalt)
+            defaults.removeObject(forKey: DefaultsKeys.pendingVaultKeyCheck)
+        }
+    }
+
+    private func requireBearerToken() throws -> String {
+        guard let token = try keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+              !token.isEmpty else {
+            throw AuthFlowError.notSignedIn
+        }
+        return token
+    }
+}

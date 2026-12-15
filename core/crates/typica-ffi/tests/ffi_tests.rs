@@ -2235,3 +2235,164 @@ fn ffi_rejects_cross_folder_and_unauthenticated_conflict_aliases() {
         }
     }
 }
+
+#[test]
+fn ffi_register_local_blob_and_create_item_with_blob_persists_ref_and_outbox() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("blob-ffi.db").to_string_lossy().to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws =
+        TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    ws.setup_vault("blob-vault-pass".to_string())
+        .expect("setup vault");
+    let vault_folder = ws
+        .create_folder("Vault".to_string(), None, true)
+        .expect("vault folder");
+
+    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+    let sha = ws
+        .register_local_blob("image/png".to_string(), png_bytes.clone(), true)
+        .expect("register local blob");
+    assert_eq!(sha.len(), 64);
+    assert_eq!(
+        ws.get_cached_blob(sha.clone()).expect("get cached blob"),
+        Some(png_bytes.clone())
+    );
+
+    let created = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("ffi-blob-item-1".to_string()),
+                kind: FfiItemKind::Image,
+                title: "Diagram".to_string(),
+                content_inline: Some("{\"filename\":\"diagram.png\"}".to_string()),
+                folder_id: None,
+                tag_names: vec!["media".to_string()],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(sha.clone()),
+            Some("image/png".to_string()),
+            "share_extension".to_string(),
+        )
+        .expect("create item with blob");
+
+    assert_eq!(created.item.blob_sha256.as_deref(), Some(sha.as_str()));
+    assert_eq!(created.item.mime_type, "image/png");
+
+    let fetched = ws
+        .get_item("ffi-blob-item-1".to_string())
+        .expect("get item")
+        .expect("exists");
+    assert_eq!(fetched.item.blob_sha256.as_deref(), Some(sha.as_str()));
+    assert_eq!(fetched.item.mime_type, "image/png");
+
+    let encrypt_flag_err = ws.create_item_with_blob(
+        FfiItemCreate {
+            id: Some("ffi-blob-err-1".to_string()),
+            kind: FfiItemKind::Image,
+            title: "Encrypted Flag Reject".to_string(),
+            content_inline: None,
+            folder_id: None,
+            tag_names: vec![],
+            pinned: false,
+            encrypt: true,
+        },
+        Some(sha.clone()),
+        Some("image/png".to_string()),
+        "share_extension".to_string(),
+    );
+    assert!(matches!(
+        encrypt_flag_err,
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let vault_folder_err = ws.create_item_with_blob(
+        FfiItemCreate {
+            id: Some("ffi-blob-err-2".to_string()),
+            kind: FfiItemKind::File,
+            title: "Vault Folder Reject".to_string(),
+            content_inline: None,
+            folder_id: Some(vault_folder.id),
+            tag_names: vec![],
+            pinned: false,
+            encrypt: false,
+        },
+        Some(sha.clone()),
+        Some("application/pdf".to_string()),
+        "share_extension".to_string(),
+    );
+    assert!(matches!(
+        vault_folder_err,
+        Err(FfiError::InvalidInput { .. })
+    ));
+    drop(ws);
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let blob_meta = storage
+        .get_blob_meta(&sha)
+        .expect("get blob meta")
+        .expect("blob meta exists");
+    assert_eq!(blob_meta.mime_type, "image/png");
+    assert_eq!(blob_meta.byte_size, png_bytes.len() as u64);
+
+    let outbox = storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek outbox")
+        .into_iter()
+        .filter(|m| m.entity_id.as_deref() == Some("ffi-blob-item-1"))
+        .collect::<Vec<_>>();
+    let item_mutation = outbox.last().expect("item outbox mutation");
+    let data = item_mutation.data.as_ref().expect("outbox data");
+    assert_eq!(data["blob_sha256"], sha);
+    assert_eq!(data["mime_type"], "image/png");
+}
+
+#[test]
+fn ffi_import_vault_params_locks_stale_vmk_and_guards_existing_e2ee_items() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = TypicaWorkspace::open_in_memory(dir.path().to_string_lossy().to_string())
+        .expect("open in memory");
+
+    let local_setup = ws
+        .setup_vault("local-pass-123".to_string())
+        .expect("local setup");
+    assert!(ws.is_vault_unlocked());
+
+    let server_bundle =
+        setup_vault_credentials("server-pass-456", KdfParams::interactive()).expect("server creds");
+    ws.import_vault_params(
+        server_bundle.vault_kdf_salt.clone(),
+        server_bundle.vault_key_check.clone(),
+    )
+    .expect("import server params without e2ee items");
+    assert!(!ws.is_vault_unlocked());
+    assert!(
+        !ws.unlock_vault("local-pass-123".to_string())
+            .expect("old pass rejected")
+    );
+    assert!(
+        ws.unlock_vault("server-pass-456".to_string())
+            .expect("server pass accepted")
+    );
+
+    let _ = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("e2ee-guard-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Guarded".to_string(),
+                content_inline: Some("Body".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create encrypted item");
+
+    let conflict = ws.import_vault_params(local_setup.vault_kdf_salt, local_setup.vault_key_check);
+    assert!(matches!(conflict, Err(FfiError::Conflict { .. })));
+}

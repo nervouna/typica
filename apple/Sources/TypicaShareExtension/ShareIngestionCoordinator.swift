@@ -1,0 +1,484 @@
+import Foundation
+import TypicaCore
+import UniformTypeIdentifiers
+
+public protocol ShareBlobUploadTransport: Sendable {
+    func send(_ request: URLRequest, body: Data?) async throws -> (Data, HTTPURLResponse)
+}
+
+public final class URLSessionShareBlobUploadTransport: ShareBlobUploadTransport, @unchecked Sendable {
+    private let session: URLSession
+
+    public init(session: URLSession = .shared) {
+        self.session = session
+    }
+
+    public func send(_ request: URLRequest, body: Data?) async throws -> (Data, HTTPURLResponse) {
+        let (data, response): (Data, URLResponse)
+        if let body {
+            (data, response) = try await session.upload(for: request, from: body)
+        } else {
+            (data, response) = try await session.data(for: request)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw WorkspaceError.sync("Invalid upload response")
+        }
+        return (data, http)
+    }
+}
+
+public final class ShareIngestionCoordinator: @unchecked Sendable {
+    public let containerBaseURL: URL
+    public let stagedBlobsDirectoryURL: URL
+    public let bridge: TypicaWorkspaceBridge
+    private let fileManager: FileManager
+
+    public init(
+        containerBaseURL: URL? = nil,
+        blobMaxBytes: UInt64 = 128 * 1024 * 1024,
+        fileManager: FileManager = .default
+    ) throws {
+        let resolvedBase = TypicaAppIdentity.resolveStorageBaseURL(
+            overrideBaseURL: containerBaseURL,
+            fileManager: fileManager
+        )
+        try fileManager.createDirectory(at: resolvedBase, withIntermediateDirectories: true)
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: resolvedBase)
+        let stagedDir = resolvedBase.appendingPathComponent("staged-blobs", isDirectory: true)
+        try fileManager.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+
+        self.containerBaseURL = resolvedBase
+        self.stagedBlobsDirectoryURL = stagedDir
+        self.fileManager = fileManager
+        self.bridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL,
+            blobMaxBytes: blobMaxBytes
+        )
+    }
+
+    public func listFolders() throws -> [WorkspaceFolder] {
+        try bridge.listFolders()
+    }
+
+    @discardableResult
+    public func ingest(
+        _ payload: ShareIngestionPayload,
+        titleOverride: String? = nil,
+        folderId: String? = nil,
+        tagNames: [String] = [],
+        pinned: Bool = false,
+        encrypt: Bool = false
+    ) throws -> ShareIngestionResult {
+        let start = DispatchTime.now()
+        let itemId = UUID().uuidString.lowercased()
+        let effectiveTitle = resolvedTitle(payload: payload, override: titleOverride)
+
+        let kind: ItemKind
+        let contentInline: String?
+        let stagedBlob: StagedShareBlobDescriptor?
+
+        switch payload {
+        case .url(let url, _, let notes):
+            kind = .link
+            stagedBlob = nil
+            var dict: [String: Any] = ["url": url.absoluteString]
+            if let host = url.host, !host.isEmpty {
+                dict["site_name"] = host
+            }
+            if let notes, !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                dict["notes"] = notes
+            }
+            contentInline = encodeJSON(dict)
+
+        case .markdown(let body, _):
+            kind = .markdown
+            stagedBlob = nil
+            contentInline = body
+
+        case .text(let body, _):
+            kind = .plaintext
+            stagedBlob = nil
+            contentInline = body
+
+        case .image(let data, let filename, let mimeType, let caption):
+            kind = .image
+            let descriptor = try stageBlob(
+                data: data,
+                filename: filename,
+                mimeType: mimeType,
+                itemId: itemId
+            )
+            stagedBlob = descriptor
+            var dict: [String: Any] = [
+                "filename": filename,
+                "mime_type": mimeType,
+                "byte_size": data.count,
+                "blob_sha256": descriptor.sha256,
+                "staged_blob_path": descriptor.relativePath,
+            ]
+            if let caption, !caption.isEmpty {
+                dict["caption"] = caption
+            }
+            contentInline = encodeJSON(dict)
+
+        case .audio(let data, let filename, let mimeType, let notes):
+            kind = .audio
+            let descriptor = try stageBlob(
+                data: data,
+                filename: filename,
+                mimeType: mimeType,
+                itemId: itemId
+            )
+            stagedBlob = descriptor
+            var dict: [String: Any] = [
+                "filename": filename,
+                "mime_type": mimeType,
+                "byte_size": data.count,
+                "blob_sha256": descriptor.sha256,
+                "staged_blob_path": descriptor.relativePath,
+            ]
+            if let notes, !notes.isEmpty {
+                dict["notes"] = notes
+            }
+            contentInline = encodeJSON(dict)
+
+        case .video(let data, let filename, let mimeType, let notes):
+            kind = .video
+            let descriptor = try stageBlob(
+                data: data,
+                filename: filename,
+                mimeType: mimeType,
+                itemId: itemId
+            )
+            stagedBlob = descriptor
+            var dict: [String: Any] = [
+                "filename": filename,
+                "mime_type": mimeType,
+                "byte_size": data.count,
+                "blob_sha256": descriptor.sha256,
+                "staged_blob_path": descriptor.relativePath,
+            ]
+            if let notes, !notes.isEmpty {
+                dict["notes"] = notes
+            }
+            contentInline = encodeJSON(dict)
+
+        case .file(let data, let filename, let mimeType, let notes):
+            let classified = SharePayloadClassifier.classifyKind(
+                utType: UTType(mimeType: mimeType),
+                filename: filename
+            )
+            let isInlineTextFormat = (classified == .json || classified == .jsonl || classified == .xml || classified == .html || classified == .markdown || classified == .plaintext)
+            if isInlineTextFormat,
+               data.count <= 256 * 1024,
+               let textBody = String(data: data, encoding: .utf8) {
+                kind = classified
+                stagedBlob = nil
+                contentInline = textBody
+            } else {
+                kind = .file
+                let descriptor = try stageBlob(
+                    data: data,
+                    filename: filename,
+                    mimeType: mimeType,
+                    itemId: itemId
+                )
+                stagedBlob = descriptor
+                var dict: [String: Any] = [
+                    "filename": filename,
+                    "mime_type": mimeType,
+                    "byte_size": data.count,
+                    "blob_sha256": descriptor.sha256,
+                    "staged_blob_path": descriptor.relativePath,
+                ]
+                if let notes, !notes.isEmpty {
+                    dict["notes"] = notes
+                }
+                contentInline = encodeJSON(dict)
+            }
+        }
+
+        let created = try bridge.createItem(
+            WorkspaceItemCreate(
+                id: itemId,
+                kind: kind,
+                title: effectiveTitle,
+                contentInline: contentInline,
+                folderId: folderId,
+                tagNames: tagNames,
+                pinned: pinned,
+                encrypt: encrypt
+            ),
+            blobSha256: stagedBlob?.sha256,
+            mimeType: stagedBlob?.mimeType,
+            actor: "share_extension"
+        )
+        if let stagedBlob {
+            try persistStagedManifest(stagedBlob)
+        }
+        let pendingCount = try bridge.outboxPendingCount()
+        let nanos = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+        let elapsedMs = Double(nanos) / 1_000_000.0
+        return ShareIngestionResult(
+            item: created,
+            stagedBlob: stagedBlob,
+            elapsedMilliseconds: elapsedMs,
+            outboxPendingCount: pendingCount
+        )
+    }
+
+    public static func pendingStagedBlobs(
+        containerBaseURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) throws -> [StagedShareBlobDescriptor] {
+        let resolvedBase = TypicaAppIdentity.resolveStorageBaseURL(
+            overrideBaseURL: containerBaseURL,
+            fileManager: fileManager
+        )
+        let stagedDir = resolvedBase.appendingPathComponent("staged-blobs", isDirectory: true)
+        guard fileManager.fileExists(atPath: stagedDir.path) else {
+            return []
+        }
+        let urls = try fileManager.contentsOfDirectory(
+            at: stagedDir,
+            includingPropertiesForKeys: nil
+        )
+        let decoder = JSONDecoder()
+        var results: [StagedShareBlobDescriptor] = []
+        for url in urls where url.pathExtension == "json" {
+            let data = try Data(contentsOf: url)
+            if let descriptor = try? decoder.decode(StagedShareBlobDescriptor.self, from: data) {
+                results.append(descriptor)
+            }
+        }
+        return results.sorted { $0.createdAtMs < $1.createdAtMs }
+    }
+
+    public func pendingStagedBlobs() throws -> [StagedShareBlobDescriptor] {
+        try Self.pendingStagedBlobs(containerBaseURL: containerBaseURL, fileManager: fileManager)
+    }
+
+    public func stagedBlobData(for descriptor: StagedShareBlobDescriptor) throws -> Data {
+        let blobURL = containerBaseURL.appendingPathComponent(descriptor.relativePath, isDirectory: false)
+        return try Data(contentsOf: blobURL)
+    }
+
+    public func markStagedBlobUploaded(sha256: String) throws {
+        guard Self.isValidSha256(sha256) else {
+            throw WorkspaceError.invalidInput("Invalid SHA-256 digest")
+        }
+        let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(sha256).json", isDirectory: false)
+        let blobURL = stagedBlobsDirectoryURL.appendingPathComponent("\(sha256).blob", isDirectory: false)
+        if fileManager.fileExists(atPath: manifestURL.path) {
+            try fileManager.removeItem(at: manifestURL)
+        }
+        if fileManager.fileExists(atPath: blobURL.path) {
+            try fileManager.removeItem(at: blobURL)
+        }
+    }
+
+    private static func isValidSha256(_ value: String) -> Bool {
+        guard value.count == 64 else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (0x30...0x39).contains(scalar.value) || (0x61...0x66).contains(scalar.value)
+        }
+    }
+
+    private func stageBlob(
+        data: Data,
+        filename: String,
+        mimeType: String,
+        itemId: String
+    ) throws -> StagedShareBlobDescriptor {
+        let sha256 = try bridge.registerLocalBlob(mimeType: mimeType, bytes: data, pinned: true)
+        let relativePath = "staged-blobs/\(sha256).blob"
+        let blobURL = stagedBlobsDirectoryURL.appendingPathComponent("\(sha256).blob", isDirectory: false)
+        if !fileManager.fileExists(atPath: blobURL.path) {
+            try data.write(to: blobURL, options: .atomic)
+        }
+
+        return StagedShareBlobDescriptor(
+            sha256: sha256,
+            mimeType: mimeType,
+            byteSize: data.count,
+            relativePath: relativePath,
+            filename: filename,
+            itemId: itemId,
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+    }
+
+    private func persistStagedManifest(_ descriptor: StagedShareBlobDescriptor) throws {
+        let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(descriptor.sha256).json", isDirectory: false)
+        let manifestData = try JSONEncoder().encode(descriptor)
+        try manifestData.write(to: manifestURL, options: .atomic)
+    }
+
+    private func resolvedTitle(payload: ShareIngestionPayload, override: String?) -> String {
+        if let override {
+            let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return payload.defaultTitle
+    }
+
+    private func encodeJSON(_ dict: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]),
+              let json = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return json
+    }
+}
+
+public struct ShareBackgroundUploader: Sendable {
+    private let coordinator: ShareIngestionCoordinator
+    private let transport: any ShareBlobUploadTransport
+
+    public init(
+        containerBaseURL: URL? = nil,
+        transport: any ShareBlobUploadTransport = URLSessionShareBlobUploadTransport()
+    ) throws {
+        self.coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        self.transport = transport
+    }
+
+    public init(
+        coordinator: ShareIngestionCoordinator,
+        transport: any ShareBlobUploadTransport = URLSessionShareBlobUploadTransport()
+    ) {
+        self.coordinator = coordinator
+        self.transport = transport
+    }
+
+    @discardableResult
+    public func uploadPendingBlobs(endpointURL: String, bearerToken: String) async throws -> Int {
+        guard let baseURL = TypicaEndpointValidator.normalizedEndpointURL(endpointURL) else {
+            throw WorkspaceError.invalidInput("Invalid sync endpoint URL")
+        }
+
+        let pending = try coordinator.pendingStagedBlobs()
+        var uploadedCount = 0
+
+        for descriptor in pending {
+            let blobData = try coordinator.stagedBlobData(for: descriptor)
+            let presignResponse = try await requestPresign(
+                baseURL: baseURL,
+                token: bearerToken,
+                descriptor: descriptor
+            )
+            if !presignResponse.exists {
+                let uploadURL = try Self.resolveUploadURL(
+                    rawUploadURL: presignResponse.uploadUrl,
+                    baseURL: baseURL,
+                    sha256: descriptor.sha256
+                )
+                try await uploadBytes(
+                    uploadURL: uploadURL,
+                    token: bearerToken,
+                    bytes: blobData
+                )
+            }
+            try await commitBlob(
+                baseURL: baseURL,
+                token: bearerToken,
+                descriptor: descriptor
+            )
+            try coordinator.markStagedBlobUploaded(sha256: descriptor.sha256)
+            uploadedCount += 1
+        }
+        return uploadedCount
+    }
+
+    private static func resolveUploadURL(
+        rawUploadURL: String?,
+        baseURL: URL,
+        sha256: String
+    ) throws -> URL {
+        if let trimmed = rawUploadURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+                  TypicaEndpointValidator.isAllowed(resolved) else {
+                throw WorkspaceError.invalidInput("Invalid blob upload endpoint URL")
+            }
+            return resolved
+        }
+        return baseURL.appendingPathComponent("v1/blobs/upload/\(sha256)")
+    }
+
+    private struct PresignResponse: Decodable {
+        let exists: Bool?
+        let uploadUrl: String?
+
+        enum CodingKeys: String, CodingKey {
+            case exists
+            case uploadUrl = "upload_url"
+        }
+    }
+
+    private func requestPresign(
+        baseURL: URL,
+        token: String,
+        descriptor: StagedShareBlobDescriptor
+    ) async throws -> (exists: Bool, uploadUrl: String?) {
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/blobs/presign"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyObj: [String: Any] = [
+            "sha256": descriptor.sha256,
+            "mime_type": descriptor.mimeType,
+            "byte_size": descriptor.byteSize,
+            "is_encrypted": false,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])
+        let (data, http) = try await transport.send(request, body: bodyData)
+        guard (200..<300).contains(http.statusCode) else {
+            throw WorkspaceError.sync("Presign failed with HTTP \(http.statusCode)")
+        }
+        let decoded = try JSONDecoder().decode(PresignResponse.self, from: data)
+        return (decoded.exists ?? false, decoded.uploadUrl)
+    }
+
+    private func uploadBytes(
+        uploadURL: URL,
+        token: String,
+        bytes: Data
+    ) async throws {
+        var request = URLRequest(url: uploadURL)
+        request.httpMethod = "PUT"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (_, http) = try await transport.send(request, body: bytes)
+        guard (200..<300).contains(http.statusCode) else {
+            throw WorkspaceError.sync("Blob upload failed with HTTP \(http.statusCode)")
+        }
+    }
+
+    private func commitBlob(
+        baseURL: URL,
+        token: String,
+        descriptor: StagedShareBlobDescriptor
+    ) async throws {
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/blobs/commit"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyObj: [String: Any] = [
+            "sha256": descriptor.sha256,
+            "mime_type": descriptor.mimeType,
+            "byte_size": descriptor.byteSize,
+            "is_encrypted": false,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])
+        let (_, http) = try await transport.send(request, body: bodyData)
+        guard (200..<300).contains(http.statusCode) else {
+            throw WorkspaceError.sync("Blob commit failed with HTTP \(http.statusCode)")
+        }
+    }
+}

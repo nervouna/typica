@@ -547,6 +547,20 @@ public struct WorkspaceSyncReport: Hashable, Sendable {
     public let lastSyncedSeq: UInt64
     public let outboxPending: UInt64
 
+    public init(
+        pulledChanges: UInt64,
+        pushedAcked: UInt64,
+        pushedRejected: UInt64,
+        lastSyncedSeq: UInt64,
+        outboxPending: UInt64
+    ) {
+        self.pulledChanges = pulledChanges
+        self.pushedAcked = pushedAcked
+        self.pushedRejected = pushedRejected
+        self.lastSyncedSeq = lastSyncedSeq
+        self.outboxPending = outboxPending
+    }
+
     init(ffi: FfiSyncReport) {
         self.pulledChanges = ffi.pulledChanges
         self.pushedAcked = ffi.pushedAcked
