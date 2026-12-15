@@ -111,6 +111,7 @@ public final class TypicaCommandExecutor {
     private var markRing: [Int] = []
     private var isMarkActive: Bool = false
     private var visualAnchor: Int?
+    private var visualHead: Int?
     private var lastFindChar: (char: String, forward: Bool, till: Bool)?
     private var lastRepeatableInvocation: FfiCommandInvocation?
     private var lastYankRange: NSRange?
@@ -211,9 +212,7 @@ public final class TypicaCommandExecutor {
         if let op = invocation.`operator` {
             recordRepeatableIfMutating(op: op, invocation: invocation)
             executeOperator(op, invocation: invocation, count: count, on: target, previousVimMode: previousVimMode)
-            if op != .change {
-                visualAnchor = nil
-            }
+            clearVisualSelection()
             return
         }
 
@@ -229,14 +228,14 @@ public final class TypicaCommandExecutor {
             } else {
                 target.selectedUTF16Range = NSRange(location: target.selectedUTF16Range.location, length: 0)
             }
-            visualAnchor = nil
+            clearVisualSelection()
 
         case "vim.enter_insert":
-            visualAnchor = nil
+            clearVisualSelection()
             target.selectedUTF16Range = NSRange(location: target.selectedUTF16Range.location, length: 0)
 
         case "vim.enter_insert_after":
-            visualAnchor = nil
+            clearVisualSelection()
             let ns = target.bufferText as NSString
             let loc = min(target.selectedUTF16Range.location, ns.length)
             let line = lineContentRange(in: ns, at: loc)
@@ -244,19 +243,19 @@ public final class TypicaCommandExecutor {
             target.selectedUTF16Range = NSRange(location: nextLoc, length: 0)
 
         case "vim.enter_insert_line_start":
-            visualAnchor = nil
+            clearVisualSelection()
             let loc = firstNonBlankLocation(in: target.bufferText as NSString, at: target.selectedUTF16Range.location)
             target.selectedUTF16Range = NSRange(location: loc, length: 0)
 
         case "vim.enter_insert_line_end":
-            visualAnchor = nil
+            clearVisualSelection()
             let ns = target.bufferText as NSString
             let line = lineContentRange(in: ns, at: target.selectedUTF16Range.location)
             target.selectedUTF16Range = NSRange(location: NSMaxRange(line), length: 0)
 
         case "vim.open_line_below":
             lastRepeatableInvocation = invocation
-            visualAnchor = nil
+            clearVisualSelection()
             let ns = target.bufferText as NSString
             let line = lineContentRange(in: ns, at: target.selectedUTF16Range.location)
             let endLoc = NSMaxRange(line)
@@ -265,30 +264,47 @@ public final class TypicaCommandExecutor {
 
         case "vim.open_line_above":
             lastRepeatableInvocation = invocation
-            visualAnchor = nil
+            clearVisualSelection()
             let ns = target.bufferText as NSString
             let line = lineContentRange(in: ns, at: target.selectedUTF16Range.location)
             target.replaceUTF16Range(NSRange(location: line.location, length: 0), with: "\n")
             target.selectedUTF16Range = NSRange(location: line.location, length: 0)
 
         case "vim.enter_visual":
+            let ns = target.bufferText as NSString
             if case .textObject(let obj) = invocation.target,
-               let range = resolveTextObjectRange(obj, in: target.bufferText as NSString, at: target.selectedUTF16Range.location, count: count) {
+               let range = resolveTextObjectRange(obj, in: ns, at: target.selectedUTF16Range.location, count: count) {
                 visualAnchor = range.location
+                let end = NSMaxRange(range)
+                visualHead = end > range.location
+                    ? retreatComposedChars(in: ns, from: end, steps: 1, limit: range.location)
+                    : range.location
                 target.selectedUTF16Range = range
+            } else if (previousVimMode == .visual || previousVimMode == .visualLine),
+                      let anchor = visualAnchor,
+                      let head = visualHead {
+                target.selectedUTF16Range = inclusiveVisualRange(anchor: anchor, head: head, in: ns)
             } else {
-                let loc = target.selectedUTF16Range.location
+                let loc = min(target.selectedUTF16Range.location, ns.length)
                 visualAnchor = loc
-                let ns = target.bufferText as NSString
+                visualHead = loc
                 let len = loc < ns.length ? ns.rangeOfComposedCharacterSequence(at: loc).length : 0
                 target.selectedUTF16Range = NSRange(location: loc, length: len)
             }
 
         case "vim.enter_visual_line":
             let ns = target.bufferText as NSString
-            let line = ns.lineRange(for: NSRange(location: min(target.selectedUTF16Range.location, ns.length), length: 0))
-            visualAnchor = line.location
-            target.selectedUTF16Range = line
+            let loc = min(target.selectedUTF16Range.location, ns.length)
+            if (previousVimMode == .visual || previousVimMode == .visualLine),
+               let anchor = visualAnchor,
+               let head = visualHead {
+                target.selectedUTF16Range = linewiseVisualRange(anchor: anchor, head: head, in: ns)
+            } else {
+                let line = ns.lineRange(for: NSRange(location: loc, length: 0))
+                visualAnchor = loc
+                visualHead = loc
+                target.selectedUTF16Range = line
+            }
 
         case "vim.enter_command":
             break
@@ -537,11 +553,16 @@ public final class TypicaCommandExecutor {
         default:
             if let motion = resolveMotion(from: invocation) {
                 let ns = target.bufferText as NSString
-                let currentLoc = min(target.selectedUTF16Range.location, ns.length)
+                let baseLoc = (vimMode == .visual || vimMode == .visualLine)
+                    ? (visualHead ?? target.selectedUTF16Range.location)
+                    : target.selectedUTF16Range.location
+                let currentLoc = min(baseLoc, ns.length)
                 let newLoc = moveLocation(from: currentLoc, motion: motion, count: count, in: ns, clampToLineEnd: vimMode == .normal)
                 if vimMode == .visual, let anchor = visualAnchor {
+                    visualHead = newLoc
                     target.selectedUTF16Range = inclusiveVisualRange(anchor: anchor, head: newLoc, in: ns)
                 } else if vimMode == .visualLine, let anchor = visualAnchor {
+                    visualHead = newLoc
                     target.selectedUTF16Range = linewiseVisualRange(anchor: anchor, head: newLoc, in: ns)
                 } else {
                     target.selectedUTF16Range = NSRange(location: newLoc, length: 0)
@@ -556,6 +577,11 @@ public final class TypicaCommandExecutor {
                 target.selectedUTF16Range = NSRange(location: loc, length: 0)
             }
         }
+    }
+
+    private func clearVisualSelection() {
+        visualAnchor = nil
+        visualHead = nil
     }
 
     private func isWorkspaceOrExternalCommand(_ commandId: String) -> Bool {
@@ -616,7 +642,11 @@ public final class TypicaCommandExecutor {
         let currentLoc = min(target.selectedUTF16Range.location, ns.length)
 
         let affected: (range: NSRange, linewise: Bool)?
-        if let cmdTarget = invocation.target {
+        if (previousVimMode == .visual || previousVimMode == .visualLine),
+           target.selectedUTF16Range.length > 0,
+           invocation.target == nil || invocation.target == .line {
+            affected = (target.selectedUTF16Range, previousVimMode == .visualLine)
+        } else if let cmdTarget = invocation.target {
             switch cmdTarget {
             case .line:
                 affected = (linewiseRange(in: ns, startingAt: currentLoc, lineCount: count), true)
@@ -630,8 +660,6 @@ public final class TypicaCommandExecutor {
             case .motion(let motion):
                 affected = resolveOperatorMotionRange(motion, op: op, count: count, from: currentLoc, in: ns)
             }
-        } else if (previousVimMode == .visual || previousVimMode == .visualLine) && target.selectedUTF16Range.length > 0 {
-            affected = (target.selectedUTF16Range, previousVimMode == .visualLine)
         } else {
             affected = nil
         }
@@ -942,11 +970,36 @@ public final class TypicaCommandExecutor {
             }
             return (NSRange(location: loc, length: max(0, dest - loc)), false)
 
-        case .wordEnd, .bigWordEnd, .findCharForward, .tillCharForward, .matchingBracket:
+        case .wordEnd, .bigWordEnd:
             let dest = moveLocation(from: loc, motion: motion, count: count, in: ns, clampToLineEnd: false)
             let end = dest < ns.length ? NSMaxRange(ns.rangeOfComposedCharacterSequence(at: dest)) : dest
             let start = min(loc, end)
             return (NSRange(location: start, length: max(0, max(loc, end) - start)), false)
+
+        case .findCharForward, .tillCharForward:
+            guard let dest = resolveSearchLocation(from: loc, motion: motion, count: count, in: ns) else {
+                return nil
+            }
+            let end = dest < ns.length ? NSMaxRange(ns.rangeOfComposedCharacterSequence(at: dest)) : dest
+            let start = min(loc, end)
+            return (NSRange(location: start, length: max(0, max(loc, end) - start)), false)
+
+        case .findCharBackward, .tillCharBackward:
+            guard let dest = resolveSearchLocation(from: loc, motion: motion, count: count, in: ns) else {
+                return nil
+            }
+            let start = min(loc, dest)
+            let end = max(loc, dest)
+            return (NSRange(location: start, length: end - start), false)
+
+        case .matchingBracket:
+            guard let dest = resolveSearchLocation(from: loc, motion: motion, count: count, in: ns) else {
+                return nil
+            }
+            let lower = min(loc, dest)
+            let upper = max(loc, dest)
+            let end = upper < ns.length ? NSMaxRange(ns.rangeOfComposedCharacterSequence(at: upper)) : upper
+            return (NSRange(location: lower, length: max(0, end - lower)), false)
 
         case .repeatFind:
             if let last = lastFindChar {
@@ -1050,32 +1103,41 @@ public final class TypicaCommandExecutor {
         case .paragraphBackward:
             return moveParagraph(from: clamped, forward: false, count: count, in: ns)
 
+        case .matchingBracket, .findCharForward, .findCharBackward, .tillCharForward, .tillCharBackward, .repeatFind, .repeatFindReverse:
+            return resolveSearchLocation(from: clamped, motion: motion, count: count, in: ns) ?? clamped
+        }
+    }
+
+    private func resolveSearchLocation(
+        from loc: Int,
+        motion: FfiVimMotion,
+        count: Int,
+        in ns: NSString
+    ) -> Int? {
+        let clamped = max(0, min(loc, ns.length))
+        switch motion {
         case .matchingBracket:
-            return findMatchingBracket(from: clamped, in: ns) ?? clamped
-
+            return findMatchingBracket(from: clamped, in: ns)
         case .findCharForward(let ch):
-            return findCharOnLine(ch, from: clamped, forward: true, till: false, count: count, in: ns) ?? clamped
-
+            return findCharOnLine(ch, from: clamped, forward: true, till: false, count: count, in: ns)
         case .findCharBackward(let ch):
-            return findCharOnLine(ch, from: clamped, forward: false, till: false, count: count, in: ns) ?? clamped
-
+            return findCharOnLine(ch, from: clamped, forward: false, till: false, count: count, in: ns)
         case .tillCharForward(let ch):
-            return findCharOnLine(ch, from: clamped, forward: true, till: true, count: count, in: ns) ?? clamped
-
+            return findCharOnLine(ch, from: clamped, forward: true, till: true, count: count, in: ns)
         case .tillCharBackward(let ch):
-            return findCharOnLine(ch, from: clamped, forward: false, till: true, count: count, in: ns) ?? clamped
-
+            return findCharOnLine(ch, from: clamped, forward: false, till: true, count: count, in: ns)
         case .repeatFind:
             guard let last = lastFindChar else {
-                return clamped
+                return nil
             }
-            return findCharOnLine(last.char, from: clamped, forward: last.forward, till: last.till, count: count, in: ns) ?? clamped
-
+            return findCharOnLine(last.char, from: clamped, forward: last.forward, till: last.till, count: count, in: ns)
         case .repeatFindReverse:
             guard let last = lastFindChar else {
-                return clamped
+                return nil
             }
-            return findCharOnLine(last.char, from: clamped, forward: !last.forward, till: last.till, count: count, in: ns) ?? clamped
+            return findCharOnLine(last.char, from: clamped, forward: !last.forward, till: last.till, count: count, in: ns)
+        default:
+            return nil
         }
     }
 

@@ -1,5 +1,6 @@
 import CoreText
 import Foundation
+import SwiftUI
 import XCTest
 import TypicaCore
 import TypicaFFI
@@ -603,6 +604,220 @@ final class TypicaEditorTests: XCTestCase {
             let mapped = HardwareKeyInput.from(event: dollarEvent)
             XCTAssertEqual(mapped?.key, "$")
         }
+        #endif
+    }
+
+    func testVisualCharacterAndLineMotionsExpandFromMovingHead() throws {
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "abcd")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "v"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 1))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "l"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 2))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "l"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 3))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "h"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 2))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+
+        target.text = "line1\nline2\nline3\nline4"
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "V"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 6))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "j"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 12))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "j"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 18))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "k"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 12))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "line3\nline4")
+
+        target.text = "abcd"
+        target.selectedUTF16Range = NSRange(location: 3, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "v"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "h"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "h"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 1, length: 3))
+        _ = try executor.handleKey(HardwareKeyInput(key: "l"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 2, length: 2))
+        _ = try executor.handleKey(HardwareKeyInput(key: "c"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ab")
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+    }
+
+    func testFailedCharSearchAndBracketMotionsLeaveBufferUntouchedForOperators() throws {
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "abc")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "f"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "z"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 0))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "t"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "z"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+        XCTAssertEqual(target.selectedUTF16Range, NSRange(location: 0, length: 0))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "c"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "f"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "z"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "F"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "z"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "T"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "z"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: ";"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: ","), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "%"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abc")
+
+        target.text = "(ab) cd"
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "%"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, " cd")
+
+        target.text = "(ab) cd"
+        target.selectedUTF16Range = NSRange(location: 3, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "%"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, " cd")
+    }
+
+    func testInitialSelectionAndScrollOffsetRestoredOnCreation() throws {
+        let lines = (1...80).map { "Line \($0) content for scroll testing" }.joined(separator: "\n")
+        var text = lines
+        var selectionStart = 120
+        var selectionLength = 7
+        var scrollOffset = 480.0
+        var isFocused = false
+
+        #if canImport(AppKit)
+        let editorView = TypicaTextKit2View(
+            itemId: "note-initial",
+            text: .init(get: { text }, set: { text = $0 }),
+            selectionStart: .init(get: { selectionStart }, set: { selectionStart = $0 }),
+            selectionLength: .init(get: { selectionLength }, set: { selectionLength = $0 }),
+            scrollOffset: .init(get: { scrollOffset }, set: { scrollOffset = $0 }),
+            isFocused: .init(get: { isFocused }, set: { isFocused = $0 }),
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        let hosting = NSHostingView(rootView: editorView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        func findScrollView(in view: NSView) -> NSScrollView? {
+            if let sv = view as? NSScrollView, sv.documentView is TypicaMacTextView {
+                return sv
+            }
+            for sub in view.subviews {
+                if let found = findScrollView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let scrollView = try XCTUnwrap(findScrollView(in: hosting))
+        let macTextView = try XCTUnwrap(scrollView.documentView as? TypicaMacTextView)
+        XCTAssertEqual(macTextView.selectedRange(), NSRange(location: 120, length: 7))
+        XCTAssertEqual(Double(scrollView.contentView.bounds.origin.y), 480.0, accuracy: 2.0)
+
+        let recreatedContainer = TypicaTextKit2View.makePlatformContainer(
+            initialText: lines,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        recreatedContainer.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        let recreatedCoordinator = MacTextViewRepresentable.Coordinator(
+            itemId: "note-initial",
+            initialText: lines,
+            theme: .fallbackLight,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        recreatedCoordinator.attach(container: recreatedContainer)
+        recreatedCoordinator.update(
+            itemId: "note-initial",
+            text: lines,
+            selectionStart: 120,
+            selectionLength: 7,
+            scrollOffset: 480.0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertEqual(recreatedContainer.textView.selectedRange(), NSRange(location: 120, length: 7))
+        XCTAssertEqual(Double(recreatedContainer.scrollView.contentView.bounds.origin.y), 480.0, accuracy: 2.0)
+        #elseif canImport(UIKit)
+        let iosContainer = TypicaTextKit2View.makePlatformContainer(
+            initialText: lines,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        iosContainer.textView.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
+        let iosCoordinator = IOSTextViewRepresentable.Coordinator(
+            itemId: "note-initial",
+            initialText: lines,
+            theme: .fallbackLight,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        iosCoordinator.attach(container: iosContainer)
+        iosCoordinator.update(
+            itemId: "note-initial",
+            text: lines,
+            selectionStart: 120,
+            selectionLength: 7,
+            scrollOffset: 480.0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertEqual(iosContainer.textView.selectedRange, NSRange(location: 120, length: 7))
+        XCTAssertEqual(Double(iosContainer.textView.contentOffset.y), 480.0, accuracy: 2.0)
         #endif
     }
 }

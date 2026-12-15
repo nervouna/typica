@@ -170,7 +170,7 @@ public struct TypicaMacEditorContainer {
     public let textContainer: NSTextContainer
 }
 
-private struct MacTextViewRepresentable: NSViewRepresentable {
+struct MacTextViewRepresentable: NSViewRepresentable {
     let itemId: String?
     @Binding var text: String
     @Binding var selectionStart: Int
@@ -255,6 +255,7 @@ private struct MacTextViewRepresentable: NSViewRepresentable {
         private var isSyncingFromView = false
         private var isSyncingFromSwiftUI = false
         private var isApplyingAttributes = false
+        private var hasAppliedInitialState = false
 
         private let onTextChange: (String) -> Void
         private let onSelectionChange: (Int, Int) -> Void
@@ -330,6 +331,7 @@ private struct MacTextViewRepresentable: NSViewRepresentable {
                 return
             }
 
+            let needsInitialState = !hasAppliedInitialState
             let itemChanged = itemId != currentItemId
             let themeChanged = theme != currentTheme
             let textChanged = text != textView.string
@@ -342,19 +344,23 @@ private struct MacTextViewRepresentable: NSViewRepresentable {
                 applyReadableMeasureInset()
             }
 
-            if itemChanged || (textChanged && !isSyncingFromView) {
+            if needsInitialState || itemChanged || (textChanged && !isSyncingFromView) {
+                hasAppliedInitialState = true
                 isSyncingFromSwiftUI = true
                 currentItemId = itemId
                 if itemChanged {
                     textView.undoManager?.removeAllActions()
                     lastActiveLineRange = nil
                 }
-                textView.string = text
-                markdownDocument = FfiMarkdownDocument.parse(source: text)
-                let nsLen = (text as NSString).length
-                let clampedLoc = max(0, min(selectionStart, nsLen))
-                let clampedLen = max(0, min(selectionLength, nsLen - clampedLoc))
+                if textChanged {
+                    textView.string = text
+                    markdownDocument = FfiMarkdownDocument.parse(source: text)
+                }
+                let ns = text as NSString
+                let clampedLoc = max(0, min(selectionStart, ns.length))
+                let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
                 textView.setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
+                lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
                 restoreScrollOffset(scrollOffset)
                 isSyncingFromSwiftUI = false
@@ -432,6 +438,11 @@ private struct MacTextViewRepresentable: NSViewRepresentable {
         private func restoreScrollOffset(_ offset: Double) {
             guard let scrollView = containerScrollView else {
                 return
+            }
+            if let textView, let layoutManager = textView.textLayoutManager {
+                layoutManager.ensureLayout(for: layoutManager.documentRange)
+                textView.layoutSubtreeIfNeeded()
+                scrollView.layoutSubtreeIfNeeded()
             }
             let targetY = max(0, CGFloat(offset))
             scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
@@ -641,7 +652,7 @@ public struct TypicaIOSEditorContainer {
     public let textContainer: NSTextContainer
 }
 
-private struct IOSTextViewRepresentable: UIViewRepresentable {
+struct IOSTextViewRepresentable: UIViewRepresentable {
     let itemId: String?
     @Binding var text: String
     @Binding var selectionStart: Int
@@ -724,6 +735,7 @@ private struct IOSTextViewRepresentable: UIViewRepresentable {
         private var isSyncingFromView = false
         private var isSyncingFromSwiftUI = false
         private var isApplyingAttributes = false
+        private var hasAppliedInitialState = false
 
         private let onTextChange: (String) -> Void
         private let onSelectionChange: (Int, Int) -> Void
@@ -784,6 +796,7 @@ private struct IOSTextViewRepresentable: UIViewRepresentable {
                 return
             }
 
+            let needsInitialState = !hasAppliedInitialState
             let itemChanged = itemId != currentItemId
             let themeChanged = theme != currentTheme
             let textChanged = text != (textView.text ?? "")
@@ -793,20 +806,28 @@ private struct IOSTextViewRepresentable: UIViewRepresentable {
             }
             applyThemeAndMeasure()
 
-            if itemChanged || (textChanged && !isSyncingFromView) {
+            if needsInitialState || itemChanged || (textChanged && !isSyncingFromView) {
+                hasAppliedInitialState = true
                 isSyncingFromSwiftUI = true
                 currentItemId = itemId
                 if itemChanged {
                     textView.undoManager?.removeAllActions()
                     lastActiveLineRange = nil
                 }
-                textView.text = text
-                markdownDocument = FfiMarkdownDocument.parse(source: text)
-                let nsLen = (text as NSString).length
-                let clampedLoc = max(0, min(selectionStart, nsLen))
-                let clampedLen = max(0, min(selectionLength, nsLen - clampedLoc))
+                if textChanged {
+                    textView.text = text
+                    markdownDocument = FfiMarkdownDocument.parse(source: text)
+                }
+                let ns = text as NSString
+                let clampedLoc = max(0, min(selectionStart, ns.length))
+                let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
                 textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+                lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
+                if let layoutManager = textView.textLayoutManager {
+                    layoutManager.ensureLayout(for: layoutManager.documentRange)
+                }
+                textView.layoutIfNeeded()
                 textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
                 isSyncingFromSwiftUI = false
             } else if themeChanged {
