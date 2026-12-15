@@ -468,3 +468,71 @@ fn parses_link_and_image_destinations_with_apostrophes_and_titles() {
         ]
     );
 }
+
+#[test]
+fn parses_link_and_image_titles_after_unicode_whitespace() {
+    let text = [
+        "[u1](https://example.com\u{3000}\"title )\")",
+        "![u2](https://example.com\u{3000}\"title )\")",
+        "[u3](https://example.com/it's\u{3000}\"title )\")",
+        "[u4](\u{3000}<https://example.com/it's>\u{3000}'title )'\u{3000})",
+    ]
+    .join("\n");
+
+    let doc = MarkdownDocument::parse(&text);
+    let spans = doc.spans();
+
+    let links: Vec<_> = spans
+        .iter()
+        .filter_map(|s| match &s.kind {
+            MarkdownSpanKind::Link { url, title } => {
+                Some((url.as_str(), title.as_deref(), slice_utf8(&text, s)))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        links,
+        vec![
+            (
+                "https://example.com",
+                Some("title )"),
+                "[u1](https://example.com\u{3000}\"title )\")".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                Some("title )"),
+                "[u3](https://example.com/it's\u{3000}\"title )\")".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                Some("title )"),
+                "[u4](\u{3000}<https://example.com/it's>\u{3000}'title )'\u{3000})".to_owned()
+            ),
+        ]
+    );
+
+    let images: Vec<_> = spans
+        .iter()
+        .filter_map(|s| match &s.kind {
+            MarkdownSpanKind::Image { url, alt, title } => Some((
+                url.as_str(),
+                alt.as_str(),
+                title.as_deref(),
+                slice_utf8(&text, s),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        images,
+        vec![(
+            "https://example.com",
+            "u2",
+            Some("title )"),
+            "![u2](https://example.com\u{3000}\"title )\")".to_owned()
+        )]
+    );
+}

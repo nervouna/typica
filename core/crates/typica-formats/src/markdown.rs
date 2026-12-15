@@ -1566,29 +1566,29 @@ fn parse_link_destination(raw_inside_parens: &str) -> Option<(String, Option<Str
 }
 
 fn parse_optional_title(rest: &str) -> Option<String> {
-    let bytes = rest.as_bytes();
-    if bytes.len() < 2 {
+    if rest.len() < 2 {
         return None;
     }
-    let quote = bytes[0];
-    if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
+    let quote = rest.chars().next()?;
+    if (quote != '"' && quote != '\'') || !rest.ends_with(quote) {
         return None;
     }
+    let inner_end = rest.len() - 1;
     let mut i = 1usize;
-    while i < bytes.len() - 1 {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
+    while let Some(ch) = rest[i..inner_end].chars().next() {
+        if ch == '\\' {
+            if let Some(escaped) = rest[i + 1..inner_end].chars().next() {
+                i += 1 + escaped.len_utf8();
+                continue;
+            }
             return None;
         }
-        i += 1;
+        if ch == quote {
+            return None;
+        }
+        i += ch.len_utf8();
     }
-    if i != bytes.len() - 1 {
-        return None;
-    }
-    Some(rest[1..rest.len() - 1].to_owned())
+    Some(rest[1..inner_end].to_owned())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1598,129 +1598,125 @@ enum LinkDestScanState {
     AfterAngleDest,
     BareDest,
     TitleReady,
-    InTitle(u8),
+    InTitle(char),
     Trailing,
 }
 
 fn find_link_paren_close(line: &str, open_paren: usize, end: usize) -> Option<usize> {
-    let bytes = line.as_bytes();
-    if open_paren >= end || bytes[open_paren] != b'(' {
+    if open_paren >= end || line.as_bytes()[open_paren] != b'(' {
         return None;
     }
     let mut depth = 1usize;
     let mut state = LinkDestScanState::LeadingWs;
     let mut i = open_paren + 1;
-    while i < end {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < end {
-            if state == LinkDestScanState::LeadingWs {
-                state = LinkDestScanState::BareDest;
+    while let Some(ch) = line[i..end].chars().next() {
+        let ch_len = ch.len_utf8();
+        if ch == '\\' {
+            if let Some(escaped) = line[i + 1..end].chars().next() {
+                if state == LinkDestScanState::LeadingWs {
+                    state = LinkDestScanState::BareDest;
+                }
+                i += 1 + escaped.len_utf8();
+                continue;
             }
-            i += 2;
-            continue;
+            return None;
         }
         match state {
             LinkDestScanState::InTitle(q) => {
-                if b == q {
+                if ch == q {
                     state = LinkDestScanState::Trailing;
                 }
-                i += 1;
             }
             LinkDestScanState::AngleDest => {
-                if b == b'>' {
+                if ch == '>' {
                     state = LinkDestScanState::AfterAngleDest;
                 }
-                i += 1;
             }
             LinkDestScanState::LeadingWs => {
-                if b.is_ascii_whitespace() {
-                    i += 1;
+                if ch.is_whitespace() {
+                    i += ch_len;
                     continue;
                 }
-                if b == b'<' {
+                if ch == '<' {
                     state = LinkDestScanState::AngleDest;
-                } else if b == b')' {
+                } else if ch == ')' {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
                     }
                 } else {
-                    if b == b'(' {
+                    if ch == '(' {
                         depth += 1;
                     }
                     state = LinkDestScanState::BareDest;
                 }
-                i += 1;
             }
             LinkDestScanState::AfterAngleDest => {
-                if b.is_ascii_whitespace() {
+                if ch.is_whitespace() {
                     state = LinkDestScanState::TitleReady;
-                    i += 1;
+                    i += ch_len;
                     continue;
                 }
-                if b == b')' {
+                if ch == ')' {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
                     }
                 } else {
-                    if b == b'(' {
+                    if ch == '(' {
                         depth += 1;
                     }
                     state = LinkDestScanState::Trailing;
                 }
-                i += 1;
             }
             LinkDestScanState::BareDest => {
-                if b.is_ascii_whitespace() {
+                if ch.is_whitespace() {
                     if depth == 1 {
                         state = LinkDestScanState::TitleReady;
                     }
-                    i += 1;
+                    i += ch_len;
                     continue;
                 }
-                if b == b'(' {
+                if ch == '(' {
                     depth += 1;
-                } else if b == b')' {
+                } else if ch == ')' {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
                     }
                 }
-                i += 1;
             }
             LinkDestScanState::TitleReady => {
-                if b.is_ascii_whitespace() {
-                    i += 1;
+                if ch.is_whitespace() {
+                    i += ch_len;
                     continue;
                 }
-                if b == b'"' || b == b'\'' {
-                    state = LinkDestScanState::InTitle(b);
-                } else if b == b')' {
+                if ch == '"' || ch == '\'' {
+                    state = LinkDestScanState::InTitle(ch);
+                } else if ch == ')' {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
                     }
                 } else {
-                    if b == b'(' {
+                    if ch == '(' {
                         depth += 1;
                     }
                     state = LinkDestScanState::Trailing;
                 }
-                i += 1;
             }
             LinkDestScanState::Trailing => {
-                if b == b'(' {
+                if ch == '(' {
                     depth += 1;
-                } else if b == b')' {
+                } else if ch == ')' {
                     depth -= 1;
                     if depth == 0 {
                         return Some(i);
                     }
                 }
-                i += 1;
             }
         }
+        i += ch_len;
     }
     None
 }
