@@ -247,6 +247,15 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         workspace.isVaultUnlocked()
     }
 
+    public func importVaultParams(vaultKdfSalt: String, vaultKeyCheck: String) throws {
+        try Self.mapFfiCall {
+            try workspace.importVaultParams(
+                vaultKdfSalt: vaultKdfSalt,
+                vaultKeyCheck: vaultKeyCheck
+            )
+        }
+    }
+
     public func setLocalPin(_ pin: String) throws {
         try Self.mapFfiCall {
             try workspace.setLocalPin(pin: pin)
@@ -353,5 +362,89 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
             try TypicaFFI.resolveTheme(id: id)
         }
         return WorkspaceTheme(ffi: theme)
+    }
+
+    public static func resolveCustomTheme(json: String) throws -> WorkspaceTheme {
+        let theme = try mapFfiCall {
+            try TypicaFFI.resolveCustomThemeJson(json: json)
+        }
+        return WorkspaceTheme(ffi: theme)
+    }
+
+    public static let builtinThemeIDs: Set<String> = ["light", "dark", "high-contrast"]
+    public static let customThemeIndexConfigKey = "theme.custom.index"
+    public static let activeThemeConfigKey = "theme.active"
+    public static let keymapModeConfigKey = "editor.keymap_mode"
+
+    public static func customThemeConfigKey(id: String) -> String {
+        "theme.custom.\(id)"
+    }
+
+    public func resolveConfiguredActiveTheme(fallback: WorkspaceTheme) -> WorkspaceTheme {
+        guard let rawActive = try? getConfig(key: Self.activeThemeConfigKey),
+              let data = rawActive.data(using: .utf8),
+              let activeId = try? JSONDecoder().decode(String.self, from: data) else {
+            return fallback
+        }
+        if Self.builtinThemeIDs.contains(activeId) {
+            if activeId == fallback.id {
+                return fallback
+            }
+            return (try? Self.resolveTheme(id: activeId)) ?? fallback
+        }
+        if let customJson = try? getConfig(key: Self.customThemeConfigKey(id: activeId)),
+           let resolved = try? Self.resolveCustomTheme(json: customJson) {
+            return resolved
+        }
+        return fallback
+    }
+
+    public func listCustomThemeIDs() throws -> [String] {
+        guard let raw = try getConfig(key: Self.customThemeIndexConfigKey),
+              let data = raw.data(using: .utf8) else {
+            return []
+        }
+        return (try? JSONDecoder().decode([String].self, from: data)) ?? []
+    }
+
+    public func loadCustomThemeJSON(id: String) throws -> String? {
+        try getConfig(key: Self.customThemeConfigKey(id: id))
+    }
+
+    public func loadCustomThemes() throws -> [WorkspaceTheme] {
+        var resolved: [WorkspaceTheme] = []
+        for id in try listCustomThemeIDs() {
+            if let json = try loadCustomThemeJSON(id: id),
+               let theme = try? Self.resolveCustomTheme(json: json) {
+                resolved.append(theme)
+            }
+        }
+        return resolved
+    }
+
+    public func saveCustomThemeJSON(
+        id: String,
+        json: String,
+        activate: Bool
+    ) throws -> WorkspaceTheme {
+        let resolved = try Self.resolveCustomTheme(json: json)
+        let canonicalID = resolved.id
+        guard canonicalID == id else {
+            throw WorkspaceError.invalidInput("Custom theme id mismatch")
+        }
+        _ = try setConfig(key: Self.customThemeConfigKey(id: canonicalID), valueJson: json)
+        var ids = try listCustomThemeIDs()
+        if !ids.contains(canonicalID) {
+            ids.append(canonicalID)
+            let indexData = try JSONEncoder().encode(ids)
+            let indexJson = String(data: indexData, encoding: .utf8) ?? "[]"
+            _ = try setConfig(key: Self.customThemeIndexConfigKey, valueJson: indexJson)
+        }
+        if activate {
+            let activeData = try JSONEncoder().encode(canonicalID)
+            let activeJson = String(data: activeData, encoding: .utf8) ?? "\"\(canonicalID)\""
+            _ = try setConfig(key: Self.activeThemeConfigKey, valueJson: activeJson)
+        }
+        return resolved
     }
 }

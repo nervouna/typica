@@ -38,6 +38,8 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var isEditorFocused: Bool = false
     public var isInspectorPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
+    public var isSettingsPresented: Bool = false
+    public var isAuthPresented: Bool = false
     public var commandPaletteQuery: String = ""
     public var isSearchFocused: Bool = false
     public var lastDispatchedCommandId: String?
@@ -60,6 +62,15 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
 
     public func bind(to store: TypicaWorkspaceStore) {
         store.addObserver(self)
+        guard !store.isAppLocked else {
+            selectItem(nil)
+            selectedFolderId = nil
+            isCommandPalettePresented = false
+            isInspectorPresented = false
+            isSettingsPresented = false
+            isAuthPresented = false
+            return
+        }
         selectedFolderId = store.selectedFolderId
         reconcile(with: store.selectedItemDetail)
     }
@@ -249,6 +260,15 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         didUpdateFilterSelectedFolderId folderId: String?
     ) {
         selectedFolderId = folderId
+    }
+
+    public func workspaceStoreDidLockApp(_ store: TypicaWorkspaceStore) {
+        selectItem(nil)
+        selectedFolderId = nil
+        isCommandPalettePresented = false
+        isInspectorPresented = false
+        isSettingsPresented = false
+        isAuthPresented = false
     }
 
     public func toggleSidebar() {

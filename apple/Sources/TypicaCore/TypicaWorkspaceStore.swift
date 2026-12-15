@@ -17,6 +17,7 @@ public protocol TypicaWorkspaceStoreObserver: AnyObject {
         _ store: TypicaWorkspaceStore,
         didUpdateFilterSelectedFolderId folderId: String?
     )
+    func workspaceStoreDidLockApp(_ store: TypicaWorkspaceStore)
 }
 
 public extension TypicaWorkspaceStoreObserver {
@@ -24,6 +25,8 @@ public extension TypicaWorkspaceStoreObserver {
         _ store: TypicaWorkspaceStore,
         didUpdateFilterSelectedFolderId folderId: String?
     ) {}
+
+    func workspaceStoreDidLockApp(_ store: TypicaWorkspaceStore) {}
 }
 
 private final class WeakStoreObserver {
@@ -51,6 +54,7 @@ public final class TypicaWorkspaceStore {
     public private(set) var vaultConfigured: Bool = false
     public private(set) var vaultUnlocked: Bool = false
     public private(set) var pinConfigured: Bool = false
+    public private(set) var isAppLocked: Bool = false
     public private(set) var syncStatus: WorkspaceSyncStatus = WorkspaceSyncStatus()
     public private(set) var coldStartLatencyMs: Double?
     public private(set) var searchQuery: String = ""
@@ -59,6 +63,8 @@ public final class TypicaWorkspaceStore {
     public var lastError: String?
 
     private var refreshTask: Task<Void, Never>?
+    private var hasAuthenticatedPinGateThisSession: Bool = false
+    private var lockedSnapshot: WorkspaceColdStartSnapshot?
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     public init(bridge: TypicaWorkspaceBridge) {
@@ -74,19 +80,28 @@ public final class TypicaWorkspaceStore {
 
     public func bootstrapColdStart(recentLimit: UInt32 = 50) throws {
         let timing = try bridge.loadColdStartSnapshot(recentLimit: recentLimit)
-        applySnapshot(timing.snapshot)
+        applySnapshot(timing.snapshot, allowInitialPinGate: true)
         coldStartLatencyMs = timing.elapsedMilliseconds
         commands = TypicaWorkspaceBridge.listCommands()
         syncStatus.lastRefreshedAt = Date()
         lastError = nil
-        notifySelectionUpdated()
+        if isAppLocked {
+            notifyAppLocked()
+        } else {
+            notifySelectionUpdated()
+        }
     }
 
     public func refreshFromStorage(recentLimit: UInt32 = 50) async {
         do {
             let wasUnlocked = vaultUnlocked
             let snapshot = try await bridge.backgroundSnapshot(recentLimit: recentLimit)
-            applySnapshot(snapshot)
+            applySnapshot(snapshot, allowInitialPinGate: false)
+            if isAppLocked {
+                syncStatus.lastRefreshedAt = Date()
+                lastError = nil
+                return
+            }
             try reloadFilteredItems()
             if let currentId = selectedItemId {
                 selectedItemDetail = try bridge.getItem(id: currentId)
@@ -109,19 +124,25 @@ public final class TypicaWorkspaceStore {
     }
 
     public func scheduleBackgroundRefresh() {
+        guard !isAppLocked else {
+            return
+        }
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
             guard let self else {
                 return
             }
             await self.refreshFromStorage()
-            if self.syncStatus.isConfigured && !Task.isCancelled {
+            if !self.isAppLocked && self.syncStatus.isConfigured && !Task.isCancelled {
                 await self.triggerSync()
             }
         }
     }
 
     public func selectFolder(_ folderId: String?) {
+        guard !isAppLocked else {
+            return
+        }
         selectedFolderId = folderId
         selectedTagName = nil
         pinnedOnlyFilter = false
@@ -136,6 +157,9 @@ public final class TypicaWorkspaceStore {
     }
 
     public func selectTag(_ tagName: String?) {
+        guard !isAppLocked else {
+            return
+        }
         selectedTagName = tagName
         selectedFolderId = nil
         pinnedOnlyFilter = false
@@ -149,6 +173,9 @@ public final class TypicaWorkspaceStore {
     }
 
     public func selectPinnedFilter() {
+        guard !isAppLocked else {
+            return
+        }
         pinnedOnlyFilter = true
         selectedFolderId = nil
         selectedTagName = nil
@@ -162,6 +189,9 @@ public final class TypicaWorkspaceStore {
     }
 
     public func selectItem(_ itemId: String?) {
+        guard !isAppLocked else {
+            return
+        }
         do {
             try bridge.setLastOpenItemId(itemId)
             let detail: WorkspaceItemDetail?
@@ -189,6 +219,9 @@ public final class TypicaWorkspaceStore {
         pinned: Bool = false,
         encrypt: Bool = false
     ) throws -> WorkspaceItemDetail {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         let targetFolder = folderId ?? selectedFolderId
         let effectiveTags = tagNames.isEmpty ? (selectedTagName.map { [$0] } ?? []) : tagNames
         do {
@@ -247,6 +280,9 @@ public final class TypicaWorkspaceStore {
         tagNames: [String]? = nil,
         baseRevision: UInt64? = nil
     ) throws -> WorkspaceItemDetail? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         guard let current = selectedItemDetail else {
             return nil
         }
@@ -281,6 +317,9 @@ public final class TypicaWorkspaceStore {
     }
 
     public func deleteItem(id: String, permanent: Bool = false) throws {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         do {
             try bridge.deleteItem(id: id, permanent: permanent)
             let deletedSelected = selectedItemId == id
@@ -307,6 +346,9 @@ public final class TypicaWorkspaceStore {
         parentId: String? = nil,
         isVault: Bool = false
     ) throws -> WorkspaceFolder {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         do {
             let created = try bridge.createFolder(name: name, parentId: parentId, isVault: isVault)
             folders = try bridge.listFolders()
@@ -321,6 +363,9 @@ public final class TypicaWorkspaceStore {
 
     @discardableResult
     public func createTag(name: String, color: String? = nil) throws -> WorkspaceTag {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         do {
             let created = try bridge.createTag(name: name, color: color)
             tags = try bridge.listTags()
@@ -334,6 +379,9 @@ public final class TypicaWorkspaceStore {
     }
 
     public func performSearch(_ query: String) {
+        guard !isAppLocked else {
+            return
+        }
         searchQuery = query
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -348,7 +396,40 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    public func setupVault(passphrase: String) throws -> WorkspaceVaultSetup {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        do {
+            let setup = try bridge.setupVault(passphrase: passphrase)
+            vaultConfigured = true
+            vaultUnlocked = bridge.isVaultUnlocked()
+            lastError = nil
+            return setup
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func importVaultParams(vaultKdfSalt: String, vaultKeyCheck: String) throws {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        do {
+            try bridge.importVaultParams(vaultKdfSalt: vaultKdfSalt, vaultKeyCheck: vaultKeyCheck)
+            vaultConfigured = true
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
     public func unlockVault(passphrase: String) throws -> Bool {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         do {
             let unlocked = try bridge.unlockVault(passphrase: passphrase)
             vaultUnlocked = bridge.isVaultUnlocked()
@@ -389,9 +470,124 @@ public final class TypicaWorkspaceStore {
         notifyVaultLocked()
     }
 
+    public func setLocalPin(_ pin: String) throws {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else {
+            throw WorkspaceError.invalidInput("Local PIN must be at least 4 characters")
+        }
+        try bridge.setLocalPin(trimmed)
+        pinConfigured = true
+        hasAuthenticatedPinGateThisSession = true
+        isAppLocked = false
+        lastError = nil
+    }
+
+    public func unlockAppWithPin(_ pin: String) throws -> Bool {
+        let trimmed = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return false
+        }
+        let verified = try bridge.verifyLocalPin(trimmed)
+        guard verified else {
+            return false
+        }
+        try completeAppUnlock()
+        return true
+    }
+
+    public func unlockAppWithBiometrics(
+        using evaluator: any TypicaBiometricEvaluating,
+        reason: String = "Unlock Typica Workspace"
+    ) async throws -> Bool {
+        guard pinConfigured else {
+            return false
+        }
+        guard evaluator.canEvaluateBiometrics() else {
+            return false
+        }
+        let verified = try await evaluator.evaluateBiometrics(reason: reason)
+        guard verified else {
+            return false
+        }
+        try completeAppUnlock()
+        return true
+    }
+
+    public func lockApp() throws {
+        guard pinConfigured else {
+            throw WorkspaceError.invalidInput("Configure a local PIN before locking the workspace")
+        }
+        hasAuthenticatedPinGateThisSession = false
+        isAppLocked = true
+        lockedSnapshot = nil
+        folders = []
+        tags = []
+        items = []
+        selectedFolderId = nil
+        selectedTagName = nil
+        pinnedOnlyFilter = false
+        selectedItemId = nil
+        selectedItemDetail = nil
+        searchQuery = ""
+        searchHits = []
+        lastError = nil
+        notifyAppLocked()
+    }
+
+    public func previewTheme(_ theme: WorkspaceTheme) {
+        activeTheme = theme
+    }
+
+    public func selectThemePreset(id: String) throws {
+        let resolved: WorkspaceTheme
+        if TypicaWorkspaceBridge.builtinThemeIDs.contains(id) {
+            resolved = try TypicaWorkspaceBridge.resolveTheme(id: id)
+        } else if let customJson = try bridge.loadCustomThemeJSON(id: id) {
+            resolved = try TypicaWorkspaceBridge.resolveCustomTheme(json: customJson)
+        } else {
+            resolved = try TypicaWorkspaceBridge.resolveTheme(id: id)
+        }
+        let encoded = String(data: try JSONEncoder().encode(id), encoding: .utf8) ?? "\"\(id)\""
+        _ = try bridge.setConfig(key: TypicaWorkspaceBridge.activeThemeConfigKey, valueJson: encoded)
+        activeTheme = resolved
+        syncStatus.outboxPending = try bridge.outboxPendingCount()
+        lastError = nil
+    }
+
+    @discardableResult
+    public func saveCustomTheme(id: String, json: String, activate: Bool = true) throws -> WorkspaceTheme {
+        let resolved = try bridge.saveCustomThemeJSON(id: id, json: json, activate: activate)
+        if activate {
+            activeTheme = resolved
+        }
+        syncStatus.outboxPending = try bridge.outboxPendingCount()
+        lastError = nil
+        return resolved
+    }
+
+    public func setKeymapMode(_ mode: KeymapMode) throws {
+        let encoded = String(data: try JSONEncoder().encode(mode.rawValue), encoding: .utf8) ?? "\"\(mode.rawValue)\""
+        _ = try bridge.setConfig(key: TypicaWorkspaceBridge.keymapModeConfigKey, valueJson: encoded)
+        keymapMode = mode
+        syncStatus.outboxPending = try bridge.outboxPendingCount()
+        lastError = nil
+    }
+
     public func configureSync(_ config: WorkspaceSyncConfig) throws {
         try bridge.configureSync(config)
         syncStatus.isConfigured = true
+        syncStatus.lastError = nil
+    }
+
+    public func clearSyncConfiguration() {
+        try? bridge.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: "http://127.0.0.1:9",
+                bearerToken: nil,
+                deviceId: nil
+            )
+        )
+        syncStatus.isConfigured = false
         syncStatus.lastError = nil
     }
 
@@ -418,18 +614,49 @@ public final class TypicaWorkspaceStore {
         }
     }
 
-    private func applySnapshot(_ snapshot: WorkspaceColdStartSnapshot) {
+    private func completeAppUnlock() throws {
+        hasAuthenticatedPinGateThisSession = true
+        isAppLocked = false
+        let snapshot = try lockedSnapshot ?? bridge.loadColdStartSnapshot().snapshot
+        lockedSnapshot = nil
+        applySnapshot(snapshot, allowInitialPinGate: false)
+        try reloadFilteredItems()
+        if let activeId = selectedItemId {
+            selectedItemDetail = try bridge.getItem(id: activeId)
+        }
+        lastError = nil
+        notifySelectionUpdated()
+    }
+
+    private func applySnapshot(_ snapshot: WorkspaceColdStartSnapshot, allowInitialPinGate: Bool) {
         let wasUnlocked = vaultUnlocked
-        folders = snapshot.folders
-        tags = snapshot.tags
-        items = snapshot.recentItems
-        activeTheme = snapshot.theme
+        activeTheme = bridge.resolveConfiguredActiveTheme(fallback: snapshot.theme)
         keymapMode = snapshot.keymapMode
         vaultConfigured = snapshot.vaultConfigured
         vaultUnlocked = snapshot.vaultUnlocked
         pinConfigured = snapshot.pinConfigured
         syncStatus.outboxPending = snapshot.outboxPending
         syncStatus.lastSyncedSeq = snapshot.lastSyncedSeq
+
+        let shouldLock = snapshot.pinConfigured && (isAppLocked || !hasAuthenticatedPinGateThisSession)
+        if shouldLock {
+            isAppLocked = true
+            lockedSnapshot = snapshot
+            folders = []
+            tags = []
+            items = []
+            selectedItemId = nil
+            selectedItemDetail = nil
+            searchQuery = ""
+            searchHits = []
+            return
+        }
+
+        isAppLocked = false
+        lockedSnapshot = nil
+        folders = snapshot.folders
+        tags = snapshot.tags
+        items = snapshot.recentItems
 
         if !snapshot.vaultUnlocked {
             if wasUnlocked {
@@ -449,6 +676,14 @@ public final class TypicaWorkspaceStore {
             } else {
                 selectedItemDetail = try? bridge.getItem(id: activeId)
             }
+        }
+    }
+
+    private func notifyAppLocked() {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStoreDidLockApp(self)
         }
     }
 

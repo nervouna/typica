@@ -22,6 +22,18 @@ let package = Package(
             targets: ["TypicaViewers"]
         ),
         .library(
+            name: "TypicaSettings",
+            targets: ["TypicaSettings"]
+        ),
+        .library(
+            name: "TypicaAuth",
+            targets: ["TypicaAuth"]
+        ),
+        .library(
+            name: "TypicaShareExtension",
+            targets: ["TypicaShareExtension"]
+        ),
+        .library(
             name: "TypicaUI",
             targets: ["TypicaUI"]
         ),
@@ -61,16 +73,36 @@ let package = Package(
             dependencies: ["TypicaCore", "TypicaFFI"]
         ),
         .target(
+            name: "TypicaSettings",
+            dependencies: ["TypicaCore", "TypicaFFI", "TypicaEditor"]
+        ),
+        .target(
+            name: "TypicaAuth",
+            dependencies: ["TypicaCore"]
+        ),
+        .target(
+            name: "TypicaShareExtension",
+            dependencies: ["TypicaCore"]
+        ),
+        .target(
             name: "TypicaUI",
-            dependencies: ["TypicaCore", "TypicaEditor", "TypicaViewers"]
+            dependencies: ["TypicaCore", "TypicaEditor", "TypicaViewers", "TypicaSettings", "TypicaAuth"]
         ),
         .executableTarget(
             name: "TypicaApp",
-            dependencies: ["TypicaCore", "TypicaUI"]
+            dependencies: ["TypicaCore", "TypicaUI", "TypicaSettings", "TypicaAuth", "TypicaShareExtension"]
         ),
         .testTarget(
             name: "TypicaTests",
-            dependencies: ["TypicaCore", "TypicaEditor", "TypicaUI", "TypicaViewers"]
+            dependencies: [
+                "TypicaCore",
+                "TypicaEditor",
+                "TypicaUI",
+                "TypicaViewers",
+                "TypicaSettings",
+                "TypicaAuth",
+                "TypicaShareExtension",
+            ]
         ),
     ]
 )

@@ -1,20 +1,32 @@
 import SwiftUI
+import TypicaAuth
 import TypicaCore
 import TypicaEditor
+import TypicaSettings
 import TypicaViewers
 
 public struct TypicaWorkspaceView: View {
     @Bindable var store: TypicaWorkspaceStore
     @State private var layout: WorkspaceLayoutState
+    @State private var authStore: TypicaAuthStore
     @State private var quickCaptureText: String = ""
     @State private var newFolderName: String = ""
     @State private var isCreatingFolder: Bool = false
     @FocusState private var isDetailEditorFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    public init(store: TypicaWorkspaceStore, layout: WorkspaceLayoutState? = nil) {
+    public init(
+        store: TypicaWorkspaceStore,
+        layout: WorkspaceLayoutState? = nil,
+        authStore: TypicaAuthStore? = nil
+    ) {
         self.store = store
         self._layout = State(initialValue: layout ?? WorkspaceLayoutState())
+        self._authStore = State(initialValue: authStore ?? TypicaAuthStore(workspaceStore: store))
+    }
+
+    public static func shouldShowLockGate(for store: TypicaWorkspaceStore) -> Bool {
+        store.isAppLocked
     }
 
     private var dispatcher: WorkspaceCommandDispatcher {
@@ -46,78 +58,99 @@ public struct TypicaWorkspaceView: View {
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            Group {
-                switch layout.mode {
-                case .compact:
-                    compactShell
-                case .medium:
-                    mediumTwoPaneShell
-                case .regular:
-                    regularThreeColumnShell
+        Group {
+            if Self.shouldShowLockGate(for: store) {
+                DeviceLockGateView(workspaceStore: store, authStore: authStore)
+            } else {
+                GeometryReader { proxy in
+                    Group {
+                        switch layout.mode {
+                        case .compact:
+                            compactShell
+                        case .medium:
+                            mediumTwoPaneShell
+                        case .regular:
+                            regularThreeColumnShell
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+                    .onAppear {
+                        layout.bind(to: store)
+                        layout.updateContainerMetrics(
+                            width: proxy.size.width,
+                            isCompactSizeClass: horizontalSizeClass == .compact
+                        )
+                    }
+                    .onChange(of: store.selectedItemDetail) { _, newDetail in
+                        layout.reconcile(with: newDetail)
+                    }
+                    .onChange(of: store.vaultUnlocked) { _, unlocked in
+                        if !unlocked && store.selectedItemDetail == nil {
+                            layout.redactLockedDraft()
+                        } else {
+                            layout.reconcile(with: store.selectedItemDetail)
+                        }
+                    }
+                    .onChange(of: proxy.size.width) { _, newWidth in
+                        layout.updateContainerMetrics(
+                            width: newWidth,
+                            isCompactSizeClass: horizontalSizeClass == .compact
+                        )
+                    }
+                    .onChange(of: horizontalSizeClass) { _, newClass in
+                        layout.updateContainerMetrics(
+                            width: proxy.size.width,
+                            isCompactSizeClass: newClass == .compact
+                        )
+                    }
+                }
+                .sheet(isPresented: $layout.isCommandPalettePresented) {
+                    CommandPaletteView(
+                        layout: layout,
+                        commands: store.commands,
+                        theme: store.activeTheme,
+                        onSelectCommand: { commandId in
+                            dispatcher.execute(commandId: commandId)
+                        }
+                    )
+                }
+                .sheet(isPresented: $layout.isSettingsPresented) {
+                    ThemeStudioView(store: store)
+                }
+                .sheet(isPresented: $layout.isAuthPresented) {
+                    TypicaAuthView(workspaceStore: store, authStore: authStore)
+                }
+                .background(
+                    Button("") {
+                        layout.openCommandPalette()
+                    }
+                    .keyboardShortcut("k", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                )
+                .alert("New Folder", isPresented: $isCreatingFolder) {
+                    TextField("Folder name", text: $newFolderName)
+                    Button("Create") {
+                        let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty, let folder = try? store.createFolder(name: trimmed) {
+                            selectFolder(folder.id)
+                        }
+                        newFolderName = ""
+                    }
+                    Button("Cancel", role: .cancel) {
+                        newFolderName = ""
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-            .onAppear {
+        }
+        .onChange(of: store.isAppLocked) { _, locked in
+            if locked {
+                layout.workspaceStoreDidLockApp(store)
+            } else {
                 layout.bind(to: store)
-                layout.updateContainerMetrics(
-                    width: proxy.size.width,
-                    isCompactSizeClass: horizontalSizeClass == .compact
-                )
-            }
-            .onChange(of: store.selectedItemDetail) { _, newDetail in
-                layout.reconcile(with: newDetail)
-            }
-            .onChange(of: store.vaultUnlocked) { _, unlocked in
-                if !unlocked && store.selectedItemDetail == nil {
-                    layout.redactLockedDraft()
-                } else {
-                    layout.reconcile(with: store.selectedItemDetail)
-                }
-            }
-            .onChange(of: proxy.size.width) { _, newWidth in
-                layout.updateContainerMetrics(
-                    width: newWidth,
-                    isCompactSizeClass: horizontalSizeClass == .compact
-                )
-            }
-            .onChange(of: horizontalSizeClass) { _, newClass in
-                layout.updateContainerMetrics(
-                    width: proxy.size.width,
-                    isCompactSizeClass: newClass == .compact
-                )
-            }
-        }
-        .sheet(isPresented: $layout.isCommandPalettePresented) {
-            CommandPaletteView(
-                layout: layout,
-                commands: store.commands,
-                theme: store.activeTheme,
-                onSelectCommand: { commandId in
-                    dispatcher.execute(commandId: commandId)
-                }
-            )
-        }
-        .background(
-            Button("") {
-                layout.openCommandPalette()
-            }
-            .keyboardShortcut("k", modifiers: .command)
-            .opacity(0)
-            .frame(width: 0, height: 0)
-        )
-        .alert("New Folder", isPresented: $isCreatingFolder) {
-            TextField("Folder name", text: $newFolderName)
-            Button("Create") {
-                let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, let folder = try? store.createFolder(name: trimmed) {
-                    selectFolder(folder.id)
-                }
-                newFolderName = ""
-            }
-            Button("Cancel", role: .cancel) {
-                newFolderName = ""
+                authStore.loadPersistedSessionIfUnlocked()
+                store.scheduleBackgroundRefresh()
             }
         }
     }
@@ -194,6 +227,16 @@ public struct TypicaWorkspaceView: View {
             .navigationTitle("Typica")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        layout.isSettingsPresented = true
+                    } label: {
+                        Image(systemName: "paintpalette")
+                    }
+                    Button {
+                        layout.isAuthPresented = true
+                    } label: {
+                        Image(systemName: "lock.shield")
+                    }
                     Button {
                         layout.openCommandPalette()
                     } label: {
@@ -296,6 +339,32 @@ public struct TypicaWorkspaceView: View {
                     }
                     .buttonStyle(.borderless)
                 }
+                Button {
+                    layout.isSettingsPresented = true
+                } label: {
+                    Label("Theme & Typography Studio", systemImage: "paintpalette")
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    layout.isAuthPresented = true
+                } label: {
+                    Label(
+                        store.vaultUnlocked ? "Auth & Vault (Unlocked)" : "Auth & Privacy Vault",
+                        systemImage: store.vaultUnlocked ? "lock.open" : "lock.shield"
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if store.pinConfigured {
+                    Button {
+                        try? store.lockApp()
+                    } label: {
+                        Label("Lock Workspace", systemImage: "lock.fill")
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 if let latency = store.coldStartLatencyMs {
                     Text(String(format: "Cold start: %.1f ms", latency))
                         .font(.caption)
