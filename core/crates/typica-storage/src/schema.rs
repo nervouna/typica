@@ -161,7 +161,7 @@ pub fn configure_connection(conn: &Connection, file_backed: bool) -> Result<(), 
     Ok(())
 }
 
-fn current_epoch_ms() -> i64 {
+pub(crate) fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

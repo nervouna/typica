@@ -3,7 +3,8 @@ use crate::fts::{augment_text_for_fts, build_fts_match_query, build_search_snipp
 use crate::models::{
     DateFilterField, ItemFilter, LocalSearchHit, LocalSearchQuery, LocalSearchResult,
 };
-use crate::schema::{apply_migrations, configure_connection};
+use crate::outbox::{enqueue_outbox_tx_with_retry, has_pending_or_newer_item_outbox_tx};
+use crate::schema::{apply_migrations, configure_connection, current_epoch_ms};
 use crate::vault_index::VaultSearchIndex;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
@@ -15,10 +16,15 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+use typica_crypto::{
+    DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_conflict_copy_inline_item,
+    decrypt_inline_item, rekey_conflict_copy_inline_item,
+};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, EncryptionMode, Folder, FolderCreate,
     FolderPatch, Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, ItemPatch,
-    ItemRevision, LinkType, LinkedItemSummary, Tag, TagSummary,
+    ItemRevision, LinkType, LinkedItemSummary, PushMutation, SyncEntityType, SyncOp, Tag,
+    TagSummary,
 };
 
 const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -816,12 +822,37 @@ impl Storage {
         item.validate_inline_size()?;
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        insert_or_update_item_tx(&tx, item)?;
-        replace_item_tags_tx(&tx, &item.id, tag_ids)?;
-        replace_item_links_tx(&tx, &item.id, links)?;
-        sync_item_fts_tx(&tx, &item.id)?;
+        upsert_item_tx(&tx, item, tag_ids, links)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn can_apply_sync_item_upsert(
+        &self,
+        item: &Item,
+        excluding_outbox_id: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        can_apply_sync_item_upsert_tx(&tx, item, excluding_outbox_id)
+    }
+
+    pub fn upsert_item_from_sync_safely(
+        &self,
+        item: &Item,
+        tag_ids: &[String],
+        links: &[ItemLink],
+        excluding_outbox_id: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        item.validate_inline_size()?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if !can_apply_sync_item_upsert_tx(&tx, item, excluding_outbox_id)? {
+            return Ok(false);
+        }
+        upsert_item_tx(&tx, item, tag_ids, links)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn get_item(&self, id: &str) -> Result<Option<Item>, StorageError> {
@@ -1626,6 +1657,298 @@ impl Storage {
             results: page,
         })
     }
+
+    pub fn authorize_e2ee_source_item(
+        &self,
+        item: &Item,
+        source_item_id: &str,
+        allowed_folders: Option<&HashSet<String>>,
+    ) -> Result<Item, StorageError> {
+        let source_item = self.get_item(source_item_id)?;
+        authorize_conflict_source_item(source_item, item, source_item_id, allowed_folders)
+    }
+
+    pub fn decrypt_e2ee_inline_item(
+        &self,
+        vmk: &VaultMasterKey,
+        item: &Item,
+        allowed_folders: Option<&HashSet<String>>,
+    ) -> Result<DecryptedItemData, StorageError> {
+        if item.encryption_mode != EncryptionMode::E2eeV1 {
+            return Err(StorageError::Validation(
+                "item is not encrypted with e2ee_v1".to_owned(),
+            ));
+        }
+        if let Some(allowed) = allowed_folders
+            && !item
+                .folder_id
+                .as_deref()
+                .is_some_and(|fid| allowed.contains(fid))
+        {
+            return Err(StorageError::Unauthorized(
+                "item is outside configured folder scope".to_owned(),
+            ));
+        }
+        let meta_val = item
+            .encryption_meta
+            .as_ref()
+            .ok_or_else(|| StorageError::Validation("missing encryption_meta".to_owned()))?;
+        let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
+        let encrypted_inline = item.content_inline.as_deref();
+        match meta.source_item_id.as_deref() {
+            Some(src) if src != item.id => {
+                self.authorize_e2ee_source_item(item, src, allowed_folders)?;
+                Ok(decrypt_conflict_copy_inline_item(
+                    vmk,
+                    &item.id,
+                    src,
+                    encrypted_inline,
+                    &meta,
+                )?)
+            }
+            _ => Ok(decrypt_inline_item(vmk, &item.id, encrypted_inline, &meta)?),
+        }
+    }
+
+    pub fn rekey_verified_conflict_copy(
+        &self,
+        vmk: &VaultMasterKey,
+        item_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.rekey_verified_conflict_copy_inner(vmk, item_id, None)
+    }
+
+    pub fn rekey_verified_conflict_copy_at(
+        &self,
+        vmk: &VaultMasterKey,
+        item_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StorageError> {
+        self.rekey_verified_conflict_copy_inner(vmk, item_id, Some(now_ms))
+    }
+
+    fn rekey_verified_conflict_copy_inner(
+        &self,
+        vmk: &VaultMasterKey,
+        item_id: &str,
+        now_ms_override: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let Some(mut item) = fetch_item_conn(&tx, item_id)? else {
+            return Ok(false);
+        };
+        if item.encryption_mode != EncryptionMode::E2eeV1
+            || item.deleted_at.is_some()
+            || item.blob_sha256.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(meta_val) = item.encryption_meta.as_ref() else {
+            return Ok(false);
+        };
+        let Ok(meta) = serde_json::from_value::<EncryptionMeta>(meta_val.clone()) else {
+            return Ok(false);
+        };
+        let Some(src) = meta.source_item_id.as_deref() else {
+            return Ok(false);
+        };
+        if src == item.id {
+            return Ok(false);
+        }
+        let source_item = fetch_item_conn(&tx, src)?;
+        match authorize_conflict_source_item(source_item, &item, src, None) {
+            Ok(_) => {}
+            Err(StorageError::Unauthorized(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        let Ok((_, reencrypted)) = rekey_conflict_copy_inline_item(
+            vmk,
+            &item.id,
+            src,
+            item.content_inline.as_deref(),
+            &meta,
+        ) else {
+            return Ok(false);
+        };
+        let effective_now_ms =
+            now_ms_override.unwrap_or_else(|| current_epoch_ms().max(item.updated_at));
+        let next_retry_at = now_ms_override.unwrap_or(0);
+        let base_revision = item.revision;
+        let next_meta_val = serde_json::to_value(&reencrypted.encryption_meta)?;
+        let next_meta_json = serde_json::to_string(&next_meta_val)?;
+        item.content_inline = reencrypted.content_inline;
+        item.encryption_meta = Some(next_meta_val);
+        item.validate_inline_size()?;
+        item.byte_size = compute_item_byte_size_tx(
+            &tx,
+            item.blob_sha256.as_deref(),
+            item.content_inline.as_deref(),
+        )?;
+        item.revision = base_revision
+            .checked_add(1)
+            .ok_or_else(|| StorageError::Validation("item revision overflow".to_owned()))?;
+        item.updated_at = effective_now_ms;
+
+        let updated = tx.execute(
+            "UPDATE items
+             SET content_inline = ?1,
+                 byte_size = ?2,
+                 encryption_meta_json = ?3,
+                 revision = ?4,
+                 updated_at = ?5
+             WHERE id = ?6
+               AND revision = ?7
+               AND encryption_mode = 'e2ee_v1'
+               AND deleted_at IS NULL
+               AND blob_sha256 IS NULL",
+            params![
+                item.content_inline,
+                item.byte_size as i64,
+                next_meta_json,
+                item.revision as i64,
+                item.updated_at,
+                item.id,
+                base_revision as i64,
+            ],
+        )?;
+        if updated != 1 {
+            return Ok(false);
+        }
+        record_revision_tx(&tx, &item, "rekey", effective_now_ms)?;
+        sync_item_fts_tx(&tx, &item.id)?;
+        let mutation = PushMutation {
+            client_mutation_id: format!("rekey-{}", generate_ulid()),
+            entity_type: SyncEntityType::Item,
+            entity_id: Some(item.id.clone()),
+            op: SyncOp::Upsert,
+            base_revision: Some(base_revision),
+            permanent: None,
+            data: Some(serde_json::json!({
+                "id": item.id,
+                "kind": item.kind,
+                "title": item.title,
+                "content_inline": item.content_inline,
+                "blob_sha256": item.blob_sha256,
+                "mime_type": item.mime_type,
+                "metadata": item.metadata,
+                "folder_id": item.folder_id,
+                "encryption_mode": item.encryption_mode,
+                "encryption_meta": item.encryption_meta,
+                "ai_index_status": item.ai_index_status,
+                "pinned": item.pinned,
+            })),
+            payload: None,
+        };
+        enqueue_outbox_tx_with_retry(&tx, &mutation, effective_now_ms, next_retry_at)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn rekey_all_verified_conflict_copies(
+        &self,
+        vmk: &VaultMasterKey,
+    ) -> Result<usize, StorageError> {
+        let items = self.list_encrypted_items_with_tags_for_vault()?;
+        let mut rekeyed = 0usize;
+        for (item, _) in items {
+            if item_has_conflict_source_alias(&item)
+                && self.rekey_verified_conflict_copy(vmk, &item.id)?
+            {
+                rekeyed += 1;
+            }
+        }
+        Ok(rekeyed)
+    }
+}
+
+fn upsert_item_tx(
+    tx: &Transaction<'_>,
+    item: &Item,
+    tag_ids: &[String],
+    links: &[ItemLink],
+) -> Result<(), StorageError> {
+    insert_or_update_item_tx(tx, item)?;
+    replace_item_tags_tx(tx, &item.id, tag_ids)?;
+    replace_item_links_tx(tx, &item.id, links)?;
+    sync_item_fts_tx(tx, &item.id)?;
+    Ok(())
+}
+
+fn item_has_conflict_source_alias(item: &Item) -> bool {
+    item.encryption_meta
+        .as_ref()
+        .and_then(|v| v.get("source_item_id"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|src| src != item.id)
+}
+
+fn can_apply_sync_item_upsert_tx(
+    tx: &Transaction<'_>,
+    item: &Item,
+    excluding_outbox_id: Option<i64>,
+) -> Result<bool, StorageError> {
+    if has_pending_or_newer_item_outbox_tx(tx, &item.id, excluding_outbox_id)? {
+        return Ok(false);
+    }
+    let Some(existing) = fetch_item_conn(tx, &item.id)? else {
+        return Ok(true);
+    };
+    if existing.revision > item.revision {
+        return Ok(false);
+    }
+    if existing.revision == item.revision
+        && existing.encryption_mode == EncryptionMode::E2eeV1
+        && !item_has_conflict_source_alias(&existing)
+        && item_has_conflict_source_alias(item)
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn authorize_conflict_source_item(
+    source_item: Option<Item>,
+    item: &Item,
+    source_item_id: &str,
+    allowed_folders: Option<&HashSet<String>>,
+) -> Result<Item, StorageError> {
+    if let Some(allowed) = allowed_folders
+        && !item
+            .folder_id
+            .as_deref()
+            .is_some_and(|fid| allowed.contains(fid))
+    {
+        return Err(StorageError::Unauthorized(
+            "item is outside configured folder scope".to_owned(),
+        ));
+    }
+    let Some(source) = source_item else {
+        return Err(StorageError::Unauthorized(format!(
+            "unauthenticated conflict source_item_id: {source_item_id}"
+        )));
+    };
+    if source.encryption_mode != EncryptionMode::E2eeV1 {
+        return Err(StorageError::Unauthorized(
+            "conflict source item is not E2EE".to_owned(),
+        ));
+    }
+    if source.folder_id != item.folder_id {
+        return Err(StorageError::Unauthorized(
+            "cross-folder conflict source_item_id alias rejected".to_owned(),
+        ));
+    }
+    if let Some(allowed) = allowed_folders
+        && !source
+            .folder_id
+            .as_deref()
+            .is_some_and(|fid| allowed.contains(fid))
+    {
+        return Err(StorageError::Unauthorized(
+            "conflict source item is outside configured folder scope".to_owned(),
+        ));
+    }
+    Ok(source)
 }
 
 pub(crate) fn normalize_bm25_score(bm25_raw: f64) -> f64 {

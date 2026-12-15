@@ -16,6 +16,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
+typica-crypto = { path = "../typica-crypto" }
 typica-model = { path = "../typica-model" }
 typica-storage = { path = "../typica-storage" }
 url.workspace = true

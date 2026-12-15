@@ -2139,6 +2139,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "typica-crypto",
  "typica-model",
  "typica-storage",
  "url",

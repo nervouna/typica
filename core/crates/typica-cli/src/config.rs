@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use typica_crypto::{
-    DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_conflict_copy_inline_item,
-    decrypt_inline_item, derive_vault_master_key, encrypt_inline_item, verify_vault_key_check,
+    DecryptedItemData, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
+    verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
@@ -38,8 +38,8 @@ pub enum CliError {
     Http(String),
     #[error(transparent)]
     Model(#[from] ModelError),
-    #[error(transparent)]
-    Storage(#[from] typica_storage::StorageError),
+    #[error("{0}")]
+    Storage(typica_storage::StorageError),
     #[error(transparent)]
     Crypto(#[from] typica_crypto::CryptoError),
     #[error(transparent)]
@@ -52,6 +52,15 @@ pub enum CliError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Reqwest(#[from] reqwest::Error),
+}
+
+impl From<typica_storage::StorageError> for CliError {
+    fn from(err: typica_storage::StorageError) -> Self {
+        match err {
+            typica_storage::StorageError::Unauthorized(msg) => Self::Auth(msg),
+            other => Self::Storage(other),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -173,8 +182,10 @@ pub struct DecryptedItemView {
 }
 
 pub fn decrypt_item_fields(
+    storage: &Storage,
     vmk: Option<&VaultMasterKey>,
     item: &Item,
+    allowed_folders: Option<&HashSet<String>>,
 ) -> Result<DecryptedItemView, CliError> {
     if item.encryption_mode != EncryptionMode::E2eeV1 {
         return Ok(DecryptedItemView {
@@ -187,18 +198,7 @@ pub fn decrypt_item_fields(
             "vault is locked: E2EE item cannot be accessed without explicit unlock".to_string(),
         ));
     };
-    let meta_val = item
-        .encryption_meta
-        .as_ref()
-        .ok_or_else(|| CliError::InvalidInput("missing encryption_meta".to_string()))?;
-    let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-    let encrypted_inline = item.content_inline.as_deref();
-    let dec = match meta.source_item_id.as_deref() {
-        Some(src) if src != item.id => {
-            decrypt_conflict_copy_inline_item(master_key, &item.id, src, encrypted_inline, &meta)?
-        }
-        _ => decrypt_inline_item(master_key, &item.id, encrypted_inline, &meta)?,
-    };
+    let dec = storage.decrypt_e2ee_inline_item(master_key, item, allowed_folders)?;
     Ok(DecryptedItemView {
         title: dec.title,
         content_inline: dec.content_inline,
@@ -237,6 +237,14 @@ pub fn unlock_vault_context(
     storage: &Storage,
     passphrase: &str,
 ) -> Result<(VaultMasterKey, VaultSearchIndex), CliError> {
+    unlock_vault_context_in_scope(storage, passphrase, None)
+}
+
+pub fn unlock_vault_context_in_scope(
+    storage: &Storage,
+    passphrase: &str,
+    allowed_folders: Option<&HashSet<String>>,
+) -> Result<(VaultMasterKey, VaultSearchIndex), CliError> {
     let salt = storage
         .get_sync_state(SYNC_STATE_VAULT_SALT)?
         .ok_or_else(|| CliError::VaultLocked("vault is not configured locally".to_string()))?;
@@ -247,7 +255,7 @@ pub fn unlock_vault_context(
     if !verify_vault_key_check(&vmk, &check)? {
         return Err(CliError::Auth("invalid vault passphrase".to_string()));
     }
-    let index = VaultSearchIndex::unlock_from_storage(storage, &vmk)?;
+    let index = VaultSearchIndex::unlock_from_storage_in_scope(storage, &vmk, allowed_folders)?;
     Ok((vmk, index))
 }
 

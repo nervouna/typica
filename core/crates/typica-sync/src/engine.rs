@@ -1,8 +1,8 @@
 use crate::client::SyncHttpClient;
 use crate::config::SyncEngineConfig;
-use crate::delta::{current_epoch_ms, pull_delta_all};
+use crate::delta::{current_epoch_ms, pull_delta_all_with_vmk};
 use crate::error::SyncError;
-use crate::outbox::push_outbox_all;
+use crate::outbox::push_outbox_all_with_vmk;
 use crate::types::{
     DeltaPullReport, OutboxPushReport, SyncCycleReport, SyncNotification, SyncWsMessage,
     UploadBlobResult,
@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
+use typica_crypto::VaultMasterKey;
 use typica_storage::{BlobCache, Storage, exponential_backoff_ms};
 
 const MAX_RETRY_SLEEP_MS: u64 = 3_600_000;
@@ -26,6 +27,7 @@ pub struct SyncEngine {
     client: SyncHttpClient,
     storage: Arc<Storage>,
     config: SyncEngineConfig,
+    vault_vmk: std::sync::Mutex<Option<VaultMasterKey>>,
     pull_lock: Mutex<()>,
     push_lock: Mutex<()>,
     notifier: broadcast::Sender<SyncNotification>,
@@ -52,11 +54,16 @@ impl SyncEngine {
             client,
             storage,
             config,
+            vault_vmk: std::sync::Mutex::new(None),
             pull_lock: Mutex::new(()),
             push_lock: Mutex::new(()),
             notifier,
             push_gen_tx,
         })
+    }
+
+    pub fn set_vault_master_key(&self, vmk: Option<VaultMasterKey>) {
+        *self.vault_vmk.lock().unwrap_or_else(|e| e.into_inner()) = vmk;
     }
 
     pub fn client(&self) -> &SyncHttpClient {
@@ -77,7 +84,18 @@ impl SyncEngine {
 
     pub async fn pull_now(&self) -> Result<DeltaPullReport, SyncError> {
         let _guard = self.pull_lock.lock().await;
-        let report = pull_delta_all(&self.client, &self.storage, &self.config.delta).await?;
+        let vmk = self
+            .vault_vmk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let report = pull_delta_all_with_vmk(
+            &self.client,
+            &self.storage,
+            &self.config.delta,
+            vmk.as_ref(),
+        )
+        .await?;
         let _ = self
             .notifier
             .send(SyncNotification::DeltaSynced(report.clone()));
@@ -86,7 +104,18 @@ impl SyncEngine {
 
     pub async fn push_now(&self) -> Result<OutboxPushReport, SyncError> {
         let _guard = self.push_lock.lock().await;
-        let res = push_outbox_all(&self.client, &self.storage, &self.config.outbox).await;
+        let vmk = self
+            .vault_vmk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let res = push_outbox_all_with_vmk(
+            &self.client,
+            &self.storage,
+            &self.config.outbox,
+            vmk.as_ref(),
+        )
+        .await;
         self.push_gen_tx
             .send_modify(|counter| *counter = counter.wrapping_add(1));
         let report = res?;

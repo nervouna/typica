@@ -4,11 +4,9 @@ use crate::models::{DateFilterField, LocalSearchHit, LocalSearchQuery, LocalSear
 use crate::storage::{Storage, normalize_bm25_score};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params, params_from_iter};
+use std::collections::HashSet;
 use std::str::FromStr;
-use typica_crypto::{
-    DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_conflict_copy_inline_item,
-    decrypt_inline_item,
-};
+use typica_crypto::{DecryptedItemData, VaultMasterKey};
 use typica_model::{EncryptionMode, Item, ItemKind};
 
 pub struct VaultSearchIndex {
@@ -48,22 +46,32 @@ impl VaultSearchIndex {
         storage: &Storage,
         vmk: &VaultMasterKey,
     ) -> Result<Self, StorageError> {
+        Self::unlock_from_storage_in_scope(storage, vmk, None)
+    }
+
+    pub fn unlock_from_storage_in_scope(
+        storage: &Storage,
+        vmk: &VaultMasterKey,
+        allowed_folders: Option<&HashSet<String>>,
+    ) -> Result<Self, StorageError> {
         let mut index = Self::new()?;
         let items = storage.list_encrypted_items_with_tags_for_vault()?;
         for (item, tags) in items {
-            let Some(meta_val) = item.encryption_meta.as_ref() else {
+            if let Some(allowed) = allowed_folders
+                && !item
+                    .folder_id
+                    .as_deref()
+                    .is_some_and(|fid| allowed.contains(fid))
+            {
                 continue;
-            };
-            let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-            let decrypted = match meta.source_item_id.as_deref() {
-                Some(src) if src != item.id => decrypt_conflict_copy_inline_item(
-                    vmk,
-                    &item.id,
-                    src,
-                    item.content_inline.as_deref(),
-                    &meta,
-                )?,
-                _ => decrypt_inline_item(vmk, &item.id, item.content_inline.as_deref(), &meta)?,
+            }
+            if item.encryption_meta.is_none() {
+                continue;
+            }
+            let decrypted = match storage.decrypt_e2ee_inline_item(vmk, &item, allowed_folders) {
+                Ok(data) => data,
+                Err(StorageError::Unauthorized(_)) => continue,
+                Err(err) => return Err(err),
             };
             let tag_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
             let tag_ids: Vec<String> = tags.iter().map(|t| t.id.clone()).collect();

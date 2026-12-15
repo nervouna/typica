@@ -2,7 +2,7 @@ use crate::error::StorageError;
 use crate::models::{OutboxEntry, OutboxStatus};
 use crate::storage::Storage;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
 use std::str::FromStr;
 use typica_model::{PushMutation, SyncEntityType, SyncOp};
 
@@ -14,76 +14,118 @@ pub fn exponential_backoff_ms(attempt: u32, base_ms: i64, max_ms: i64) -> i64 {
     clamped_base.saturating_mul(factor).min(clamped_max)
 }
 
+pub(crate) fn enqueue_outbox_tx_with_retry(
+    tx: &Transaction<'_>,
+    mutation: &PushMutation,
+    now_ms: i64,
+    next_retry_at: i64,
+) -> Result<OutboxEntry, StorageError> {
+    let client_mutation_id = mutation.client_mutation_id.trim();
+    if client_mutation_id.is_empty() {
+        return Err(StorageError::Validation(
+            "client_mutation_id must not be empty".to_owned(),
+        ));
+    }
+
+    let data_json = mutation
+        .data
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let payload_json = mutation
+        .payload
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let permanent = i64::from(mutation.permanent.unwrap_or(false));
+    let base_revision = mutation.base_revision.map(|v| v as i64);
+
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM mutation_outbox WHERE client_mutation_id = ?1",
+            [client_mutation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Err(StorageError::DuplicateMutationId(
+            client_mutation_id.to_owned(),
+        ));
+    }
+
+    tx.execute(
+        "INSERT INTO mutation_outbox (
+           client_mutation_id, entity_type, entity_id, op, base_revision, permanent,
+           data_json, payload_json, status, attempt_count, next_retry_at, last_error,
+           created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, NULL, ?11, ?11)",
+        params![
+            client_mutation_id,
+            mutation.entity_type.as_str(),
+            mutation.entity_id,
+            mutation.op.as_str(),
+            base_revision,
+            permanent,
+            data_json,
+            payload_json,
+            OutboxStatus::Pending.as_str(),
+            next_retry_at,
+            now_ms,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    let entry = tx.query_row(
+        "SELECT id, client_mutation_id, entity_type, entity_id, op, base_revision, permanent,
+                data_json, payload_json, status, attempt_count, next_retry_at, last_error,
+                created_at, updated_at
+         FROM mutation_outbox WHERE id = ?1",
+        [id],
+        row_to_outbox_entry,
+    )?;
+    Ok(entry)
+}
+
+pub(crate) fn has_pending_or_newer_item_outbox_tx(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    excluding_outbox_id: Option<i64>,
+) -> Result<bool, StorageError> {
+    let hit: Option<i64> = match excluding_outbox_id {
+        Some(outbox_id) => tx
+            .query_row(
+                "SELECT 1 FROM mutation_outbox
+                 WHERE entity_type = 'item'
+                   AND entity_id = ?1
+                   AND (status = 'pending' OR (status = 'in_flight' AND id > ?2))
+                 LIMIT 1",
+                params![item_id, outbox_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => tx
+            .query_row(
+                "SELECT 1 FROM mutation_outbox
+                 WHERE entity_type = 'item'
+                   AND entity_id = ?1
+                   AND status IN ('pending', 'in_flight')
+                 LIMIT 1",
+                [item_id],
+                |row| row.get(0),
+            )
+            .optional()?,
+    };
+    Ok(hit.is_some())
+}
+
 impl Storage {
     pub fn enqueue_outbox(
         &self,
         mutation: &PushMutation,
         now_ms: i64,
     ) -> Result<OutboxEntry, StorageError> {
-        let client_mutation_id = mutation.client_mutation_id.trim();
-        if client_mutation_id.is_empty() {
-            return Err(StorageError::Validation(
-                "client_mutation_id must not be empty".to_owned(),
-            ));
-        }
-
-        let data_json = mutation
-            .data
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let payload_json = mutation
-            .payload
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let permanent = i64::from(mutation.permanent.unwrap_or(false));
-        let base_revision = mutation.base_revision.map(|v| v as i64);
-
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM mutation_outbox WHERE client_mutation_id = ?1",
-                [client_mutation_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing.is_some() {
-            return Err(StorageError::DuplicateMutationId(
-                client_mutation_id.to_owned(),
-            ));
-        }
-
-        tx.execute(
-            "INSERT INTO mutation_outbox (
-               client_mutation_id, entity_type, entity_id, op, base_revision, permanent,
-               data_json, payload_json, status, attempt_count, next_retry_at, last_error,
-               created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, NULL, ?11, ?11)",
-            params![
-                client_mutation_id,
-                mutation.entity_type.as_str(),
-                mutation.entity_id,
-                mutation.op.as_str(),
-                base_revision,
-                permanent,
-                data_json,
-                payload_json,
-                OutboxStatus::Pending.as_str(),
-                now_ms,
-                now_ms,
-            ],
-        )?;
-        let id = tx.last_insert_rowid();
-        let entry = tx.query_row(
-            "SELECT id, client_mutation_id, entity_type, entity_id, op, base_revision, permanent,
-                    data_json, payload_json, status, attempt_count, next_retry_at, last_error,
-                    created_at, updated_at
-             FROM mutation_outbox WHERE id = ?1",
-            [id],
-            row_to_outbox_entry,
-        )?;
+        let entry = enqueue_outbox_tx_with_retry(&tx, mutation, now_ms, now_ms)?;
         tx.commit()?;
         Ok(entry)
     }

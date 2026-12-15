@@ -1089,6 +1089,32 @@ fn ffi_decrypts_encrypted_conflict_copies() {
     storage
         .create_item(
             ItemCreate {
+                id: Some("orig-vault-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc.encryption_meta).expect("meta")),
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            90,
+        )
+        .expect("create orig item");
+    storage
+        .delete_item("orig-vault-1", false, "sync", 95)
+        .expect("soft delete orig item");
+    storage
+        .create_item(
+            ItemCreate {
                 id: Some("conflict-vault-1".to_string()),
                 kind: ItemKind::Markdown,
                 title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
@@ -1122,6 +1148,8 @@ fn ffi_decrypts_encrypted_conflict_copies() {
         .expect("get conflict item")
         .expect("exists");
     assert!(!fetched.item.decryption_locked);
+    assert_eq!(fetched.item.revision, 2);
+    assert_eq!(ws.outbox_pending_count().expect("outbox"), 1);
     assert_eq!(fetched.item.title, "Vault Conflict Title");
     assert_eq!(
         fetched.item.content_inline.as_deref(),
@@ -1164,11 +1192,13 @@ fn ffi_decrypts_encrypted_conflict_copies() {
                 pinned: None,
                 archived: None,
                 tag_names: None,
-                base_revision: 1,
+                base_revision: fetched.item.revision,
             },
             "apple".to_string(),
         )
         .expect("patch conflict item");
+    assert_eq!(patched.item.revision, 3);
+    assert_eq!(ws.outbox_pending_count().expect("outbox after patch"), 2);
     assert_eq!(patched.item.title, "Resolved Conflict Title");
     assert_eq!(
         patched.item.content_inline.as_deref(),
@@ -1283,56 +1313,84 @@ fn ffi_sync_pull_and_push_conflict_refresh_vault_index() {
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let first = req.lines().next().unwrap_or("");
                     let body = if first.contains("/v1/sync/push") {
-                        json!({
-                            "results": [{
-                                "client_mutation_id": extract_first_cid(&req),
-                                "status": "conflict",
-                                "replayed": false,
-                                "entity_type": "item",
-                                "entity_id": "local-e2ee-1",
-                                "op": "upsert",
-                                "base_revision": 1,
-                                "current_revision": 2,
-                                "conflict_item_id": "push-conflict-copy-1",
-                                "current_item": {
-                                    "id": "local-e2ee-1",
-                                    "kind": "markdown",
-                                    "mime_type": "text/markdown",
-                                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
-                                    "content_inline": winner_enc.content_inline,
-                                    "folder_id": null,
-                                    "encryption_mode": "e2ee_v1",
-                                    "encryption_meta": winner_enc.encryption_meta,
-                                    "ai_index_status": "disabled",
-                                    "pinned": false,
+                        let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let parsed: Value = serde_json::from_str(req_body).unwrap_or_default();
+                        let mutations = parsed["mutations"].as_array().cloned().unwrap_or_default();
+                        let mut results = Vec::new();
+                        for (idx, mutation) in mutations.iter().enumerate() {
+                            let cid = mutation["client_mutation_id"]
+                                .as_str()
+                                .unwrap_or("cid")
+                                .to_string();
+                            let eid = mutation["entity_id"]
+                                .as_str()
+                                .unwrap_or("local-e2ee-1")
+                                .to_string();
+                            if eid == "local-e2ee-1" {
+                                results.push(json!({
+                                    "client_mutation_id": cid,
+                                    "status": "conflict",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": "local-e2ee-1",
+                                    "op": "upsert",
+                                    "base_revision": 1,
+                                    "current_revision": 2,
+                                    "conflict_item_id": "push-conflict-copy-1",
+                                    "current_item": {
+                                        "id": "local-e2ee-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": winner_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": winner_enc.encryption_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 2,
+                                        "created_at": 1700000000000_i64,
+                                        "updated_at": 1700000000100_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    },
+                                    "conflict_item": {
+                                        "id": "push-conflict-copy-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": push_conflict_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": push_conflict_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000100_i64,
+                                        "updated_at": 1700000000100_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    }
+                                }));
+                            } else {
+                                results.push(json!({
+                                    "client_mutation_id": cid,
+                                    "status": "applied",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": eid,
+                                    "op": "upsert",
                                     "revision": 2,
-                                    "created_at": 1700000000000_i64,
-                                    "updated_at": 1700000000100_i64,
-                                    "deleted_at": null,
-                                    "tags": [],
-                                    "backlinks": [],
-                                    "outgoing_links": []
-                                },
-                                "conflict_item": {
-                                    "id": "push-conflict-copy-1",
-                                    "kind": "markdown",
-                                    "mime_type": "text/markdown",
-                                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
-                                    "content_inline": push_conflict_enc.content_inline,
-                                    "folder_id": null,
-                                    "encryption_mode": "e2ee_v1",
-                                    "encryption_meta": push_conflict_meta,
-                                    "ai_index_status": "disabled",
-                                    "pinned": false,
-                                    "revision": 1,
-                                    "created_at": 1700000000100_i64,
-                                    "updated_at": 1700000000100_i64,
-                                    "deleted_at": null,
-                                    "tags": [],
-                                    "backlinks": [],
-                                    "outgoing_links": []
-                                }
-                            }],
+                                    "seq": 2 + idx
+                                }));
+                            }
+                        }
+                        json!({
+                            "results": results,
                             "conflicts": [],
                             "latest_seq": 2
                         })
@@ -1799,5 +1857,381 @@ fn ffi_concurrent_vault_mutations_and_sync_refresh_preserve_search_index() {
             .expect("search pulled");
         assert_eq!(pulled_hits.len(), 1);
         assert_eq!(pulled_hits[0].item_id, format!("conc-pulled-{round}"));
+    }
+}
+
+#[test]
+fn ffi_rejects_cross_folder_and_unauthenticated_conflict_aliases() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("ffi-cross-folder.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open ws");
+    let passphrase = "ffi-cross-folder-pass";
+    let setup = ws.setup_vault(passphrase.to_string()).expect("setup vault");
+    let vmk =
+        typica_crypto::derive_vault_master_key(passphrase, &setup.vault_kdf_salt).expect("vmk");
+
+    let folder_a = ws
+        .create_folder("Folder A".to_string(), None, true)
+        .expect("folder a");
+    let folder_b = ws
+        .create_folder("Folder B".to_string(), None, true)
+        .expect("folder b");
+
+    let secret_b = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-b-secret".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "SecretBTitle".to_string(),
+                content_inline: Some("FfiExfilSecretToken777".to_string()),
+                folder_id: Some(folder_b.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create b secret");
+
+    let _orig_a = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-a-orig".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "OrigATitle".to_string(),
+                content_inline: Some("FfiOrigAToken111".to_string()),
+                folder_id: Some(folder_a.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create a orig");
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let raw_b = storage
+        .get_item(&secret_b.item.id)
+        .expect("get b")
+        .expect("exists");
+    let mut spoof_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_value(raw_b.encryption_meta.clone().expect("meta")).expect("parse meta");
+    spoof_meta.source_item_id = Some(secret_b.item.id.clone());
+
+    let same_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "ffi-a-orig",
+        "LegitConflictATitle",
+        Some("FfiLegitConflictToken222"),
+    )
+    .expect("enc same");
+    let mut same_meta = same_enc.encryption_meta.clone();
+    same_meta.source_item_id = Some("ffi-a-orig".to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("ffi-a-conflict".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: same_enc.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": "ffi-a-orig" })),
+                extracted_text: None,
+                folder_id: Some(folder_a.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&same_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            200,
+        )
+        .expect("create same conflict");
+
+    let pulled_legit_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "ffi-a-orig",
+        "PulledLegitConflictTitle",
+        Some("FfiPulledLegitToken333"),
+    )
+    .expect("enc pulled legit");
+    let mut pulled_legit_meta = pulled_legit_enc.encryption_meta.clone();
+    pulled_legit_meta.source_item_id = Some("ffi-a-orig".to_string());
+
+    let missing_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "missing-source-item",
+        "MissingSrcTitle",
+        Some("FfiMissingSrcToken444"),
+    )
+    .expect("enc missing");
+    let mut missing_meta = missing_enc.encryption_meta.clone();
+    missing_meta.source_item_id = Some("missing-source-item".to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("ffi-a-missing".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: missing_enc.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(folder_a.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&missing_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            201,
+        )
+        .expect("create missing spoof");
+    drop(storage);
+
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_srv = step.clone();
+    let folder_a_id = folder_a.id.clone();
+    let raw_b_content = raw_b.content_inline.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tx.send(format!("http://{addr}")).expect("send");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cur_step = step_srv.load(std::sync::atomic::Ordering::SeqCst);
+                let folder_a_id = folder_a_id.clone();
+                let raw_b_content = raw_b_content.clone();
+                let spoof_meta = spoof_meta.clone();
+                let pulled_legit_enc = pulled_legit_enc.clone();
+                let pulled_legit_meta = pulled_legit_meta.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let body = if cur_step == 0 {
+                        json!({
+                            "since_seq": 0,
+                            "latest_seq": 2,
+                            "has_more": false,
+                            "entries": [
+                                {
+                                    "seq": 1,
+                                    "entity_type": "item",
+                                    "entity_id": "ffi-a-spoof",
+                                    "op": "upsert",
+                                    "payload": null,
+                                    "created_at": 1700000000100_i64
+                                },
+                                {
+                                    "seq": 2,
+                                    "entity_type": "item",
+                                    "entity_id": "ffi-a-pulled-conflict",
+                                    "op": "upsert",
+                                    "payload": null,
+                                    "created_at": 1700000000101_i64
+                                }
+                            ],
+                            "entities": {
+                                "items": [
+                                    {
+                                        "id": "ffi-a-spoof",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": raw_b_content,
+                                        "folder_id": folder_a_id,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": spoof_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000100_i64,
+                                        "updated_at": 1700000000100_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    },
+                                    {
+                                        "id": "ffi-a-pulled-conflict",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": pulled_legit_enc.content_inline,
+                                        "folder_id": folder_a_id,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": pulled_legit_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000101_i64,
+                                        "updated_at": 1700000000101_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    }
+                                ],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                    } else {
+                        json!({
+                            "since_seq": 2,
+                            "latest_seq": 3,
+                            "has_more": false,
+                            "entries": [
+                                {
+                                    "seq": 3,
+                                    "entity_type": "item",
+                                    "entity_id": "ffi-a-orig",
+                                    "op": "delete",
+                                    "payload": null,
+                                    "created_at": 1700000000200_i64
+                                }
+                            ],
+                            "entities": {
+                                "items": [],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                    };
+                    let s = serde_json::to_string(&body).expect("json");
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+    });
+
+    let base_url = rx.recv().expect("base url");
+    ws.configure_sync(FfiSyncConfig {
+        base_url,
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-test".to_string()),
+    })
+    .expect("configure sync");
+
+    let pull1 = ws.pull_now().expect("pull 1");
+    assert_eq!(pull1.pulled_changes, 2);
+
+    assert!(ws.get_item("ffi-a-conflict".to_string()).is_ok());
+
+    step.store(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = ws.pull_now().expect("pull delete orig");
+
+    let rekeyed_pulled = ws
+        .get_item("ffi-a-pulled-conflict".to_string())
+        .expect("get rekeyed pulled conflict")
+        .expect("exists");
+    assert_eq!(rekeyed_pulled.item.title, "PulledLegitConflictTitle");
+    assert_eq!(
+        rekeyed_pulled.item.content_inline.as_deref(),
+        Some("FfiPulledLegitToken333")
+    );
+
+    let spoof_get = ws.get_item("ffi-a-spoof".to_string());
+    assert!(
+        matches!(spoof_get, Err(FfiError::Auth { .. })),
+        "expected Auth error for cross-folder spoof, got {spoof_get:?}"
+    );
+
+    let missing_get = ws.get_item("ffi-a-missing".to_string());
+    assert!(
+        matches!(missing_get, Err(FfiError::Auth { .. })),
+        "expected Auth error for missing-source spoof, got {missing_get:?}"
+    );
+
+    let spoof_patch = ws.patch_item(
+        "ffi-a-spoof".to_string(),
+        FfiItemPatch {
+            title: Some("Exfil".to_string()),
+            content_inline: None,
+            clear_content: false,
+            folder_id: None,
+            clear_folder: false,
+            pinned: None,
+            archived: None,
+            tag_names: None,
+            base_revision: 1,
+        },
+        "apple".to_string(),
+    );
+    assert!(matches!(spoof_patch, Err(FfiError::Auth { .. })));
+
+    let search_exfil = ws
+        .search(
+            "FfiExfilSecretToken777".to_string(),
+            None,
+            Some(folder_a.id.clone()),
+            20,
+            0,
+        )
+        .expect("search folder a");
+    assert!(search_exfil.is_empty());
+
+    let listed_a = ws
+        .list_items(FfiItemFilter {
+            folder_id: Some(folder_a.id.clone()),
+            kind: None,
+            pinned_only: false,
+            archived: None,
+            include_deleted: false,
+            limit: 50,
+            offset: 0,
+        })
+        .expect("list folder a");
+    for item in &listed_a {
+        assert_ne!(item.title, "SecretBTitle");
+        assert_ne!(
+            item.content_inline.as_deref(),
+            Some("FfiExfilSecretToken777")
+        );
+        if item.id == "ffi-a-spoof" || item.id == "ffi-a-missing" {
+            assert!(item.decryption_locked);
+            assert_eq!(item.title, ENCRYPTED_TITLE_PLACEHOLDER);
+            assert_eq!(item.content_inline, None);
+        }
+    }
+
+    let snap = ws.cold_start_snapshot(25).expect("cold start snapshot");
+    for item in &snap.recent_items {
+        if item.id == "ffi-a-spoof" || item.id == "ffi-a-missing" {
+            assert!(item.decryption_locked);
+            assert_eq!(item.title, ENCRYPTED_TITLE_PLACEHOLDER);
+            assert_eq!(item.content_inline, None);
+        }
     }
 }
