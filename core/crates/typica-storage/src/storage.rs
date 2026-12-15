@@ -1,5 +1,5 @@
 use crate::error::StorageError;
-use crate::fts::{augment_text_with_cjk_bigrams, build_fts_match_query, build_search_snippet};
+use crate::fts::{augment_text_for_fts, build_fts_match_query, build_search_snippet};
 use crate::models::{
     DateFilterField, ItemFilter, LocalSearchHit, LocalSearchQuery, LocalSearchResult,
 };
@@ -1470,8 +1470,8 @@ impl Storage {
 
         let limit_idx = values.len() + 1;
         let offset_idx = values.len() + 2;
-        values.push(SqlValue::Integer(query.limit as i64));
-        values.push(SqlValue::Integer(query.offset as i64));
+        values.push(SqlValue::Integer(query.limit.min(i64::MAX as usize) as i64));
+        values.push(SqlValue::Integer(query.offset.min(i64::MAX as usize) as i64));
 
         let data_sql = format!(
             "SELECT i.id, i.folder_id, i.kind, i.mime_type, i.title, i.content_inline, i.extracted_text,
@@ -1578,10 +1578,32 @@ impl Storage {
 
         let mut unpaged = query.clone();
         unpaged.offset = 0;
-        unpaged.limit = 10_000;
+        unpaged.limit = if query.limit == 0 {
+            0
+        } else {
+            query
+                .offset
+                .saturating_add(query.limit)
+                .min(i64::MAX as usize)
+        };
 
-        let mut merged: Vec<LocalSearchHit> = self.search_fts(&unpaged)?.results;
-        merged.extend(vault_idx.search(&unpaged)?.results);
+        let persistent = self.search_fts(&unpaged)?;
+        let vault_res = vault_idx.search(&unpaged)?;
+        let total = persistent.total.saturating_add(vault_res.total);
+
+        if total == 0 || query.limit == 0 || query.offset >= total {
+            return Ok(LocalSearchResult {
+                query: query.query.clone(),
+                total,
+                limit: query.limit,
+                offset: query.offset,
+                results: Vec::new(),
+            });
+        }
+
+        let mut merged = Vec::with_capacity(persistent.results.len() + vault_res.results.len());
+        merged.extend(persistent.results);
+        merged.extend(vault_res.results);
         merged.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -1589,11 +1611,10 @@ impl Storage {
                 .then_with(|| a.item_id.cmp(&b.item_id))
         });
 
-        let total = merged.len();
-        let page = if query.offset >= total || query.limit == 0 {
+        let page = if query.offset >= merged.len() {
             Vec::new()
         } else {
-            let end = (query.offset + query.limit).min(total);
+            let end = query.offset.saturating_add(query.limit).min(merged.len());
             merged[query.offset..end].to_vec()
         };
 
@@ -1939,11 +1960,10 @@ fn sync_item_fts_tx(tx: &Transaction<'_>, item_id: &str) -> Result<(), StorageEr
     }
 
     let tag_names = fetch_item_tag_names_conn(tx, item_id)?;
-    let title = augment_text_with_cjk_bigrams(&item.title);
-    let content = augment_text_with_cjk_bigrams(item.content_inline.as_deref().unwrap_or(""));
-    let extracted_text =
-        augment_text_with_cjk_bigrams(item.extracted_text.as_deref().unwrap_or(""));
-    let tags_text = augment_text_with_cjk_bigrams(&tag_names.join(" "));
+    let title = augment_text_for_fts(&item.title);
+    let content = augment_text_for_fts(item.content_inline.as_deref().unwrap_or(""));
+    let extracted_text = augment_text_for_fts(item.extracted_text.as_deref().unwrap_or(""));
+    let tags_text = augment_text_for_fts(&tag_names.join(" "));
 
     tx.execute(
         "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
