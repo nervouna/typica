@@ -6,18 +6,18 @@ import {
   type AppEnv,
 } from "../auth/index";
 import { parseJsonBody } from "../lib/http";
+import { serializeConfig, type ConfigRow } from "../sync/entities";
+import {
+  buildConditionalSyncLogStatement,
+  buildSyncLogStatement,
+  runWithSyncSeq,
+  type SyncLogEntryInput,
+} from "../sync/log";
 
 const putConfigSchema = z.object({
   value: z.unknown(),
   base_revision: z.number().int().min(1).optional(),
 });
-
-type ConfigRow = {
-  key: string;
-  value_json: string;
-  revision: number;
-  updated_at: number;
-};
 
 export const configRoutes = new Hono<AppEnv>();
 
@@ -53,19 +53,7 @@ configRoutes.get(
       return c.json({ error: "Config entry not found" }, 404);
     }
 
-    let parsedValue: unknown = null;
-    try {
-      parsedValue = JSON.parse(row.value_json);
-    } catch {
-      parsedValue = row.value_json;
-    }
-
-    return c.json({
-      key: row.key,
-      value: parsedValue,
-      revision: row.revision,
-      updated_at: row.updated_at,
-    });
+    return c.json(serializeConfig(row));
   },
 );
 
@@ -100,12 +88,25 @@ configRoutes.put(
       if (bodyResult.data.base_revision !== undefined) {
         return c.json({ error: "Config entry not found for base_revision" }, 409);
       }
-      const inserted = await c.env.DB.prepare(
-        "INSERT INTO config_entries (key, value_json, revision, updated_at) VALUES (?, ?, 1, ?) ON CONFLICT(key) DO NOTHING",
-      )
-        .bind(key, valueJson, updatedAt)
-        .run();
-      if (inserted.meta.changes !== 1) {
+      try {
+        await runWithSyncSeq(c.env, async (seq) => {
+          const syncEntry: SyncLogEntryInput = {
+            seq,
+            entityType: "config",
+            entityId: key,
+            op: "upsert",
+            payload: { revision: 1 },
+            createdAt: updatedAt,
+          };
+          await c.env.DB.batch([
+            c.env.DB.prepare(
+              "INSERT INTO config_entries (key, value_json, revision, updated_at) VALUES (?, ?, 1, ?)",
+            ).bind(key, valueJson, updatedAt),
+            buildSyncLogStatement(c.env.DB, syncEntry),
+          ]);
+          return { value: true, broadcasts: [syncEntry] };
+        });
+      } catch {
         return c.json({ error: "Config revision conflict" }, 409);
       }
       return c.json({
@@ -131,13 +132,31 @@ configRoutes.put(
     }
 
     const nextRevision = existing.revision + 1;
-    const updated = await c.env.DB.prepare(
-      "UPDATE config_entries SET value_json = ?, revision = ?, updated_at = ? WHERE key = ? AND revision = ?",
-    )
-      .bind(valueJson, nextRevision, updatedAt, key, existing.revision)
-      .run();
+    const updatedOk = await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "config",
+        entityId: key,
+        op: "upsert",
+        payload: { revision: nextRevision },
+        createdAt: updatedAt,
+      };
+      const results = await c.env.DB.batch([
+        buildConditionalSyncLogStatement(
+          c.env.DB,
+          syncEntry,
+          "EXISTS (SELECT 1 FROM config_entries WHERE key = ? AND revision = ?)",
+          [key, existing.revision],
+        ),
+        c.env.DB.prepare(
+          "UPDATE config_entries SET value_json = ?, revision = ?, updated_at = ? WHERE key = ? AND revision = ?",
+        ).bind(valueJson, nextRevision, updatedAt, key, existing.revision),
+      ]);
+      const applied = results[1].meta.changes === 1;
+      return { value: applied, broadcasts: applied ? [syncEntry] : [] };
+    });
 
-    if (updated.meta.changes !== 1) {
+    if (!updatedOk) {
       return c.json({ error: "Config revision conflict" }, 409);
     }
 

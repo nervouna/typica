@@ -80,35 +80,84 @@ export async function loadItemTagNames(db: D1Database, itemId: string): Promise<
   return rows.results.map((r) => r.name);
 }
 
+export type FtsSyncPlan = {
+  item: FtsItemInput;
+  tagNames: string[] | null;
+};
+
+export async function prepareFtsSyncPlan(
+  db: D1Database,
+  item: FtsItemInput,
+  tagNames?: string[],
+): Promise<FtsSyncPlan> {
+  if (item.encryption_mode !== "none" || item.deleted_at !== null) {
+    return { item, tagNames: null };
+  }
+
+  const resolvedTags = tagNames ?? (await loadItemTagNames(db, item.id));
+  return { item, tagNames: resolvedTags };
+}
+
+export function buildFtsSyncStatementsFromPlan(
+  db: D1Database,
+  plan: FtsSyncPlan,
+  existsCondition?: { sql: string; bindings: Array<string | number | null> },
+): D1PreparedStatement[] {
+  const { item, tagNames } = plan;
+  const statements: D1PreparedStatement[] = [
+    existsCondition
+      ? db
+          .prepare(`DELETE FROM items_fts WHERE item_id = ? AND ${existsCondition.sql}`)
+          .bind(item.id, ...existsCondition.bindings)
+      : db.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(item.id),
+  ];
+
+  if (tagNames === null) {
+    return statements;
+  }
+
+  const title = augmentTextWithCjkBigrams(item.title);
+  const content = augmentTextWithCjkBigrams(item.content_inline ?? "");
+  const extractedText = augmentTextWithCjkBigrams(item.extracted_text ?? "");
+  const tagsText = augmentTextWithCjkBigrams(tagNames.join(" "));
+
+  statements.push(
+    existsCondition
+      ? db
+          .prepare(
+            `INSERT INTO items_fts (item_id, title, content, extracted_text, tags) SELECT ?, ?, ?, ?, ? WHERE ${existsCondition.sql}`,
+          )
+          .bind(
+            item.id,
+            title,
+            content,
+            extractedText,
+            tagsText,
+            ...existsCondition.bindings,
+          )
+      : db
+          .prepare(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags) VALUES (?, ?, ?, ?, ?)",
+          )
+          .bind(
+            item.id,
+            title,
+            content,
+            extractedText,
+            tagsText,
+          ),
+  );
+
+  return statements;
+}
+
 export async function buildFtsSyncStatements(
   db: D1Database,
   item: FtsItemInput,
   tagNames?: string[],
 ): Promise<D1PreparedStatement[]> {
-  const statements: D1PreparedStatement[] = [
-    db.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(item.id),
-  ];
-
-  if (item.encryption_mode !== "none" || item.deleted_at !== null) {
-    return statements;
-  }
-
-  const resolvedTags = tagNames ?? (await loadItemTagNames(db, item.id));
-  statements.push(
-    db
-      .prepare(
-        "INSERT INTO items_fts (item_id, title, content, extracted_text, tags) VALUES (?, ?, ?, ?, ?)",
-      )
-      .bind(
-        item.id,
-        augmentTextWithCjkBigrams(item.title),
-        augmentTextWithCjkBigrams(item.content_inline ?? ""),
-        augmentTextWithCjkBigrams(item.extracted_text ?? ""),
-        augmentTextWithCjkBigrams(resolvedTags.join(" ")),
-      ),
-  );
-
-  return statements;
+  const plan = await prepareFtsSyncPlan(db, item, tagNames);
+  return buildFtsSyncStatementsFromPlan(db, plan);
 }
 
 export function buildFtsMatchQuery(raw: string): string | null {

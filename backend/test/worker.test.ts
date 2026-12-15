@@ -160,10 +160,10 @@ describe("GET /health", () => {
 });
 
 describe("Stub exports", () => {
-  it("exposes SyncHub Durable Object stub", async () => {
+  it("exposes SyncHub Durable Object", async () => {
     const stub = testEnv.SYNC_HUB.getByName("singleton");
     const response = await stub.fetch("https://example.com/sync");
-    expect(response.status).toBe(501);
+    expect(response.status).toBe(404);
   });
 
   it("exposes queue handler stub that acknowledges messages", async () => {

@@ -33,6 +33,7 @@ async function resetAllTables() {
     testEnv.DB.prepare("DELETE FROM tags"),
     testEnv.DB.prepare("DELETE FROM folders"),
     testEnv.DB.prepare("DELETE FROM config_entries"),
+    testEnv.DB.prepare("DELETE FROM sync_mutations"),
     testEnv.DB.prepare("DELETE FROM sync_log"),
     testEnv.DB.prepare("DELETE FROM auth_rate_limits"),
     testEnv.DB.prepare("DELETE FROM auth_challenges"),
@@ -1822,5 +1823,214 @@ describe("Multimodal AI Queue pipeline and toggles (POST /v1/ai/reindex/:id)", (
     expect(afterRaceFail.data.revision).toBe(3);
     expect(afterRaceFail.data.ai_index_status).toBe("indexed");
     expect(afterRaceFail.data.metadata).toEqual({ source: "rev3" });
+  });
+
+  it("enqueues AI reindex jobs on REST item create, update, and restore, and excludes e2ee_v1", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const sentMessages: Array<{ itemId: string; revision?: number; trigger?: string }> = [];
+    const customEnv: Cloudflare.Env = {
+      ...testEnv,
+      AI_QUEUE: {
+        send: async (msg: unknown) => {
+          sentMessages.push(msg as { itemId: string; revision?: number; trigger?: string });
+        },
+        sendBatch: async () => {},
+      } as unknown as Queue<unknown>,
+    };
+
+    const created = await apiJson<{ id: string; revision: number }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      customEnv,
+      body: {
+        kind: "markdown",
+        title: "REST Queue Item",
+        content_inline: "initial content",
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.data.revision).toBe(1);
+    expect(sentMessages).toEqual([
+      { itemId: created.data.id, revision: 1, trigger: "create" },
+    ]);
+
+    const updated = await apiJson<{ id: string; revision: number }>(`/v1/items/${created.data.id}`, {
+      method: "PATCH",
+      token: ownerToken,
+      customEnv,
+      body: {
+        base_revision: 1,
+        title: "REST Queue Item Updated",
+        content_inline: "updated content",
+      },
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.data.revision).toBe(2);
+    expect(sentMessages).toEqual([
+      { itemId: created.data.id, revision: 1, trigger: "create" },
+      { itemId: created.data.id, revision: 2, trigger: "update" },
+    ]);
+
+    const restored = await apiJson<{ id: string; revision: number }>(
+      `/v1/items/${created.data.id}/restore/1`,
+      {
+        method: "POST",
+        token: ownerToken,
+        customEnv,
+        body: { base_revision: 2 },
+      },
+    );
+    expect(restored.status).toBe(200);
+    expect(restored.data.revision).toBe(3);
+    expect(sentMessages).toEqual([
+      { itemId: created.data.id, revision: 1, trigger: "create" },
+      { itemId: created.data.id, revision: 2, trigger: "update" },
+      { itemId: created.data.id, revision: 3, trigger: "restore" },
+    ]);
+
+    const vaultCreated = await apiJson<{ id: string; revision: number }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      customEnv,
+      body: {
+        kind: "markdown",
+        title: "[Encrypted]",
+        content_inline: "ciphertext-1",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: { nonce: "n1", wrapped_dek: "d1", key_id: "k1" },
+      },
+    });
+    expect(vaultCreated.status).toBe(201);
+
+    const vaultUpdated = await apiJson<{ id: string; revision: number }>(
+      `/v1/items/${vaultCreated.data.id}`,
+      {
+        method: "PATCH",
+        token: ownerToken,
+        customEnv,
+        body: {
+          base_revision: 1,
+          content_inline: "ciphertext-2",
+        },
+      },
+    );
+    expect(vaultUpdated.status).toBe(200);
+
+    const vaultRestored = await apiJson<{ id: string; revision: number }>(
+      `/v1/items/${vaultCreated.data.id}/restore/1`,
+      {
+        method: "POST",
+        token: ownerToken,
+        customEnv,
+        body: { base_revision: 2 },
+      },
+    );
+    expect(vaultRestored.status).toBe(200);
+    expect(sentMessages).toHaveLength(3);
+
+    const noQueueEnv = { ...testEnv, AI_QUEUE: undefined } as unknown as Cloudflare.Env;
+    const withoutQueue = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      customEnv: noQueueEnv,
+      body: {
+        kind: "markdown",
+        title: "No Queue Item",
+        content_inline: "graceful degrade",
+      },
+    });
+    expect(withoutQueue.status).toBe(201);
+  });
+
+  it("enqueues AI reindex and indexes CJK bigrams on sync push writes while excluding e2ee_v1", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const sentMessages: Array<{ itemId: string; revision?: number; trigger?: string }> = [];
+    const customEnv: Cloudflare.Env = {
+      ...testEnv,
+      AI_QUEUE: {
+        send: async (msg: unknown) => {
+          sentMessages.push(msg as { itemId: string; revision?: number; trigger?: string });
+        },
+        sendBatch: async () => {},
+      } as unknown as Queue<unknown>,
+    };
+
+    const createPush = await apiJson<{ results: Array<{ entity_id: string; revision: number }> }>(
+      "/v1/sync/push",
+      {
+        method: "POST",
+        token: ownerToken,
+        customEnv,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-sync-cjk-1",
+              entity_type: "item",
+              entity_id: "01JSYNCCJKITEM000000000001",
+              op: "upsert",
+              data: {
+                kind: "markdown",
+                title: "分布式数据库",
+                content_inline: "支持中文双字索引",
+              },
+            },
+            {
+              client_mutation_id: "mut-sync-e2ee-1",
+              entity_type: "item",
+              entity_id: "01JSYNCE2EEITEM00000000001",
+              op: "upsert",
+              data: {
+                kind: "markdown",
+                title: "[Encrypted]",
+                content_inline: "ciphertext",
+                encryption_mode: "e2ee_v1",
+                encryption_meta: { nonce: "n", wrapped_dek: "d", key_id: "k" },
+              },
+            },
+          ],
+        },
+      },
+    );
+    expect(createPush.status).toBe(200);
+    expect(sentMessages).toEqual([
+      { itemId: "01JSYNCCJKITEM000000000001", revision: 1, trigger: "sync_push" },
+    ]);
+
+    const updatePush = await apiJson<{ results: Array<{ entity_id: string; revision: number }> }>(
+      "/v1/sync/push",
+      {
+        method: "POST",
+        token: ownerToken,
+        customEnv,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-sync-cjk-2",
+              entity_type: "item",
+              entity_id: "01JSYNCCJKITEM000000000001",
+              op: "upsert",
+              base_revision: 1,
+              data: {
+                title: "分布式数据库架构",
+                content_inline: "支持中文双字检索与同步",
+              },
+            },
+          ],
+        },
+      },
+    );
+    expect(updatePush.status).toBe(200);
+    expect(sentMessages).toEqual([
+      { itemId: "01JSYNCCJKITEM000000000001", revision: 1, trigger: "sync_push" },
+      { itemId: "01JSYNCCJKITEM000000000001", revision: 2, trigger: "sync_push" },
+    ]);
+
+    const cjkSearch = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: { query: "双字检索", mode: "keyword" },
+    });
+    expect(cjkSearch.status).toBe(200);
+    expect(cjkSearch.data.results.map((r) => r.item_id)).toEqual(["01JSYNCCJKITEM000000000001"]);
   });
 });

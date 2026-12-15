@@ -74,42 +74,81 @@ async function fetchExistingItemIds(db: D1Database, candidateIds: string[]): Pro
   return existing;
 }
 
-export async function buildItemLinkStatements(
+export type ItemLinkPlan = {
+  sourceItemId: string;
+  links: ExtractedLink[];
+};
+
+export async function prepareItemLinkPlan(
   db: D1Database,
   sourceItemId: string,
   encryptionMode: string,
   contentInline: string | null,
-): Promise<D1PreparedStatement[]> {
-  const statements: D1PreparedStatement[] = [
-    db.prepare("DELETE FROM item_links WHERE source_item_id = ?").bind(sourceItemId),
-  ];
-
+): Promise<ItemLinkPlan> {
   if (encryptionMode !== "none" || !contentInline) {
-    return statements;
+    return { sourceItemId, links: [] };
   }
 
   const extracted = extractLinksFromText(contentInline).filter(
     (link) => link.targetId !== sourceItemId,
   );
   if (extracted.length === 0) {
-    return statements;
+    return { sourceItemId, links: [] };
   }
 
   const uniqueTargets = Array.from(new Set(extracted.map((link) => link.targetId)));
   const existingTargets = await fetchExistingItemIds(db, uniqueTargets);
 
-  for (const link of extracted) {
-    if (!existingTargets.has(link.targetId)) {
-      continue;
-    }
+  return {
+    sourceItemId,
+    links: extracted.filter((link) => existingTargets.has(link.targetId)),
+  };
+}
+
+export function buildItemLinkStatementsFromPlan(
+  db: D1Database,
+  plan: ItemLinkPlan,
+  existsCondition?: { sql: string; bindings: Array<string | number | null> },
+): D1PreparedStatement[] {
+  const statements: D1PreparedStatement[] = [
+    existsCondition
+      ? db
+          .prepare(`DELETE FROM item_links WHERE source_item_id = ? AND ${existsCondition.sql}`)
+          .bind(plan.sourceItemId, ...existsCondition.bindings)
+      : db.prepare("DELETE FROM item_links WHERE source_item_id = ?").bind(plan.sourceItemId),
+  ];
+
+  for (const link of plan.links) {
     statements.push(
-      db
-        .prepare(
-          "INSERT OR IGNORE INTO item_links (source_item_id, target_item_id, link_type, context_snippet) VALUES (?, ?, ?, ?)",
-        )
-        .bind(sourceItemId, link.targetId, link.linkType, link.contextSnippet),
+      existsCondition
+        ? db
+            .prepare(
+              `INSERT OR IGNORE INTO item_links (source_item_id, target_item_id, link_type, context_snippet) SELECT ?, ?, ?, ? WHERE ${existsCondition.sql}`,
+            )
+            .bind(
+              plan.sourceItemId,
+              link.targetId,
+              link.linkType,
+              link.contextSnippet,
+              ...existsCondition.bindings,
+            )
+        : db
+            .prepare(
+              "INSERT OR IGNORE INTO item_links (source_item_id, target_item_id, link_type, context_snippet) VALUES (?, ?, ?, ?)",
+            )
+            .bind(plan.sourceItemId, link.targetId, link.linkType, link.contextSnippet),
     );
   }
 
   return statements;
+}
+
+export async function buildItemLinkStatements(
+  db: D1Database,
+  sourceItemId: string,
+  encryptionMode: string,
+  contentInline: string | null,
+): Promise<D1PreparedStatement[]> {
+  const plan = await prepareItemLinkPlan(db, sourceItemId, encryptionMode, contentInline);
+  return buildItemLinkStatementsFromPlan(db, plan);
 }
