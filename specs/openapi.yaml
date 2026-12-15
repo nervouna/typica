@@ -1,0 +1,975 @@
+openapi: 3.1.0
+info:
+  title: Typica API
+  version: 0.1.0
+  description: RESTful API for Typica personal knowledge & media workspace on Cloudflare Workers.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+tags:
+  - name: Health
+  - name: Auth
+  - name: Folders
+  - name: Tags
+  - name: Items
+  - name: Graph
+  - name: Blobs
+  - name: Config
+  - name: Shares
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Health check
+      security: []
+      responses:
+        "200":
+          description: Service healthy
+        "503":
+          description: D1 unavailable
+  /v1/auth/setup:
+    post:
+      tags: [Auth]
+      summary: Bootstrap single-owner account
+      security: []
+      parameters:
+        - name: X-Bootstrap-Secret
+          in: header
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, minLength: 8 }
+                device_name: { type: string }
+                bootstrap_secret: { type: string }
+      responses:
+        "201":
+          description: Owner initialized and session token issued
+        "403":
+          description: Invalid bootstrap secret
+        "409":
+          description: Owner account already exists
+        "503":
+          description: Bootstrap secret not configured
+  /v1/auth/login/password:
+    post:
+      tags: [Auth]
+      summary: Owner password login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                device_name: { type: string }
+      responses:
+        "200":
+          description: Session token issued
+        "401":
+          description: Invalid credentials
+        "429":
+          description: Rate limited
+  /v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current bearer token
+      responses:
+        "200":
+          description: Token revoked
+        "401":
+          description: Unauthorized
+  /v1/auth/passkey/register/options:
+    post:
+      tags: [Auth]
+      summary: Generate WebAuthn registration options (owner scope)
+      responses:
+        "200":
+          description: Registration challenge and options
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden or origin not allowed
+  /v1/auth/passkey/register/verify:
+    post:
+      tags: [Auth]
+      summary: Verify WebAuthn passkey registration (owner scope)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                challenge_id: { type: string }
+                device_name: { type: string }
+                response: { type: object }
+      responses:
+        "201":
+          description: Passkey enrolled
+        "400":
+          description: Verification failed
+        "409":
+          description: Passkey already registered
+  /v1/auth/passkey/login/options:
+    post:
+      tags: [Auth]
+      summary: Generate WebAuthn authentication options
+      security: []
+      responses:
+        "200":
+          description: Authentication challenge and options
+        "403":
+          description: Origin not allowed
+  /v1/auth/passkey/login/verify:
+    post:
+      tags: [Auth]
+      summary: Verify WebAuthn passkey authentication
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                challenge_id: { type: string }
+                response: { type: object }
+      responses:
+        "200":
+          description: Session token issued
+        "401":
+          description: Authentication failed
+  /v1/auth/tokens:
+    get:
+      tags: [Auth]
+      summary: List API/MCP/session tokens (owner scope)
+      responses:
+        "200":
+          description: Token list
+    post:
+      tags: [Auth]
+      summary: Create scoped PAT or MCP token (owner scope)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes]
+              properties:
+                name: { type: string }
+                token_type: { type: string, enum: [session, pat, mcp] }
+                scopes:
+                  type: array
+                  items: { type: string, enum: ["items:read", "items:write", "search", "ai:read", "owner"] }
+                folder_scope:
+                  type: [array, "null"]
+                  items: { type: string }
+                expires_in_seconds: { type: integer }
+                expires_at: { type: integer }
+      responses:
+        "201":
+          description: Token created
+    delete:
+      tags: [Auth]
+      summary: Revoke token by query id or JSON body id (owner scope)
+      parameters:
+        - name: id
+          in: query
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                id: { type: string }
+      responses:
+        "200":
+          description: Token revoked
+        "404":
+          description: Token not found
+  /v1/auth/tokens/{id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke token by path id (owner scope)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Token revoked
+        "404":
+          description: Token not found
+  /v1/auth/vault/params:
+    get:
+      tags: [Auth]
+      summary: Get E2EE vault KDF parameters (owner scope)
+      responses:
+        "200":
+          description: Vault parameters
+        "404":
+          description: Owner not initialized
+  /v1/auth/vault/setup:
+    put:
+      tags: [Auth]
+      summary: Configure E2EE vault KDF salt and key check (owner scope)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vault_kdf_salt, vault_key_check]
+              properties:
+                vault_kdf_salt: { type: string }
+                vault_key_check: { type: string }
+                overwrite: { type: boolean }
+      responses:
+        "200":
+          description: Vault parameters stored
+        "409":
+          description: Vault already configured
+  /v1/folders:
+    get:
+      tags: [Folders]
+      summary: List folders
+      parameters:
+        - name: include_deleted
+          in: query
+          schema: { type: boolean }
+        - name: parent_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Folder list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  folders:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Folder"
+    post:
+      tags: [Folders]
+      summary: Create folder
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FolderCreate"
+      responses:
+        "201":
+          description: Created folder
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Folder"
+        "403":
+          description: Forbidden
+        "409":
+          description: Conflict
+  /v1/folders/{id}:
+    patch:
+      tags: [Folders]
+      summary: Update folder
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FolderPatch"
+      responses:
+        "200":
+          description: Updated folder
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Folder"
+        "400":
+          description: Invalid hierarchy or validation error
+        "404":
+          description: Folder not found
+    delete:
+      tags: [Folders]
+      summary: Soft delete or permanently delete folder
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: permanent
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Deleted folder
+        "403":
+          description: Forbidden
+        "404":
+          description: Folder not found
+  /v1/tags:
+    get:
+      tags: [Tags]
+      summary: List tags
+      parameters:
+        - name: include_deleted
+          in: query
+          schema: { type: boolean }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Tag list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tags:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Tag"
+    post:
+      tags: [Tags]
+      summary: Create tag
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                id: { type: string }
+                name: { type: string }
+                color: { type: [string, "null"] }
+      responses:
+        "201":
+          description: Created tag
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Tag"
+        "409":
+          description: Tag already exists
+  /v1/tags/{id}:
+    delete:
+      tags: [Tags]
+      summary: Soft delete or permanently delete tag
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: permanent
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Deleted tag
+        "403":
+          description: Forbidden
+        "404":
+          description: Tag not found
+  /v1/items:
+    get:
+      tags: [Items]
+      summary: List, filter, and paginate items
+      parameters:
+        - name: folder_id
+          in: query
+          schema: { type: string }
+        - name: kind
+          in: query
+          schema: { $ref: "#/components/schemas/ItemKind" }
+        - name: tag
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: pinned
+          in: query
+          schema: { type: boolean }
+        - name: include_deleted
+          in: query
+          schema: { type: boolean }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        "200":
+          description: Paginated item list
+    post:
+      tags: [Items]
+      summary: Create item
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ItemCreate"
+      responses:
+        "201":
+          description: Created item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemDetail"
+        "413":
+          description: Inline content exceeds 256 KB limit
+  /v1/items/{id}:
+    get:
+      tags: [Items]
+      summary: Get full item metadata, content, tags, and links
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Item details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemDetail"
+        "404":
+          description: Item not found
+    patch:
+      tags: [Items]
+      summary: Partially update item with optimistic concurrency check
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ItemPatch"
+      responses:
+        "200":
+          description: Updated item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemDetail"
+        "409":
+          description: Revision conflict
+        "413":
+          description: Inline content exceeds 256 KB limit
+    delete:
+      tags: [Items]
+      summary: Soft delete item (or permanent delete with owner scope)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: permanent
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Deleted item
+        "403":
+          description: Forbidden
+        "404":
+          description: Item not found
+  /v1/items/{id}/revisions:
+    get:
+      tags: [Items]
+      summary: List item revisions
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Revision list
+        "404":
+          description: Item not found
+  /v1/items/{id}/restore/{rev}:
+    post:
+      tags: [Items]
+      summary: Restore item to a prior revision
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: rev
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                base_revision: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Restored item
+        "404":
+          description: Item or revision not found
+        "409":
+          description: Revision conflict
+  /v1/items/{id}/backlinks:
+    get:
+      tags: [Items, Graph]
+      summary: Get incoming backlinks and outgoing links for an item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Item links
+        "404":
+          description: Item not found
+  /v1/items/{id}/query:
+    post:
+      tags: [Items]
+      summary: Structured query/slice on non-E2EE item (line range, JSONPath, JSONL)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ItemQueryRequest"
+      responses:
+        "200":
+          description: Structured query result
+        "400":
+          description: Invalid query parameters
+        "403":
+          description: Forbidden (folder denied or e2ee_v1 vault item)
+        "404":
+          description: Item or blob not found
+        "422":
+          description: Item content could not be parsed
+  /v1/graph:
+    get:
+      tags: [Graph]
+      summary: Get workspace knowledge graph nodes and edges
+      parameters:
+        - name: folder_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Graph nodes and edges
+  /v1/config/{key}:
+    get:
+      tags: [Config]
+      summary: Get synced config entry
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Config value
+        "404":
+          description: Not found
+    put:
+      tags: [Config]
+      summary: Upsert synced config entry
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                value: {}
+                base_revision: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Config updated
+        "409":
+          description: Revision conflict
+  /v1/shares:
+    get:
+      tags: [Shares]
+      summary: List public share links
+      parameters:
+        - name: item_id
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Share list
+    post:
+      tags: [Shares]
+      summary: Create public read-only share link (rejects e2ee_v1 items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [item_id]
+              properties:
+                item_id: { type: string }
+                slug: { type: string }
+                password: { type: [string, "null"] }
+                expires_in_seconds: { type: integer }
+                expires_at: { type: integer }
+                allow_download: { type: boolean, default: true }
+      responses:
+        "201":
+          description: Share created
+        "403":
+          description: Forbidden (including e2ee_v1 vault items)
+        "409":
+          description: Slug already exists
+  /v1/shares/{slug}:
+    delete:
+      tags: [Shares]
+      summary: Revoke public share link
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Share revoked
+        "404":
+          description: Share not found
+  /s/{slug}:
+    get:
+      tags: [Shares]
+      summary: Public read-only view of a shared non-E2EE item
+      security:
+        - {}
+        - sharePasswordHeader: []
+        - shareBasicAuth: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+        - name: password
+          in: query
+          schema: { type: string }
+        - name: download
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Public item payload or raw download
+        "401":
+          description: Share password required
+        "403":
+          description: Invalid password, download disallowed, or e2ee_v1 item
+        "404":
+          description: Share or item not found
+        "410":
+          description: Share revoked or expired
+  /v1/blobs/presign:
+    post:
+      tags: [Blobs]
+      summary: Request upload instructions or deduplicate existing content-addressed blob
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256, byte_size]
+              properties:
+                sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+                mime_type: { type: string }
+                byte_size: { type: integer, minimum: 0 }
+                is_encrypted: { type: boolean }
+      responses:
+        "200":
+          description: Upload target or deduplicated blob record
+        "400":
+          description: Invalid SHA-256
+  /v1/blobs/upload/{sha256}:
+    put:
+      tags: [Blobs]
+      summary: Upload blob bytes to R2 with SHA-256 verification and deduplication
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Deduplicated existing R2 object
+        "201":
+          description: Uploaded to R2
+        "400":
+          description: Invalid SHA-256
+        "422":
+          description: SHA-256 mismatch
+  /v1/blobs/commit:
+    post:
+      tags: [Blobs]
+      summary: Commit uploaded R2 object into D1 blobs table
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256]
+              properties:
+                sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+                mime_type: { type: string }
+                byte_size: { type: integer, minimum: 0 }
+                is_encrypted: { type: boolean }
+                thumb_r2_key: { type: [string, "null"] }
+      responses:
+        "200":
+          description: Already committed (deduplicated)
+        "201":
+          description: Blob committed
+        "404":
+          description: Uploaded R2 object not found
+        "422":
+          description: Size mismatch
+  /v1/blobs/{sha256}:
+    get:
+      tags: [Blobs]
+      summary: Stream blob from R2 with full HTTP Range / 206 Partial Content support
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+        - name: Range
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: Full blob bytes
+        "206":
+          description: Partial content byte range
+        "404":
+          description: Blob not found
+        "416":
+          description: Range Not Satisfiable
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    sharePasswordHeader:
+      type: apiKey
+      in: header
+      name: X-Share-Password
+    shareBasicAuth:
+      type: http
+      scheme: basic
+  schemas:
+    ItemKind:
+      type: string
+      enum: [markdown, plaintext, link, html, json, jsonl, xml, image, audio, video, file]
+    Folder:
+      type: object
+      properties:
+        id: { type: string }
+        parent_id: { type: [string, "null"] }
+        name: { type: string }
+        icon: { type: [string, "null"] }
+        sort_order: { type: integer }
+        is_vault: { type: boolean }
+        ai_index_policy: { type: string, enum: [inherit, enabled, disabled] }
+        created_at: { type: integer }
+        updated_at: { type: integer }
+        deleted_at: { type: [integer, "null"] }
+    FolderCreate:
+      type: object
+      required: [name]
+      properties:
+        id: { type: string }
+        parent_id: { type: [string, "null"] }
+        name: { type: string }
+        icon: { type: [string, "null"] }
+        sort_order: { type: integer }
+        is_vault: { type: boolean }
+        ai_index_policy: { type: string, enum: [inherit, enabled, disabled] }
+    FolderPatch:
+      type: object
+      properties:
+        parent_id: { type: [string, "null"] }
+        name: { type: string }
+        icon: { type: [string, "null"] }
+        sort_order: { type: integer }
+        is_vault: { type: boolean }
+        ai_index_policy: { type: string, enum: [inherit, enabled, disabled] }
+    Tag:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        color: { type: [string, "null"] }
+        created_at: { type: integer }
+        deleted_at: { type: [integer, "null"] }
+    ItemCreate:
+      type: object
+      required: [kind]
+      properties:
+        id: { type: string }
+        folder_id: { type: [string, "null"] }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        mime_type: { type: string }
+        title: { type: string }
+        content_inline: { type: [string, "null"] }
+        blob_sha256: { type: [string, "null"] }
+        metadata: { type: object, additionalProperties: true }
+        extracted_text: { type: [string, "null"] }
+        encryption_mode: { type: string, enum: [none, e2ee_v1], default: none }
+        encryption_meta: { type: [object, "null"], additionalProperties: true }
+        ai_index_status: { type: string, enum: [disabled, pending, indexed, failed] }
+        pinned: { type: boolean }
+        tags:
+          type: array
+          items: { type: string }
+        tag_ids:
+          type: array
+          items: { type: string }
+    ItemPatch:
+      type: object
+      required: [base_revision]
+      properties:
+        base_revision: { type: integer, minimum: 1 }
+        folder_id: { type: [string, "null"] }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        mime_type: { type: string }
+        title: { type: string }
+        content_inline: { type: [string, "null"] }
+        blob_sha256: { type: [string, "null"] }
+        metadata: { type: object, additionalProperties: true }
+        extracted_text: { type: [string, "null"] }
+        encryption_mode: { type: string, enum: [none, e2ee_v1] }
+        encryption_meta: { type: [object, "null"], additionalProperties: true }
+        ai_index_status: { type: string, enum: [disabled, pending, indexed, failed] }
+        pinned: { type: boolean }
+        tags:
+          type: array
+          items: { type: string }
+        tag_ids:
+          type: array
+          items: { type: string }
+    ItemDetail:
+      type: object
+      properties:
+        id: { type: string }
+        folder_id: { type: [string, "null"] }
+        kind: { $ref: "#/components/schemas/ItemKind" }
+        mime_type: { type: string }
+        title: { type: string }
+        content_inline: { type: [string, "null"] }
+        blob_sha256: { type: [string, "null"] }
+        blob_url: { type: [string, "null"] }
+        byte_size: { type: integer }
+        metadata: { type: object, additionalProperties: true }
+        extracted_text: { type: [string, "null"] }
+        encryption_mode: { type: string, enum: [none, e2ee_v1] }
+        encryption_meta: { type: [object, "null"], additionalProperties: true }
+        ai_index_status: { type: string, enum: [disabled, pending, indexed, failed] }
+        revision: { type: integer }
+        pinned: { type: boolean }
+        created_at: { type: integer }
+        updated_at: { type: integer }
+        deleted_at: { type: [integer, "null"] }
+        tags:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              name: { type: string }
+              color: { type: [string, "null"] }
+        backlinks:
+          type: array
+          items: { type: object }
+        outgoing_links:
+          type: array
+          items: { type: object }
+    ItemQueryRequest:
+      type: object
+      properties:
+        mode: { type: string, enum: [lines, jsonpath, jsonl] }
+        start_line: { type: integer, minimum: 1 }
+        end_line: { type: integer, minimum: 1 }
+        max_lines: { type: integer, minimum: 1 }
+        jsonpath: { type: string }
+        fields:
+          type: array
+          items: { type: string }
+        filters:
+          type: array
+          items:
+            type: object
+            required: [field, op]
+            properties:
+              field: { type: string }
+              op: { type: string, enum: [eq, neq, contains, gt, gte, lt, lte, in, exists] }
+              value: {}
+        where: { type: object, additionalProperties: true }
+        offset: { type: integer, minimum: 0, default: 0 }
+        limit: { type: integer, minimum: 1, maximum: 500, default: 50 }
