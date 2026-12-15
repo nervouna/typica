@@ -2,7 +2,7 @@ use crate::error::StorageError;
 use rusqlite::Connection;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_0001: &str = r#"
 CREATE TABLE IF NOT EXISTS folders (
@@ -189,6 +189,16 @@ pub fn apply_migrations(conn: &mut Connection) -> Result<(), StorageError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             rusqlite::params![1i64, "0001_initial", current_epoch_ms()],
+        )?;
+        tx.commit()?;
+    }
+
+    if current_version < 2 {
+        let tx = conn.transaction()?;
+        crate::storage::rebuild_persistent_fts_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![2i64, "0002_fts_trailing_cjk_backfill", current_epoch_ms()],
         )?;
         tx.commit()?;
     }

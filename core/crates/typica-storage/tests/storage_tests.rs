@@ -10,9 +10,9 @@ use typica_model::{
     MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
-    BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, OutboxStatus, Storage, StorageError,
-    VaultSearchIndex, augment_text_for_fts, augment_text_with_cjk_bigrams, build_fts_match_query,
-    exponential_backoff_ms, extract_cjk_bigrams, extract_cjk_fts_tokens,
+    BlobCache, CURRENT_SCHEMA_VERSION, DateFilterField, ItemFilter, LocalSearchQuery, OutboxStatus,
+    Storage, StorageError, VaultSearchIndex, augment_text_for_fts, augment_text_with_cjk_bigrams,
+    build_fts_match_query, exponential_backoff_ms, extract_cjk_bigrams, extract_cjk_fts_tokens,
 };
 
 #[test]
@@ -1341,6 +1341,217 @@ fn trailing_cjk_single_char_search_succeeds_while_preserving_bigram_compat() {
         .unwrap();
     assert_eq!(hit_secret.total, 1);
     assert_eq!(hit_secret.results[0].item_id, vault_item_id);
+}
+
+#[test]
+fn reopening_legacy_fts_db_backfills_trailing_cjk_tokens_without_leaking_encrypted_or_deleted() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("legacy_fts.db");
+
+    let active_item_id = "01JLEGACYCJK00000000000001";
+    let deleted_item_id = "01JLEGACYCJK00000000000002";
+    let encrypted_item_id = "01JLEGACYCJK00000000000003";
+
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("legacy-backfill-vault", &salt).unwrap();
+
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(active_item_id.to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some("中文筆記".to_owned()),
+                    content_inline: Some("日本語テスト and Rust記".to_owned()),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: Some("한국어검색".to_owned()),
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: Some(vec!["標籤".to_owned(), "舊籤".to_owned()]),
+                    tag_ids: None,
+                },
+                "owner",
+                1_000,
+            )
+            .unwrap();
+        let gone_tag = storage.get_tag_by_name("舊籤").unwrap().unwrap();
+        storage.delete_tag(&gone_tag.id, false, 1_500).unwrap();
+
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(deleted_item_id.to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some("已刪除筆記".to_owned()),
+                    content_inline: Some("已刪除內容".to_owned()),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                2_000,
+            )
+            .unwrap();
+        storage
+            .delete_item(deleted_item_id, false, "owner", 2_500)
+            .unwrap();
+
+        let encrypted =
+            encrypt_inline_item(&vmk, "k1", encrypted_item_id, "秘密筆記", Some("秘密內容"))
+                .unwrap();
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(encrypted_item_id.to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                    content_inline: encrypted.content_inline,
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::E2eeV1,
+                    encryption_meta: Some(
+                        serde_json::to_value(&encrypted.encryption_meta).unwrap(),
+                    ),
+                    ai_index_status: Some(AiIndexStatus::Disabled),
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                3_000,
+            )
+            .unwrap();
+    }
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DELETE FROM schema_migrations WHERE version > 1", [])
+            .unwrap();
+        conn.execute("DELETE FROM items_fts", []).unwrap();
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                active_item_id,
+                augment_text_with_cjk_bigrams("中文筆記"),
+                augment_text_with_cjk_bigrams("日本語テスト and Rust記"),
+                augment_text_with_cjk_bigrams("한국어검색"),
+                augment_text_with_cjk_bigrams("標籤"),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                deleted_item_id,
+                augment_text_with_cjk_bigrams("已刪除筆記"),
+                augment_text_with_cjk_bigrams("已刪除內容"),
+                "",
+                "",
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![encrypted_item_id, "秘密筆記", "秘密內容", "", ""],
+        )
+        .unwrap();
+
+        let pre_gi: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH ?1",
+                [build_fts_match_query("記").unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_gi, 0);
+        let pre_bigram: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM items_fts WHERE items_fts MATCH ?1",
+                [build_fts_match_query("筆記").unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre_bigram, 2);
+    }
+
+    {
+        let reopened = Storage::open(&db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 2);
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        for q in [
+            "記",
+            "ト",
+            "색",
+            "籤",
+            "中文",
+            "筆記",
+            "テスト",
+            "검색",
+            "標籤",
+        ] {
+            let res = reopened.search_fts(&LocalSearchQuery::new(q)).unwrap();
+            assert_eq!(res.total, 1, "expected 1 backfilled hit for query {q}");
+            assert_eq!(res.results[0].item_id, active_item_id);
+        }
+
+        for isolated in ["舊籤", "已刪除", "除", "秘密"] {
+            let res = reopened
+                .search_fts(&LocalSearchQuery::new(isolated))
+                .unwrap();
+            assert_eq!(res.total, 0, "expected 0 persistent hits for {isolated}");
+        }
+
+        assert_eq!(reopened.raw_fts_count_for_item(active_item_id).unwrap(), 1);
+        assert_eq!(reopened.raw_fts_count_for_item(deleted_item_id).unwrap(), 0);
+        assert_eq!(
+            reopened.raw_fts_count_for_item(encrypted_item_id).unwrap(),
+            0
+        );
+    }
+
+    let reopened_again = Storage::open(&db_path).unwrap();
+    assert_eq!(
+        reopened_again.schema_version().unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        reopened_again
+            .raw_fts_count_for_item(active_item_id)
+            .unwrap(),
+        1
+    );
+    let persistent_gi = reopened_again
+        .search_fts(&LocalSearchQuery::new("記"))
+        .unwrap();
+    assert_eq!(persistent_gi.total, 1);
+    assert_eq!(persistent_gi.results[0].item_id, active_item_id);
+
+    let vault_idx = VaultSearchIndex::unlock_from_storage(&reopened_again, &vmk).unwrap();
+    let combined_gi = reopened_again
+        .search_with_vault(&LocalSearchQuery::new("記"), Some(&vault_idx))
+        .unwrap();
+    assert_eq!(combined_gi.total, 2);
 }
 
 #[test]
