@@ -70,12 +70,15 @@ fi
 
 rm -rf "$JNI_LIBS_DIR"
 mkdir -p "$JNI_LIBS_DIR"
-cargo ndk \
-  -t arm64-v8a \
-  -t armeabi-v7a \
-  -t x86_64 \
-  -o "$JNI_LIBS_DIR" \
-  build --manifest-path "$CORE_DIR/Cargo.toml" -p typica-ffi $CARGO_PROFILE_FLAG
+(
+  cd "$CORE_DIR"
+  cargo ndk \
+    -t arm64-v8a \
+    -t armeabi-v7a \
+    -t x86_64 \
+    -o "$JNI_LIBS_DIR" \
+    build -p typica-ffi $CARGO_PROFILE_FLAG
+)
 
 for abi in arm64-v8a armeabi-v7a x86_64; do
   if [ ! -s "$JNI_LIBS_DIR/$abi/libtypica_ffi.so" ]; then
