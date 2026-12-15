@@ -244,7 +244,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate {
         private var currentItemId: String?
-        private var markdownDocument: FfiMarkdownDocument
+        private var markdownDocument: FfiMarkdownDocument?
+        private var parsedSource: String?
         private let attributeMapper = MarkdownAttributeMapper()
         private let keymapCoordinator: TypicaKeymapCoordinator
         private var currentTheme: WorkspaceTheme
@@ -275,7 +276,13 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             onCommand: @escaping (String) -> Void
         ) {
             self.currentItemId = itemId
-            self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
+            if (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+                self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
+                self.parsedSource = initialText
+            } else {
+                self.markdownDocument = nil
+                self.parsedSource = nil
+            }
             self.currentTheme = theme
             self.keymapCoordinator = keymapCoordinator
             self.onTextChange = onTextChange
@@ -354,7 +361,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 }
                 if textChanged {
                     textView.string = text
-                    markdownDocument = FfiMarkdownDocument.parse(source: text)
+                    updateParsedDocument(for: text)
                 }
                 let ns = text as NSString
                 let clampedLoc = max(0, min(selectionStart, ns.length))
@@ -383,16 +390,25 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 return
             }
             let currentSource = textStorage.string
+            guard (currentSource as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length else {
+                markdownDocument = nil
+                parsedSource = nil
+                return
+            }
             let oldEnd = editedRange.location + max(0, editedRange.length - delta)
             let replacement = (currentSource as NSString).substring(with: editedRange)
-            if let updated = try? markdownDocument.applyUtf16Edit(
-                utf16Start: UInt32(editedRange.location),
-                utf16End: UInt32(oldEnd),
-                replacement: replacement
-            ), updated.source == currentSource {
+            if let existingDoc = markdownDocument,
+               parsedSource != nil,
+               let updated = try? existingDoc.applyUtf16Edit(
+                   utf16Start: UInt32(editedRange.location),
+                   utf16End: UInt32(oldEnd),
+                   replacement: replacement
+               ), updated.source == currentSource {
+                parsedSource = currentSource
                 return
             }
             markdownDocument = FfiMarkdownDocument.parse(source: currentSource)
+            parsedSource = currentSource
         }
 
         func textDidChange(_ notification: Notification) {
@@ -439,7 +455,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             guard let scrollView = containerScrollView else {
                 return
             }
-            if let textView, let layoutManager = textView.textLayoutManager {
+            if offset > 0, let textView, let layoutManager = textView.textLayoutManager {
                 layoutManager.ensureLayout(for: layoutManager.documentRange)
                 textView.layoutSubtreeIfNeeded()
                 scrollView.layoutSubtreeIfNeeded()
@@ -478,18 +494,41 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             textView.textContainerInset = NSSize(width: horizontalInset, height: 20)
         }
 
+        private func updateParsedDocument(for source: String) {
+            if (source as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+                markdownDocument = FfiMarkdownDocument.parse(source: source)
+                parsedSource = source
+            } else {
+                markdownDocument = nil
+                parsedSource = nil
+            }
+        }
+
         private func restyleDocument() {
             guard let textView, let storage = textView.textStorage else {
                 return
             }
-            if markdownDocument.source() != textView.string {
-                markdownDocument = FfiMarkdownDocument.parse(source: textView.string)
+            let currentText = textView.string
+            let doc: FfiMarkdownDocument?
+            if (currentText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+                if parsedSource != currentText || markdownDocument == nil {
+                    let parsed = FfiMarkdownDocument.parse(source: currentText)
+                    markdownDocument = parsed
+                    parsedSource = currentText
+                    doc = parsed
+                } else {
+                    doc = markdownDocument
+                }
+            } else {
+                markdownDocument = nil
+                parsedSource = nil
+                doc = nil
             }
             let marked: NSRange? = textView.hasMarkedText() ? textView.markedRange() : nil
             isApplyingAttributes = true
             attributeMapper.applyAttributes(
                 to: storage,
-                document: markdownDocument,
+                document: doc,
                 theme: currentTheme,
                 activeSelection: textView.selectedRange(),
                 preservingMarkedRange: marked
@@ -725,7 +764,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate, @preconcurrency NSTextStorageDelegate {
         private var currentItemId: String?
-        private var markdownDocument: FfiMarkdownDocument
+        private var markdownDocument: FfiMarkdownDocument?
+        private var parsedSource: String?
         private let attributeMapper = MarkdownAttributeMapper()
         private let keymapCoordinator: TypicaKeymapCoordinator
         private var currentTheme: WorkspaceTheme
@@ -755,7 +795,13 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             onCommand: @escaping (String) -> Void
         ) {
             self.currentItemId = itemId
-            self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
+            if (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+                self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
+                self.parsedSource = initialText
+            } else {
+                self.markdownDocument = nil
+                self.parsedSource = nil
+            }
             self.currentTheme = theme
             self.keymapCoordinator = keymapCoordinator
             self.onTextChange = onTextChange
@@ -816,7 +862,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 }
                 if textChanged {
                     textView.text = text
-                    markdownDocument = FfiMarkdownDocument.parse(source: text)
+                    updateParsedDocument(for: text)
                 }
                 let ns = text as NSString
                 let clampedLoc = max(0, min(selectionStart, ns.length))
@@ -824,10 +870,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
                 lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
-                if let layoutManager = textView.textLayoutManager {
-                    layoutManager.ensureLayout(for: layoutManager.documentRange)
+                if scrollOffset > 0 {
+                    if let layoutManager = textView.textLayoutManager {
+                        layoutManager.ensureLayout(for: layoutManager.documentRange)
+                    }
+                    textView.layoutIfNeeded()
                 }
-                textView.layoutIfNeeded()
                 textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
                 isSyncingFromSwiftUI = false
             } else if themeChanged {
@@ -849,16 +897,25 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 return
             }
             let currentSource = textStorage.string
+            guard (currentSource as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length else {
+                markdownDocument = nil
+                parsedSource = nil
+                return
+            }
             let oldEnd = editedRange.location + max(0, editedRange.length - delta)
             let replacement = (currentSource as NSString).substring(with: editedRange)
-            if let updated = try? markdownDocument.applyUtf16Edit(
-                utf16Start: UInt32(editedRange.location),
-                utf16End: UInt32(oldEnd),
-                replacement: replacement
-            ), updated.source == currentSource {
+            if let existingDoc = markdownDocument,
+               parsedSource != nil,
+               let updated = try? existingDoc.applyUtf16Edit(
+                   utf16Start: UInt32(editedRange.location),
+                   utf16End: UInt32(oldEnd),
+                   replacement: replacement
+               ), updated.source == currentSource {
+                parsedSource = currentSource
                 return
             }
             markdownDocument = FfiMarkdownDocument.parse(source: currentSource)
+            parsedSource = currentSource
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -924,18 +981,40 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             )
         }
 
+        private func updateParsedDocument(for source: String) {
+            if (source as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+                markdownDocument = FfiMarkdownDocument.parse(source: source)
+                parsedSource = source
+            } else {
+                markdownDocument = nil
+                parsedSource = nil
+            }
+        }
+
         private func restyleDocument() {
             guard let textView else {
                 return
             }
             let currentText = textView.text ?? ""
-            if markdownDocument.source() != currentText {
-                markdownDocument = FfiMarkdownDocument.parse(source: currentText)
+            let doc: FfiMarkdownDocument?
+            if (currentText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+                if parsedSource != currentText || markdownDocument == nil {
+                    let parsed = FfiMarkdownDocument.parse(source: currentText)
+                    markdownDocument = parsed
+                    parsedSource = currentText
+                    doc = parsed
+                } else {
+                    doc = markdownDocument
+                }
+            } else {
+                markdownDocument = nil
+                parsedSource = nil
+                doc = nil
             }
             isApplyingAttributes = true
             attributeMapper.applyAttributes(
                 to: textView.textStorage,
-                document: markdownDocument,
+                document: doc,
                 theme: currentTheme,
                 activeSelection: textView.selectedRange,
                 preservingMarkedRange: textView.markedNSRange()

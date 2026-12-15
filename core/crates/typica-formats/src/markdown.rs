@@ -1400,19 +1400,61 @@ fn char_at(s: &str, idx: usize) -> Option<char> {
     s[idx..].chars().next()
 }
 
+const MAX_INLINE_NESTING_DEPTH: usize = 32;
+const MAX_LINK_PAREN_DEPTH: usize = 32;
+const MAX_DELIMITER_SCAN_BYTES: usize = 16_384;
+const MIN_INLINE_SCAN_BUDGET: usize = 8_192;
+const MAX_INLINE_SCAN_BUDGET: usize = 1_048_576;
+const INLINE_SCAN_BUDGET_FACTOR: usize = 8;
+
+struct InlineScanBudget {
+    remaining: usize,
+}
+
+impl InlineScanBudget {
+    fn for_span(len: usize) -> Self {
+        Self {
+            remaining: len
+                .saturating_mul(INLINE_SCAN_BUDGET_FACTOR)
+                .clamp(MIN_INLINE_SCAN_BUDGET, MAX_INLINE_SCAN_BUDGET),
+        }
+    }
+
+    fn try_step(&mut self, steps: usize) -> bool {
+        if self.remaining < steps {
+            self.remaining = 0;
+            return false;
+        }
+        self.remaining -= steps;
+        true
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
 fn find_inline_code_end(
     line: &str,
     after_open: usize,
     end: usize,
     tick_count: usize,
+    budget: &mut InlineScanBudget,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
+    let scan_limit = end.min(after_open.saturating_add(MAX_DELIMITER_SCAN_BYTES));
     let mut i = after_open;
-    while i < end {
+    while i < scan_limit {
+        if !budget.try_step(1) {
+            return None;
+        }
         if bytes[i] == b'`' {
             let mut count = 0usize;
             while i + count < end && bytes[i + count] == b'`' {
                 count += 1;
+            }
+            if count > 1 && !budget.try_step(count - 1) {
+                return None;
             }
             if count == tick_count {
                 return Some(i);
@@ -1425,12 +1467,22 @@ fn find_inline_code_end(
     None
 }
 
-fn find_inline_math_end(line: &str, after_open: usize, end: usize) -> Option<usize> {
+fn find_inline_math_end(
+    line: &str,
+    after_open: usize,
+    end: usize,
+    budget: &mut InlineScanBudget,
+) -> Option<usize> {
     let bytes = line.as_bytes();
+    let scan_limit = end.min(after_open.saturating_add(MAX_DELIMITER_SCAN_BYTES));
     let mut i = after_open;
-    while i < end {
+    while i < scan_limit {
+        if !budget.try_step(1) {
+            return None;
+        }
         if bytes[i] == b'\\' && i + 1 < end {
-            i += 2;
+            let adv = 1 + char_at(line, i + 1).map_or(1, char::len_utf8);
+            i += adv;
             continue;
         }
         if bytes[i] == b'`' {
@@ -1438,7 +1490,10 @@ fn find_inline_math_end(line: &str, after_open: usize, end: usize) -> Option<usi
             while i + count < end && bytes[i + count] == b'`' {
                 count += 1;
             }
-            if let Some(close) = find_inline_code_end(line, i + count, end, count) {
+            if count > 1 && !budget.try_step(count - 1) {
+                return None;
+            }
+            if let Some(close) = find_inline_code_end(line, i + count, end, count, budget) {
                 i = close + count;
                 continue;
             }
@@ -1447,6 +1502,7 @@ fn find_inline_math_end(line: &str, after_open: usize, end: usize) -> Option<usi
         }
         if bytes[i] == b'$' {
             if i + 1 < end && bytes[i + 1] == b'$' {
+                let _ = budget.try_step(1);
                 i += 2;
                 continue;
             }
@@ -1476,10 +1532,19 @@ fn parse_wikilink_parts(raw: &str) -> (String, Option<String>, Option<String>, O
     (target_id, anchor, alias_part, pipe_offset)
 }
 
-fn find_closing_double_bracket(line: &str, start: usize, end: usize) -> Option<usize> {
+fn find_closing_double_bracket(
+    line: &str,
+    start: usize,
+    end: usize,
+    budget: &mut InlineScanBudget,
+) -> Option<usize> {
     let bytes = line.as_bytes();
+    let scan_limit = end.min(start.saturating_add(MAX_DELIMITER_SCAN_BYTES));
     let mut i = start;
-    while i + 1 < end {
+    while i + 1 < scan_limit {
+        if !budget.try_step(1) {
+            return None;
+        }
         if bytes[i] == b'[' {
             return None;
         }
@@ -1494,13 +1559,27 @@ fn find_closing_double_bracket(line: &str, start: usize, end: usize) -> Option<u
     None
 }
 
-fn find_closing_bracket(line: &str, open_bracket: usize, end: usize) -> Option<usize> {
+fn find_closing_bracket(
+    line: &str,
+    open_bracket: usize,
+    end: usize,
+    max_depth: usize,
+    budget: &mut InlineScanBudget,
+) -> Option<usize> {
+    if max_depth == 0 {
+        return None;
+    }
     let bytes = line.as_bytes();
+    let scan_limit = end.min(open_bracket.saturating_add(MAX_DELIMITER_SCAN_BYTES));
     let mut depth = 0usize;
     let mut i = open_bracket;
-    while i < end {
+    while i < scan_limit {
+        if !budget.try_step(1) {
+            return None;
+        }
         if bytes[i] == b'\\' && i + 1 < end {
-            i += 2;
+            let adv = 1 + char_at(line, i + 1).map_or(1, char::len_utf8);
+            i += adv;
             continue;
         }
         if bytes[i] == b'`' {
@@ -1508,7 +1587,10 @@ fn find_closing_bracket(line: &str, open_bracket: usize, end: usize) -> Option<u
             while i + count < end && bytes[i + count] == b'`' {
                 count += 1;
             }
-            if let Some(close) = find_inline_code_end(line, i + count, end, count) {
+            if count > 1 && !budget.try_step(count - 1) {
+                return None;
+            }
+            if let Some(close) = find_inline_code_end(line, i + count, end, count, budget) {
                 i = close + count;
                 continue;
             }
@@ -1517,6 +1599,9 @@ fn find_closing_bracket(line: &str, open_bracket: usize, end: usize) -> Option<u
         }
         if bytes[i] == b'[' {
             depth += 1;
+            if depth > max_depth {
+                return None;
+            }
         } else if bytes[i] == b']' {
             depth = depth.saturating_sub(1);
             if depth == 0 {
@@ -1524,6 +1609,28 @@ fn find_closing_bracket(line: &str, open_bracket: usize, end: usize) -> Option<u
             }
         }
         i += 1;
+    }
+    None
+}
+
+fn find_autolink_close(
+    line: &str,
+    start: usize,
+    end: usize,
+    budget: &mut InlineScanBudget,
+) -> Option<usize> {
+    let mut scanned = 0usize;
+    for (rel_idx, ch) in line[start..end].char_indices() {
+        if scanned >= MAX_DELIMITER_SCAN_BYTES || !budget.try_step(1) {
+            return None;
+        }
+        if ch == '>' {
+            return Some(start + rel_idx);
+        }
+        if ch == '<' || ch.is_whitespace() {
+            return None;
+        }
+        scanned += ch.len_utf8();
     }
     None
 }
@@ -1602,21 +1709,33 @@ enum LinkDestScanState {
     Trailing,
 }
 
-fn find_link_paren_close(line: &str, open_paren: usize, end: usize) -> Option<usize> {
+fn find_link_paren_close(
+    line: &str,
+    open_paren: usize,
+    end: usize,
+    budget: &mut InlineScanBudget,
+) -> Option<usize> {
     if open_paren >= end || line.as_bytes()[open_paren] != b'(' {
         return None;
     }
     let mut depth = 1usize;
     let mut state = LinkDestScanState::LeadingWs;
     let mut i = open_paren + 1;
+    let mut scanned = 0usize;
     while let Some(ch) = line[i..end].chars().next() {
+        if scanned >= MAX_DELIMITER_SCAN_BYTES || !budget.try_step(1) {
+            return None;
+        }
         let ch_len = ch.len_utf8();
+        scanned += ch_len;
         if ch == '\\' {
             if let Some(escaped) = line[i + 1..end].chars().next() {
                 if state == LinkDestScanState::LeadingWs {
                     state = LinkDestScanState::BareDest;
                 }
-                i += 1 + escaped.len_utf8();
+                let esc_len = escaped.len_utf8();
+                scanned += esc_len;
+                i += 1 + esc_len;
                 continue;
             }
             return None;
@@ -1716,6 +1835,9 @@ fn find_link_paren_close(line: &str, open_paren: usize, end: usize) -> Option<us
                 }
             }
         }
+        if depth > MAX_LINK_PAREN_DEPTH {
+            return None;
+        }
         i += ch_len;
     }
     None
@@ -1727,12 +1849,18 @@ fn find_emphasis_close(
     end: usize,
     delim: u8,
     delim_len: usize,
+    budget: &mut InlineScanBudget,
 ) -> Option<usize> {
     let bytes = line.as_bytes();
+    let scan_limit = end.min(after_open.saturating_add(MAX_DELIMITER_SCAN_BYTES));
     let mut i = after_open;
-    while i < end {
+    while i < scan_limit {
+        if !budget.try_step(1) {
+            return None;
+        }
         if bytes[i] == b'\\' && i + 1 < end {
-            i += 2;
+            let adv = 1 + char_at(line, i + 1).map_or(1, char::len_utf8);
+            i += adv;
             continue;
         }
         if bytes[i] == b'`' {
@@ -1740,7 +1868,10 @@ fn find_emphasis_close(
             while i + count < end && bytes[i + count] == b'`' {
                 count += 1;
             }
-            if let Some(close) = find_inline_code_end(line, i + count, end, count) {
+            if count > 1 && !budget.try_step(count - 1) {
+                return None;
+            }
+            if let Some(close) = find_inline_code_end(line, i + count, end, count, budget) {
                 i = close + count;
                 continue;
             }
@@ -1751,6 +1882,9 @@ fn find_emphasis_close(
             let mut run = 0usize;
             while i + run < end && bytes[i + run] == delim {
                 run += 1;
+            }
+            if run > 1 && !budget.try_step(run - 1) {
+                return None;
             }
             if run == delim_len && i > after_open {
                 let prev_ws = char_before(line, i).is_some_and(char::is_whitespace);
@@ -1783,10 +1917,31 @@ fn parse_inline_spans(
     end: usize,
     out: &mut Vec<MarkdownSpan>,
 ) {
+    let mut budget = InlineScanBudget::for_span(end.saturating_sub(start));
+    parse_inline_spans_with_budget(line, mapper, start, end, 0, &mut budget, out);
+    let _ = mapper.to_utf16(end);
+}
+
+fn parse_inline_spans_with_budget(
+    line: &str,
+    mapper: &LineMapper,
+    start: usize,
+    end: usize,
+    depth: usize,
+    budget: &mut InlineScanBudget,
+    out: &mut Vec<MarkdownSpan>,
+) {
+    if depth >= MAX_INLINE_NESTING_DEPTH || budget.is_exhausted() {
+        return;
+    }
+    let remaining_depth = MAX_INLINE_NESTING_DEPTH - depth;
     let bytes = line.as_bytes();
     let mut i = start;
 
     while i < end {
+        if !budget.try_step(1) {
+            break;
+        }
         if bytes[i] == b'\\' && i + 1 < end && is_ascii_punct(bytes[i + 1]) {
             i += 2;
             continue;
@@ -1797,7 +1952,12 @@ fn parse_inline_spans(
             while i + tick_count < end && bytes[i + tick_count] == b'`' {
                 tick_count += 1;
             }
-            if let Some(close_pos) = find_inline_code_end(line, i + tick_count, end, tick_count) {
+            if tick_count > 1 && !budget.try_step(tick_count - 1) {
+                break;
+            }
+            if let Some(close_pos) =
+                find_inline_code_end(line, i + tick_count, end, tick_count, budget)
+            {
                 let content_start = i + tick_count;
                 let full_end = close_pos + tick_count;
                 out.push(MarkdownSpan {
@@ -1823,7 +1983,7 @@ fn parse_inline_spans(
             }
             if i + 1 < end
                 && !bytes[i + 1].is_ascii_whitespace()
-                && let Some(close_pos) = find_inline_math_end(line, i + 1, end)
+                && let Some(close_pos) = find_inline_math_end(line, i + 1, end, budget)
             {
                 out.push(MarkdownSpan {
                     kind: MarkdownSpanKind::InlineMath,
@@ -1845,7 +2005,7 @@ fn parse_inline_spans(
             && i + 2 < end
             && bytes[i + 1] == b'['
             && bytes[i + 2] == b'['
-            && let Some(close_pos) = find_closing_double_bracket(line, i + 3, end)
+            && let Some(close_pos) = find_closing_double_bracket(line, i + 3, end, budget)
         {
             let raw = &line[i + 3..close_pos];
             let (target_id, anchor, alias, pipe_offset) = parse_wikilink_parts(raw);
@@ -1879,7 +2039,7 @@ fn parse_inline_spans(
         if i + 1 < end
             && bytes[i] == b'['
             && bytes[i + 1] == b'['
-            && let Some(close_pos) = find_closing_double_bracket(line, i + 2, end)
+            && let Some(close_pos) = find_closing_double_bracket(line, i + 2, end, budget)
         {
             let raw = &line[i + 2..close_pos];
             let (target_id, anchor, alias, pipe_offset) = parse_wikilink_parts(raw);
@@ -1913,9 +2073,10 @@ fn parse_inline_spans(
         if bytes[i] == b'!'
             && i + 1 < end
             && bytes[i + 1] == b'['
-            && let Some(close_bracket) = find_closing_bracket(line, i + 1, end)
+            && let Some(close_bracket) =
+                find_closing_bracket(line, i + 1, end, remaining_depth, budget)
             && bytes.get(close_bracket + 1) == Some(&b'(')
-            && let Some(close_paren) = find_link_paren_close(line, close_bracket + 1, end)
+            && let Some(close_paren) = find_link_paren_close(line, close_bracket + 1, end, budget)
             && let Some((url, title)) =
                 parse_link_destination(&line[close_bracket + 2..close_paren])
         {
@@ -1935,9 +2096,9 @@ fn parse_inline_spans(
         }
 
         if bytes[i] == b'['
-            && let Some(close_bracket) = find_closing_bracket(line, i, end)
+            && let Some(close_bracket) = find_closing_bracket(line, i, end, remaining_depth, budget)
             && bytes.get(close_bracket + 1) == Some(&b'(')
-            && let Some(close_paren) = find_link_paren_close(line, close_bracket + 1, end)
+            && let Some(close_paren) = find_link_paren_close(line, close_bracket + 1, end, budget)
             && let Some((url, title)) =
                 parse_link_destination(&line[close_bracket + 2..close_paren])
         {
@@ -1951,44 +2112,52 @@ fn parse_inline_spans(
                     mapper.span_range(close_bracket, full_end),
                 ],
             });
-            parse_inline_spans(line, mapper, i + 1, close_bracket, out);
+            parse_inline_spans_with_budget(
+                line,
+                mapper,
+                i + 1,
+                close_bracket,
+                depth + 1,
+                budget,
+                out,
+            );
             i = full_end;
             continue;
         }
 
         if bytes[i] == b'<'
-            && let Some(rel_gt) = line[i + 1..end].find('>')
+            && let Some(gt_pos) = find_autolink_close(line, i + 1, end, budget)
         {
-            let inner = &line[i + 1..i + 1 + rel_gt];
+            let inner = &line[i + 1..gt_pos];
             if !inner.chars().any(char::is_whitespace) {
                 if let Some(target) = inner.strip_prefix("typica://item/") {
                     if !target.is_empty() && target.bytes().all(is_typica_id_byte) {
-                        let full_end = i + 1 + rel_gt + 1;
+                        let full_end = gt_pos + 1;
                         out.push(MarkdownSpan {
                             kind: MarkdownSpanKind::TypicaUri {
                                 target_id: target.to_owned(),
                             },
                             range: mapper.span_range(i, full_end),
-                            content_range: Some(mapper.span_range(i + 1, i + 1 + rel_gt)),
+                            content_range: Some(mapper.span_range(i + 1, gt_pos)),
                             syntax_ranges: vec![
                                 mapper.span_range(i, i + 1),
-                                mapper.span_range(i + 1 + rel_gt, full_end),
+                                mapper.span_range(gt_pos, full_end),
                             ],
                         });
                         i = full_end;
                         continue;
                     }
                 } else if inner.starts_with("https://") || inner.starts_with("http://") {
-                    let full_end = i + 1 + rel_gt + 1;
+                    let full_end = gt_pos + 1;
                     out.push(MarkdownSpan {
                         kind: MarkdownSpanKind::Autolink {
                             url: inner.to_owned(),
                         },
                         range: mapper.span_range(i, full_end),
-                        content_range: Some(mapper.span_range(i + 1, i + 1 + rel_gt)),
+                        content_range: Some(mapper.span_range(i + 1, gt_pos)),
                         syntax_ranges: vec![
                             mapper.span_range(i, i + 1),
-                            mapper.span_range(i + 1 + rel_gt, full_end),
+                            mapper.span_range(gt_pos, full_end),
                         ],
                     });
                     i = full_end;
@@ -2025,6 +2194,9 @@ fn parse_inline_spans(
             while i + run < end && bytes[i + run] == delim {
                 run += 1;
             }
+            if run > 1 && !budget.try_step(run - 1) {
+                break;
+            }
             let target_len = if delim == b'~' { 2 } else { run.min(3) };
             let prev_alnum = char_before(line, i).is_some_and(char::is_alphanumeric);
             let next_ws = char_at(line, i + run).is_some_and(char::is_whitespace);
@@ -2037,7 +2209,7 @@ fn parse_inline_spans(
             if can_open
                 && run == target_len
                 && let Some(close_pos) =
-                    find_emphasis_close(line, i + target_len, end, delim, target_len)
+                    find_emphasis_close(line, i + target_len, end, delim, target_len, budget)
             {
                 let kind = match (delim, target_len) {
                     (b'~', 2) => MarkdownSpanKind::Strikethrough,
@@ -2056,7 +2228,15 @@ fn parse_inline_spans(
                         mapper.span_range(close_pos, full_end),
                     ],
                 });
-                parse_inline_spans(line, mapper, content_start, close_pos, out);
+                parse_inline_spans_with_budget(
+                    line,
+                    mapper,
+                    content_start,
+                    close_pos,
+                    depth + 1,
+                    budget,
+                    out,
+                );
                 i = full_end;
                 continue;
             }
@@ -2070,5 +2250,4 @@ fn parse_inline_spans(
             break;
         }
     }
-    let _ = mapper.to_utf16(end);
 }

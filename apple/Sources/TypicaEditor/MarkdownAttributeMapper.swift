@@ -16,6 +16,12 @@ public enum TypicaAttributedKeys {
 
 @MainActor
 public final class MarkdownAttributeMapper {
+    public static let maxLivePreviewUTF16Length = 262_144
+    public static let maxStyledSpans = 4_096
+    public static let maxLinkBracketDepth = 32
+    public static let maxLinkSyntaxScanUTF16 = 16_384
+    public static let maxCjkAutoSpacingBoundaries = 4_096
+
     public init() {}
 
     public func resolveBaseProseFont(
@@ -67,17 +73,22 @@ public final class MarkdownAttributeMapper {
         theme: WorkspaceTheme,
         activeSelection: NSRange
     ) -> NSAttributedString {
-        let doc = document ?? FfiMarkdownDocument.parse(source: source)
         let result = NSMutableAttributedString(string: source)
+        let totalLen = (source as NSString).length
+        result.beginEditing()
         applyBaseAttributes(to: result, source: source, theme: theme)
-        applyMarkdownSpans(to: result, source: source, document: doc, theme: theme, activeSelection: activeSelection)
-        applyCjkLatinKerningIfNeeded(to: result, source: source, typography: theme.typography)
+        if totalLen > 0, totalLen <= Self.maxLivePreviewUTF16Length {
+            let doc = document ?? FfiMarkdownDocument.parse(source: source)
+            applyMarkdownSpans(to: result, source: source, document: doc, theme: theme, activeSelection: activeSelection)
+            applyCjkLatinKerningIfNeeded(to: result, source: source, typography: theme.typography)
+        }
+        result.endEditing()
         return result
     }
 
     public func applyAttributes(
         to textStorage: NSTextStorage,
-        document: FfiMarkdownDocument,
+        document: FfiMarkdownDocument?,
         theme: WorkspaceTheme,
         activeSelection: NSRange,
         preservingMarkedRange markedRange: NSRange? = nil
@@ -88,12 +99,21 @@ public final class MarkdownAttributeMapper {
             return
         }
 
-        let targetAttr = attributedString(
-            for: source,
-            document: document,
-            theme: theme,
-            activeSelection: activeSelection
-        )
+        let targetAttr: NSAttributedString
+        if length <= Self.maxLivePreviewUTF16Length {
+            targetAttr = attributedString(
+                for: source,
+                document: document,
+                theme: theme,
+                activeSelection: activeSelection
+            )
+        } else {
+            let baseOnly = NSMutableAttributedString(string: source)
+            baseOnly.beginEditing()
+            applyBaseAttributes(to: baseOnly, source: source, theme: theme)
+            baseOnly.endEditing()
+            targetAttr = baseOnly
+        }
 
         textStorage.beginEditing()
         defer { textStorage.endEditing() }
@@ -132,9 +152,12 @@ public final class MarkdownAttributeMapper {
     }
 
     public static func cjkLatinBoundaryLocations(in text: String) -> [Int] {
+        cjkLatinBoundaryLocations(in: text, limit: nil)
+    }
+
+    private static func cjkLatinBoundaryLocations(in text: String, limit: Int?) -> [Int] {
         var locations: [Int] = []
         var prevOffset = 0
-        var prevLength = 0
         var prevClass: BoundaryCharClass?
         var utf16Index = 0
 
@@ -146,13 +169,14 @@ public final class MarkdownAttributeMapper {
                     || (prevClass == .latinOrDigit && currentClass == .cjk)
                 if isCrossBoundary {
                     locations.append(prevOffset)
+                    if let limit, locations.count >= limit {
+                        break
+                    }
                 }
             }
             prevOffset = utf16Index
-            prevLength = scalarUtf16Len
             prevClass = currentClass
             utf16Index += scalarUtf16Len
-            _ = prevLength
         }
         return locations
     }
@@ -224,7 +248,7 @@ public final class MarkdownAttributeMapper {
         let length = ns.length
         let extraKern = CGFloat(max(1.5, typography.fontSize * 0.16))
         let totalKern = CGFloat(typography.letterSpacing) + extraKern
-        for loc in Self.cjkLatinBoundaryLocations(in: source) {
+        for loc in Self.cjkLatinBoundaryLocations(in: source, limit: Self.maxCjkAutoSpacingBoundaries) {
             guard loc >= 0, loc < length else {
                 continue
             }
@@ -278,7 +302,19 @@ public final class MarkdownAttributeMapper {
         let mutedSyntaxColor = TypicaColorParser.color(hex: theme.tokens.fgMuted, alpha: 0.28)
         let revealedSyntaxColor = TypicaColorParser.color(hex: theme.tokens.fgSecondary)
 
-        for ffiSpan in document.spans() {
+        let allSpans = document.spans()
+        let spansToApply: [FfiMarkdownSpan]
+        if allSpans.count > Self.maxStyledSpans {
+            let windowRadius = 16_384
+            let windowStart = max(0, clampedLoc - windowRadius)
+            let windowEnd = min(totalLen, activeEndLoc + windowRadius)
+            let visibleSpans = document.spansInUtf16Range(start: UInt32(windowStart), end: UInt32(windowEnd))
+            spansToApply = Array(visibleSpans.prefix(Self.maxStyledSpans))
+        } else {
+            spansToApply = allSpans
+        }
+
+        for ffiSpan in spansToApply {
             let start = Int(ffiSpan.utf16Start)
             let end = Int(ffiSpan.utf16End)
             guard start >= 0, end > start, end <= totalLen else {
@@ -811,17 +847,21 @@ public final class MarkdownAttributeMapper {
         guard spanRange.length >= 4, ns.character(at: start) == 0x005B else {
             return ([], nil)
         }
+        let scanEnd = min(end, start + Self.maxLinkSyntaxScanUTF16)
         var depth = 0
         var closeBracket: Int?
         var i = start
-        while i < end {
+        while i < scanEnd {
             let ch = ns.character(at: i)
-            if ch == 0x005C && i + 1 < end {
+            if ch == 0x005C && i + 1 < scanEnd {
                 i += 2
                 continue
             }
             if ch == 0x005B {
                 depth += 1
+                if depth > Self.maxLinkBracketDepth {
+                    return ([], nil)
+                }
             } else if ch == 0x005D {
                 depth -= 1
                 if depth == 0 {
