@@ -1,0 +1,922 @@
+use serde_json::json;
+use std::time::Instant;
+use tempfile::tempdir;
+use typica_crypto::{
+    KdfParams, derive_vault_master_key, encrypt_inline_item, generate_vault_salt_with_params,
+};
+use typica_model::{
+    AiIndexPolicy, AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode,
+    FolderCreate, FolderPatch, ItemCreate, ItemKind, ItemLink, ItemPatch, LinkType,
+    MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
+};
+use typica_storage::{
+    BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, OutboxStatus, Storage, StorageError,
+    VaultSearchIndex, augment_text_with_cjk_bigrams, build_fts_match_query, exponential_backoff_ms,
+    extract_cjk_bigrams,
+};
+
+#[test]
+fn temp_dir_sqlite_wal_cold_open_latency_and_schema() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("nested").join("typica.db");
+
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        assert_eq!(storage.journal_mode().unwrap().to_lowercase(), "wal");
+        assert!(storage.schema_version().unwrap() >= 1);
+
+        let tables = storage.table_names().unwrap();
+        for required in [
+            "folders",
+            "items",
+            "blobs",
+            "item_revisions",
+            "tags",
+            "item_tags",
+            "item_links",
+            "items_fts",
+            "config_entries",
+            "sync_state",
+            "mutation_outbox",
+            "blob_cache_entries",
+        ] {
+            assert!(
+                tables.iter().any(|name| name == required),
+                "missing table {required}"
+            );
+        }
+
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some("01JITEM0000000000000000001".to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some("Cold start note".to_owned()),
+                    content_inline: Some("# Hello Typica".to_owned()),
+                    blob_sha256: None,
+                    metadata: Some(json!({"word_count": 2})),
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(true),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                1_700_000_000_000,
+            )
+            .unwrap();
+    }
+
+    let start = Instant::now();
+    let reopened = Storage::open(&db_path).unwrap();
+    let item = reopened
+        .get_item("01JITEM0000000000000000001")
+        .unwrap()
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(reopened.journal_mode().unwrap().to_lowercase(), "wal");
+    assert_eq!(item.title, "Cold start note");
+    assert!(item.pinned);
+    assert!(
+        elapsed.as_millis() < 80,
+        "cold open + read took {}ms (>= 80ms)",
+        elapsed.as_millis()
+    );
+}
+
+#[test]
+fn folders_tags_links_revisions_config_and_sync_state_crud() {
+    let storage = Storage::open_in_memory().unwrap();
+
+    let root = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("01JFLD00000000000000000001".to_owned()),
+                parent_id: None,
+                name: "Research".to_owned(),
+                icon: Some(Some("book".to_owned())),
+                sort_order: Some(1),
+                is_vault: Some(false),
+                ai_index_policy: Some(AiIndexPolicy::Enabled),
+            },
+            1_000,
+        )
+        .unwrap();
+    assert_eq!(root.name, "Research");
+    assert_eq!(root.ai_index_policy, AiIndexPolicy::Enabled);
+
+    let child = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("01JFLD00000000000000000002".to_owned()),
+                parent_id: Some(Some(root.id.clone())),
+                name: "Papers".to_owned(),
+                icon: None,
+                sort_order: Some(2),
+                is_vault: None,
+                ai_index_policy: None,
+            },
+            1_100,
+        )
+        .unwrap();
+
+    let cycle_err = storage
+        .patch_folder(
+            &root.id,
+            FolderPatch {
+                parent_id: Some(Some(child.id.clone())),
+                ..Default::default()
+            },
+            1_200,
+        )
+        .unwrap_err();
+    assert!(matches!(cycle_err, StorageError::Validation(_)));
+
+    let folders = storage.list_folders(None, false).unwrap();
+    assert_eq!(folders.len(), 2);
+    let children = storage.list_folders(Some(&root.id), false).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, child.id);
+
+    let blob_sha = "a".repeat(64);
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: blob_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&blob_sha).unwrap(),
+            mime_type: "application/json".to_owned(),
+            byte_size: 42,
+            is_encrypted: false,
+            thumb_r2_key: None,
+            created_at: 1_250,
+        })
+        .unwrap();
+    assert_eq!(
+        storage.get_blob_meta(&blob_sha).unwrap().unwrap().byte_size,
+        42
+    );
+
+    let target = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JITEM00000000000000000T1".to_owned()),
+                folder_id: Some(root.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Target Paper".to_owned()),
+                content_inline: Some("Target body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: Some(AiIndexStatus::Indexed),
+                pinned: None,
+                tags: Some(vec!["ml/eval".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            1_300,
+        )
+        .unwrap();
+    assert_eq!(target.tags.len(), 1);
+    assert_eq!(target.tags[0].name, "ml/eval");
+
+    let source = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JITEM00000000000000000S1".to_owned()),
+                folder_id: Some(child.id.clone()),
+                kind: ItemKind::Json,
+                mime_type: None,
+                title: Some("Experiment".to_owned()),
+                content_inline: Some("{\"score\":0.95}".to_owned()),
+                blob_sha256: Some(blob_sha.clone()),
+                metadata: Some(json!({"run": 1})),
+                extracted_text: Some("Experiment summary".to_owned()),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: Some(vec!["ml/eval".to_owned(), "notes".to_owned()]),
+                tag_ids: None,
+            },
+            "mcp:claude",
+            1_400,
+        )
+        .unwrap();
+    assert_eq!(source.item.revision, 1);
+    assert_eq!(source.item.blob_url, Some(format!("/v1/blobs/{blob_sha}")));
+
+    storage
+        .set_item_links(
+            &source.item.id,
+            &[ItemLink {
+                source_item_id: source.item.id.clone(),
+                target_item_id: target.item.id.clone(),
+                link_type: LinkType::Reference,
+                context_snippet: Some("See [[Target Paper]]".to_owned()),
+            }],
+        )
+        .unwrap();
+
+    let target_detail = storage.get_item_detail(&target.item.id).unwrap().unwrap();
+    assert_eq!(target_detail.backlinks.len(), 1);
+    assert_eq!(target_detail.backlinks[0].source_item_id, source.item.id);
+    assert_eq!(target_detail.backlinks[0].item.title, "Experiment");
+
+    let conflict_err = storage
+        .patch_item(
+            &source.item.id,
+            ItemPatch {
+                base_revision: 99,
+                folder_id: None,
+                kind: None,
+                mime_type: None,
+                title: Some("Stale".to_owned()),
+                content_inline: None,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_450,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        conflict_err,
+        StorageError::RevisionConflict {
+            expected: 99,
+            actual: 1
+        }
+    ));
+
+    let patched = storage
+        .patch_item(
+            &source.item.id,
+            ItemPatch {
+                base_revision: 1,
+                folder_id: None,
+                kind: None,
+                mime_type: None,
+                title: Some("Experiment v2".to_owned()),
+                content_inline: Some(Some("{\"score\":0.99}".to_owned())),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(true),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_500,
+        )
+        .unwrap();
+    assert_eq!(patched.item.revision, 2);
+    assert_eq!(patched.item.title, "Experiment v2");
+    assert!(patched.item.pinned);
+
+    let revisions = storage.list_item_revisions(&source.item.id).unwrap();
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0].revision, 2);
+    assert_eq!(revisions[1].revision, 1);
+
+    let restored = storage
+        .restore_item_revision(&source.item.id, 1, "owner", 1_600)
+        .unwrap();
+    assert_eq!(restored.item.revision, 3);
+    assert_eq!(restored.item.title, "Experiment");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("{\"score\":0.95}")
+    );
+
+    let listed = storage
+        .list_items(&ItemFilter {
+            tag: Some("notes".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, source.item.id);
+
+    let oversize = "x".repeat(MAX_INLINE_CONTENT_BYTES + 1);
+    let too_large = storage
+        .create_item(
+            ItemCreate {
+                id: None,
+                folder_id: None,
+                kind: ItemKind::Plaintext,
+                mime_type: None,
+                title: Some("Huge".to_owned()),
+                content_inline: Some(oversize),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_700,
+        )
+        .unwrap_err();
+    assert!(matches!(too_large, StorageError::Model(_)));
+
+    let cfg1 = storage
+        .set_config("keymap.mode", json!("vim"), None, 1_800)
+        .unwrap();
+    assert_eq!(cfg1.revision, 1);
+    assert_eq!(
+        storage.get_config("keymap.mode").unwrap().unwrap().value,
+        json!("vim")
+    );
+    let cfg2 = storage
+        .set_config("keymap.mode", json!("emacs"), Some(1), 1_900)
+        .unwrap();
+    assert_eq!(cfg2.revision, 2);
+    assert_eq!(storage.list_configs(Some("keymap.")).unwrap().len(), 1);
+
+    assert_eq!(storage.last_synced_seq().unwrap(), 0);
+    storage.set_last_synced_seq(42, 2_000).unwrap();
+    assert_eq!(storage.last_synced_seq().unwrap(), 42);
+}
+
+#[test]
+fn cjk_bigram_tokenizer_and_backward_compatible_fts5_queries() {
+    assert_eq!(
+        extract_cjk_bigrams("深度学习与Rust"),
+        vec!["深度", "度学", "学习", "习与"]
+    );
+    assert_eq!(
+        extract_cjk_bigrams("東京スカイツリー"),
+        vec!["東京", "京ス", "スカ", "カイ", "イツ", "ツリ"]
+    );
+    assert_eq!(extract_cjk_bigrams("hello world"), Vec::<String>::new());
+
+    assert_eq!(
+        augment_text_with_cjk_bigrams("深度学习"),
+        "深度学习 深度 度学 学习"
+    );
+
+    assert_eq!(build_fts_match_query("   "), None);
+    assert_eq!(
+        build_fts_match_query("学习笔记"),
+        Some("((\"学习\" AND \"习笔\" AND \"笔记\") OR \"学习笔记\"*)".to_owned())
+    );
+    assert_eq!(
+        build_fts_match_query("中 Rust"),
+        Some("\"中\"* AND \"Rust\"".to_owned())
+    );
+    assert_eq!(
+        build_fts_match_query("\"quotes*\" test"),
+        Some("\"quotes\" AND \"test\"".to_owned())
+    );
+
+    let storage = Storage::open_in_memory().unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JCJK00000000000000000001".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("机器学习架构笔记".to_owned()),
+                content_inline: Some("基于大语言模型的本地知识库检索增强。".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: Some("日本語テストと한국어검색".to_owned()),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: Some(vec!["人工智能".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JCJK00000000000000000002".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Plaintext,
+                mime_type: None,
+                title: Some("Unrelated".to_owned()),
+                content_inline: Some("Shopping list: milk and coffee".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            2_000,
+        )
+        .unwrap();
+
+    for q in [
+        "学习架构",
+        "知识库",
+        "日本語",
+        "한국어",
+        "人工智能",
+        "coffee",
+    ] {
+        let res = storage
+            .search_fts(&LocalSearchQuery {
+                query: q.to_owned(),
+                folder_id: None,
+                kinds: Vec::new(),
+                tags: Vec::new(),
+                date_field: DateFilterField::UpdatedAt,
+                date_from: None,
+                date_to: None,
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(res.total, 1, "expected 1 hit for query {q}");
+    }
+
+    storage
+        .delete_item("01JCJK00000000000000000001", false, "owner", 3_000)
+        .unwrap();
+    let after_delete = storage
+        .search_fts(&LocalSearchQuery {
+            query: "知识库".to_owned(),
+            folder_id: None,
+            kinds: Vec::new(),
+            tags: Vec::new(),
+            date_field: DateFilterField::UpdatedAt,
+            date_from: None,
+            date_to: None,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(after_delete.total, 0);
+}
+
+#[test]
+fn e2ee_vault_fts_isolation_never_leaks_to_persistent_fts() {
+    let storage = Storage::open_in_memory().unwrap();
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("vault-secret-passphrase", &salt).unwrap();
+
+    let vault_item_id = "01JVAULT000000000000000001";
+    let secret_title = "Project Polaris Launch Codes";
+    let secret_body = "秘密代号北极星密钥在本地内存检索";
+    let encrypted = encrypt_inline_item(
+        &vmk,
+        "key-1",
+        vault_item_id,
+        secret_title,
+        Some(secret_body),
+    )
+    .unwrap();
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(vault_item_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: encrypted.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&encrypted.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: Some(vec!["vault-secret".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            5_000,
+        )
+        .unwrap();
+
+    assert_eq!(storage.raw_fts_count_for_item(vault_item_id).unwrap(), 0);
+
+    let locked_search = storage
+        .search_with_vault(
+            &LocalSearchQuery {
+                query: "北极星".to_owned(),
+                folder_id: None,
+                kinds: Vec::new(),
+                tags: Vec::new(),
+                date_field: DateFilterField::UpdatedAt,
+                date_from: None,
+                date_to: None,
+                limit: 10,
+                offset: 0,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(locked_search.total, 0);
+
+    let locked_cipher_search = storage
+        .search_fts(&LocalSearchQuery {
+            query: "vault-secret".to_owned(),
+            folder_id: None,
+            kinds: Vec::new(),
+            tags: Vec::new(),
+            date_field: DateFilterField::UpdatedAt,
+            date_from: None,
+            date_to: None,
+            limit: 10,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(locked_cipher_search.total, 0);
+
+    let vault_index = VaultSearchIndex::unlock_from_storage(&storage, &vmk).unwrap();
+    assert_eq!(vault_index.len().unwrap(), 1);
+
+    let unlocked_cjk = storage
+        .search_with_vault(
+            &LocalSearchQuery {
+                query: "北极星".to_owned(),
+                folder_id: None,
+                kinds: Vec::new(),
+                tags: Vec::new(),
+                date_field: DateFilterField::UpdatedAt,
+                date_from: None,
+                date_to: None,
+                limit: 10,
+                offset: 0,
+            },
+            Some(&vault_index),
+        )
+        .unwrap();
+    assert_eq!(unlocked_cjk.total, 1);
+    assert_eq!(unlocked_cjk.results[0].item_id, vault_item_id);
+    assert_eq!(unlocked_cjk.results[0].title, secret_title);
+    assert_eq!(
+        unlocked_cjk.results[0].encryption_mode,
+        EncryptionMode::E2eeV1
+    );
+
+    let unlocked_title = storage
+        .search_with_vault(
+            &LocalSearchQuery {
+                query: "Polaris".to_owned(),
+                folder_id: None,
+                kinds: Vec::new(),
+                tags: Vec::new(),
+                date_field: DateFilterField::UpdatedAt,
+                date_from: None,
+                date_to: None,
+                limit: 10,
+                offset: 0,
+            },
+            Some(&vault_index),
+        )
+        .unwrap();
+    assert_eq!(unlocked_title.total, 1);
+
+    assert_eq!(storage.raw_fts_count_for_item(vault_item_id).unwrap(), 0);
+    vault_index.lock();
+}
+
+#[test]
+fn mutation_outbox_fifo_ordering_ack_retry_and_recovery() {
+    let storage = Storage::open_in_memory().unwrap();
+
+    for i in 1..=3 {
+        let entry = storage
+            .enqueue_outbox(
+                &PushMutation {
+                    client_mutation_id: format!("mut-{i}"),
+                    entity_type: SyncEntityType::Item,
+                    entity_id: Some(format!("item-{i}")),
+                    op: SyncOp::Upsert,
+                    base_revision: Some(i as u64),
+                    permanent: None,
+                    data: Some(json!({"title": format!("Title {i}")})),
+                    payload: None,
+                },
+                1_000 + i,
+            )
+            .unwrap();
+        assert_eq!(entry.status, OutboxStatus::Pending);
+    }
+
+    let dup_err = storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-1".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: None,
+                payload: None,
+            },
+            1_010,
+        )
+        .unwrap_err();
+    assert!(matches!(dup_err, StorageError::DuplicateMutationId(_)));
+
+    assert_eq!(storage.count_outbox_pending().unwrap(), 3);
+    let batch = storage.peek_outbox(2, 1_010).unwrap();
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].client_mutation_id, "mut-1");
+    assert_eq!(batch[1].client_mutation_id, "mut-2");
+
+    let ids: Vec<i64> = batch.iter().map(|e| e.id).collect();
+    assert_eq!(storage.mark_outbox_in_flight(&ids, 1_020).unwrap(), 2);
+
+    let next_peek = storage.peek_outbox(10, 1_020).unwrap();
+    assert_eq!(next_peek.len(), 1);
+    assert_eq!(next_peek[0].client_mutation_id, "mut-3");
+
+    assert!(storage.mark_outbox_acked("mut-1", 1_030).unwrap());
+    let acked = storage.get_outbox_entry("mut-1").unwrap().unwrap();
+    assert_eq!(acked.status, OutboxStatus::Acked);
+
+    let delay = exponential_backoff_ms(0, 500, 30_000);
+    assert_eq!(delay, 500);
+    assert_eq!(exponential_backoff_ms(3, 500, 30_000), 4_000);
+
+    let retried = storage
+        .mark_outbox_retry("mut-2", "network timeout", 1_040, delay)
+        .unwrap();
+    assert_eq!(retried.status, OutboxStatus::Pending);
+    assert_eq!(retried.attempt_count, 1);
+    assert_eq!(retried.next_retry_at, 1_540);
+    assert_eq!(retried.last_error.as_deref(), Some("network timeout"));
+
+    let before_retry = storage.peek_outbox(10, 1_200).unwrap();
+    assert_eq!(
+        before_retry
+            .iter()
+            .map(|e| e.client_mutation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mut-3"]
+    );
+
+    let after_retry = storage.peek_outbox(10, 1_600).unwrap();
+    assert_eq!(
+        after_retry
+            .iter()
+            .map(|e| e.client_mutation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mut-2", "mut-3"]
+    );
+
+    storage
+        .mark_outbox_in_flight(&[after_retry[1].id], 1_650)
+        .unwrap();
+    assert_eq!(storage.requeue_in_flight(1_700).unwrap(), 1);
+    assert_eq!(
+        storage.get_outbox_entry("mut-3").unwrap().unwrap().status,
+        OutboxStatus::Pending
+    );
+
+    let failed = storage
+        .mark_outbox_failed("mut-3", "409 conflict", 1_750)
+        .unwrap();
+    assert_eq!(failed.status, OutboxStatus::Failed);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+    assert_eq!(storage.prune_acked_outbox(None).unwrap(), 1);
+    assert!(storage.get_outbox_entry("mut-1").unwrap().is_none());
+}
+
+#[test]
+fn r2_blob_cache_lru_eviction_and_pinning() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("meta.db")).unwrap();
+    let cache = BlobCache::new(dir.path().join("blobs"), 100).unwrap();
+
+    let b1 = vec![1u8; 40];
+    let b2 = vec![2u8; 40];
+    let b3 = vec![3u8; 40];
+
+    let e1 = cache.put(&storage, None, &b1, false, 100).unwrap();
+    let e2 = cache.put(&storage, None, &b2, true, 200).unwrap();
+    assert_eq!(cache.stats(&storage).unwrap().total_bytes, 80);
+
+    let wrong_sha = "0".repeat(64);
+    let mismatch = cache.put(&storage, Some(&wrong_sha), &b3, false, 250);
+    assert!(matches!(mismatch, Err(StorageError::Sha256Mismatch { .. })));
+
+    let e3 = cache.put(&storage, None, &b3, false, 300).unwrap();
+    let stats = cache.stats(&storage).unwrap();
+    assert_eq!(stats.total_bytes, 80);
+    assert!(cache.get(&storage, &e1.sha256, 350).unwrap().is_none());
+    assert!(!cache.blob_path(&e1.sha256).unwrap().exists());
+    assert_eq!(cache.get(&storage, &e2.sha256, 360).unwrap().unwrap(), b2);
+    assert_eq!(cache.get(&storage, &e3.sha256, 370).unwrap().unwrap(), b3);
+
+    let b4 = vec![4u8; 40];
+    let e4 = cache.put(&storage, None, &b4, false, 400).unwrap();
+    assert!(cache.get(&storage, &e3.sha256, 410).unwrap().is_none());
+    assert_eq!(cache.get(&storage, &e2.sha256, 420).unwrap().unwrap(), b2);
+    assert_eq!(cache.get(&storage, &e4.sha256, 430).unwrap().unwrap(), b4);
+
+    assert!(cache.pin(&storage, &e2.sha256, false).unwrap());
+    let b5 = vec![5u8; 40];
+    let e5 = cache.put(&storage, None, &b5, false, 500).unwrap();
+    assert!(cache.get(&storage, &e2.sha256, 510).unwrap().is_none());
+    assert_eq!(cache.get(&storage, &e4.sha256, 520).unwrap().unwrap(), b4);
+    assert_eq!(cache.get(&storage, &e5.sha256, 530).unwrap().unwrap(), b5);
+
+    let oversized = vec![9u8; 101];
+    let err = cache
+        .put(&storage, None, &oversized, false, 600)
+        .unwrap_err();
+    assert!(matches!(err, StorageError::CacheBudgetExceeded { .. }));
+}
+
+#[test]
+fn search_filters_tag_deletion_sync_upsert_and_transition_to_vault() {
+    let storage = Storage::open_in_memory().unwrap();
+
+    let tag = storage
+        .create_tag(Some("01JTAG00000000000000000001"), "alpha", None, 100)
+        .unwrap();
+    let folder = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("01JFLD00000000000000000010".to_owned()),
+                parent_id: None,
+                name: "Inbox".to_owned(),
+                icon: None,
+                sort_order: None,
+                is_vault: None,
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let created = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JITEM0000000000000000010".to_owned()),
+                folder_id: Some(folder.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Sync Replica Note".to_owned()),
+                content_inline: Some("Local search with filters".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: Some(vec![tag.id.clone()]),
+            },
+            "owner",
+            200,
+        )
+        .unwrap();
+
+    let mut q = LocalSearchQuery::new("filters");
+    q.folder_id = Some(folder.id.clone());
+    q.kinds = vec![ItemKind::Markdown];
+    q.tags = vec!["alpha".to_owned()];
+    q.date_from = Some(150);
+    q.date_to = Some(250);
+    assert_eq!(storage.search_fts(&q).unwrap().total, 1);
+
+    let mut tag_q = LocalSearchQuery::new("alpha");
+    assert_eq!(storage.search_fts(&tag_q).unwrap().total, 1);
+    storage.delete_tag(&tag.id, false, 300).unwrap();
+    assert_eq!(storage.search_fts(&tag_q).unwrap().total, 0);
+
+    tag_q.query = "Local".to_owned();
+    assert_eq!(storage.search_fts(&tag_q).unwrap().total, 1);
+
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("passphrase", &salt).unwrap();
+    let encrypted = encrypt_inline_item(
+        &vmk,
+        "k1",
+        &created.item.id,
+        "Sync Replica Note",
+        Some("Local search with filters"),
+    )
+    .unwrap();
+
+    storage
+        .patch_item(
+            &created.item.id,
+            ItemPatch {
+                base_revision: 1,
+                folder_id: None,
+                kind: None,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some(encrypted.content_inline),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(
+                    serde_json::to_value(&encrypted.encryption_meta).unwrap(),
+                )),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            400,
+        )
+        .unwrap();
+
+    assert_eq!(storage.raw_fts_count_for_item(&created.item.id).unwrap(), 0);
+    assert_eq!(storage.search_fts(&tag_q).unwrap().total, 0);
+
+    let mut vault_idx = VaultSearchIndex::unlock_from_storage(&storage, &vmk).unwrap();
+    assert_eq!(
+        storage
+            .search_with_vault(&tag_q, Some(&vault_idx))
+            .unwrap()
+            .total,
+        1
+    );
+    vault_idx.remove_item(&created.item.id).unwrap();
+    assert!(vault_idx.is_empty().unwrap());
+
+    let mut synced_item = created.item;
+    synced_item.title = "Updated via Sync".to_owned();
+    synced_item.content_inline = Some("Synced plaintext body".to_owned());
+    synced_item.encryption_mode = EncryptionMode::None;
+    synced_item.encryption_meta = None;
+    synced_item.revision = 5;
+    synced_item.updated_at = 500;
+    storage.upsert_item(&synced_item, &[], &[]).unwrap();
+    assert_eq!(storage.raw_fts_count_for_item(&synced_item.id).unwrap(), 1);
+    assert_eq!(
+        storage
+            .search_fts(&LocalSearchQuery::new("Synced"))
+            .unwrap()
+            .total,
+        1
+    );
+
+    assert!(!storage.delete_config("nonexistent").unwrap());
+    storage.delete_folder(&folder.id, false, 600).unwrap();
+    assert!(storage.list_folders(None, false).unwrap().is_empty());
+}
+
+#[test]
+fn blob_cache_get_path_remove_and_missing_disk_file_recovery() {
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("meta.db")).unwrap();
+    let cache = BlobCache::new(dir.path().join("blobs"), 200).unwrap();
+
+    let bytes = b"hello blob bytes".to_vec();
+    let entry = cache.put(&storage, None, &bytes, false, 100).unwrap();
+    let path = cache
+        .get_path(&storage, &entry.sha256, 200)
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(cache.list_entries(&storage).unwrap().len(), 1);
+
+    std::fs::remove_file(&path).unwrap();
+    assert!(cache.get(&storage, &entry.sha256, 300).unwrap().is_none());
+    assert!(cache.list_entries(&storage).unwrap().is_empty());
+
+    let entry2 = cache
+        .put(&storage, None, b"second blob", true, 400)
+        .unwrap();
+    assert!(cache.remove(&storage, &entry2.sha256).unwrap());
+    assert!(!cache.blob_path(&entry2.sha256).unwrap().exists());
+    assert_eq!(cache.stats(&storage).unwrap().entry_count, 0);
+}
