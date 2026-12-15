@@ -58,11 +58,21 @@ public struct TypicaWorkspaceView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
             .onAppear {
-                syncLayoutSelectionFromStore()
+                layout.bind(to: store)
                 layout.updateContainerMetrics(
                     width: proxy.size.width,
                     isCompactSizeClass: horizontalSizeClass == .compact
                 )
+            }
+            .onChange(of: store.selectedItemDetail) { _, newDetail in
+                layout.reconcile(with: newDetail)
+            }
+            .onChange(of: store.vaultUnlocked) { _, unlocked in
+                if !unlocked && store.selectedItemDetail == nil {
+                    layout.redactLockedDraft()
+                } else {
+                    layout.reconcile(with: store.selectedItemDetail)
+                }
             }
             .onChange(of: proxy.size.width) { _, newWidth in
                 layout.updateContainerMetrics(
@@ -400,38 +410,67 @@ public struct TypicaWorkspaceView: View {
     }
 
     private var detailEditorView: some View {
-        Group {
-            if let detail = store.selectedItemDetail {
-                VStack(alignment: .leading, spacing: 12) {
-                    TextField("Title", text: $layout.editorTitleDraft)
-                        .font(.title2.weight(.semibold))
-                        .textFieldStyle(.plain)
-
-                    Divider()
-
-                    TextEditor(text: $layout.editorContentDraft)
-                        .font(.body)
-                        .focused($isDetailEditorFocused)
-                        .scrollContentBackground(.hidden)
-                        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .onChange(of: isDetailEditorFocused) { _, focused in
-                            layout.isEditorFocused = focused
-                        }
-                        .onChange(of: layout.mode) { _, _ in
-                            if layout.isEditorFocused {
-                                isDetailEditorFocused = true
-                            }
-                        }
+        VStack(spacing: 0) {
+            if let errorMessage = store.lastError {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(errorMessage)
+                        .font(.caption)
+                    Spacer()
+                    Button("Dismiss") {
+                        store.lastError = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
                 }
-                .padding(16)
-                .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
-            } else {
-                ContentUnavailableView(
-                    "No Item Selected",
-                    systemImage: "doc.text",
-                    description: Text("Select an item or press Cmd+K to open the Command Palette.")
-                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(typicaHex: store.activeTheme.tokens.error).opacity(0.12))
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+            }
+
+            Group {
+                if let detail = store.selectedItemDetail {
+                    if detail.item.decryptionLocked {
+                        ContentUnavailableView(
+                            "Item Locked",
+                            systemImage: "lock.fill",
+                            description: Text("Unlock the vault to view and edit this encrypted item.")
+                        )
+                        .navigationTitle(detail.item.title)
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            TextField("Title", text: $layout.editorTitleDraft)
+                                .font(.title2.weight(.semibold))
+                                .textFieldStyle(.plain)
+
+                            Divider()
+
+                            TextEditor(text: $layout.editorContentDraft)
+                                .font(.body)
+                                .focused($isDetailEditorFocused)
+                                .scrollContentBackground(.hidden)
+                                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .onChange(of: isDetailEditorFocused) { _, focused in
+                                    layout.isEditorFocused = focused
+                                }
+                                .onChange(of: layout.mode) { _, _ in
+                                    if layout.isEditorFocused {
+                                        isDetailEditorFocused = true
+                                    }
+                                }
+                        }
+                        .padding(16)
+                        .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
+                    }
+                } else {
+                    ContentUnavailableView(
+                        "No Item Selected",
+                        systemImage: "doc.text",
+                        description: Text("Select an item or press Cmd+K to open the Command Palette.")
+                    )
+                }
             }
         }
         .toolbar {
@@ -441,7 +480,7 @@ public struct TypicaWorkspaceView: View {
                 } label: {
                     Label("Save", systemImage: "checkmark.circle")
                 }
-                .disabled(store.selectedItemDetail == nil)
+                .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
 
                 Button {
                     dispatcher.execute(commandId: "nav.toggle_inspector")
@@ -517,59 +556,16 @@ public struct TypicaWorkspaceView: View {
     }
 
     private func submitQuickCapture() {
-        let draft = quickCaptureText
-        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return
-        }
-        if let created = try? store.createQuickCapture(text: draft) {
+        if dispatcher.submitQuickCapture(text: quickCaptureText) {
             quickCaptureText = ""
-            layout.selectItem(
-                created.item.id,
-                title: created.item.title,
-                content: created.item.contentInline ?? ""
-            )
         }
     }
 
     private func selectFolder(_ folderId: String?) {
-        store.selectFolder(folderId)
-        layout.selectFolder(folderId)
+        dispatcher.selectFolder(folderId)
     }
 
     private func selectItem(_ itemId: String) {
-        commitPendingDraftIfNeeded()
-        store.selectItem(itemId)
-        if let detail = store.selectedItemDetail {
-            layout.selectItem(
-                detail.item.id,
-                title: detail.item.title,
-                content: detail.item.contentInline ?? ""
-            )
-        }
-    }
-
-    private func commitPendingDraftIfNeeded() {
-        guard let detail = store.selectedItemDetail,
-              layout.selectedItemId == detail.item.id else {
-            return
-        }
-        let currentTitle = detail.item.title
-        let currentContent = detail.item.contentInline ?? ""
-        if layout.editorTitleDraft != currentTitle || layout.editorContentDraft != currentContent {
-            try? store.updateSelectedItem(
-                title: layout.editorTitleDraft,
-                content: layout.editorContentDraft
-            )
-        }
-    }
-
-    private func syncLayoutSelectionFromStore() {
-        if layout.selectedItemId != store.selectedItemId, let detail = store.selectedItemDetail {
-            layout.selectItem(
-                detail.item.id,
-                title: detail.item.title,
-                content: detail.item.contentInline ?? ""
-            )
-        }
+        _ = dispatcher.selectItem(itemId)
     }
 }

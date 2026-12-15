@@ -2,6 +2,28 @@ import Foundation
 import Observation
 
 @MainActor
+public protocol TypicaWorkspaceStoreObserver: AnyObject {
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateSelection detail: WorkspaceItemDetail?,
+        vaultUnlocked: Bool
+    )
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didCommitItem detail: WorkspaceItemDetail
+    )
+    func workspaceStoreDidLockVault(_ store: TypicaWorkspaceStore)
+}
+
+private final class WeakStoreObserver {
+    weak var value: (any TypicaWorkspaceStoreObserver)?
+
+    init(_ value: any TypicaWorkspaceStoreObserver) {
+        self.value = value
+    }
+}
+
+@MainActor
 @Observable
 public final class TypicaWorkspaceStore {
     public let bridge: TypicaWorkspaceBridge
@@ -26,9 +48,17 @@ public final class TypicaWorkspaceStore {
     public var lastError: String?
 
     private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     public init(bridge: TypicaWorkspaceBridge) {
         self.bridge = bridge
+    }
+
+    public func addObserver(_ observer: any TypicaWorkspaceStoreObserver) {
+        observers.removeAll { $0.value == nil }
+        if !observers.contains(where: { $0.value === observer }) {
+            observers.append(WeakStoreObserver(observer))
+        }
     }
 
     public func bootstrapColdStart(recentLimit: UInt32 = 50) throws {
@@ -38,17 +68,30 @@ public final class TypicaWorkspaceStore {
         commands = TypicaWorkspaceBridge.listCommands()
         syncStatus.lastRefreshedAt = Date()
         lastError = nil
+        notifySelectionUpdated()
     }
 
     public func refreshFromStorage(recentLimit: UInt32 = 50) async {
         do {
+            let wasUnlocked = vaultUnlocked
             let snapshot = try await bridge.backgroundSnapshot(recentLimit: recentLimit)
             applySnapshot(snapshot)
             try reloadFilteredItems()
             if let currentId = selectedItemId {
                 selectedItemDetail = try bridge.getItem(id: currentId)
+                if selectedItemDetail == nil {
+                    selectedItemId = nil
+                }
+            } else {
+                selectedItemDetail = nil
             }
             syncStatus.lastRefreshedAt = Date()
+            lastError = nil
+            if wasUnlocked && !vaultUnlocked {
+                notifyVaultLocked()
+            } else {
+                notifySelectionUpdated()
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -104,15 +147,18 @@ public final class TypicaWorkspaceStore {
     }
 
     public func selectItem(_ itemId: String?) {
-        selectedItemId = itemId
         do {
             try bridge.setLastOpenItemId(itemId)
+            let detail: WorkspaceItemDetail?
             if let itemId {
-                selectedItemDetail = try bridge.getItem(id: itemId)
+                detail = try bridge.getItem(id: itemId)
             } else {
-                selectedItemDetail = nil
+                detail = nil
             }
+            selectedItemId = itemId
+            selectedItemDetail = detail
             lastError = nil
+            notifySelectionUpdated()
         } catch {
             lastError = error.localizedDescription
         }
@@ -130,29 +176,39 @@ public final class TypicaWorkspaceStore {
     ) throws -> WorkspaceItemDetail {
         let targetFolder = folderId ?? selectedFolderId
         let effectiveTags = tagNames.isEmpty ? (selectedTagName.map { [$0] } ?? []) : tagNames
-        let created = try bridge.createItem(
-            WorkspaceItemCreate(
-                kind: kind,
-                title: title,
-                contentInline: content,
-                folderId: targetFolder,
-                tagNames: effectiveTags,
-                pinned: pinned,
-                encrypt: encrypt
+        do {
+            let created = try bridge.createItem(
+                WorkspaceItemCreate(
+                    kind: kind,
+                    title: title,
+                    contentInline: content,
+                    folderId: targetFolder,
+                    tagNames: effectiveTags,
+                    pinned: pinned,
+                    encrypt: encrypt
+                )
             )
-        )
-        selectedItemId = created.item.id
-        selectedItemDetail = created
-        try? bridge.setLastOpenItemId(created.item.id)
-        try reloadFilteredItems()
-        tags = try bridge.listTags()
-        syncStatus.outboxPending = try bridge.outboxPendingCount()
-        lastError = nil
-        return created
+            selectedItemId = created.item.id
+            selectedItemDetail = created
+            try? bridge.setLastOpenItemId(created.item.id)
+            try reloadFilteredItems()
+            tags = try bridge.listTags()
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            notifySelectionUpdated()
+            return created
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     @discardableResult
-    public func createQuickCapture(text: String, kind: ItemKind = .markdown) throws -> WorkspaceItemDetail {
+    public func createQuickCapture(
+        text: String,
+        kind: ItemKind = .markdown,
+        folderId: String? = nil
+    ) throws -> WorkspaceItemDetail {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let firstLine = trimmed
             .split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: true)
@@ -164,43 +220,65 @@ public final class TypicaWorkspaceStore {
             title: title,
             content: content,
             kind: kind,
-            folderId: selectedFolderId
+            folderId: folderId ?? selectedFolderId
         )
     }
 
+    @discardableResult
     public func updateSelectedItem(
         title: String?,
         content: String?,
-        pinned: Bool? = nil
-    ) throws {
+        pinned: Bool? = nil,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceItemDetail? {
         guard let current = selectedItemDetail else {
-            return
+            return nil
         }
-        let updated = try bridge.patchItem(
-            id: current.item.id,
-            patch: WorkspaceItemPatch(
-                title: title,
-                contentInline: content,
-                pinned: pinned,
-                baseRevision: current.item.revision
+        do {
+            let updated = try bridge.patchItem(
+                id: current.item.id,
+                patch: WorkspaceItemPatch(
+                    title: title,
+                    contentInline: content,
+                    pinned: pinned,
+                    baseRevision: baseRevision ?? current.item.revision
+                )
             )
-        )
-        selectedItemDetail = updated
-        try reloadFilteredItems()
-        syncStatus.outboxPending = try bridge.outboxPendingCount()
-        lastError = nil
+            selectedItemDetail = updated
+            try reloadFilteredItems()
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            if title != nil || content != nil {
+                notifyCommittedItem(updated)
+            } else {
+                notifySelectionUpdated()
+            }
+            return updated
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     public func deleteItem(id: String, permanent: Bool = false) throws {
-        try bridge.deleteItem(id: id, permanent: permanent)
-        if selectedItemId == id {
-            selectedItemId = nil
-            selectedItemDetail = nil
-            try? bridge.setLastOpenItemId(nil)
+        do {
+            try bridge.deleteItem(id: id, permanent: permanent)
+            let deletedSelected = selectedItemId == id
+            if deletedSelected {
+                selectedItemId = nil
+                selectedItemDetail = nil
+                try? bridge.setLastOpenItemId(nil)
+            }
+            try reloadFilteredItems()
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            if deletedSelected {
+                notifySelectionUpdated()
+            }
+        } catch {
+            lastError = error.localizedDescription
+            throw error
         }
-        try reloadFilteredItems()
-        syncStatus.outboxPending = try bridge.outboxPendingCount()
-        lastError = nil
     }
 
     @discardableResult
@@ -209,20 +287,30 @@ public final class TypicaWorkspaceStore {
         parentId: String? = nil,
         isVault: Bool = false
     ) throws -> WorkspaceFolder {
-        let created = try bridge.createFolder(name: name, parentId: parentId, isVault: isVault)
-        folders = try bridge.listFolders()
-        syncStatus.outboxPending = try bridge.outboxPendingCount()
-        lastError = nil
-        return created
+        do {
+            let created = try bridge.createFolder(name: name, parentId: parentId, isVault: isVault)
+            folders = try bridge.listFolders()
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            return created
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     @discardableResult
     public func createTag(name: String, color: String? = nil) throws -> WorkspaceTag {
-        let created = try bridge.createTag(name: name, color: color)
-        tags = try bridge.listTags()
-        syncStatus.outboxPending = try bridge.outboxPendingCount()
-        lastError = nil
-        return created
+        do {
+            let created = try bridge.createTag(name: name, color: color)
+            tags = try bridge.listTags()
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            return created
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     public func performSearch(_ query: String) {
@@ -241,24 +329,44 @@ public final class TypicaWorkspaceStore {
     }
 
     public func unlockVault(passphrase: String) throws -> Bool {
-        let unlocked = try bridge.unlockVault(passphrase: passphrase)
-        vaultUnlocked = bridge.isVaultUnlocked()
-        if unlocked {
-            try reloadFilteredItems()
-            if let selectedItemId {
-                selectedItemDetail = try bridge.getItem(id: selectedItemId)
+        do {
+            let unlocked = try bridge.unlockVault(passphrase: passphrase)
+            vaultUnlocked = bridge.isVaultUnlocked()
+            if unlocked {
+                try reloadFilteredItems()
+                if let selectedItemId {
+                    selectedItemDetail = try bridge.getItem(id: selectedItemId)
+                }
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    performSearch(searchQuery)
+                }
+                lastError = nil
+                notifySelectionUpdated()
             }
+            return unlocked
+        } catch {
+            lastError = error.localizedDescription
+            throw error
         }
-        return unlocked
     }
 
     public func lockVault() {
         bridge.lockVault()
         vaultUnlocked = bridge.isVaultUnlocked()
-        try? reloadFilteredItems()
+        searchQuery = ""
+        searchHits = []
+        do {
+            try reloadFilteredItems()
+        } catch {
+            items = items.filter { $0.encryptionMode != .e2eeV1 }
+            lastError = error.localizedDescription
+        }
         if let selectedItemId {
             selectedItemDetail = try? bridge.getItem(id: selectedItemId)
+        } else {
+            selectedItemDetail = nil
         }
+        notifyVaultLocked()
     }
 
     public func configureSync(_ config: WorkspaceSyncConfig) throws {
@@ -291,6 +399,7 @@ public final class TypicaWorkspaceStore {
     }
 
     private func applySnapshot(_ snapshot: WorkspaceColdStartSnapshot) {
+        let wasUnlocked = vaultUnlocked
         folders = snapshot.folders
         tags = snapshot.tags
         items = snapshot.recentItems
@@ -302,6 +411,15 @@ public final class TypicaWorkspaceStore {
         syncStatus.outboxPending = snapshot.outboxPending
         syncStatus.lastSyncedSeq = snapshot.lastSyncedSeq
 
+        if !snapshot.vaultUnlocked {
+            if wasUnlocked {
+                searchQuery = ""
+                searchHits = []
+            } else if searchHits.contains(where: { $0.fromVault }) {
+                searchHits.removeAll { $0.fromVault }
+            }
+        }
+
         if selectedItemId == nil {
             selectedItemId = snapshot.lastOpenItemId ?? snapshot.recentItems.first?.id
         }
@@ -311,6 +429,30 @@ public final class TypicaWorkspaceStore {
             } else {
                 selectedItemDetail = try? bridge.getItem(id: activeId)
             }
+        }
+    }
+
+    private func notifySelectionUpdated() {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStore(self, didUpdateSelection: selectedItemDetail, vaultUnlocked: vaultUnlocked)
+        }
+    }
+
+    private func notifyCommittedItem(_ detail: WorkspaceItemDetail) {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStore(self, didCommitItem: detail)
+        }
+    }
+
+    private func notifyVaultLocked() {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStoreDidLockVault(self)
         }
     }
 

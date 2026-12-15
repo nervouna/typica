@@ -9,6 +9,111 @@ public struct WorkspaceCommandDispatcher {
     public init(store: TypicaWorkspaceStore, layout: WorkspaceLayoutState) {
         self.store = store
         self.layout = layout
+        store.addObserver(layout)
+    }
+
+    @discardableResult
+    public func commitPendingDraftIfNeeded() -> Bool {
+        guard let detail = store.selectedItemDetail,
+              layout.selectedItemId == detail.item.id else {
+            return true
+        }
+        if detail.item.decryptionLocked || layout.editorDraftLocked {
+            return true
+        }
+        guard layout.isEditorDraftDirty else {
+            return true
+        }
+        do {
+            let updated = try store.updateSelectedItem(
+                title: layout.editorTitleDraft,
+                content: layout.editorContentDraft,
+                baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+            )
+            if let updated {
+                layout.applyItemDetail(updated)
+            }
+            return true
+        } catch {
+            store.lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func saveCurrentDraft() -> Bool {
+        guard let detail = store.selectedItemDetail,
+              layout.selectedItemId == detail.item.id,
+              !detail.item.decryptionLocked,
+              !layout.editorDraftLocked else {
+            return false
+        }
+        if !layout.isEditorDraftDirty && detail.item.revision != layout.editorDraftBaseRevision {
+            layout.reconcile(with: detail)
+        }
+        do {
+            let updated = try store.updateSelectedItem(
+                title: layout.editorTitleDraft,
+                content: layout.editorContentDraft,
+                baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+            )
+            if let updated {
+                layout.applyItemDetail(updated)
+            }
+            return true
+        } catch {
+            store.lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func selectItem(_ itemId: String?) -> Bool {
+        if itemId == layout.selectedItemId && store.selectedItemId == itemId {
+            if let detail = store.selectedItemDetail {
+                layout.reconcile(with: detail)
+            }
+            if let itemId {
+                layout.ensureCompactItemRouteIfNeeded(itemId)
+            }
+            return true
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        store.selectItem(itemId)
+        if let itemId, store.selectedItemDetail?.item.id != itemId {
+            return false
+        }
+        layout.applyItemDetail(store.selectedItemDetail)
+        return true
+    }
+
+    public func selectFolder(_ folderId: String?) {
+        store.selectFolder(folderId)
+        layout.selectFolder(folderId)
+    }
+
+    @discardableResult
+    public func submitQuickCapture(text: String, kind: ItemKind = .markdown) -> Bool {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        do {
+            let created = try store.createQuickCapture(
+                text: text,
+                kind: kind,
+                folderId: layout.selectedFolderId ?? store.selectedFolderId
+            )
+            layout.applyItemDetail(created)
+            return true
+        } catch {
+            store.lastError = error.localizedDescription
+            return false
+        }
     }
 
     public func execute(commandId: String) {
@@ -25,34 +130,48 @@ public struct WorkspaceCommandDispatcher {
         case "nav.quick_open", "nav.search", "editor.find":
             layout.isSearchFocused = true
         case "item.new":
-            if let created = try? store.createItem(
-                title: "Untitled Note",
-                content: "",
-                folderId: layout.selectedFolderId
-            ) {
-                layout.selectItem(
-                    created.item.id,
-                    title: created.item.title,
-                    content: created.item.contentInline ?? ""
-                )
+            if commitPendingDraftIfNeeded() {
+                do {
+                    let created = try store.createItem(
+                        title: "Untitled Note",
+                        content: "",
+                        folderId: layout.selectedFolderId ?? store.selectedFolderId
+                    )
+                    layout.applyItemDetail(created)
+                } catch {
+                    store.lastError = error.localizedDescription
+                }
             }
         case "item.save", "emacs.save_buffer":
-            try? store.updateSelectedItem(
-                title: layout.editorTitleDraft,
-                content: layout.editorContentDraft
-            )
+            _ = saveCurrentDraft()
         case "item.pin_toggle":
-            if let current = store.selectedItemDetail {
-                try? store.updateSelectedItem(
-                    title: nil,
-                    content: nil,
-                    pinned: !current.item.pinned
-                )
+            if commitPendingDraftIfNeeded(), let current = store.selectedItemDetail {
+                if !layout.isEditorDraftDirty && layout.selectedItemId == current.item.id {
+                    layout.reconcile(with: current)
+                }
+                let baseRevision = (layout.selectedItemId == current.item.id ? layout.editorDraftBaseRevision : nil)
+                    ?? current.item.revision
+                do {
+                    if let updated = try store.updateSelectedItem(
+                        title: nil,
+                        content: nil,
+                        pinned: !current.item.pinned,
+                        baseRevision: baseRevision
+                    ), layout.selectedItemId == updated.item.id {
+                        layout.applyItemDetail(updated)
+                    }
+                } catch {
+                    store.lastError = error.localizedDescription
+                }
             }
         case "item.delete":
             if let id = store.selectedItemId {
-                try? store.deleteItem(id: id)
-                layout.selectItem(nil)
+                do {
+                    try store.deleteItem(id: id)
+                    layout.selectItem(nil)
+                } catch {
+                    store.lastError = error.localizedDescription
+                }
             }
         case "sync.trigger":
             let storeRef = store
@@ -61,6 +180,17 @@ public struct WorkspaceCommandDispatcher {
             }
         case "app.lock_vault":
             store.lockVault()
+            if let detail = store.selectedItemDetail {
+                if detail.item.decryptionLocked || detail.item.encryptionMode == .e2eeV1 {
+                    layout.redactLockedDraft(baseRevision: detail.item.revision)
+                } else {
+                    layout.reconcile(with: detail)
+                }
+            } else if store.selectedItemId == nil {
+                layout.selectItem(nil)
+            } else {
+                layout.redactLockedDraft()
+            }
         default:
             break
         }
