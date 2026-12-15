@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use typica_crypto::{
-    DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_inline_item,
-    derive_vault_master_key, encrypt_inline_item, verify_vault_key_check,
+    DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_conflict_copy_inline_item,
+    decrypt_inline_item, derive_vault_master_key, encrypt_inline_item, verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
@@ -193,7 +193,12 @@ pub fn decrypt_item_fields(
         .ok_or_else(|| CliError::InvalidInput("missing encryption_meta".to_string()))?;
     let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
     let encrypted_inline = item.content_inline.as_deref();
-    let dec = decrypt_inline_item(master_key, &item.id, encrypted_inline, &meta)?;
+    let dec = match meta.source_item_id.as_deref() {
+        Some(src) if src != item.id => {
+            decrypt_conflict_copy_inline_item(master_key, &item.id, src, encrypted_inline, &meta)?
+        }
+        _ => decrypt_inline_item(master_key, &item.id, encrypted_inline, &meta)?,
+    };
     Ok(DecryptedItemView {
         title: dec.title,
         content_inline: dec.content_inline,

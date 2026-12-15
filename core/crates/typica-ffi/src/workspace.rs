@@ -6,9 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use typica_crypto::{
-    DecryptedItemData, EncryptionMeta, KdfParams, VaultMasterKey, decrypt_inline_item,
-    derive_vault_master_key, encrypt_inline_item, hash_pin, setup_vault_credentials, verify_pin,
-    verify_vault_key_check,
+    DecryptedItemData, EncryptionMeta, KdfParams, VaultMasterKey,
+    decrypt_conflict_copy_inline_item, decrypt_inline_item, derive_vault_master_key,
+    encrypt_inline_item, hash_pin, setup_vault_credentials, verify_pin, verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
@@ -18,7 +18,9 @@ use typica_model::{
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
-use typica_sync::{SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient};
+use typica_sync::{
+    DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
+};
 
 use crate::error::FfiError;
 use crate::keymap::FfiKeymapMode;
@@ -325,7 +327,16 @@ impl TypicaWorkspace {
                 message: "missing encryption_meta".to_string(),
             })?;
         let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-        let dec = decrypt_inline_item(vmk, &item.id, item.content_inline.as_deref(), &meta)?;
+        let dec = match meta.source_item_id.as_deref() {
+            Some(src) if src != item.id => decrypt_conflict_copy_inline_item(
+                vmk,
+                &item.id,
+                src,
+                item.content_inline.as_deref(),
+                &meta,
+            )?,
+            _ => decrypt_inline_item(vmk, &item.id, item.content_inline.as_deref(), &meta)?,
+        };
         Ok(DecryptedFfiFields {
             title: Some(dec.title),
             content: Some(dec.content_inline),
@@ -394,6 +405,29 @@ impl TypicaWorkspace {
             self.storage.clone(),
             SyncEngineConfig::default(),
         )?)
+    }
+
+    fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
+        rep.items_upserted > 0
+            || rep.items_deleted > 0
+            || rep.tags_upserted > 0
+            || rep.tags_deleted > 0
+    }
+
+    fn refresh_vault_index_if_unlocked(&self) -> Result<(), FfiError> {
+        let vmk = {
+            let guard = self.vault_vmk.lock().expect("vmk lock");
+            guard.clone()
+        };
+        let Some(vmk) = vmk else {
+            return Ok(());
+        };
+        let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
+        let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        if vmk_guard.is_some() {
+            *self.vault_index.lock().expect("vault idx lock") = Some(refreshed);
+        }
+        Ok(())
     }
 }
 
@@ -1073,7 +1107,8 @@ impl TypicaWorkspace {
             .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
-        *self.vault_vmk.lock().expect("vmk lock") = Some(bundle.vmk);
+        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        *vmk_guard = Some(bundle.vmk);
         *self.vault_index.lock().expect("vault idx lock") = Some(idx);
 
         Ok(FfiVaultSetupResult {
@@ -1115,13 +1150,15 @@ impl TypicaWorkspace {
             return Ok(false);
         }
         let idx = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
-        *self.vault_vmk.lock().expect("vmk lock") = Some(vmk);
+        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        *vmk_guard = Some(vmk);
         *self.vault_index.lock().expect("vault idx lock") = Some(idx);
         Ok(true)
     }
 
     pub fn lock_vault(&self) {
-        *self.vault_vmk.lock().expect("vmk lock") = None;
+        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        *vmk_guard = None;
         if let Some(idx) = self.vault_index.lock().expect("vault idx lock").take() {
             idx.lock();
         }
@@ -1158,7 +1195,18 @@ impl TypicaWorkspace {
 
     pub fn pull_now(&self) -> Result<FfiSyncReport, FfiError> {
         let engine = self.build_sync_engine()?;
-        let rep = self.runtime.block_on(engine.pull_now())?;
+        let rep = match self.runtime.block_on(engine.pull_now()) {
+            Ok(rep) => {
+                if Self::pull_mutated_items_or_tags(&rep) {
+                    self.refresh_vault_index_if_unlocked()?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                return Err(err.into());
+            }
+        };
         Ok(FfiSyncReport {
             pulled_changes: rep.entries_applied as u64,
             pushed_acked: 0,
@@ -1170,7 +1218,18 @@ impl TypicaWorkspace {
 
     pub fn push_now(&self) -> Result<FfiSyncReport, FfiError> {
         let engine = self.build_sync_engine()?;
-        let rep = self.runtime.block_on(engine.push_now())?;
+        let rep = match self.runtime.block_on(engine.push_now()) {
+            Ok(rep) => {
+                if rep.applied_count > 0 || rep.conflict_count > 0 {
+                    self.refresh_vault_index_if_unlocked()?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                return Err(err.into());
+            }
+        };
         Ok(FfiSyncReport {
             pulled_changes: 0,
             pushed_acked: rep.applied_count as u64,
@@ -1182,7 +1241,25 @@ impl TypicaWorkspace {
 
     pub fn sync_now(&self) -> Result<FfiSyncReport, FfiError> {
         let engine = self.build_sync_engine()?;
-        let rep = self.runtime.block_on(engine.sync_now())?;
+        let rep = match self.runtime.block_on(engine.sync_now()) {
+            Ok(rep) => {
+                let mutated = Self::pull_mutated_items_or_tags(&rep.initial_pull)
+                    || rep.push.applied_count > 0
+                    || rep.push.conflict_count > 0
+                    || rep
+                        .follow_up_pull
+                        .as_ref()
+                        .is_some_and(Self::pull_mutated_items_or_tags);
+                if mutated {
+                    self.refresh_vault_index_if_unlocked()?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                return Err(err.into());
+            }
+        };
         let pulled = rep.initial_pull.entries_applied
             + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
         Ok(FfiSyncReport {

@@ -2095,3 +2095,121 @@ fn cli_export_paginates_all_pages_and_resolves_blob_content() {
         0
     );
 }
+
+#[test]
+fn cli_and_mcp_decrypt_encrypted_conflict_copies() {
+    let env = TestEnv::new();
+    let passphrase = "cli-conflict-pass";
+    let bundle =
+        setup_vault_credentials(passphrase, KdfParams::interactive()).expect("vault setup");
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "orig-cli-item-1",
+        "CLI Conflict Title",
+        Some("CliConflictSecretPhrase77"),
+    )
+    .expect("encrypt");
+    let mut conflict_meta = enc.encryption_meta.clone();
+    conflict_meta.source_item_id = Some("orig-cli-item-1".to_string());
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle.vault_kdf_salt, 100)
+        .expect("salt");
+    storage
+        .set_sync_state("vault_key_check", &bundle.vault_key_check, 100)
+        .expect("check");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("cli-conflict-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_meta).expect("meta")),
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            100,
+        )
+        .expect("create conflict item");
+    drop(storage);
+
+    let (ok, get_res, err) = env.run_cli(&[
+        "get",
+        "cli-conflict-1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli get conflict copy failed: {err}");
+    assert_eq!(get_res["title"], "CLI Conflict Title");
+    assert_eq!(get_res["content_inline"], "CliConflictSecretPhrase77");
+
+    let (ok, export_raw, err) = env.run_cli_raw(&[
+        "export",
+        "-",
+        "--format",
+        "json",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli export conflict copy failed: {err}");
+    let export_bundle: Value = serde_json::from_str(&export_raw).expect("export bundle");
+    let exported = export_bundle["items"].as_array().expect("items");
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0]["title"], "CLI Conflict Title");
+    assert_eq!(exported[0]["content_inline"], "CliConflictSecretPhrase77");
+
+    let mut mcp = McpSession::spawn(
+        &env,
+        &["--unlock-vault", "--vault-passphrase", passphrase],
+        &[],
+    );
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, mcp_get) = mcp.call_tool(2, "get_item", json!({ "item_id": "cli-conflict-1" }));
+    assert!(!is_err, "mcp get_item conflict copy failed: {mcp_get}");
+    assert_eq!(mcp_get["title"], "CLI Conflict Title");
+    assert_eq!(mcp_get["content"], "CliConflictSecretPhrase77");
+
+    let (is_err, mcp_list) = mcp.call_tool(3, "list_items", json!({}));
+    assert!(!is_err, "mcp list_items conflict copy failed: {mcp_list}");
+    assert_eq!(mcp_list["items"][0]["title"], "CLI Conflict Title");
+
+    let (is_err, mcp_search) = mcp.call_tool(
+        4,
+        "search_items",
+        json!({ "query": "CliConflictSecretPhrase77" }),
+    );
+    assert!(!is_err, "mcp search conflict copy failed: {mcp_search}");
+    assert_eq!(mcp_search["results"][0]["item_id"], "cli-conflict-1");
+
+    mcp.close();
+
+    let (ok, edited, err) = env.run_cli(&[
+        "edit",
+        "cli-conflict-1",
+        "--append",
+        "\nAppendedLine",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli edit conflict copy failed: {err}");
+    assert_eq!(edited["title"], "CLI Conflict Title");
+    assert_eq!(
+        edited["content_inline"],
+        "CliConflictSecretPhrase77\nAppendedLine"
+    );
+}

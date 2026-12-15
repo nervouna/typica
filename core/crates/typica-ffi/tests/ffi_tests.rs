@@ -8,12 +8,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
 use typica_ffi::{
-    FfiEncryptionMode, FfiError, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch,
-    FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiMarkdownDocument, FfiSyncConfig,
-    FfiThemeAppearance, FfiVimMode, TypicaWorkspace, apply_json_patch_json, builtin_theme_presets,
-    evaluate_jsonpath_json, extract_links, format_json, list_keymap_commands, query_jsonl_text,
-    query_jsonl_viewport_from_file, query_xml_nodes, resolve_custom_theme_json, resolve_theme,
-    sniff_jsonl_schema_from_file, validate_json,
+    FfiCommandInvocation, FfiCommandTarget, FfiEncryptionMode, FfiError, FfiItemCreate,
+    FfiItemFilter, FfiItemKind, FfiItemPatch, FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode,
+    FfiMarkdownDocument, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance,
+    FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, TypicaWorkspace,
+    apply_json_patch_json, builtin_theme_presets, evaluate_jsonpath_json, extract_links,
+    format_json, list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file,
+    query_xml_nodes, resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file,
+    validate_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -463,6 +465,7 @@ fn ffi_uniffi_swift_binding_generation_check() {
     let swift_src = std::fs::read_to_string(&swift_file).expect("read generated swift");
     assert!(swift_src.contains("class TypicaWorkspace"));
     assert!(swift_src.contains("class FfiKeymapEngine"));
+    assert!(swift_src.contains("struct FfiCommandInvocation"));
     assert!(swift_src.contains("class FfiMarkdownDocument"));
     assert!(swift_src.contains("builtinThemePresets"));
     assert!(out_dir.path().join("typica_ffiFFI.h").exists());
@@ -916,4 +919,626 @@ fn ffi_patch_item_and_restore_preserve_vault_isolation_across_moves() {
             .expect("fts"),
         0
     );
+}
+
+#[test]
+fn ffi_keymap_preserves_command_invocation_arguments() {
+    let mods = FfiKeyModifiers {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        meta: false,
+    };
+    let send = |km: &FfiKeymapEngine, keys: &[&str]| -> Vec<FfiCommandInvocation> {
+        let mut last = Vec::new();
+        for key in keys {
+            let out = km
+                .process_key((*key).to_string(), mods)
+                .expect("process key");
+            if !out.invocations.is_empty() {
+                last = out.invocations;
+            }
+        }
+        last
+    };
+
+    let km = FfiKeymapEngine::new(FfiKeymapMode::Vim);
+
+    let count_down = send(&km, &["3", "j"]);
+    assert_eq!(count_down.len(), 1);
+    assert_eq!(count_down[0].command_id, "vim.move_down");
+    assert_eq!(count_down[0].count, 3);
+    assert_eq!(count_down[0].operator, None);
+    assert_eq!(
+        count_down[0].target,
+        Some(FfiCommandTarget::Motion {
+            motion: FfiVimMotion::Down
+        })
+    );
+
+    let reg_dw = send(&km, &["\"", "a", "d", "w"]);
+    assert_eq!(reg_dw.len(), 1);
+    assert_eq!(reg_dw[0].command_id, "vim.delete_motion");
+    assert_eq!(reg_dw[0].count, 1);
+    assert_eq!(reg_dw[0].register.as_deref(), Some("a"));
+    assert_eq!(reg_dw[0].operator, Some(FfiVimOperator::Delete));
+    assert_eq!(
+        reg_dw[0].target,
+        Some(FfiCommandTarget::Motion {
+            motion: FfiVimMotion::WordForward
+        })
+    );
+
+    let reg_de = send(&km, &["d", "e"]);
+    assert_eq!(reg_de.len(), 1);
+    assert_eq!(reg_de[0].command_id, "vim.delete_motion");
+    assert_eq!(reg_de[0].register, None);
+    assert_eq!(reg_de[0].operator, Some(FfiVimOperator::Delete));
+    assert_eq!(
+        reg_de[0].target,
+        Some(FfiCommandTarget::Motion {
+            motion: FfiVimMotion::WordEnd
+        })
+    );
+    assert_ne!(reg_dw[0].target, reg_de[0].target);
+
+    let fx = send(&km, &["f", "x"]);
+    assert_eq!(fx.len(), 1);
+    assert_eq!(fx[0].command_id, "vim.find_char_forward");
+    assert_eq!(fx[0].char_arg.as_deref(), Some("x"));
+    assert_eq!(
+        fx[0].target,
+        Some(FfiCommandTarget::Motion {
+            motion: FfiVimMotion::FindCharForward {
+                ch: "x".to_string()
+            }
+        })
+    );
+
+    let fy = send(&km, &["f", "y"]);
+    assert_eq!(fy.len(), 1);
+    assert_eq!(fy[0].char_arg.as_deref(), Some("y"));
+    assert_ne!(fx[0].target, fy[0].target);
+
+    let ciw = send(&km, &["c", "i", "w"]);
+    assert_eq!(ciw.len(), 1);
+    assert_eq!(ciw[0].command_id, "vim.change_motion");
+    assert_eq!(ciw[0].operator, Some(FfiVimOperator::Change));
+    assert_eq!(
+        ciw[0].target,
+        Some(FfiCommandTarget::TextObject {
+            text_object: FfiVimTextObject {
+                scope: FfiTextObjectScope::Inner,
+                kind: FfiTextObjectKind::Word,
+            }
+        })
+    );
+    let _ = send(&km, &["escape"]);
+
+    let dd2 = send(&km, &["2", "d", "d"]);
+    assert_eq!(dd2.len(), 1);
+    assert_eq!(dd2[0].command_id, "vim.delete_line");
+    assert_eq!(dd2[0].count, 2);
+    assert_eq!(dd2[0].operator, Some(FfiVimOperator::Delete));
+    assert_eq!(dd2[0].target, Some(FfiCommandTarget::Line));
+
+    let ex = send(&km, &[":", "w", "q", "enter"]);
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0].command_id, "vim.ex_command");
+    assert_eq!(ex[0].text_arg.as_deref(), Some("wq"));
+
+    km.set_overrides_json(
+        r#"{"version":1,"global":[{"keys":"ctrl+k","command":"editor.indent","args":{"spaces":4}}]}"#
+            .to_string(),
+    )
+    .expect("set overrides");
+    let custom = km
+        .process_key(
+            "k".to_string(),
+            FfiKeyModifiers {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        )
+        .expect("custom override");
+    assert_eq!(custom.invocations.len(), 1);
+    assert_eq!(custom.invocations[0].command_id, "editor.indent");
+    let parsed_args: Value = serde_json::from_str(
+        custom.invocations[0]
+            .args_json
+            .as_deref()
+            .expect("args_json"),
+    )
+    .expect("valid json args");
+    assert_eq!(parsed_args, json!({ "spaces": 4 }));
+}
+
+#[test]
+fn ffi_decrypts_encrypted_conflict_copies() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("ffi-conflict.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let passphrase = "conflict-ffi-pass";
+    let bundle =
+        setup_vault_credentials(passphrase, KdfParams::interactive()).expect("vault creds");
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "orig-vault-1",
+        "Vault Conflict Title",
+        Some("FfiConflictSecretBody88"),
+    )
+    .expect("encrypt");
+    let mut conflict_meta = enc.encryption_meta.clone();
+    conflict_meta.source_item_id = Some("orig-vault-1".to_string());
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle.vault_kdf_salt, 100)
+        .expect("salt");
+    storage
+        .set_sync_state("vault_key_check", &bundle.vault_key_check, 100)
+        .expect("check");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("conflict-vault-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_meta).expect("meta")),
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            100,
+        )
+        .expect("create conflict item");
+    drop(storage);
+
+    let ws = TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("open ws");
+    assert!(
+        ws.unlock_vault(passphrase.to_string())
+            .expect("unlock vault")
+    );
+
+    let fetched = ws
+        .get_item("conflict-vault-1".to_string())
+        .expect("get conflict item")
+        .expect("exists");
+    assert!(!fetched.item.decryption_locked);
+    assert_eq!(fetched.item.title, "Vault Conflict Title");
+    assert_eq!(
+        fetched.item.content_inline.as_deref(),
+        Some("FfiConflictSecretBody88")
+    );
+
+    let listed = ws
+        .list_items(FfiItemFilter {
+            folder_id: None,
+            kind: None,
+            pinned_only: false,
+            archived: None,
+            include_deleted: false,
+            limit: 50,
+            offset: 0,
+        })
+        .expect("list items");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].title, "Vault Conflict Title");
+    assert_eq!(
+        listed[0].content_inline.as_deref(),
+        Some("FfiConflictSecretBody88")
+    );
+
+    let hits = ws
+        .search("FfiConflictSecretBody88".to_string(), None, None, 20, 0)
+        .expect("search conflict");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].item_id, "conflict-vault-1");
+
+    let patched = ws
+        .patch_item(
+            "conflict-vault-1".to_string(),
+            FfiItemPatch {
+                title: Some("Resolved Conflict Title".to_string()),
+                content_inline: Some("ResolvedBody99".to_string()),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 1,
+            },
+            "apple".to_string(),
+        )
+        .expect("patch conflict item");
+    assert_eq!(patched.item.title, "Resolved Conflict Title");
+    assert_eq!(
+        patched.item.content_inline.as_deref(),
+        Some("ResolvedBody99")
+    );
+}
+
+#[test]
+fn ffi_sync_pull_and_push_conflict_refresh_vault_index() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = TypicaWorkspace::open_in_memory(dir.path().to_string_lossy().to_string())
+        .expect("open in memory");
+    let setup = ws
+        .setup_vault("sync-vault-pass".to_string())
+        .expect("setup vault");
+    let vmk = typica_crypto::derive_vault_master_key("sync-vault-pass", &setup.vault_kdf_salt)
+        .expect("derive vmk");
+
+    let pulled_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "pulled-e2ee-1",
+        "Pulled Vault Item",
+        Some("DeltaPulledSecret11"),
+    )
+    .expect("enc pulled");
+    let mut pulled_conflict_meta = pulled_enc.encryption_meta.clone();
+    pulled_conflict_meta.source_item_id = Some("pulled-e2ee-1".to_string());
+    let pulled_conflict_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "pulled-e2ee-1",
+        "Pulled Conflict Copy",
+        Some("DeltaPulledConflict22"),
+    )
+    .expect("enc pulled conflict");
+    let mut conflict_meta_val = pulled_conflict_enc.encryption_meta.clone();
+    conflict_meta_val.source_item_id = Some("pulled-e2ee-1".to_string());
+
+    let local_conflict = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("local-e2ee-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Local Draft".to_string(),
+                content_inline: Some("LocalOldSecret33".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create local e2ee");
+    assert_eq!(local_conflict.item.revision, 1);
+
+    let winner_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "local-e2ee-1",
+        "Server Winner",
+        Some("ServerWinnerSecret44"),
+    )
+    .expect("enc winner");
+    let push_conflict_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "local-e2ee-1",
+        "Local Draft (Conflict)",
+        Some("PushConflictCopy55"),
+    )
+    .expect("enc push conflict");
+    let mut push_conflict_meta = push_conflict_enc.encryption_meta.clone();
+    push_conflict_meta.source_item_id = Some("local-e2ee-1".to_string());
+
+    let sync_now_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "sync-now-e2ee-1",
+        "Sync Now Note",
+        Some("SyncNowSecret66"),
+    )
+    .expect("enc sync now");
+
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_srv = step.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tx.send(format!("http://{addr}")).expect("send");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let current_step = step_srv.load(std::sync::atomic::Ordering::SeqCst);
+                let pulled_enc = pulled_enc.clone();
+                let pulled_conflict_enc = pulled_conflict_enc.clone();
+                let conflict_meta_val = conflict_meta_val.clone();
+                let winner_enc = winner_enc.clone();
+                let push_conflict_enc = push_conflict_enc.clone();
+                let push_conflict_meta = push_conflict_meta.clone();
+                let sync_now_enc = sync_now_enc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains("/v1/sync/push") {
+                        json!({
+                            "results": [{
+                                "client_mutation_id": extract_first_cid(&req),
+                                "status": "conflict",
+                                "replayed": false,
+                                "entity_type": "item",
+                                "entity_id": "local-e2ee-1",
+                                "op": "upsert",
+                                "base_revision": 1,
+                                "current_revision": 2,
+                                "conflict_item_id": "push-conflict-copy-1",
+                                "current_item": {
+                                    "id": "local-e2ee-1",
+                                    "kind": "markdown",
+                                    "mime_type": "text/markdown",
+                                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                    "content_inline": winner_enc.content_inline,
+                                    "folder_id": null,
+                                    "encryption_mode": "e2ee_v1",
+                                    "encryption_meta": winner_enc.encryption_meta,
+                                    "ai_index_status": "disabled",
+                                    "pinned": false,
+                                    "revision": 2,
+                                    "created_at": 1700000000000_i64,
+                                    "updated_at": 1700000000100_i64,
+                                    "deleted_at": null,
+                                    "tags": [],
+                                    "backlinks": [],
+                                    "outgoing_links": []
+                                },
+                                "conflict_item": {
+                                    "id": "push-conflict-copy-1",
+                                    "kind": "markdown",
+                                    "mime_type": "text/markdown",
+                                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                    "content_inline": push_conflict_enc.content_inline,
+                                    "folder_id": null,
+                                    "encryption_mode": "e2ee_v1",
+                                    "encryption_meta": push_conflict_meta,
+                                    "ai_index_status": "disabled",
+                                    "pinned": false,
+                                    "revision": 1,
+                                    "created_at": 1700000000100_i64,
+                                    "updated_at": 1700000000100_i64,
+                                    "deleted_at": null,
+                                    "tags": [],
+                                    "backlinks": [],
+                                    "outgoing_links": []
+                                }
+                            }],
+                            "conflicts": [],
+                            "latest_seq": 2
+                        })
+                    } else if current_step == 0 {
+                        json!({
+                            "since_seq": 0,
+                            "latest_seq": 2,
+                            "has_more": false,
+                            "entries": [
+                                {
+                                    "seq": 1,
+                                    "entity_type": "item",
+                                    "entity_id": "pulled-e2ee-1",
+                                    "op": "upsert",
+                                    "payload": null,
+                                    "created_at": 1700000000000_i64
+                                },
+                                {
+                                    "seq": 2,
+                                    "entity_type": "item",
+                                    "entity_id": "pulled-conflict-1",
+                                    "op": "upsert",
+                                    "payload": null,
+                                    "created_at": 1700000000010_i64
+                                }
+                            ],
+                            "entities": {
+                                "items": [
+                                    {
+                                        "id": "pulled-e2ee-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": pulled_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": pulled_enc.encryption_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000000_i64,
+                                        "updated_at": 1700000000000_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    },
+                                    {
+                                        "id": "pulled-conflict-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": pulled_conflict_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": conflict_meta_val,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000010_i64,
+                                        "updated_at": 1700000000010_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    }
+                                ],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                    } else if current_step == 1 {
+                        json!({
+                            "since_seq": 2,
+                            "latest_seq": 3,
+                            "has_more": false,
+                            "entries": [
+                                {
+                                    "seq": 3,
+                                    "entity_type": "item",
+                                    "entity_id": "pulled-e2ee-1",
+                                    "op": "delete",
+                                    "payload": null,
+                                    "created_at": 1700000000200_i64
+                                }
+                            ],
+                            "entities": {
+                                "items": [],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                    } else {
+                        json!({
+                            "since_seq": 3,
+                            "latest_seq": 4,
+                            "has_more": false,
+                            "entries": [
+                                {
+                                    "seq": 4,
+                                    "entity_type": "item",
+                                    "entity_id": "sync-now-e2ee-1",
+                                    "op": "upsert",
+                                    "payload": null,
+                                    "created_at": 1700000000300_i64
+                                }
+                            ],
+                            "entities": {
+                                "items": [
+                                    {
+                                        "id": "sync-now-e2ee-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": sync_now_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": sync_now_enc.encryption_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000300_i64,
+                                        "updated_at": 1700000000300_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    }
+                                ],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                    };
+                    let s = serde_json::to_string(&body).expect("json");
+                    let raw = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        s.len(),
+                        s
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+    });
+
+    let base_url = rx.recv().expect("base url");
+    ws.configure_sync(FfiSyncConfig {
+        base_url,
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-test".to_string()),
+    })
+    .expect("configure sync");
+
+    let pull1 = ws.pull_now().expect("pull 1");
+    assert_eq!(pull1.pulled_changes, 2);
+
+    let pulled_hits = ws
+        .search("DeltaPulledSecret11".to_string(), None, None, 20, 0)
+        .expect("search pulled");
+    assert_eq!(pulled_hits.len(), 1);
+    assert_eq!(pulled_hits[0].item_id, "pulled-e2ee-1");
+
+    let pulled_conflict_hits = ws
+        .search("DeltaPulledConflict22".to_string(), None, None, 20, 0)
+        .expect("search pulled conflict");
+    assert_eq!(pulled_conflict_hits.len(), 1);
+    assert_eq!(pulled_conflict_hits[0].item_id, "pulled-conflict-1");
+
+    step.store(1, std::sync::atomic::Ordering::SeqCst);
+    let pull2 = ws.pull_now().expect("pull delete");
+    assert_eq!(pull2.pulled_changes, 1);
+    assert!(
+        ws.search("DeltaPulledSecret11".to_string(), None, None, 20, 0)
+            .expect("search after delete")
+            .is_empty()
+    );
+
+    let push_rep = ws.push_now().expect("push conflict");
+    assert_eq!(push_rep.pushed_rejected, 1);
+    assert!(
+        ws.search("LocalOldSecret33".to_string(), None, None, 20, 0)
+            .expect("search old local")
+            .is_empty()
+    );
+    let winner_hits = ws
+        .search("ServerWinnerSecret44".to_string(), None, None, 20, 0)
+        .expect("search winner");
+    assert_eq!(winner_hits.len(), 1);
+    assert_eq!(winner_hits[0].item_id, "local-e2ee-1");
+    let conflict_copy_hits = ws
+        .search("PushConflictCopy55".to_string(), None, None, 20, 0)
+        .expect("search conflict copy");
+    assert_eq!(conflict_copy_hits.len(), 1);
+    assert_eq!(conflict_copy_hits[0].item_id, "push-conflict-copy-1");
+
+    step.store(2, std::sync::atomic::Ordering::SeqCst);
+    let sync_rep = ws.sync_now().expect("sync now");
+    assert_eq!(sync_rep.pulled_changes, 1);
+    let sync_now_hits = ws
+        .search("SyncNowSecret66".to_string(), None, None, 20, 0)
+        .expect("search sync now");
+    assert_eq!(sync_now_hits.len(), 1);
+    assert_eq!(sync_now_hits[0].item_id, "sync-now-e2ee-1");
 }

@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
 use typica_keymap::{
-    CommandRegistry, ImeSignal, KeyCode, KeyEvent, KeyResolution, KeymapEngine, KeymapMode,
-    Modifiers, VimMode,
+    CommandInvocation, CommandRegistry, CommandTarget, ImeSignal, KeyCode, KeyEvent, KeyResolution,
+    KeymapEngine, KeymapMode, Modifiers, TextObjectKind, TextObjectScope, VimMode, VimMotion,
+    VimOperator, VimTextObject,
 };
 
 use crate::error::FfiError;
@@ -78,9 +79,203 @@ pub struct FfiKeyModifiers {
     pub meta: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiVimOperator {
+    Delete,
+    Change,
+    Yank,
+    Indent,
+    Outdent,
+}
+
+impl From<VimOperator> for FfiVimOperator {
+    fn from(op: VimOperator) -> Self {
+        match op {
+            VimOperator::Delete => Self::Delete,
+            VimOperator::Change => Self::Change,
+            VimOperator::Yank => Self::Yank,
+            VimOperator::Indent => Self::Indent,
+            VimOperator::Outdent => Self::Outdent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTextObjectScope {
+    Inner,
+    Around,
+}
+
+impl From<TextObjectScope> for FfiTextObjectScope {
+    fn from(scope: TextObjectScope) -> Self {
+        match scope {
+            TextObjectScope::Inner => Self::Inner,
+            TextObjectScope::Around => Self::Around,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiTextObjectKind {
+    Word,
+    BigWord,
+    Parens,
+    Brackets,
+    Braces,
+    AngleBrackets,
+    SingleQuote,
+    DoubleQuote,
+    Backtick,
+    Paragraph,
+    Sentence,
+}
+
+impl From<TextObjectKind> for FfiTextObjectKind {
+    fn from(kind: TextObjectKind) -> Self {
+        match kind {
+            TextObjectKind::Word => Self::Word,
+            TextObjectKind::BigWord => Self::BigWord,
+            TextObjectKind::Parens => Self::Parens,
+            TextObjectKind::Brackets => Self::Brackets,
+            TextObjectKind::Braces => Self::Braces,
+            TextObjectKind::AngleBrackets => Self::AngleBrackets,
+            TextObjectKind::SingleQuote => Self::SingleQuote,
+            TextObjectKind::DoubleQuote => Self::DoubleQuote,
+            TextObjectKind::Backtick => Self::Backtick,
+            TextObjectKind::Paragraph => Self::Paragraph,
+            TextObjectKind::Sentence => Self::Sentence,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVimTextObject {
+    pub scope: FfiTextObjectScope,
+    pub kind: FfiTextObjectKind,
+}
+
+impl From<VimTextObject> for FfiVimTextObject {
+    fn from(obj: VimTextObject) -> Self {
+        Self {
+            scope: obj.scope.into(),
+            kind: obj.kind.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiVimMotion {
+    Left,
+    Down,
+    Up,
+    Right,
+    WordForward,
+    WordBackward,
+    WordEnd,
+    BigWordForward,
+    BigWordBackward,
+    BigWordEnd,
+    LineStart,
+    FirstNonBlank,
+    LineEnd,
+    DocStart,
+    DocEnd,
+    LineNumber { line: u32 },
+    ParagraphForward,
+    ParagraphBackward,
+    MatchingBracket,
+    FindCharForward { ch: String },
+    FindCharBackward { ch: String },
+    TillCharForward { ch: String },
+    TillCharBackward { ch: String },
+    RepeatFind,
+    RepeatFindReverse,
+}
+
+impl From<VimMotion> for FfiVimMotion {
+    fn from(motion: VimMotion) -> Self {
+        match motion {
+            VimMotion::Left => Self::Left,
+            VimMotion::Down => Self::Down,
+            VimMotion::Up => Self::Up,
+            VimMotion::Right => Self::Right,
+            VimMotion::WordForward => Self::WordForward,
+            VimMotion::WordBackward => Self::WordBackward,
+            VimMotion::WordEnd => Self::WordEnd,
+            VimMotion::BigWordForward => Self::BigWordForward,
+            VimMotion::BigWordBackward => Self::BigWordBackward,
+            VimMotion::BigWordEnd => Self::BigWordEnd,
+            VimMotion::LineStart => Self::LineStart,
+            VimMotion::FirstNonBlank => Self::FirstNonBlank,
+            VimMotion::LineEnd => Self::LineEnd,
+            VimMotion::DocStart => Self::DocStart,
+            VimMotion::DocEnd => Self::DocEnd,
+            VimMotion::LineNumber(line) => Self::LineNumber { line },
+            VimMotion::ParagraphForward => Self::ParagraphForward,
+            VimMotion::ParagraphBackward => Self::ParagraphBackward,
+            VimMotion::MatchingBracket => Self::MatchingBracket,
+            VimMotion::FindCharForward(ch) => Self::FindCharForward { ch: ch.to_string() },
+            VimMotion::FindCharBackward(ch) => Self::FindCharBackward { ch: ch.to_string() },
+            VimMotion::TillCharForward(ch) => Self::TillCharForward { ch: ch.to_string() },
+            VimMotion::TillCharBackward(ch) => Self::TillCharBackward { ch: ch.to_string() },
+            VimMotion::RepeatFind => Self::RepeatFind,
+            VimMotion::RepeatFindReverse => Self::RepeatFindReverse,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiCommandTarget {
+    Motion { motion: FfiVimMotion },
+    TextObject { text_object: FfiVimTextObject },
+    Line,
+}
+
+impl From<CommandTarget> for FfiCommandTarget {
+    fn from(target: CommandTarget) -> Self {
+        match target {
+            CommandTarget::Motion(motion) => Self::Motion {
+                motion: motion.into(),
+            },
+            CommandTarget::TextObject(obj) => Self::TextObject {
+                text_object: obj.into(),
+            },
+            CommandTarget::Line => Self::Line,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCommandInvocation {
+    pub command_id: String,
+    pub count: u32,
+    pub register: Option<String>,
+    pub operator: Option<FfiVimOperator>,
+    pub target: Option<FfiCommandTarget>,
+    pub char_arg: Option<String>,
+    pub text_arg: Option<String>,
+    pub args_json: Option<String>,
+}
+
+impl From<CommandInvocation> for FfiCommandInvocation {
+    fn from(inv: CommandInvocation) -> Self {
+        Self {
+            command_id: inv.command.as_str().to_string(),
+            count: inv.count,
+            register: inv.register.map(|c| c.to_string()),
+            operator: inv.operator.map(Into::into),
+            target: inv.target.map(Into::into),
+            char_arg: inv.char_arg.map(|c| c.to_string()),
+            text_arg: inv.text_arg,
+            args_json: inv.args.map(|v| v.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiKeymapOutput {
     pub commands: Vec<String>,
+    pub invocations: Vec<FfiCommandInvocation>,
     pub consumed: bool,
     pub pending_hint: Option<String>,
     pub ime_signal: Option<FfiImeSignal>,
@@ -177,6 +372,7 @@ impl FfiKeymapEngine {
         let mut guard = self.engine.lock().expect("keymap lock");
         let results = guard.process_key(KeyEvent::new(code, mods));
         let mut commands = Vec::new();
+        let mut invocations = Vec::new();
         let mut consumed = false;
         let mut pending_hint = None;
         let mut ime_signal = None;
@@ -188,6 +384,7 @@ impl FfiKeymapEngine {
                 KeyResolution::Command(inv) => {
                     consumed = true;
                     commands.push(inv.command.as_str().to_string());
+                    invocations.push(inv.into());
                 }
                 KeyResolution::Pending { hint } => {
                     consumed = true;
@@ -201,6 +398,7 @@ impl FfiKeymapEngine {
         }
         Ok(FfiKeymapOutput {
             commands,
+            invocations,
             consumed,
             pending_hint,
             ime_signal,

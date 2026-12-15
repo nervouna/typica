@@ -15,8 +15,9 @@ pub use formats::{
     query_jsonl_viewport_from_file, query_xml_nodes, sniff_jsonl_schema_from_file, validate_json,
 };
 pub use keymap::{
-    FfiCommandDescriptor, FfiImeSignal, FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode,
-    FfiKeymapOutput, FfiVimMode, list_keymap_commands,
+    FfiCommandDescriptor, FfiCommandInvocation, FfiCommandTarget, FfiImeSignal, FfiKeyModifiers,
+    FfiKeymapEngine, FfiKeymapMode, FfiKeymapOutput, FfiTextObjectKind, FfiTextObjectScope,
+    FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, list_keymap_commands,
 };
 pub use theme::{
     FfiResolvedTheme, FfiSemanticColors, FfiSyntaxColors, FfiThemeAppearance, FfiThemeTypography,
