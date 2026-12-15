@@ -1542,3 +1542,262 @@ fn ffi_sync_pull_and_push_conflict_refresh_vault_index() {
     assert_eq!(sync_now_hits.len(), 1);
     assert_eq!(sync_now_hits[0].item_id, "sync-now-e2ee-1");
 }
+
+#[test]
+fn ffi_concurrent_vault_mutations_and_sync_refresh_preserve_search_index() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = TypicaWorkspace::open_in_memory(dir.path().to_string_lossy().to_string())
+        .expect("open in memory");
+    let setup = ws
+        .setup_vault("concurrent-vault-pass".to_string())
+        .expect("setup vault");
+    let vmk =
+        typica_crypto::derive_vault_master_key("concurrent-vault-pass", &setup.vault_kdf_salt)
+            .expect("derive vmk");
+
+    for i in 0..160 {
+        ws.create_item(
+            FfiItemCreate {
+                id: Some(format!("conc-seed-{i}")),
+                kind: FfiItemKind::Markdown,
+                title: format!("Seed Vault Note {i}"),
+                content_inline: Some(format!("SeedVaultBody{i}")),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create seed item");
+    }
+
+    let mut_count = 16usize;
+    for i in 0..mut_count {
+        ws.create_item(
+            FfiItemCreate {
+                id: Some(format!("conc-patch-{i}")),
+                kind: FfiItemKind::Markdown,
+                title: format!("Patch Target {i}"),
+                content_inline: Some(format!("OldPatchToken{i:03}")),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create patch target");
+
+        ws.create_item(
+            FfiItemCreate {
+                id: Some(format!("conc-delete-{i}")),
+                kind: FfiItemKind::Markdown,
+                title: format!("Delete Target {i}"),
+                content_inline: Some(format!("DeleteVictimToken{i:03}")),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create delete target");
+    }
+
+    let pull_rounds = 12usize;
+    let pulled_payloads: Vec<_> = (0..pull_rounds)
+        .map(|round| {
+            let item_id = format!("conc-pulled-{round}");
+            let enc = encrypt_inline_item(
+                &vmk,
+                "vk_1",
+                &item_id,
+                &format!("Pulled Concurrent Note {round}"),
+                Some(&format!("ConcurrentPulledToken{round:03}")),
+            )
+            .expect("encrypt pulled item");
+            (item_id, enc)
+        })
+        .collect();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let server_handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tx.send(format!("http://{addr}")).expect("send");
+            for (round, (item_id, enc)) in pulled_payloads.iter().enumerate() {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf).await;
+                let seq = (round + 1) as i64;
+                let ts = 1700000100000_i64 + seq;
+                let body = json!({
+                    "since_seq": round as i64,
+                    "latest_seq": seq,
+                    "has_more": false,
+                    "entries": [
+                        {
+                            "seq": seq,
+                            "entity_type": "item",
+                            "entity_id": item_id,
+                            "op": "upsert",
+                            "payload": null,
+                            "created_at": ts
+                        }
+                    ],
+                    "entities": {
+                        "items": [
+                            {
+                                "id": item_id,
+                                "kind": "markdown",
+                                "mime_type": "text/markdown",
+                                "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                "content_inline": enc.content_inline,
+                                "folder_id": null,
+                                "encryption_mode": "e2ee_v1",
+                                "encryption_meta": enc.encryption_meta,
+                                "ai_index_status": "disabled",
+                                "pinned": false,
+                                "revision": 1,
+                                "created_at": ts,
+                                "updated_at": ts,
+                                "deleted_at": null,
+                                "tags": [],
+                                "backlinks": [],
+                                "outgoing_links": []
+                            }
+                        ],
+                        "folders": [],
+                        "tags": [],
+                        "config": []
+                    }
+                });
+                let s = serde_json::to_string(&body).expect("json");
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    s.len(),
+                    s
+                );
+                let _ = stream.write_all(raw.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+    });
+
+    let base_url = rx.recv().expect("base url");
+    ws.configure_sync(FfiSyncConfig {
+        base_url,
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-test".to_string()),
+    })
+    .expect("configure sync");
+
+    let start_barrier = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        let ws_pull = ws.clone();
+        let barrier_pull = start_barrier.clone();
+        scope.spawn(move || {
+            barrier_pull.wait();
+            for _ in 0..pull_rounds {
+                let rep = ws_pull.pull_now().expect("concurrent pull_now");
+                assert_eq!(rep.pulled_changes, 1);
+            }
+        });
+
+        let ws_mut = ws.clone();
+        let barrier_mut = start_barrier.clone();
+        scope.spawn(move || {
+            barrier_mut.wait();
+            for i in 0..mut_count {
+                ws_mut
+                    .create_item(
+                        FfiItemCreate {
+                            id: Some(format!("conc-create-{i}")),
+                            kind: FfiItemKind::Markdown,
+                            title: format!("Created Note {i}"),
+                            content_inline: Some(format!("ConcurrentCreatedToken{i:03}")),
+                            folder_id: None,
+                            tag_names: vec![],
+                            pinned: false,
+                            encrypt: true,
+                        },
+                        "apple".to_string(),
+                    )
+                    .expect("concurrent create_item");
+                std::thread::yield_now();
+
+                ws_mut
+                    .patch_item(
+                        format!("conc-patch-{i}"),
+                        FfiItemPatch {
+                            title: None,
+                            content_inline: Some(format!("NewPatchToken{i:03}")),
+                            clear_content: false,
+                            folder_id: None,
+                            clear_folder: false,
+                            pinned: None,
+                            archived: None,
+                            tag_names: None,
+                            base_revision: 1,
+                        },
+                        "apple".to_string(),
+                    )
+                    .expect("concurrent patch_item");
+                std::thread::yield_now();
+
+                ws_mut
+                    .delete_item(format!("conc-delete-{i}"), false, "apple".to_string())
+                    .expect("concurrent delete_item");
+                std::thread::yield_now();
+            }
+        });
+    });
+
+    server_handle.join().expect("server thread join");
+
+    for i in 0..mut_count {
+        let created_hits = ws
+            .search(format!("ConcurrentCreatedToken{i:03}"), None, None, 20, 0)
+            .expect("search created");
+        assert_eq!(created_hits.len(), 1);
+        assert_eq!(created_hits[0].item_id, format!("conc-create-{i}"));
+
+        let old_patch_hits = ws
+            .search(format!("OldPatchToken{i:03}"), None, None, 20, 0)
+            .expect("search old patched");
+        assert!(old_patch_hits.is_empty());
+
+        let new_patch_hits = ws
+            .search(format!("NewPatchToken{i:03}"), None, None, 20, 0)
+            .expect("search new patched");
+        assert_eq!(new_patch_hits.len(), 1);
+        assert_eq!(new_patch_hits[0].item_id, format!("conc-patch-{i}"));
+
+        let deleted_hits = ws
+            .search(format!("DeleteVictimToken{i:03}"), None, None, 20, 0)
+            .expect("search deleted");
+        assert!(deleted_hits.is_empty());
+    }
+
+    for round in 0..pull_rounds {
+        let pulled_hits = ws
+            .search(
+                format!("ConcurrentPulledToken{round:03}"),
+                None,
+                None,
+                20,
+                0,
+            )
+            .expect("search pulled");
+        assert_eq!(pulled_hits.len(), 1);
+        assert_eq!(pulled_hits[0].item_id, format!("conc-pulled-{round}"));
+    }
+}

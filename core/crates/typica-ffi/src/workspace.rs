@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -84,6 +85,7 @@ pub struct TypicaWorkspace {
     blob_cache: Mutex<BlobCache>,
     vault_vmk: Mutex<Option<VaultMasterKey>>,
     vault_index: Mutex<Option<VaultSearchIndex>>,
+    vault_index_generation: AtomicU64,
     sync_config: Mutex<Option<FfiSyncConfig>>,
     runtime: tokio::runtime::Runtime,
 }
@@ -104,6 +106,7 @@ impl TypicaWorkspace {
             blob_cache: Mutex::new(blob_cache),
             vault_vmk: Mutex::new(None),
             vault_index: Mutex::new(None),
+            vault_index_generation: AtomicU64::new(0),
             sync_config: Mutex::new(None),
             runtime,
         }))
@@ -193,7 +196,8 @@ impl TypicaWorkspace {
         if detail.item.encryption_mode != EncryptionMode::E2eeV1 {
             return Ok(());
         }
-        if let Some(idx) = self.vault_index.lock().expect("vault idx lock").as_mut() {
+        let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+        if let Some(idx) = idx_guard.as_mut() {
             let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
             let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
             idx.upsert_decrypted_item_with_tag_ids(
@@ -206,6 +210,7 @@ impl TypicaWorkspace {
                 &tag_ids,
             )?;
         }
+        self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -414,20 +419,57 @@ impl TypicaWorkspace {
             || rep.tags_deleted > 0
     }
 
-    fn refresh_vault_index_if_unlocked(&self) -> Result<(), FfiError> {
-        let vmk = {
-            let guard = self.vault_vmk.lock().expect("vmk lock");
-            guard.clone()
-        };
-        let Some(vmk) = vmk else {
-            return Ok(());
-        };
-        let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
-        let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-        if vmk_guard.is_some() {
-            *self.vault_index.lock().expect("vault idx lock") = Some(refreshed);
+    fn install_vault_index(&self, target_vmk: Option<VaultMasterKey>) -> Result<(), FfiError> {
+        const MAX_REFRESH_RETRIES: usize = 4;
+        for _ in 0..MAX_REFRESH_RETRIES {
+            let (vmk, start_gen) = {
+                let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+                let vmk = match target_vmk.as_ref() {
+                    Some(vmk) => vmk.clone(),
+                    None => match vmk_guard.as_ref() {
+                        Some(vmk) => vmk.clone(),
+                        None => return Ok(()),
+                    },
+                };
+                let _idx_guard = self.vault_index.lock().expect("vault idx lock");
+                (vmk, self.vault_index_generation.load(Ordering::SeqCst))
+            };
+            let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
+            let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+            if target_vmk.is_none() && vmk_guard.is_none() {
+                return Ok(());
+            }
+            let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+            if self.vault_index_generation.load(Ordering::SeqCst) == start_gen {
+                if let Some(vmk) = target_vmk {
+                    *vmk_guard = Some(vmk);
+                }
+                *idx_guard = Some(refreshed);
+                self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
         }
+
+        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        let vmk = match target_vmk.as_ref() {
+            Some(vmk) => vmk.clone(),
+            None => match vmk_guard.as_ref() {
+                Some(vmk) => vmk.clone(),
+                None => return Ok(()),
+            },
+        };
+        let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+        let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
+        if target_vmk.is_some() {
+            *vmk_guard = Some(vmk);
+        }
+        *idx_guard = Some(refreshed);
+        self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn refresh_vault_index_if_unlocked(&self) -> Result<(), FfiError> {
+        self.install_vault_index(None)
     }
 }
 
@@ -880,8 +922,12 @@ impl TypicaWorkspace {
             })?;
         let ts = now_ms();
         self.storage.delete_item(&id, permanent, &actor, ts)?;
-        if let Some(idx) = self.vault_index.lock().expect("vault idx lock").as_mut() {
-            idx.remove_item(&id)?;
+        {
+            let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+            if let Some(idx) = idx_guard.as_mut() {
+                idx.remove_item(&id)?;
+            }
+            self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
         }
         let mutation = PushMutation {
             client_mutation_id: new_uuid()?,
@@ -1101,15 +1147,12 @@ impl TypicaWorkspace {
         let bundle = setup_vault_credentials(&passphrase, KdfParams::interactive())?;
         let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
         let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
-        let idx = VaultSearchIndex::unlock_from_storage(&self.storage, &bundle.vmk)?;
         let ts = now_ms();
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
-        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-        *vmk_guard = Some(bundle.vmk);
-        *self.vault_index.lock().expect("vault idx lock") = Some(idx);
+        self.install_vault_index(Some(bundle.vmk))?;
 
         Ok(FfiVaultSetupResult {
             vault_kdf_salt: bundle.vault_kdf_salt,
@@ -1149,17 +1192,16 @@ impl TypicaWorkspace {
         if !verify_vault_key_check(&vmk, &check)? {
             return Ok(false);
         }
-        let idx = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
-        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-        *vmk_guard = Some(vmk);
-        *self.vault_index.lock().expect("vault idx lock") = Some(idx);
+        self.install_vault_index(Some(vmk))?;
         Ok(true)
     }
 
     pub fn lock_vault(&self) {
         let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
         *vmk_guard = None;
-        if let Some(idx) = self.vault_index.lock().expect("vault idx lock").take() {
+        let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+        self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(idx) = idx_guard.take() {
             idx.lock();
         }
     }
