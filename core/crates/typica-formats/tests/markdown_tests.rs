@@ -1,0 +1,355 @@
+use typica_formats::{
+    FormatError, MarkdownDocument, MarkdownSpan, MarkdownSpanKind, TableAlignment, TextEdit,
+    utf8_to_utf16_offset, utf16_to_utf8_offset,
+};
+
+fn slice_utf8(text: &str, span: &MarkdownSpan) -> String {
+    text[span.range.utf8.start..span.range.utf8.end].to_owned()
+}
+
+fn slice_utf16(text: &str, span: &MarkdownSpan) -> String {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    String::from_utf16(&units[span.range.utf16.start..span.range.utf16.end]).unwrap()
+}
+
+#[test]
+fn parses_headings_emphasis_code_links_embeds_callouts_tables_and_math() {
+    let doc_text = [
+        "# Title **Bold**",
+        "",
+        "Paragraph with *em*, **strong**, ***both***, ~~strike~~, `code` and $x^2 + y^2$.",
+        "",
+        "Links: [docs](https://example.com \"Title\"), ![pic](https://example.com/a.png), <https://typica.dev>, [[note-1|Alias]], ![[img-1#crop]], typica://item/01JTEST.",
+        "",
+        "> [!WARNING] Watch out",
+        "> Callout line with **important** detail.",
+        "",
+        "> Plain blockquote line.",
+        "",
+        "- [ ] Todo one",
+        "- [x] Done two",
+        "1. Ordered item",
+        "",
+        "---",
+        "",
+        "| Name | Score | Align |",
+        "| :--- | :---: | ---: |",
+        "| Alice | 100 | `ok` |",
+        "",
+        "$$ E = mc^2 $$",
+        "",
+        "$$",
+        "\\int_0^1 x\\,dx = \\frac{1}{2}",
+        "$$",
+        "",
+        "```rust",
+        "let x = \"# not a heading\";",
+        "```",
+        "",
+        "~~~python",
+        "print(\"tilde fence\")",
+        "~~~",
+    ]
+    .join("\n");
+
+    let doc = MarkdownDocument::parse(&doc_text);
+    let spans = doc.spans();
+
+    assert!(spans.iter().any(|s| {
+        s.kind == MarkdownSpanKind::Heading { level: 1 }
+            && slice_utf8(&doc_text, s) == "# Title **Bold**"
+            && s.content_range
+                .as_ref()
+                .map(|r| &doc_text[r.utf8.start..r.utf8.end])
+                == Some("Title **Bold**")
+            && !s.syntax_ranges.is_empty()
+    }));
+
+    assert!(
+        spans.iter().any(|s| {
+            s.kind == MarkdownSpanKind::Emphasis && slice_utf8(&doc_text, s) == "*em*"
+        })
+    );
+    assert!(spans.iter().any(|s| {
+        s.kind == MarkdownSpanKind::Strong && slice_utf8(&doc_text, s) == "**strong**"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind == MarkdownSpanKind::StrongEmphasis && slice_utf8(&doc_text, s) == "***both***"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind == MarkdownSpanKind::Strikethrough && slice_utf8(&doc_text, s) == "~~strike~~"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind == MarkdownSpanKind::InlineCode && slice_utf8(&doc_text, s) == "`code`"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind == MarkdownSpanKind::InlineMath && slice_utf8(&doc_text, s) == "$x^2 + y^2$"
+    }));
+
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Link {
+                url: "https://example.com".to_owned(),
+                title: Some("Title".to_owned()),
+            }
+            && slice_utf8(&doc_text, s) == "[docs](https://example.com \"Title\")"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Image {
+                url: "https://example.com/a.png".to_owned(),
+                alt: "pic".to_owned(),
+                title: None,
+            }
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Autolink {
+                url: "https://typica.dev".to_owned(),
+            }
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::WikiLink {
+                target_id: "note-1".to_owned(),
+                anchor: None,
+                alias: Some("Alias".to_owned()),
+            }
+            && slice_utf8(&doc_text, s) == "[[note-1|Alias]]"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Embed {
+                target_id: "img-1".to_owned(),
+                anchor: Some("crop".to_owned()),
+                alias: None,
+            }
+            && slice_utf8(&doc_text, s) == "![[img-1#crop]]"
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::TypicaUri {
+                target_id: "01JTEST".to_owned(),
+            }
+            && slice_utf8(&doc_text, s) == "typica://item/01JTEST"
+    }));
+
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Callout {
+                kind: "WARNING".to_owned(),
+                title: Some("Watch out".to_owned()),
+            }
+    }));
+    assert!(spans.iter().any(|s| s.kind == MarkdownSpanKind::Blockquote));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::ListItem {
+                ordered: false,
+                checked: Some(false),
+            }
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::ListItem {
+                ordered: false,
+                checked: Some(true),
+            }
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::ListItem {
+                ordered: true,
+                checked: None,
+            }
+    }));
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::ThematicBreak)
+    );
+
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Table {
+                alignments: vec![
+                    TableAlignment::Left,
+                    TableAlignment::Center,
+                    TableAlignment::Right,
+                ],
+            }
+    }));
+    assert!(spans.iter().any(|s| {
+        matches!(s.kind, MarkdownSpanKind::TableCell { column: 2, .. })
+            && slice_utf8(&doc_text, s).trim() == "`ok`"
+    }));
+
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|s| s.kind == MarkdownSpanKind::BlockMath)
+            .count(),
+        2
+    );
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::FencedCode {
+                language: Some("rust".to_owned()),
+                fence_char: '`',
+                fence_len: 3,
+            }
+    }));
+    assert!(spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::FencedCode {
+                language: Some("python".to_owned()),
+                fence_char: '~',
+                fence_len: 3,
+            }
+    }));
+    assert!(
+        !spans
+            .iter()
+            .any(|s| matches!(s.kind, MarkdownSpanKind::Heading { .. })
+                && slice_utf8(&doc_text, s).contains("not a heading")),
+        "fenced code contents must not be parsed as headings"
+    );
+}
+
+#[test]
+fn utf8_and_utf16_offsets_handle_cjk_emoji_crlf_and_viewport_ranges() {
+    let text = "前缀😀 **中文标题** and [[item_1|笔记]]\r\n第二行 *斜体*\r\n";
+    let mut doc = MarkdownDocument::parse(text);
+    let spans = doc.spans();
+
+    for span in &spans {
+        assert_eq!(slice_utf8(text, span), slice_utf16(text, span));
+        assert_eq!(
+            utf8_to_utf16_offset(text, span.range.utf8.start).unwrap(),
+            span.range.utf16.start
+        );
+        assert_eq!(
+            utf8_to_utf16_offset(text, span.range.utf8.end).unwrap(),
+            span.range.utf16.end
+        );
+        assert_eq!(
+            utf16_to_utf8_offset(text, span.range.utf16.start).unwrap(),
+            span.range.utf8.start
+        );
+    }
+
+    let strong = spans
+        .iter()
+        .find(|s| s.kind == MarkdownSpanKind::Strong)
+        .unwrap();
+    assert_eq!(slice_utf8(text, strong), "**中文标题**");
+    assert_eq!(strong.range.utf8.start, "前缀😀 ".len());
+    assert_eq!(strong.range.utf16.start, "前缀😀 ".encode_utf16().count());
+
+    let line2_utf16_start = text.find("第二行").unwrap();
+    let line2_u16 = utf8_to_utf16_offset(text, line2_utf16_start).unwrap();
+    let line2_spans = doc.spans_in_utf16_range(line2_u16, text.encode_utf16().count());
+    assert!(
+        line2_spans
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::Emphasis)
+    );
+    assert!(
+        !line2_spans
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::Strong)
+    );
+
+    assert!(matches!(
+        utf16_to_utf8_offset(text, 3),
+        Err(FormatError::InvalidMarkdownEdit(_))
+    ));
+    assert!(matches!(
+        doc.apply_edit(TextEdit::new(1, 2, "x")),
+        Err(FormatError::InvalidMarkdownEdit(_))
+    ));
+
+    let emoji_u16_end = "前缀😀".encode_utf16().count();
+    doc.apply_utf16_edit(2, emoji_u16_end, "🚀").unwrap();
+    assert!(doc.text().starts_with("前缀🚀"));
+    assert_eq!(doc.spans(), MarkdownDocument::parse(doc.text()).spans());
+}
+
+#[test]
+fn incremental_edits_match_full_reparse_and_shift_trailing_blocks() {
+    let mut lines = Vec::new();
+    for i in 0..40 {
+        lines.push(format!("## Section {i}"));
+        lines.push(format!("Body {i} with **bold** and [[item-{i}]]."));
+        lines.push(String::new());
+    }
+    let initial = lines.join("\n");
+    let mut doc = MarkdownDocument::parse(&initial);
+
+    let target = "Body 5 with **bold**";
+    let pos = initial.find(target).unwrap();
+    let replacement = "Body 5 😀 *updated* and **bold**";
+    let update = doc
+        .apply_edit(TextEdit::new(pos, pos + target.len(), replacement))
+        .unwrap();
+
+    assert!(update.shifted_blocks > 20);
+    let full = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks(), full.blocks());
+    assert_eq!(doc.spans(), full.spans());
+
+    let fence_insert_pos = doc.text().find("## Section 2").unwrap();
+    doc.apply_edit(TextEdit::new(
+        fence_insert_pos,
+        fence_insert_pos,
+        "```markdown\n",
+    ))
+    .unwrap();
+    let full_after_open = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks(), full_after_open.blocks());
+    assert_eq!(doc.spans(), full_after_open.spans());
+
+    let after_section_4 = doc.text().find("## Section 5").unwrap();
+    doc.apply_edit(TextEdit::new(after_section_4, after_section_4, "```\n\n"))
+        .unwrap();
+    let full_after_close = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks(), full_after_close.blocks());
+    assert_eq!(doc.spans(), full_after_close.spans());
+}
+
+#[test]
+fn handles_currency_and_snake_case_without_false_positive_spans() {
+    let text = "Price is $5 and $10, or $5/$10. Variable foo_bar_baz stays plain.";
+    let doc = MarkdownDocument::parse(text);
+    let spans = doc.spans();
+
+    assert!(!spans.iter().any(|s| s.kind == MarkdownSpanKind::InlineMath));
+    assert!(!spans.iter().any(|s| s.kind == MarkdownSpanKind::Emphasis));
+}
+
+#[test]
+fn rejects_colon_only_table_delimiters_without_panicking() {
+    for text in ["| A |\n| : |", "| A |\n| :: |", "| A | B |\n| : | --- |"] {
+        let doc = MarkdownDocument::parse(text);
+        let spans = doc.spans();
+        assert!(
+            !spans
+                .iter()
+                .any(|s| matches!(s.kind, MarkdownSpanKind::Table { .. })),
+            "unexpected table span for {text:?}"
+        );
+    }
+}
+
+#[test]
+fn incremental_realign_does_not_duplicate_blank_blocks_or_shift_lines() {
+    let initial = "# A\n\ntext\n\n# B\n\nbody\n\n# C\n";
+    let mut doc = MarkdownDocument::parse(initial);
+    let pos = initial.find('A').unwrap();
+    let update = doc.apply_edit(TextEdit::new(pos, pos + 1, "AA")).unwrap();
+
+    let full = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks().len(), full.blocks().len());
+    assert_eq!(doc.blocks(), full.blocks());
+    assert!(update.shifted_blocks > 0);
+}
