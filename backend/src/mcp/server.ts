@@ -749,54 +749,73 @@ async function executeMcpTool(
       }
 
       let nextContentInline = existing.content_inline;
+      let nextBlobSha256 = existing.blob_sha256;
       if (args.mode === "replace") {
         if (args.content_inline !== undefined) {
           nextContentInline = args.content_inline;
+          if (nextContentInline !== null) {
+            nextBlobSha256 = null;
+          }
         } else if (args.content !== undefined) {
           nextContentInline = args.content;
+          nextBlobSha256 = null;
         }
-      } else if (args.mode === "append") {
-        const delta = args.content ?? args.content_inline ?? "";
-        nextContentInline = `${existing.content_inline ?? ""}${delta}`;
-      } else if (args.mode === "prepend") {
-        const delta = args.content ?? args.content_inline ?? "";
-        nextContentInline = `${delta}${existing.content_inline ?? ""}`;
-      } else if (args.mode === "replace_range") {
-        if (args.start_line === undefined || args.end_line === undefined) {
-          throw new McpProtocolError(-32602, "replace_range requires start_line and end_line");
+      } else {
+        const loaded = await loadReadableItemContent(env, existing);
+        if (loaded.text === null) {
+          throw new McpToolExecutionError(
+            "Cannot apply targeted text edit to binary or oversized blob item",
+          );
         }
-        if (args.end_line < args.start_line) {
-          throw new McpProtocolError(-32602, "end_line must be >= start_line");
-        }
-        const replacementText = args.content ?? args.content_inline ?? "";
-        const existingLines = (existing.content_inline ?? "").split(/\r?\n/);
-        const startIdx = args.start_line - 1;
-        if (startIdx > existingLines.length) {
-          throw new McpToolExecutionError("start_line is beyond end of item");
-        }
-        const deleteCount = Math.max(0, Math.min(existingLines.length, args.end_line) - startIdx);
-        const replacementLines = replacementText.length === 0 ? [] : replacementText.split(/\r?\n/);
-        existingLines.splice(startIdx, deleteCount, ...replacementLines);
-        nextContentInline = existingLines.join("\n");
-      } else if (args.mode === "json_patch") {
-        if (!args.patch) {
-          throw new McpProtocolError(-32602, "json_patch mode requires patch operations");
-        }
-        let parsedDoc: unknown;
-        try {
-          parsedDoc = JSON.parse(existing.content_inline ?? "null");
-        } catch {
-          throw new McpToolExecutionError("Existing item content is not valid JSON");
-        }
-        try {
-          const patched = applyJsonPatch(parsedDoc, args.patch as JsonPatchOperation[]);
-          nextContentInline = JSON.stringify(patched, null, 2);
-        } catch (error) {
-          if (error instanceof JsonPatchError) {
-            throw new McpToolExecutionError(error.message);
+        const baseText = loaded.text;
+        if (args.mode === "append") {
+          const delta = args.content ?? args.content_inline ?? "";
+          nextContentInline = `${baseText}${delta}`;
+        } else if (args.mode === "prepend") {
+          const delta = args.content ?? args.content_inline ?? "";
+          nextContentInline = `${delta}${baseText}`;
+        } else if (args.mode === "replace_range") {
+          if (args.start_line === undefined || args.end_line === undefined) {
+            throw new McpProtocolError(-32602, "replace_range requires start_line and end_line");
           }
-          throw error;
+          if (args.end_line < args.start_line) {
+            throw new McpProtocolError(-32602, "end_line must be >= start_line");
+          }
+          const replacementText = args.content ?? args.content_inline ?? "";
+          const existingLines = baseText.split(/\r?\n/);
+          const startIdx = args.start_line - 1;
+          if (startIdx > existingLines.length) {
+            throw new McpToolExecutionError("start_line is beyond end of item");
+          }
+          const deleteCount = Math.max(0, Math.min(existingLines.length, args.end_line) - startIdx);
+          const replacementLines = replacementText.length === 0 ? [] : replacementText.split(/\r?\n/);
+          existingLines.splice(startIdx, deleteCount, ...replacementLines);
+          nextContentInline = existingLines.join("\n");
+        } else if (args.mode === "json_patch") {
+          if (!args.patch) {
+            throw new McpProtocolError(-32602, "json_patch mode requires patch operations");
+          }
+          const jsonSource =
+            existing.content_inline === null && existing.blob_sha256 === null && baseText === ""
+              ? "null"
+              : baseText;
+          let parsedDoc: unknown;
+          try {
+            parsedDoc = JSON.parse(jsonSource);
+          } catch {
+            throw new McpToolExecutionError("Existing item content is not valid JSON");
+          }
+          try {
+            const patched = applyJsonPatch(parsedDoc, args.patch as JsonPatchOperation[]);
+            nextContentInline = JSON.stringify(patched, null, 2);
+          } catch (error) {
+            if (error instanceof JsonPatchError) {
+              throw new McpToolExecutionError(error.message);
+            }
+            throw error;
+          }
         }
+        nextBlobSha256 = null;
       }
 
       if (nextContentInline !== null && utf8ByteLength(nextContentInline) > MAX_INLINE_CONTENT_BYTES) {
@@ -853,13 +872,14 @@ async function executeMcpTool(
 
       const batchResults = await env.DB.batch([
         env.DB.prepare(
-          "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, byte_size = ?, metadata_json = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL AND encryption_mode = 'none'",
+          "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL AND encryption_mode = 'none'",
         ).bind(
           nextFolderId,
           nextKind,
           nextMimeType,
           nextTitle,
           nextContentInline,
+          nextBlobSha256,
           nextByteSize,
           nextMetadataJson,
           nextRevision,
@@ -878,7 +898,7 @@ async function executeMcpTool(
           nextMimeType,
           nextTitle,
           nextContentInline,
-          existing.blob_sha256,
+          nextBlobSha256,
           nextMetadataJson,
           actor,
           now,
@@ -908,6 +928,7 @@ async function executeMcpTool(
         mime_type: nextMimeType,
         title: nextTitle,
         content_inline: nextContentInline,
+        blob_sha256: nextBlobSha256,
         byte_size: nextByteSize,
         metadata: parseJsonObject(nextMetadataJson),
         tags: resolvedTags,

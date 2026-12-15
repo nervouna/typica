@@ -261,8 +261,10 @@ export async function processAiQueueItem(
 
   if (item.encryption_mode !== "none") {
     if (item.ai_index_status !== "disabled") {
-      await env.DB.prepare("UPDATE items SET ai_index_status = 'disabled' WHERE id = ?")
-        .bind(item.id)
+      await env.DB.prepare(
+        "UPDATE items SET ai_index_status = 'disabled' WHERE id = ? AND revision = ? AND encryption_mode != 'none'",
+      )
+        .bind(item.id, item.revision)
         .run();
     }
     return;
@@ -275,8 +277,10 @@ export async function processAiQueueItem(
   const policy = await isAiIndexingEnabled(env.DB, item.folder_id);
   if (!policy.enabled) {
     if (item.ai_index_status !== "disabled") {
-      await env.DB.prepare("UPDATE items SET ai_index_status = 'disabled' WHERE id = ?")
-        .bind(item.id)
+      await env.DB.prepare(
+        "UPDATE items SET ai_index_status = 'disabled' WHERE id = ? AND revision = ? AND deleted_at IS NULL",
+      )
+        .bind(item.id, item.revision)
         .run();
     }
     return;
@@ -345,12 +349,13 @@ export async function processAiQueueItem(
         ? metadata.ai_chunk_count
         : 0;
 
+    let vectorsToUpsert: VectorizeVector[] = [];
     if (chunks.length > 0) {
       const embeddings = await providers.embedTexts(chunks);
       if (embeddings.length !== chunks.length) {
         throw new Error("Embedding count mismatch");
       }
-      const vectors: VectorizeVector[] = chunks.map((_, idx) => ({
+      vectorsToUpsert = chunks.map((_, idx) => ({
         id: `${item.id}#${idx}`,
         values: embeddings[idx],
         metadata: {
@@ -360,54 +365,85 @@ export async function processAiQueueItem(
           chunk_index: idx,
         },
       }));
-      await providers.upsertVectors(vectors);
     }
 
+    const staleIds: string[] = [];
     if (prevChunkCount > chunks.length) {
-      const staleIds: string[] = [];
       for (let i = chunks.length; i < prevChunkCount; i += 1) {
         staleIds.push(`${item.id}#${i}`);
       }
+    }
+
+    const successMetadataJson = JSON.stringify({
+      ...metadata,
+      ai_chunk_count: chunks.length,
+    });
+
+    const updateResult = await env.DB.prepare(
+      "UPDATE items SET extracted_text = ?, metadata_json = ?, ai_index_status = 'indexed' WHERE id = ? AND revision = ? AND encryption_mode = 'none' AND deleted_at IS NULL",
+    )
+      .bind(nextExtractedText, successMetadataJson, item.id, item.revision)
+      .run();
+
+    if ((updateResult.meta.changes ?? 0) === 0) {
+      return;
+    }
+
+    if (vectorsToUpsert.length > 0) {
+      await providers.upsertVectors(vectorsToUpsert);
+    }
+    if (staleIds.length > 0) {
       await providers.deleteVectors(staleIds);
     }
 
-    metadata.ai_chunk_count = chunks.length;
-    const nextMetadataJson = JSON.stringify(metadata);
-    const ftsStatements = await buildFtsSyncStatements(env.DB, {
-      id: item.id,
-      title: item.title,
-      content_inline: item.content_inline,
-      extracted_text: nextExtractedText,
-      encryption_mode: item.encryption_mode,
-      deleted_at: item.deleted_at,
-    });
+    const latest = await env.DB.prepare(
+      "SELECT id, title, content_inline, extracted_text, encryption_mode, deleted_at, revision FROM items WHERE id = ?",
+    )
+      .bind(item.id)
+      .first<
+        Pick<
+          ItemPipelineRow,
+          "id" | "title" | "content_inline" | "extracted_text" | "encryption_mode" | "deleted_at" | "revision"
+        >
+      >();
 
-    await env.DB.batch([
-      env.DB.prepare(
-        "UPDATE items SET extracted_text = ?, metadata_json = ?, ai_index_status = 'indexed' WHERE id = ? AND encryption_mode = 'none' AND deleted_at IS NULL",
-      ).bind(nextExtractedText, nextMetadataJson, item.id),
-      ...ftsStatements,
-    ]);
+    if (
+      !latest ||
+      latest.revision !== item.revision ||
+      latest.encryption_mode !== "none" ||
+      latest.deleted_at !== null
+    ) {
+      return;
+    }
+
+    const ftsStatements = await buildFtsSyncStatements(env.DB, {
+      id: latest.id,
+      title: latest.title,
+      content_inline: latest.content_inline,
+      extracted_text: latest.extracted_text,
+      encryption_mode: latest.encryption_mode,
+      deleted_at: latest.deleted_at,
+    });
+    await env.DB.batch(ftsStatements);
   } catch {
     const nextMetadataJson = JSON.stringify(metadata);
-    const statements: D1PreparedStatement[] = [
-      env.DB.prepare(
-        "UPDATE items SET extracted_text = ?, metadata_json = ?, ai_index_status = 'failed' WHERE id = ? AND encryption_mode = 'none' AND deleted_at IS NULL",
-      ).bind(nextExtractedText, nextMetadataJson, item.id),
-    ];
-    if (extractionChanged) {
-      statements.push(
-        ...(await buildFtsSyncStatements(env.DB, {
-          id: item.id,
-          title: item.title,
-          content_inline: item.content_inline,
-          extracted_text: nextExtractedText,
-          encryption_mode: item.encryption_mode,
-          deleted_at: item.deleted_at,
-        })),
-      );
+    const failResult = await env.DB.prepare(
+      "UPDATE items SET extracted_text = ?, metadata_json = ?, ai_index_status = 'failed' WHERE id = ? AND revision = ? AND encryption_mode = 'none' AND deleted_at IS NULL",
+    )
+      .bind(nextExtractedText, nextMetadataJson, item.id, item.revision)
+      .run();
+
+    if ((failResult.meta.changes ?? 0) > 0 && extractionChanged) {
+      const ftsStatements = await buildFtsSyncStatements(env.DB, {
+        id: item.id,
+        title: item.title,
+        content_inline: item.content_inline,
+        extracted_text: nextExtractedText,
+        encryption_mode: item.encryption_mode,
+        deleted_at: item.deleted_at,
+      });
+      await env.DB.batch(ftsStatements);
     }
-    await env.DB.batch(statements);
   }
 }
 

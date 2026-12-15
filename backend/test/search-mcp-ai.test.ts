@@ -9,6 +9,7 @@ import {
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../src/auth/index";
+import { blobR2Key } from "../src/lib/http";
 import worker, { app } from "../src/index";
 import mcpSchema from "../../specs/mcp-schema.json";
 
@@ -161,6 +162,39 @@ async function mcpRpc<T = Record<string, unknown>>(
   return { status: response.status, data, headers: response.headers };
 }
 
+function matchesVectorFilter(
+  metadata: Record<string, VectorizeVectorMetadata> | undefined,
+  filter: VectorizeVectorMetadataFilter | undefined,
+): boolean {
+  if (!filter) {
+    return true;
+  }
+  const meta = metadata ?? {};
+  for (const [field, condition] of Object.entries(filter)) {
+    const actual = meta[field];
+    if (condition === null || typeof condition !== "object" || Array.isArray(condition)) {
+      if (actual !== condition) {
+        return false;
+      }
+      continue;
+    }
+    const opObj = condition as Record<string, unknown>;
+    if ("$eq" in opObj && actual !== opObj.$eq) {
+      return false;
+    }
+    if ("$ne" in opObj && actual === opObj.$ne) {
+      return false;
+    }
+    if ("$in" in opObj && Array.isArray(opObj.$in) && !opObj.$in.includes(actual)) {
+      return false;
+    }
+    if ("$nin" in opObj && Array.isArray(opObj.$nin) && opObj.$nin.includes(actual)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function createMockVectorize() {
   const store = new Map<
     string,
@@ -169,6 +203,7 @@ function createMockVectorize() {
   let queryOverride:
     | ((vector: number[], options?: VectorizeQueryOptions) => Promise<VectorizeMatches>)
     | null = null;
+  const queryCalls: VectorizeQueryOptions[] = [];
 
   const mock: Vectorize = {
     describe: async () => ({
@@ -177,12 +212,14 @@ function createMockVectorize() {
       config: { dimensions: 4, metric: "cosine" },
     }),
     query: async (vector: VectorFloatArray | number[], options?: VectorizeQueryOptions) => {
+      queryCalls.push(options ?? {});
       if (queryOverride) {
         return queryOverride(Array.from(vector), options);
       }
       const q = Array.from(vector);
       const qNorm = Math.hypot(...q) || 1;
       const scored = Array.from(store.values())
+        .filter((entry) => matchesVectorFilter(entry.metadata, options?.filter))
         .map((entry) => {
           const vNorm = Math.hypot(...entry.values) || 1;
           let dot = 0;
@@ -226,6 +263,7 @@ function createMockVectorize() {
   return {
     vec: mock,
     store,
+    queryCalls,
     setQueryOverride(
       fn: (vector: number[], options?: VectorizeQueryOptions) => Promise<VectorizeMatches>,
     ) {
@@ -247,13 +285,13 @@ function deterministicEmbedding(text: string): number[] {
 function createMockAi(options: {
   transcript?: string;
   caption?: string;
-  embedFn?: (texts: string[]) => number[][];
+  embedFn?: (texts: string[]) => number[][] | Promise<number[][]>;
 } = {}): Ai {
   return {
     run: async (model: string, input: Record<string, unknown>) => {
       if (model.includes("bge-m3")) {
         const texts = Array.isArray(input.text) ? (input.text as string[]) : [String(input.text ?? "")];
-        const data = options.embedFn ? options.embedFn(texts) : texts.map(deterministicEmbedding);
+        const data = options.embedFn ? await options.embedFn(texts) : texts.map(deterministicEmbedding);
         return { data };
       }
       if (model.includes("whisper")) {
@@ -557,6 +595,180 @@ describe("CJK Bigram FTS5 and Hybrid RRF Search (POST /v1/search)", () => {
       bothItem.data.id,
       semanticOnlyItem.data.id,
     ]);
+  });
+
+  it("matches pre-upgrade CJK FTS rows lacking bigrams alongside bigram-augmented rows", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const legacyId = "legacy-cjk-item";
+    const now = Date.now();
+
+    await testEnv.DB.batch([
+      testEnv.DB.prepare(
+        "INSERT INTO items (id, folder_id, kind, mime_type, title, content_inline, blob_sha256, byte_size, metadata_json, extracted_text, encryption_mode, encryption_meta_json, ai_index_status, revision, pinned, created_at, updated_at, deleted_at) VALUES (?, NULL, 'markdown', 'text/markdown', ?, ?, NULL, 24, '{}', NULL, 'none', NULL, 'indexed', 1, 0, ?, ?, NULL)",
+      ).bind(legacyId, "旧版中文标题", "旧版笔记内容", now, now),
+      testEnv.DB.prepare(
+        "INSERT INTO items_fts (item_id, title, content, extracted_text, tags) VALUES (?, ?, ?, '', '')",
+      ).bind(legacyId, "旧版中文标题", "旧版笔记内容"),
+    ]);
+
+    const legacyTitleSearch = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: { query: "旧版中文标题", mode: "keyword" },
+    });
+    expect(legacyTitleSearch.status).toBe(200);
+    expect(legacyTitleSearch.data.results.map((r) => r.item_id)).toEqual([legacyId]);
+
+    const legacyPrefixSearch = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: { query: "旧版中文", mode: "keyword" },
+    });
+    expect(legacyPrefixSearch.status).toBe(200);
+    expect(legacyPrefixSearch.data.results.map((r) => r.item_id)).toEqual([legacyId]);
+
+    const combinedMissingTerm = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: { query: "MissingWord 旧版笔记内容", mode: "keyword" },
+    });
+    expect(combinedMissingTerm.status).toBe(200);
+    expect(combinedMissingTerm.data.results).toHaveLength(0);
+  });
+
+  it("passes eligible metadata filters into Vectorize before top-K selection", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const targetFolder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Target Folder" },
+    });
+    const noisyFolder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Noisy Folder" },
+    });
+
+    const targetItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        folder_id: targetFolder.data.id,
+        kind: "markdown",
+        title: "Target Note",
+        content_inline: "Typica target semantic item",
+      },
+    });
+    const wrongKindInTarget = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        folder_id: targetFolder.data.id,
+        kind: "plaintext",
+        title: "Plaintext In Target",
+        content_inline: "Typica plaintext item",
+      },
+    });
+
+    const mockVec = createMockVectorize();
+    await mockVec.vec.upsert([
+      {
+        id: `${targetItem.data.id}#0`,
+        values: [0.6, 0.8, 0.1, 0.1],
+        metadata: { item_id: targetItem.data.id, kind: "markdown", folder_id: targetFolder.data.id, chunk_index: 0 },
+      },
+      {
+        id: `${wrongKindInTarget.data.id}#0`,
+        values: [0.95, 0.1, 0.1, 0.1],
+        metadata: { item_id: wrongKindInTarget.data.id, kind: "plaintext", folder_id: targetFolder.data.id, chunk_index: 0 },
+      },
+    ]);
+
+    const noisyVectors: VectorizeVector[] = [];
+    for (let i = 0; i < 65; i += 1) {
+      const noisyItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token: ownerToken,
+        body: {
+          folder_id: noisyFolder.data.id,
+          kind: "plaintext",
+          title: `Noise ${i}`,
+          content_inline: "noise",
+        },
+      });
+      noisyVectors.push({
+        id: `${noisyItem.data.id}#0`,
+        values: [1, 0.1, 0.1, 0.1],
+        metadata: { item_id: noisyItem.data.id, kind: "plaintext", folder_id: noisyFolder.data.id, chunk_index: 0 },
+      });
+    }
+    await mockVec.vec.upsert(noisyVectors);
+
+    const customEnv: Cloudflare.Env = {
+      ...testEnv,
+      AI: createMockAi(),
+      VEC: mockVec.vec,
+    };
+
+    const filteredRes = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        query: "neural",
+        mode: "semantic",
+        folder_id: targetFolder.data.id,
+        kind: "markdown",
+        limit: 5,
+      },
+      customEnv,
+    });
+    expect(filteredRes.status).toBe(200);
+    expect(filteredRes.data.results.map((r) => r.item_id)).toEqual([targetItem.data.id]);
+    expect(mockVec.queryCalls[0]?.filter).toEqual({
+      folder_id: targetFolder.data.id,
+      kind: "markdown",
+    });
+
+    const singleScopedToken = await createScopedToken(ownerToken, {
+      name: "Single Folder Search",
+      scopes: ["search"],
+      folder_scope: [targetFolder.data.id],
+    });
+    const scopedRes = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: singleScopedToken,
+      body: {
+        query: "neural",
+        mode: "semantic",
+        limit: 5,
+      },
+      customEnv,
+    });
+    expect(scopedRes.status).toBe(200);
+    expect(scopedRes.data.results.map((r) => r.item_id)).toEqual([
+      wrongKindInTarget.data.id,
+      targetItem.data.id,
+    ]);
+    expect(mockVec.queryCalls[1]?.filter).toEqual({
+      folder_id: targetFolder.data.id,
+    });
+
+    const multiKindRes = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        query: "neural",
+        mode: "semantic",
+        kind: ["markdown", "html"],
+        limit: 5,
+      },
+      customEnv,
+    });
+    expect(multiKindRes.status).toBe(200);
+    expect(multiKindRes.data.results.map((r) => r.item_id)).toEqual([targetItem.data.id]);
+    expect(mockVec.queryCalls[2]?.filter).toEqual({
+      kind: { $in: ["markdown", "html"] },
+    });
   });
 });
 
@@ -1020,6 +1232,233 @@ describe("Streamable HTTP MCP server (/mcp) and specs/mcp-schema.json", () => {
     });
     expect(delMcp.status).toBe(200);
   });
+
+  it("loads R2 blob-backed text items before targeted MCP updates and rejects missing or binary blobs", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const mcpToken = await createScopedToken(ownerToken, {
+      name: "BlobEditor",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+    });
+
+    const mdSha = await uploadAndCommitBlob(
+      ownerToken,
+      new TextEncoder().encode("Line A\nLine B"),
+      "text/markdown",
+    );
+    const mdItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "markdown",
+        mime_type: "text/markdown",
+        title: "R2 Markdown",
+        content_inline: null,
+        blob_sha256: mdSha,
+      },
+    });
+    expect(mdItem.status).toBe(201);
+
+    const appendRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      mcpToken,
+      "tools/call",
+      {
+        name: "update_item",
+        arguments: {
+          id: mdItem.data.id,
+          mode: "append",
+          content: "\nLine C",
+        },
+      },
+    );
+    expect(appendRes.data.result?.isError).toBe(false);
+    const appended = JSON.parse(appendRes.data.result!.content[0].text) as {
+      content_inline: string;
+      blob_sha256: string | null;
+      revision: number;
+    };
+    expect(appended.content_inline).toBe("Line A\nLine B\nLine C");
+    expect(appended.blob_sha256).toBeNull();
+    expect(appended.revision).toBe(2);
+
+    const prependSha = await uploadAndCommitBlob(
+      ownerToken,
+      new TextEncoder().encode("Body Line"),
+      "text/markdown",
+    );
+    const prependItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "markdown",
+        title: "R2 Prepend",
+        content_inline: null,
+        blob_sha256: prependSha,
+      },
+    });
+    const prependRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      mcpToken,
+      "tools/call",
+      {
+        name: "update_item",
+        arguments: {
+          id: prependItem.data.id,
+          mode: "prepend",
+          content: "Header Line\n",
+        },
+      },
+    );
+    const prepended = JSON.parse(prependRes.data.result!.content[0].text) as {
+      content_inline: string;
+      blob_sha256: string | null;
+    };
+    expect(prepended.content_inline).toBe("Header Line\nBody Line");
+    expect(prepended.blob_sha256).toBeNull();
+
+    const rangeSha = await uploadAndCommitBlob(
+      ownerToken,
+      new TextEncoder().encode("One\nTwo\nThree"),
+      "text/plain",
+    );
+    const rangeItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "plaintext",
+        title: "R2 Range",
+        content_inline: null,
+        blob_sha256: rangeSha,
+      },
+    });
+    const rangeRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      mcpToken,
+      "tools/call",
+      {
+        name: "update_item",
+        arguments: {
+          id: rangeItem.data.id,
+          mode: "replace_range",
+          start_line: 2,
+          end_line: 2,
+          content: "Dos",
+        },
+      },
+    );
+    const ranged = JSON.parse(rangeRes.data.result!.content[0].text) as {
+      content_inline: string;
+      blob_sha256: string | null;
+    };
+    expect(ranged.content_inline).toBe("One\nDos\nThree");
+    expect(ranged.blob_sha256).toBeNull();
+
+    const jsonSha = await uploadAndCommitBlob(
+      ownerToken,
+      new TextEncoder().encode(JSON.stringify({ count: 1 })),
+      "application/json",
+    );
+    const jsonItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "json",
+        title: "R2 JSON",
+        content_inline: null,
+        blob_sha256: jsonSha,
+      },
+    });
+    const patchRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      mcpToken,
+      "tools/call",
+      {
+        name: "update_item",
+        arguments: {
+          id: jsonItem.data.id,
+          mode: "json_patch",
+          patch: [{ op: "replace", path: "/count", value: 2 }],
+        },
+      },
+    );
+    const patched = JSON.parse(patchRes.data.result!.content[0].text) as {
+      content_inline: string;
+      blob_sha256: string | null;
+    };
+    expect(JSON.parse(patched.content_inline)).toEqual({ count: 2 });
+    expect(patched.blob_sha256).toBeNull();
+
+    const binarySha = await uploadAndCommitBlob(
+      ownerToken,
+      new TextEncoder().encode("png-binary-bytes"),
+      "image/png",
+    );
+    const binaryItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "image",
+        mime_type: "image/png",
+        title: "Binary Image",
+        content_inline: null,
+        blob_sha256: binarySha,
+      },
+    });
+    const binaryEdit = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      mcpToken,
+      "tools/call",
+      {
+        name: "update_item",
+        arguments: {
+          id: binaryItem.data.id,
+          mode: "append",
+          content: "corrupt",
+        },
+      },
+    );
+    expect(binaryEdit.data.result?.isError).toBe(true);
+    const binaryCheck = await apiJson<{ revision: number; blob_sha256: string | null; content_inline: string | null }>(
+      `/v1/items/${binaryItem.data.id}`,
+      { token: ownerToken },
+    );
+    expect(binaryCheck.data.revision).toBe(1);
+    expect(binaryCheck.data.blob_sha256).toBe(binarySha);
+    expect(binaryCheck.data.content_inline).toBeNull();
+
+    const missingSha = await uploadAndCommitBlob(
+      ownerToken,
+      new TextEncoder().encode("Ephemeral blob"),
+      "text/markdown",
+    );
+    const missingItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "markdown",
+        title: "Missing Blob",
+        content_inline: null,
+        blob_sha256: missingSha,
+      },
+    });
+    await testEnv.BLOBS.delete(blobR2Key(missingSha));
+    const missingEdit = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+      mcpToken,
+      "tools/call",
+      {
+        name: "update_item",
+        arguments: {
+          id: missingItem.data.id,
+          mode: "append",
+          content: "more",
+        },
+      },
+    );
+    expect(missingEdit.data.result?.isError).toBe(true);
+    expect(missingEdit.data.result?.content[0].text).toContain("Item blob not found in R2");
+    const missingCheck = await apiJson<{ revision: number; blob_sha256: string | null }>(
+      `/v1/items/${missingItem.data.id}`,
+      { token: ownerToken },
+    );
+    expect(missingCheck.data.revision).toBe(1);
+    expect(missingCheck.data.blob_sha256).toBe(missingSha);
+  });
 });
 
 describe("Multimodal AI Queue pipeline and toggles (POST /v1/ai/reindex/:id)", () => {
@@ -1258,5 +1697,130 @@ describe("Multimodal AI Queue pipeline and toggles (POST /v1/ai/reindex/:id)", (
 
     const unused = await sha256Hex("check");
     expect(unused).toHaveLength(64);
+  });
+
+  it("guards success and failure AI indexing writes against concurrent item revisions", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const mockVec = createMockVectorize();
+
+    const itemRes = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "markdown",
+        title: "Revision One Title",
+        content_inline: "neural draftone content",
+        metadata: { source: "rev1" },
+      },
+    });
+    expect(itemRes.status).toBe(201);
+    const itemId = itemRes.data.id;
+
+    let editedDuringSuccessEmbed = false;
+    const raceSuccessEnv: Cloudflare.Env = {
+      ...testEnv,
+      VEC: mockVec.vec,
+      AI: createMockAi({
+        embedFn: async (texts) => {
+          if (!editedDuringSuccessEmbed) {
+            editedDuringSuccessEmbed = true;
+            const patch = await apiJson<{ revision: number }>(`/v1/items/${itemId}`, {
+              method: "PATCH",
+              token: ownerToken,
+              body: {
+                base_revision: 1,
+                title: "Revision Two Title",
+                content_inline: "coffee revtwo content",
+                metadata: { source: "rev2" },
+                ai_index_status: "pending",
+              },
+            });
+            expect(patch.status).toBe(200);
+            expect(patch.data.revision).toBe(2);
+          }
+          return texts.map(deterministicEmbedding);
+        },
+      }),
+    };
+
+    const batch1 = createMessageBatch("typica-ai-queue", [
+      { id: "race-success", timestamp: new Date(), attempts: 1, body: { itemId } },
+    ]);
+    const ctx1 = createExecutionContext();
+    await worker.queue(batch1, raceSuccessEnv, ctx1);
+    await waitOnExecutionContext(ctx1);
+    await getQueueResult(batch1, ctx1);
+
+    const afterRaceSuccess = await apiJson<{
+      revision: number;
+      title: string;
+      content_inline: string;
+      ai_index_status: string;
+      metadata: Record<string, unknown>;
+    }>(`/v1/items/${itemId}`, { token: ownerToken });
+    expect(afterRaceSuccess.data.revision).toBe(2);
+    expect(afterRaceSuccess.data.title).toBe("Revision Two Title");
+    expect(afterRaceSuccess.data.content_inline).toBe("coffee revtwo content");
+    expect(afterRaceSuccess.data.ai_index_status).toBe("pending");
+    expect(afterRaceSuccess.data.metadata).toEqual({ source: "rev2" });
+    expect(mockVec.store.has(`${itemId}#0`)).toBe(false);
+
+    const ftsNewSearch = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: { query: "revtwo", mode: "keyword" },
+    });
+    expect(ftsNewSearch.data.results.map((r) => r.item_id)).toEqual([itemId]);
+
+    const ftsOldSearch = await apiJson<{ results: Array<{ item_id: string }> }>("/v1/search", {
+      method: "POST",
+      token: ownerToken,
+      body: { query: "draftone", mode: "keyword" },
+    });
+    expect(ftsOldSearch.data.results).toHaveLength(0);
+
+    let editedDuringFailureEmbed = false;
+    const raceFailEnv: Cloudflare.Env = {
+      ...testEnv,
+      VEC: mockVec.vec,
+      AI: createMockAi({
+        embedFn: async () => {
+          if (!editedDuringFailureEmbed) {
+            editedDuringFailureEmbed = true;
+            const patch = await apiJson<{ revision: number }>(`/v1/items/${itemId}`, {
+              method: "PATCH",
+              token: ownerToken,
+              body: {
+                base_revision: 2,
+                title: "Revision Three Title",
+                content_inline: "coffee revthree content",
+                metadata: { source: "rev3" },
+                ai_index_status: "indexed",
+              },
+            });
+            expect(patch.status).toBe(200);
+            expect(patch.data.revision).toBe(3);
+          }
+          throw new Error("Simulated embedding failure");
+        },
+      }),
+    };
+
+    const batch2 = createMessageBatch("typica-ai-queue", [
+      { id: "race-fail", timestamp: new Date(), attempts: 1, body: { itemId } },
+    ]);
+    const ctx2 = createExecutionContext();
+    await worker.queue(batch2, raceFailEnv, ctx2);
+    await waitOnExecutionContext(ctx2);
+    await getQueueResult(batch2, ctx2);
+
+    const afterRaceFail = await apiJson<{
+      revision: number;
+      ai_index_status: string;
+      metadata: Record<string, unknown>;
+    }>(`/v1/items/${itemId}`, { token: ownerToken });
+    expect(afterRaceFail.data.revision).toBe(3);
+    expect(afterRaceFail.data.ai_index_status).toBe("indexed");
+    expect(afterRaceFail.data.metadata).toEqual({ source: "rev3" });
   });
 });

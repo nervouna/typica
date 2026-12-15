@@ -130,9 +130,11 @@ export function buildFtsMatchQuery(raw: string): string | null {
         if (chars.length === 1) {
           ftsTerms.push(`"${chars[0]}"*`);
         } else {
+          const bigrams: string[] = [];
           for (let i = 0; i < chars.length - 1; i += 1) {
-            ftsTerms.push(`"${chars[i]}${chars[i + 1]}"`);
+            bigrams.push(`"${chars[i]}${chars[i + 1]}"`);
           }
+          ftsTerms.push(`((${bigrams.join(" AND ")}) OR "${seg.text}"*)`);
         }
       } else if (WORD_OR_NUMBER_REGEX.test(seg.text)) {
         ftsTerms.push(`"${seg.text}"`);
@@ -144,5 +146,5 @@ export function buildFtsMatchQuery(raw: string): string | null {
     return null;
   }
 
-  return ftsTerms.join(" ");
+  return ftsTerms.join(" AND ");
 }

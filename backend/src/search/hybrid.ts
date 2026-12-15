@@ -142,6 +142,25 @@ function normalizeFilters(input: SearchQueryInput): NormalizedFilters {
   };
 }
 
+function buildVectorMetadataFilter(
+  auth: AuthContext,
+  filters: NormalizedFilters,
+): VectorizeVectorMetadataFilter | undefined {
+  const filter: VectorizeVectorMetadataFilter = {};
+
+  if (filters.folderId !== null) {
+    filter.folder_id = filters.folderId;
+  } else if (auth.folderScope !== null && auth.folderScope.length === 1) {
+    filter.folder_id = auth.folderScope[0];
+  }
+
+  if (filters.kinds !== null && filters.kinds.length > 0) {
+    filter.kind = filters.kinds.length === 1 ? filters.kinds[0] : { $in: filters.kinds };
+  }
+
+  return Object.keys(filter).length > 0 ? filter : undefined;
+}
+
 function buildFilterSql(
   auth: AuthContext,
   filters: NormalizedFilters,
@@ -315,10 +334,15 @@ export async function executeHybridSearch(
       const embeddings = await providers.embedTexts([input.query]);
       const queryVector = embeddings[0];
       if (Array.isArray(queryVector) && queryVector.length > 0) {
-        const matchesRes = await providers.queryVectors(queryVector, {
+        const vectorFilter = buildVectorMetadataFilter(auth, filters);
+        const queryOptions: VectorizeQueryOptions = {
           topK: Math.min(100, candidateCap),
           returnMetadata: "all",
-        });
+        };
+        if (vectorFilter) {
+          queryOptions.filter = vectorFilter;
+        }
+        const matchesRes = await providers.queryVectors(queryVector, queryOptions);
         vectorAvailable = true;
 
         const bestScoreByItem = new Map<string, number>();
