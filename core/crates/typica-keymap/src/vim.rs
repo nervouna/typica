@@ -178,10 +178,11 @@ impl VimEngine {
     }
 
     fn enter_insert(&mut self, command: CommandId) -> KeyDispatchResult {
+        let count = self.effective_count();
         self.mode = VimMode::Insert;
         self.clear_pending();
         KeyDispatchResult::command_with_ime(
-            CommandInvocation::simple(command),
+            CommandInvocation::with_count(command, count),
             self.enter_insert_ime_signal(),
         )
     }
