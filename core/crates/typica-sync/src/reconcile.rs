@@ -1,6 +1,6 @@
 use crate::error::SyncError;
 use std::collections::{HashMap, HashSet};
-use typica_model::{BlobMeta, Folder, ItemDetail, ItemLink, Tag, TagSummary};
+use typica_model::{BlobMeta, Folder, ItemDetail, ItemLink, ItemLinkNeighbor, Tag, TagSummary};
 use typica_storage::{ItemFilter, Storage};
 
 pub(crate) fn upsert_folders_topological(
@@ -166,9 +166,40 @@ pub(crate) fn upsert_item_detail_safely(
         item.folder_id = None;
     }
 
+    let preserved_links = if detail.outgoing_links.is_empty() {
+        match storage.get_item_detail(&item.id)? {
+            Some(existing) => valid_outgoing_links(storage, &item.id, &existing.outgoing_links)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
     let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
-    storage.upsert_item(&item, &tag_ids, &[])?;
+    storage.upsert_item(&item, &tag_ids, &preserved_links)?;
     Ok(())
+}
+
+pub(crate) fn valid_outgoing_links(
+    storage: &Storage,
+    source_item_id: &str,
+    neighbors: &[ItemLinkNeighbor],
+) -> Result<Vec<ItemLink>, SyncError> {
+    let mut links = Vec::new();
+    for neighbor in neighbors {
+        if neighbor.source_item_id == source_item_id
+            && neighbor.target_item_id != source_item_id
+            && storage.get_item(&neighbor.target_item_id)?.is_some()
+        {
+            links.push(ItemLink {
+                source_item_id: neighbor.source_item_id.clone(),
+                target_item_id: neighbor.target_item_id.clone(),
+                link_type: neighbor.link_type,
+                context_snippet: neighbor.context_snippet.clone(),
+            });
+        }
+    }
+    Ok(links)
 }
 
 pub(crate) fn sync_valid_outgoing_links(
@@ -179,20 +210,7 @@ pub(crate) fn sync_valid_outgoing_links(
         if detail.outgoing_links.is_empty() {
             continue;
         }
-        let mut links = Vec::new();
-        for neighbor in &detail.outgoing_links {
-            if neighbor.source_item_id == detail.item.id
-                && neighbor.target_item_id != detail.item.id
-                && storage.get_item(&neighbor.target_item_id)?.is_some()
-            {
-                links.push(ItemLink {
-                    source_item_id: neighbor.source_item_id.clone(),
-                    target_item_id: neighbor.target_item_id.clone(),
-                    link_type: neighbor.link_type,
-                    context_snippet: neighbor.context_snippet.clone(),
-                });
-            }
-        }
+        let links = valid_outgoing_links(storage, &detail.item.id, &detail.outgoing_links)?;
         storage.set_item_links(&detail.item.id, &links)?;
     }
     Ok(())

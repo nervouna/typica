@@ -17,9 +17,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder,
-    Item, ItemDetail, ItemKind, MAX_INLINE_CONTENT_BYTES, ModelError, PushMutation,
-    SyncDeltaEntities, SyncDeltaResponse, SyncEntityType, SyncLogEntry, SyncOp, SyncPushResponse,
-    Tag, TagSummary,
+    Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, LinkType,
+    LinkedItemSummary, MAX_INLINE_CONTENT_BYTES, ModelError, PushMutation, SyncDeltaEntities,
+    SyncDeltaResponse, SyncEntityType, SyncLogEntry, SyncOp, SyncPushResponse, Tag, TagSummary,
 };
 use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
@@ -2633,6 +2633,671 @@ async fn http_client_url_range_ws_message_and_empty_blob_edge_cases() {
 
     let chunked_empty = client.download_blob_chunked(&empty_sha, 64).await.unwrap();
     assert!(chunked_empty.bytes.is_empty());
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn background_engine_retries_transient_push_failures_after_backoff_without_poll_or_new_notify()
+ {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            500,
+            &json!({ "error": "temporary internal error" }),
+        ));
+        s.queued_push_failures.push_back(MockHttpResponse {
+            status: 429,
+            headers: vec![
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+                ("Retry-After".to_owned(), "1".to_owned()),
+            ],
+            body: serde_json::to_vec(&json!({ "error": "rate limited" })).unwrap(),
+        });
+    }
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig {
+                    batch_size: 10,
+                    base_backoff_ms: 80,
+                    max_backoff_ms: 500,
+                    max_attempts: None,
+                    prune_acked: false,
+                },
+                ws: WsListenerConfig {
+                    ping_interval: None,
+                    pong_timeout: None,
+                    reconnect_base_delay_ms: 50,
+                    reconnect_max_delay_ms: 200,
+                    sync_on_connect: true,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut rx = engine.subscribe();
+    let handle = engine.start_background();
+
+    let connect_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(connect_deadline, rx.recv()).await {
+            Ok(Ok(SyncNotification::Connected { .. })) => break,
+            Ok(Ok(_)) => continue,
+            other => panic!("timed out waiting for Connected notification: {other:?}"),
+        }
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-auto-retry".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-auto-retry".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "kind": "markdown",
+                    "title": "Auto Retry Note",
+                    "content_inline": "delivered after backoff"
+                })),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    handle.notify_outbox();
+
+    let retry_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while storage.count_outbox_pending().unwrap() > 0 || storage.last_synced_seq().unwrap() < 1 {
+        assert!(
+            tokio::time::Instant::now() < retry_deadline,
+            "timed out waiting for automatic retry push; entry={:?}, seq={}",
+            storage.get_outbox_entry("mut-auto-retry").unwrap(),
+            storage.last_synced_seq().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let entry = storage.get_outbox_entry("mut-auto-retry").unwrap().unwrap();
+    assert_eq!(entry.status, OutboxStatus::Acked);
+    assert_eq!(entry.attempt_count, 2);
+    assert_eq!(
+        storage.get_item("item-auto-retry").unwrap().unwrap().title,
+        "Auto Retry Note"
+    );
+
+    let mut push_reports = Vec::new();
+    while let Ok(note) = rx.try_recv() {
+        if let SyncNotification::OutboxPushed(report) = note {
+            push_reports.push(report);
+        }
+    }
+    assert_eq!(push_reports.len(), 3);
+    assert_eq!(push_reports[0].retried_count, 1);
+    assert_eq!(push_reports[1].retried_count, 1);
+    assert_eq!(push_reports[2].applied_count, 1);
+
+    {
+        let s = server.state.lock().unwrap();
+        assert_eq!(s.ws_connections, 1);
+        let push_reqs = s
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/sync/push")
+            .count();
+        assert_eq!(push_reqs, 3);
+    }
+
+    handle.shutdown().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn background_engine_backs_off_on_unauthorized_and_picks_up_existing_outbox_without_sync_on_connect()
+ {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-preexisting".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("sync.pref".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "value": true })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client.clone(),
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig {
+                    batch_size: 10,
+                    base_backoff_ms: 80,
+                    max_backoff_ms: 300,
+                    max_attempts: None,
+                    prune_acked: false,
+                },
+                ws: WsListenerConfig {
+                    ping_interval: None,
+                    pong_timeout: None,
+                    reconnect_base_delay_ms: 50,
+                    reconnect_max_delay_ms: 200,
+                    sync_on_connect: false,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let handle = engine.start_background();
+
+    let pre_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.count_outbox_pending().unwrap() > 0 {
+        assert!(tokio::time::Instant::now() < pre_deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        storage.get_config("sync.pref").unwrap().unwrap().value,
+        json!(true)
+    );
+
+    client.set_bearer_token(Some("invalid-token".to_owned()));
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-401".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("sync.after401".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "value": "ok" })),
+                payload: None,
+            },
+            200,
+        )
+        .unwrap();
+    handle.notify_outbox();
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    let push_count_while_unauth = server
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|r| r.path == "/v1/sync/push")
+        .count();
+    assert!(
+        push_count_while_unauth <= 5,
+        "expected backoff without busy-spin, saw {push_count_while_unauth} push requests"
+    );
+
+    client.set_bearer_token(Some("test-token".to_owned()));
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.count_outbox_pending().unwrap() > 0 {
+        assert!(tokio::time::Instant::now() < recover_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        storage.get_config("sync.after401").unwrap().unwrap().value,
+        json!("ok")
+    );
+
+    handle.shutdown().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn linkless_delta_and_push_reconciliation_preserve_local_outgoing_links_and_backlinks() {
+    let server = MockServer::start("test-token").await;
+    let storage = Storage::open_in_memory().unwrap();
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Item A".to_owned()),
+                content_inline: Some("links [[item-b]] and ![[item-c]]".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "local",
+            1_000,
+        )
+        .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-b".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Item B".to_owned()),
+                content_inline: Some("target b".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "local",
+            1_001,
+        )
+        .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-c".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Item C".to_owned()),
+                content_inline: Some("target c".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "local",
+            1_002,
+        )
+        .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-d".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Item D".to_owned()),
+                content_inline: Some("links [[item-b]]".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "local",
+            1_003,
+        )
+        .unwrap();
+
+    storage
+        .set_item_links(
+            "item-a",
+            &[
+                ItemLink {
+                    source_item_id: "item-a".to_owned(),
+                    target_item_id: "item-b".to_owned(),
+                    link_type: LinkType::Reference,
+                    context_snippet: Some("links [[item-b]]".to_owned()),
+                },
+                ItemLink {
+                    source_item_id: "item-a".to_owned(),
+                    target_item_id: "item-c".to_owned(),
+                    link_type: LinkType::Embed,
+                    context_snippet: Some("![[item-c]]".to_owned()),
+                },
+            ],
+        )
+        .unwrap();
+    storage
+        .set_item_links(
+            "item-d",
+            &[ItemLink {
+                source_item_id: "item-d".to_owned(),
+                target_item_id: "item-b".to_owned(),
+                link_type: LinkType::Reference,
+                context_snippet: Some("links [[item-b]]".to_owned()),
+            }],
+        )
+        .unwrap();
+
+    let delta_json = json!({
+        "since_seq": 0,
+        "latest_seq": 1,
+        "has_more": false,
+        "entries": [{
+            "seq": 1,
+            "entity_type": "item",
+            "entity_id": "item-a",
+            "op": "upsert",
+            "payload": null,
+            "created_at": 2_000
+        }],
+        "entities": {
+            "items": [{
+                "id": "item-a",
+                "folder_id": null,
+                "kind": "markdown",
+                "mime_type": "text/markdown",
+                "title": "Item A v2",
+                "content_inline": "links [[item-b]] and ![[item-c]]",
+                "blob_sha256": null,
+                "blob_url": null,
+                "byte_size": 32,
+                "metadata": {},
+                "extracted_text": null,
+                "encryption_mode": "none",
+                "encryption_meta": null,
+                "ai_index_status": "pending",
+                "revision": 2,
+                "pinned": false,
+                "created_at": 1_000,
+                "updated_at": 2_000,
+                "deleted_at": null,
+                "tags": []
+            }],
+            "folders": [],
+            "tags": [],
+            "config": []
+        }
+    });
+    let delta: SyncDeltaResponse = serde_json::from_value(delta_json).unwrap();
+    apply_delta_page(&storage, &delta, 2_000).unwrap();
+
+    assert_eq!(
+        storage.get_item("item-a").unwrap().unwrap().title,
+        "Item A v2"
+    );
+    assert_eq!(storage.get_outgoing_links("item-a").unwrap().len(), 2);
+    assert_eq!(storage.get_backlinks("item-b").unwrap().len(), 2);
+    assert_eq!(storage.get_backlinks("item-c").unwrap().len(), 1);
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items.insert(
+            "item-a".to_owned(),
+            make_item(
+                "item-a",
+                None,
+                "Item A v2",
+                "links [[item-b]] and ![[item-c]]",
+                2,
+                None,
+            ),
+        );
+        s.items.insert(
+            "item-d".to_owned(),
+            make_item("item-d", None, "Item D", "links [[item-b]]", 1, None),
+        );
+    }
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-a-applied".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-a".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(2),
+                permanent: None,
+                data: Some(json!({ "title": "Item A v3" })),
+                payload: None,
+            },
+            2_100,
+        )
+        .unwrap();
+    let applied_rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 2_200)
+        .await
+        .unwrap();
+    assert_eq!(applied_rep.applied_count, 1);
+    assert_eq!(storage.get_item("item-a").unwrap().unwrap().revision, 3);
+    assert_eq!(storage.get_outgoing_links("item-a").unwrap().len(), 2);
+    assert_eq!(storage.get_backlinks("item-c").unwrap().len(), 1);
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-a-conflict".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-a".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({ "title": "Item A stale" })),
+                payload: None,
+            },
+            2_300,
+        )
+        .unwrap();
+    let conflict_rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 2_400)
+        .await
+        .unwrap();
+    assert_eq!(conflict_rep.conflict_count, 1);
+    assert_eq!(storage.get_item("item-a").unwrap().unwrap().revision, 3);
+    assert_eq!(storage.get_outgoing_links("item-a").unwrap().len(), 2);
+    assert_eq!(storage.get_backlinks("item-b").unwrap().len(), 2);
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-d-soft-del".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-d".to_owned()),
+                op: SyncOp::Delete,
+                base_revision: Some(1),
+                permanent: Some(false),
+                data: None,
+                payload: None,
+            },
+            2_500,
+        )
+        .unwrap();
+    let del_rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 2_600)
+        .await
+        .unwrap();
+    assert_eq!(del_rep.applied_count, 1);
+    assert!(
+        storage
+            .get_item("item-d")
+            .unwrap()
+            .unwrap()
+            .deleted_at
+            .is_some()
+    );
+
+    let restore_d = SyncDeltaResponse {
+        since_seq: 1,
+        latest_seq: 2,
+        has_more: false,
+        entries: vec![SyncLogEntry {
+            seq: 2,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-d".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 2_700,
+        }],
+        entities: SyncDeltaEntities {
+            items: vec![make_item(
+                "item-d",
+                None,
+                "Item D",
+                "links [[item-b]]",
+                3,
+                None,
+            )],
+            folders: Vec::new(),
+            tags: Vec::new(),
+            config: Vec::new(),
+        },
+    };
+    apply_delta_page(&storage, &restore_d, 2_700).unwrap();
+    assert_eq!(storage.get_outgoing_links("item-d").unwrap().len(), 1);
+
+    let mut populated_a = make_item("item-a", None, "Item A v4", "only [[item-c]]", 4, None);
+    populated_a.outgoing_links = vec![
+        ItemLinkNeighbor {
+            source_item_id: "item-a".to_owned(),
+            target_item_id: "item-c".to_owned(),
+            link_type: LinkType::Reference,
+            context_snippet: Some("only [[item-c]]".to_owned()),
+            item: LinkedItemSummary {
+                id: "item-c".to_owned(),
+                title: "Item C".to_owned(),
+                kind: ItemKind::Markdown,
+                folder_id: None,
+                updated_at: 1_002,
+            },
+        },
+        ItemLinkNeighbor {
+            source_item_id: "item-a".to_owned(),
+            target_item_id: "item-nonexistent".to_owned(),
+            link_type: LinkType::Reference,
+            context_snippet: None,
+            item: LinkedItemSummary {
+                id: "item-nonexistent".to_owned(),
+                title: "Missing".to_owned(),
+                kind: ItemKind::Markdown,
+                folder_id: None,
+                updated_at: 1_002,
+            },
+        },
+    ];
+    let populated_delta = SyncDeltaResponse {
+        since_seq: 2,
+        latest_seq: 3,
+        has_more: false,
+        entries: vec![SyncLogEntry {
+            seq: 3,
+            entity_type: SyncEntityType::Item,
+            entity_id: "item-a".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 2_800,
+        }],
+        entities: SyncDeltaEntities {
+            items: vec![populated_a.clone()],
+            folders: Vec::new(),
+            tags: Vec::new(),
+            config: Vec::new(),
+        },
+    };
+    apply_delta_page(&storage, &populated_delta, 2_800).unwrap();
+
+    let links_after_populated = storage.get_outgoing_links("item-a").unwrap();
+    assert_eq!(links_after_populated.len(), 1);
+    assert_eq!(links_after_populated[0].target_item_id, "item-c");
+    assert_eq!(storage.get_backlinks("item-b").unwrap().len(), 1);
+
+    let mut push_populated_a = populated_a;
+    push_populated_a.item.revision = 5;
+    push_populated_a.outgoing_links = vec![ItemLinkNeighbor {
+        source_item_id: "item-a".to_owned(),
+        target_item_id: "item-b".to_owned(),
+        link_type: LinkType::Reference,
+        context_snippet: Some("now [[item-b]]".to_owned()),
+        item: LinkedItemSummary {
+            id: "item-b".to_owned(),
+            title: "Item B".to_owned(),
+            kind: ItemKind::Markdown,
+            folder_id: None,
+            updated_at: 1_001,
+        },
+    }];
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures.push_back(MockHttpResponse::json(
+            200,
+            &json!({
+                "results": [{
+                    "client_mutation_id": "mut-a-pop-push",
+                    "status": "applied",
+                    "replayed": false,
+                    "entity_type": "item",
+                    "entity_id": "item-a",
+                    "op": "upsert",
+                    "seq": 4,
+                    "revision": 5,
+                    "item": push_populated_a
+                }],
+                "conflicts": [],
+                "latest_seq": 4
+            }),
+        ));
+    }
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-a-pop-push".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("item-a".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(4),
+                permanent: None,
+                data: Some(json!({ "content_inline": "now [[item-b]]" })),
+                payload: None,
+            },
+            2_900,
+        )
+        .unwrap();
+    let pop_push_rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 3_000)
+        .await
+        .unwrap();
+    assert_eq!(pop_push_rep.applied_count, 1);
+    let links_after_push = storage.get_outgoing_links("item-a").unwrap();
+    assert_eq!(links_after_push.len(), 1);
+    assert_eq!(links_after_push[0].target_item_id, "item-b");
+    assert!(storage.get_backlinks("item-c").unwrap().is_empty());
 
     server.shutdown();
 }

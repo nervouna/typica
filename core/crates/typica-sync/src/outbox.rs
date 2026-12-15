@@ -4,8 +4,8 @@ use crate::delta::current_epoch_ms;
 use crate::error::SyncError;
 use crate::reconcile::{
     delete_folder_permanent_idempotent, delete_item_permanent_idempotent,
-    delete_tag_permanent_idempotent, upsert_folders_topological, upsert_item_detail_safely,
-    upsert_tag_reconciled,
+    delete_tag_permanent_idempotent, sync_valid_outgoing_links, upsert_folders_topological,
+    upsert_item_detail_safely, upsert_tag_reconciled, valid_outgoing_links,
 };
 use crate::types::{
     OutboxPushReport, PushMutationOutcome, PushMutationResult, PushMutationStatus, PushOutcomeKind,
@@ -286,6 +286,7 @@ fn persist_applied_result(
 ) -> Result<(), SyncError> {
     if let Some(ref detail) = res.item {
         upsert_item_detail_safely(storage, detail, now_ms)?;
+        sync_valid_outgoing_links(storage, std::slice::from_ref(detail))?;
         return Ok(());
     }
     if let Some(ref folder) = res.folder {
@@ -315,7 +316,9 @@ fn persist_applied_result(
                         detail.item.revision = rev;
                     }
                     let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
-                    storage.upsert_item(&detail.item, &tag_ids, &[])?;
+                    let links =
+                        valid_outgoing_links(storage, &detail.item.id, &detail.outgoing_links)?;
+                    storage.upsert_item(&detail.item, &tag_ids, &links)?;
                 }
             }
             SyncEntityType::Folder => {
@@ -375,6 +378,12 @@ fn persist_conflict_result(
             }
             if let Some(conf) = conflict_item {
                 upsert_item_detail_safely(storage, conf, now_ms)?;
+            }
+            if let Some(curr) = current_item {
+                sync_valid_outgoing_links(storage, std::slice::from_ref(curr))?;
+            }
+            if let Some(conf) = conflict_item {
+                sync_valid_outgoing_links(storage, std::slice::from_ref(conf))?;
             }
             if current_item.is_none() && (conflict_item.is_some() || res.op == SyncOp::Delete) {
                 delete_item_permanent_idempotent(storage, &res.entity_id, now_ms)?;

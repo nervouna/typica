@@ -17,6 +17,9 @@ use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use typica_storage::{BlobCache, Storage, exponential_backoff_ms};
 
+const MAX_RETRY_SLEEP_MS: u64 = 3_600_000;
+const IN_FLIGHT_POLL_MS: u64 = 200;
+
 pub struct SyncEngine {
     client: SyncHttpClient,
     storage: Arc<Storage>,
@@ -24,6 +27,7 @@ pub struct SyncEngine {
     pull_lock: Mutex<()>,
     push_lock: Mutex<()>,
     notifier: broadcast::Sender<SyncNotification>,
+    push_gen_tx: watch::Sender<u64>,
 }
 
 pub struct SyncWorkerHandle {
@@ -41,6 +45,7 @@ impl SyncEngine {
     ) -> Result<Self, SyncError> {
         storage.requeue_in_flight(current_epoch_ms())?;
         let (notifier, _) = broadcast::channel(256);
+        let (push_gen_tx, _) = watch::channel(0u64);
         Ok(Self {
             client,
             storage,
@@ -48,6 +53,7 @@ impl SyncEngine {
             pull_lock: Mutex::new(()),
             push_lock: Mutex::new(()),
             notifier,
+            push_gen_tx,
         })
     }
 
@@ -78,7 +84,10 @@ impl SyncEngine {
 
     pub async fn push_now(&self) -> Result<OutboxPushReport, SyncError> {
         let _guard = self.push_lock.lock().await;
-        let report = push_outbox_all(&self.client, &self.storage, &self.config.outbox).await?;
+        let res = push_outbox_all(&self.client, &self.storage, &self.config.outbox).await;
+        self.push_gen_tx
+            .send_modify(|counter| *counter = counter.wrapping_add(1));
+        let report = res?;
         if report.mutations_processed > 0 {
             let _ = self
                 .notifier
@@ -234,9 +243,11 @@ async fn run_background_worker(
             reconnect_attempt: reported_reconnect_attempt,
         });
 
+        let mut initial_push_unauth = false;
         if engine.config.ws.sync_on_connect
             && let Err(err) = engine.sync_now().await
         {
+            initial_push_unauth = err.is_unauthorized();
             engine.emit(SyncNotification::Error {
                 message: err.to_string(),
             });
@@ -248,6 +259,7 @@ async fn run_background_worker(
             &mut shutdown_rx,
             &outbox_notify,
             &pull_notify,
+            initial_push_unauth,
         )
         .await;
 
@@ -287,6 +299,7 @@ async fn run_ws_session(
     shutdown_rx: &mut watch::Receiver<bool>,
     outbox_notify: &Notify,
     pull_notify: &Notify,
+    initial_push_unauth: bool,
 ) -> String {
     let (mut write, mut read) = ws_stream.split();
     let ping_interval_dur = engine.config.ws.ping_interval;
@@ -302,24 +315,25 @@ async fn run_ws_session(
         interval.tick().await;
     }
     let mut awaiting_pong_since: Option<Instant> = None;
+    let mut retry_state = OutboxRetryState::new(engine, initial_push_unauth);
 
     loop {
+        let retry_deadline = retry_state.next_deadline(engine);
+        let retry_sleep = sleep_until_opt(retry_deadline);
+        tokio::pin!(retry_sleep);
+
         tokio::select! {
             _ = wait_for_shutdown(shutdown_rx) => {
                 let _ = write.send(Message::Close(None)).await;
                 return "shutdown".to_owned();
             }
             _ = outbox_notify.notified() => {
-                if let Err(err) = engine.push_now().await {
-                    engine.emit(SyncNotification::Error {
-                        message: err.to_string(),
-                    });
-                } else if let Err(err) = engine.pull_now().await {
-                    engine.emit(SyncNotification::Error {
-                        message: err.to_string(),
-                    });
-                }
+                execute_session_push(engine, true, &mut retry_state).await;
             }
+            _ = &mut retry_sleep => {
+                execute_session_push(engine, false, &mut retry_state).await;
+            }
+            _ = retry_state.wait_external_push() => {}
             _ = pull_notify.notified() => {
                 if let Err(err) = engine.pull_now().await {
                     engine.emit(SyncNotification::Error {
@@ -346,10 +360,21 @@ async fn run_ws_session(
                 }
             }
             _ = tick_opt(&mut poll_timer) => {
-                if let Err(err) = engine.sync_now().await {
-                    engine.emit(SyncNotification::Error {
-                        message: err.to_string(),
-                    });
+                let sync_res = engine.sync_now().await;
+                retry_state.mark_push_gen_seen();
+                match sync_res {
+                    Ok(report) => {
+                        retry_state.consecutive_errors = 0;
+                        retry_state.update_floor_after_push(engine, &report.push);
+                    }
+                    Err(err) => {
+                        engine.emit(SyncNotification::Error {
+                            message: err.to_string(),
+                        });
+                        if matches!(engine.storage.count_outbox_pending(), Ok(c) if c > 0) {
+                            retry_state.record_error(engine);
+                        }
+                    }
                 }
             }
             incoming = read.next() => {
@@ -430,6 +455,164 @@ async fn run_ws_session(
                 }
             }
         }
+    }
+}
+
+struct OutboxRetryState {
+    consecutive_errors: u32,
+    min_not_before: Option<Instant>,
+    push_gen_rx: watch::Receiver<u64>,
+    seen_push_gen: u64,
+}
+
+impl OutboxRetryState {
+    fn new(engine: &SyncEngine, initial_push_unauth: bool) -> Self {
+        let mut push_gen_rx = engine.push_gen_tx.subscribe();
+        let seen_push_gen = *push_gen_rx.borrow_and_update();
+        let mut state = Self {
+            consecutive_errors: 0,
+            min_not_before: None,
+            push_gen_rx,
+            seen_push_gen,
+        };
+        if initial_push_unauth {
+            state.record_error(engine);
+        }
+        state
+    }
+
+    fn mark_push_gen_seen(&mut self) {
+        self.seen_push_gen = *self.push_gen_rx.borrow_and_update();
+    }
+
+    async fn wait_external_push(&mut self) {
+        while *self.push_gen_rx.borrow_and_update() == self.seen_push_gen {
+            if self.push_gen_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        self.seen_push_gen = *self.push_gen_rx.borrow_and_update();
+    }
+
+    fn record_error(&mut self, engine: &SyncEngine) {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        let backoff_ms = exponential_backoff_ms(
+            self.consecutive_errors.saturating_sub(1),
+            engine.config.outbox.base_backoff_ms,
+            engine.config.outbox.max_backoff_ms,
+        );
+        self.min_not_before =
+            Some(Instant::now() + Duration::from_millis(backoff_ms.max(10) as u64));
+    }
+
+    fn update_floor_after_push(&mut self, engine: &SyncEngine, report: &OutboxPushReport) {
+        let no_forward_progress =
+            report.applied_count == 0 && report.conflict_count == 0 && report.failed_count == 0;
+        if no_forward_progress {
+            let still_due_now = match earliest_pending_retry_at(&engine.storage) {
+                Ok(Some(ts)) => ts <= current_epoch_ms(),
+                Ok(None) => engine.storage.count_outbox_pending().unwrap_or(0) > 0,
+                Err(_) => true,
+            };
+            if still_due_now {
+                let floor_ms = engine.config.outbox.base_backoff_ms.clamp(10, 100) as u64;
+                self.min_not_before = Some(Instant::now() + Duration::from_millis(floor_ms));
+                return;
+            }
+        }
+        self.min_not_before = None;
+    }
+
+    fn next_deadline(&mut self, engine: &SyncEngine) -> Option<Instant> {
+        let pending_count = match engine.storage.count_outbox_pending() {
+            Ok(count) => count,
+            Err(err) => {
+                engine.emit(SyncNotification::Error {
+                    message: err.to_string(),
+                });
+                self.record_error(engine);
+                return self.min_not_before;
+            }
+        };
+        if pending_count == 0 {
+            self.consecutive_errors = 0;
+            self.min_not_before = None;
+            return None;
+        }
+
+        let entries = match engine.storage.peek_outbox(i32::MAX as usize, i64::MAX) {
+            Ok(entries) => entries,
+            Err(err) => {
+                engine.emit(SyncNotification::Error {
+                    message: err.to_string(),
+                });
+                self.record_error(engine);
+                return self.min_not_before;
+            }
+        };
+
+        let now_instant = Instant::now();
+        let db_deadline = match entries.into_iter().map(|e| e.next_retry_at).min() {
+            Some(retry_at_ms) => {
+                let remaining_ms = retry_at_ms.saturating_sub(current_epoch_ms());
+                if remaining_ms > 0 {
+                    now_instant
+                        + Duration::from_millis((remaining_ms as u64).min(MAX_RETRY_SLEEP_MS))
+                } else {
+                    now_instant
+                }
+            }
+            None => now_instant + Duration::from_millis(IN_FLIGHT_POLL_MS),
+        };
+
+        match self.min_not_before {
+            Some(floor) if floor > db_deadline => Some(floor),
+            _ => Some(db_deadline),
+        }
+    }
+}
+
+fn earliest_pending_retry_at(storage: &Storage) -> Result<Option<i64>, SyncError> {
+    if storage.count_outbox_pending()? == 0 {
+        return Ok(None);
+    }
+    let entries = storage.peek_outbox(i32::MAX as usize, i64::MAX)?;
+    Ok(entries.into_iter().map(|e| e.next_retry_at).min())
+}
+
+async fn execute_session_push(
+    engine: &SyncEngine,
+    pull_when_empty: bool,
+    retry_state: &mut OutboxRetryState,
+) {
+    let res = engine.push_now().await;
+    retry_state.mark_push_gen_seen();
+    match res {
+        Ok(report) => {
+            retry_state.consecutive_errors = 0;
+            retry_state.update_floor_after_push(engine, &report);
+            let should_pull = report.applied_count > 0
+                || report.conflict_count > 0
+                || (pull_when_empty && report.mutations_processed == 0);
+            if should_pull && let Err(err) = engine.pull_now().await {
+                engine.emit(SyncNotification::Error {
+                    message: err.to_string(),
+                });
+            }
+        }
+        Err(err) => {
+            engine.emit(SyncNotification::Error {
+                message: err.to_string(),
+            });
+            retry_state.record_error(engine);
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
     }
 }
 
