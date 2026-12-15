@@ -1,0 +1,6 @@
+.gradle/
+local.properties
+core-ffi/src/main/kotlin/uniffi/
+core-ffi/src/main/jniLibs/
+core-ffi/build/
+app/build/
