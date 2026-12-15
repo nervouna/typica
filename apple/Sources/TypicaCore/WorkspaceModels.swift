@@ -261,6 +261,38 @@ public struct WorkspaceItem: Identifiable, Hashable, Sendable {
     public let updatedAt: Int64
     public let deletedAt: Int64?
 
+    public init(
+        id: String,
+        kind: ItemKind,
+        mimeType: String,
+        title: String,
+        contentInline: String? = nil,
+        blobSha256: String? = nil,
+        folderId: String? = nil,
+        encryptionMode: EncryptionMode = .none,
+        decryptionLocked: Bool = false,
+        pinned: Bool = false,
+        revision: UInt64 = 1,
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0,
+        deletedAt: Int64? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.mimeType = mimeType
+        self.title = title
+        self.contentInline = contentInline
+        self.blobSha256 = blobSha256
+        self.folderId = folderId
+        self.encryptionMode = encryptionMode
+        self.decryptionLocked = decryptionLocked
+        self.pinned = pinned
+        self.revision = revision
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+    }
+
     init(ffi: FfiItem) {
         self.id = ffi.id
         self.kind = ItemKind(ffi: ffi.kind)
