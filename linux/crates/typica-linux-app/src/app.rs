@@ -8,7 +8,7 @@ use gtk4::glib::translate::IntoGlib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
-use typica_keymap::{CommandId, KeymapMode, VimMode};
+use typica_keymap::{CommandId, CommandInvocation, KeymapMode, VimMode};
 use typica_linux_core::{
     ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController, KeyModifiers, LayoutMode,
     LinuxItemCreate, LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring,
@@ -48,6 +48,15 @@ fn vim_badge_text(mode: KeymapMode, vim: VimMode) -> &'static str {
             VimMode::Command => "VIM CMD",
         },
     }
+}
+
+fn move_iter_to_clamped_col(iter: &mut gtk4::TextIter, col: i32) {
+    iter.set_line_offset(0);
+    if !iter.ends_line() {
+        iter.forward_to_line_end();
+    }
+    let max_col = iter.line_offset();
+    iter.set_line_offset(col.clamp(0, max_col));
 }
 
 struct ProgrammaticEditGuard {
@@ -296,7 +305,12 @@ impl AppContext {
     }
 
     fn dispatch_command(ctx: &Rc<RefCell<Self>>, command: CommandId) {
-        match command {
+        let inv = CommandInvocation::simple(command);
+        let _ = Self::dispatch_command_invocation(ctx, &inv);
+    }
+
+    fn dispatch_command_invocation(ctx: &Rc<RefCell<Self>>, inv: &CommandInvocation) -> bool {
+        match inv.command {
             CommandId::NavCommandPalette | CommandId::NavQuickOpen => {
                 let parent = ctx.borrow().window.clone();
                 let ctx_weak = Rc::downgrade(ctx);
@@ -305,17 +319,24 @@ impl AppContext {
                         Self::dispatch_command(&ctx_rc, selected);
                     }
                 });
+                true
             }
             CommandId::NavToggleSidebar => {
                 let mut guard = ctx.borrow_mut();
                 guard.workspace.layout_mut().toggle_sidebar();
-                let width = guard.window.default_width();
+                let width = if guard.window.width() > 0 {
+                    guard.window.width()
+                } else {
+                    guard.window.default_width()
+                };
                 guard.apply_adaptive_layout(width);
+                true
             }
             CommandId::NavToggleInspector => {
                 let mut guard = ctx.borrow_mut();
                 guard.workspace.layout_mut().toggle_inspector();
                 guard.refresh_inspector();
+                true
             }
             CommandId::ItemNew => {
                 let parent = ctx.borrow().window.clone();
@@ -362,6 +383,7 @@ impl AppContext {
                         }
                     }
                 });
+                true
             }
             CommandId::ItemSave | CommandId::EmacsSaveBuffer => {
                 let mut guard = ctx.borrow_mut();
@@ -381,6 +403,7 @@ impl AppContext {
                 }
                 guard.refresh_item_list(None);
                 guard.refresh_inspector();
+                true
             }
             CommandId::SyncTrigger => {
                 {
@@ -393,6 +416,7 @@ impl AppContext {
                     guard.refresh_item_list(None);
                 }
                 Self::sync_editor_from_draft(ctx);
+                true
             }
             CommandId::AppLockVault => {
                 {
@@ -404,8 +428,413 @@ impl AppContext {
                     guard.refresh_item_list(None);
                 }
                 Self::sync_editor_from_draft(ctx);
+                true
             }
-            _ => {}
+            CommandId::VimExCommand => {
+                match inv.text_arg.as_deref().map(str::trim) {
+                    Some("w" | "write") => Self::dispatch_command(ctx, CommandId::ItemSave),
+                    Some("lock") => Self::dispatch_command(ctx, CommandId::AppLockVault),
+                    _ => {}
+                }
+                true
+            }
+            _ => {
+                let (editor_view, editor_buffer) = {
+                    let guard = ctx.borrow();
+                    (guard.editor_view.clone(), guard.editor_buffer.clone())
+                };
+                Self::apply_editor_command(ctx, &editor_view, &editor_buffer, inv)
+            }
+        }
+    }
+
+    fn apply_editor_command(
+        ctx: &Rc<RefCell<Self>>,
+        view: &gtk4::TextView,
+        buf: &gtk4::TextBuffer,
+        inv: &CommandInvocation,
+    ) -> bool {
+        let count = inv.count.max(1).min(i32::MAX as u32) as i32;
+        let insert_mark = buf.get_insert();
+        let mut iter = buf.iter_at_mark(&insert_mark);
+        let editable = view.is_editable();
+
+        match inv.command {
+            CommandId::VimEnterNormal => {
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimEnterInsert
+            | CommandId::VimEnterVisual
+            | CommandId::VimEnterVisualLine
+            | CommandId::VimEnterCommand => true,
+            CommandId::VimEnterInsertAfter => {
+                if !iter.ends_line() {
+                    iter.forward_char();
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimEnterInsertLineStart => {
+                iter.set_line_offset(0);
+                while !iter.ends_line() && iter.char().is_whitespace() {
+                    if !iter.forward_char() {
+                        break;
+                    }
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimEnterInsertLineEnd => {
+                if !iter.ends_line() {
+                    iter.forward_to_line_end();
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimOpenLineBelow => {
+                if editable {
+                    if !iter.ends_line() {
+                        iter.forward_to_line_end();
+                    }
+                    buf.begin_user_action();
+                    buf.insert(&mut iter, "\n");
+                    buf.end_user_action();
+                    buf.place_cursor(&iter);
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimOpenLineAbove => {
+                if editable {
+                    iter.set_line_offset(0);
+                    buf.begin_user_action();
+                    buf.insert(&mut iter, "\n");
+                    buf.end_user_action();
+                    iter.backward_line();
+                    buf.place_cursor(&iter);
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimMoveLeft => {
+                let next_col = (iter.line_offset() - count).max(0);
+                iter.set_line_offset(next_col);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::EmacsMoveBackwardChar | CommandId::EditorMoveLeft => {
+                iter.backward_chars(count);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveRight => {
+                for _ in 0..count {
+                    if iter.ends_line() {
+                        break;
+                    }
+                    iter.forward_char();
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::EmacsMoveForwardChar | CommandId::EditorMoveRight => {
+                iter.forward_chars(count);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveDown | CommandId::EmacsMoveNextLine | CommandId::EditorMoveDown => {
+                let col = iter.line_offset();
+                if iter.forward_lines(count) {
+                    move_iter_to_clamped_col(&mut iter, col);
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveUp | CommandId::EmacsMovePrevLine | CommandId::EditorMoveUp => {
+                let col = iter.line_offset();
+                if iter.backward_lines(count) {
+                    move_iter_to_clamped_col(&mut iter, col);
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveLineStart
+            | CommandId::EmacsMoveLineStart
+            | CommandId::EditorMoveLineStart => {
+                iter.set_line_offset(0);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveFirstNonBlank => {
+                iter.set_line_offset(0);
+                while !iter.ends_line() && iter.char().is_whitespace() {
+                    if !iter.forward_char() {
+                        break;
+                    }
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveLineEnd
+            | CommandId::EmacsMoveLineEnd
+            | CommandId::EditorMoveLineEnd => {
+                if !iter.ends_line() {
+                    iter.forward_to_line_end();
+                }
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveDocStart
+            | CommandId::EmacsMoveDocStart
+            | CommandId::EditorMoveDocStart => {
+                iter = buf.start_iter();
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveDocEnd | CommandId::EmacsMoveDocEnd | CommandId::EditorMoveDocEnd => {
+                iter = buf.end_iter();
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveWordForward
+            | CommandId::VimMoveBigWordForward
+            | CommandId::VimMoveWordEnd
+            | CommandId::VimMoveBigWordEnd
+            | CommandId::EmacsMoveForwardWord
+            | CommandId::EditorMoveWordForward => {
+                iter.forward_word_ends(count);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimMoveWordBackward
+            | CommandId::VimMoveBigWordBackward
+            | CommandId::EmacsMoveBackwardWord
+            | CommandId::EditorMoveWordBackward => {
+                iter.backward_word_starts(count);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::EmacsScrollUp | CommandId::EditorPageUp => {
+                let col = iter.line_offset();
+                iter.backward_lines(count.saturating_mul(16));
+                move_iter_to_clamped_col(&mut iter, col);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::EmacsScrollDown | CommandId::EditorPageDown => {
+                let col = iter.line_offset();
+                iter.forward_lines(count.saturating_mul(16));
+                move_iter_to_clamped_col(&mut iter, col);
+                buf.place_cursor(&iter);
+                view.scroll_mark_onscreen(&insert_mark);
+                true
+            }
+            CommandId::VimDeleteChar
+            | CommandId::EmacsDeleteForwardChar
+            | CommandId::EditorDeleteForward => {
+                if editable && !iter.is_end() {
+                    let mut end = iter;
+                    end.forward_chars(count);
+                    buf.begin_user_action();
+                    buf.delete(&mut iter, &mut end);
+                    buf.end_user_action();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimDeleteCharBackward | CommandId::EditorDeleteBackward => {
+                if editable && !iter.is_start() {
+                    let mut start = iter;
+                    start.backward_chars(count);
+                    buf.begin_user_action();
+                    buf.delete(&mut start, &mut iter);
+                    buf.end_user_action();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimDeleteLine => {
+                if editable {
+                    let line = iter.line();
+                    let mut start = buf.iter_at_line(line).unwrap_or_else(|| buf.start_iter());
+                    let mut end = start;
+                    if !end.forward_lines(count) {
+                        end = buf.end_iter();
+                        if start.line() > 0 {
+                            start.backward_char();
+                        }
+                    }
+                    buf.begin_user_action();
+                    buf.delete(&mut start, &mut end);
+                    buf.end_user_action();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimChangeLine => {
+                if editable {
+                    let mut start = iter;
+                    start.set_line_offset(0);
+                    let mut end = start;
+                    if !end.ends_line() {
+                        end.forward_to_line_end();
+                    }
+                    buf.begin_user_action();
+                    buf.delete(&mut start, &mut end);
+                    buf.end_user_action();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimDeleteToLineEnd
+            | CommandId::VimChangeToLineEnd
+            | CommandId::EmacsKillLine => {
+                if editable {
+                    let mut end = iter;
+                    if end.ends_line() {
+                        if matches!(inv.command, CommandId::EmacsKillLine) && !end.is_end() {
+                            end.forward_char();
+                        }
+                    } else {
+                        end.forward_to_line_end();
+                    }
+                    if iter.offset() < end.offset() {
+                        buf.begin_user_action();
+                        buf.delete(&mut iter, &mut end);
+                        buf.end_user_action();
+                        view.scroll_mark_onscreen(&insert_mark);
+                    }
+                }
+                true
+            }
+            CommandId::VimYankLine => {
+                let line = iter.line();
+                let start = buf.iter_at_line(line).unwrap_or_else(|| buf.start_iter());
+                let mut end = start;
+                if !end.forward_lines(count) {
+                    end = buf.end_iter();
+                }
+                let text = buf.text(&start, &end, false);
+                view.clipboard().set_text(text.as_str());
+                true
+            }
+            CommandId::VimPutBefore => {
+                if editable {
+                    buf.paste_clipboard(&view.clipboard(), None, editable);
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimPutAfter => {
+                if editable {
+                    if !iter.ends_line() {
+                        iter.forward_char();
+                        buf.place_cursor(&iter);
+                    }
+                    buf.paste_clipboard(&view.clipboard(), None, editable);
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimJoinLines => {
+                if editable {
+                    let mut end = iter;
+                    if !end.ends_line() {
+                        end.forward_to_line_end();
+                    }
+                    if !end.is_end() {
+                        let mut after_nl = end;
+                        after_nl.forward_char();
+                        while !after_nl.ends_line() && after_nl.char().is_whitespace() {
+                            if !after_nl.forward_char() {
+                                break;
+                            }
+                        }
+                        buf.begin_user_action();
+                        buf.delete(&mut end, &mut after_nl);
+                        buf.insert(&mut end, " ");
+                        buf.end_user_action();
+                        view.scroll_mark_onscreen(&insert_mark);
+                    }
+                }
+                true
+            }
+            CommandId::VimReplaceChar => {
+                if editable
+                    && let Some(ch) = inv.char_arg
+                    && !iter.ends_line()
+                {
+                    let mut end = iter;
+                    end.forward_char();
+                    let mut utf8 = [0u8; 4];
+                    let text = ch.encode_utf8(&mut utf8);
+                    buf.begin_user_action();
+                    buf.delete(&mut iter, &mut end);
+                    buf.insert(&mut iter, text);
+                    iter.backward_char();
+                    buf.place_cursor(&iter);
+                    buf.end_user_action();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimUndo | CommandId::EmacsUndo | CommandId::EditorUndo => {
+                if editable && buf.can_undo() {
+                    buf.undo();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::VimRedo | CommandId::EditorRedo => {
+                if editable && buf.can_redo() {
+                    buf.redo();
+                    view.scroll_mark_onscreen(&insert_mark);
+                }
+                true
+            }
+            CommandId::EditorSelectAll => {
+                let start = buf.start_iter();
+                let end = buf.end_iter();
+                buf.select_range(&start, &end);
+                true
+            }
+            CommandId::EditorCopy => {
+                buf.copy_clipboard(&view.clipboard());
+                true
+            }
+            CommandId::EditorCut => {
+                buf.cut_clipboard(&view.clipboard(), editable);
+                true
+            }
+            CommandId::EditorPaste => {
+                buf.paste_clipboard(&view.clipboard(), None, editable);
+                true
+            }
+            CommandId::EmacsKeyboardQuit => {
+                buf.place_cursor(&iter);
+                ctx.borrow().clear_status();
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -769,10 +1198,16 @@ pub fn build_application() -> adw::Application {
                     (out, guard.editor_buffer.clone(), guard.im_context.clone())
                 };
                 AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
+                let mut any_handled = false;
                 for inv in &outcome.commands {
-                    AppContext::dispatch_command(&ctx_ref, inv.command);
+                    if AppContext::dispatch_command_invocation(&ctx_ref, inv) {
+                        any_handled = true;
+                    }
                 }
-                if outcome.forward_to_ime || !outcome.consumed {
+                if outcome.forward_to_ime
+                    || !outcome.consumed
+                    || (!outcome.commands.is_empty() && !any_handled)
+                {
                     glib::Propagation::Proceed
                 } else {
                     glib::Propagation::Stop
@@ -826,12 +1261,59 @@ pub fn build_application() -> adw::Application {
                 AppContext::dispatch_command(&ctx_ref, CommandId::NavToggleInspector);
             });
         }
+        let medium_bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            959.0,
+            adw::LengthUnit::Px,
+        ));
+        let compact_bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            599.0,
+            adw::LengthUnit::Px,
+        ));
+        window.add_breakpoint(medium_bp.clone());
+        window.add_breakpoint(compact_bp.clone());
+        {
+            let ctx_ref = ctx.clone();
+            let medium_bp_ref = medium_bp;
+            let compact_bp_ref = compact_bp;
+            window.connect_current_breakpoint_notify(move |win| {
+                let allocated = win.width();
+                let width = match win.current_breakpoint() {
+                    Some(bp) if bp == compact_bp_ref => {
+                        if (1..600).contains(&allocated) {
+                            allocated
+                        } else {
+                            599
+                        }
+                    }
+                    Some(bp) if bp == medium_bp_ref => {
+                        if (600..960).contains(&allocated) {
+                            allocated
+                        } else {
+                            959
+                        }
+                    }
+                    _ => {
+                        if allocated >= 960 {
+                            allocated
+                        } else {
+                            win.default_width().max(960)
+                        }
+                    }
+                };
+                ctx_ref.borrow_mut().apply_adaptive_layout(width);
+            });
+        }
         {
             let ctx_ref = ctx.clone();
             window.connect_default_width_notify(move |win| {
-                ctx_ref
-                    .borrow_mut()
-                    .apply_adaptive_layout(win.default_width());
+                let width = if win.width() > 0 {
+                    win.width()
+                } else {
+                    win.default_width()
+                };
+                ctx_ref.borrow_mut().apply_adaptive_layout(width);
             });
         }
 

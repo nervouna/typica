@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::workspace::ItemViewDetail;
 
@@ -46,6 +47,7 @@ pub struct DraftState {
     pub clean_title: String,
     pub clean_content: String,
     pub base_revision: Option<u64>,
+    pub is_encrypted: bool,
     pub locked: bool,
     pub conflict: Option<DraftConflict>,
 }
@@ -60,11 +62,12 @@ impl DraftState {
 
     pub fn select_none(&mut self) {
         self.selected_item_id = None;
-        self.title_draft.clear();
-        self.content_draft.clear();
-        self.clean_title.clear();
-        self.clean_content.clear();
+        self.title_draft.zeroize();
+        self.content_draft.zeroize();
+        self.clean_title.zeroize();
+        self.clean_content.zeroize();
         self.base_revision = None;
+        self.is_encrypted = false;
         self.locked = false;
         self.conflict = None;
     }
@@ -76,11 +79,13 @@ impl DraftState {
         };
         self.selected_item_id = Some(detail.item.id.clone());
         self.conflict = None;
+        self.is_encrypted = detail.decryption_locked
+            || detail.item.encryption_mode == typica_model::EncryptionMode::E2eeV1;
         if detail.decryption_locked {
-            self.title_draft.clear();
-            self.content_draft.clear();
-            self.clean_title.clear();
-            self.clean_content.clear();
+            self.title_draft.zeroize();
+            self.content_draft.zeroize();
+            self.clean_title.zeroize();
+            self.clean_content.zeroize();
             self.base_revision = Some(detail.item.revision);
             self.locked = true;
         } else {
@@ -95,10 +100,11 @@ impl DraftState {
     }
 
     pub fn redact_locked(&mut self, base_revision: Option<u64>) {
-        self.title_draft.clear();
-        self.content_draft.clear();
-        self.clean_title.clear();
-        self.clean_content.clear();
+        self.title_draft.zeroize();
+        self.content_draft.zeroize();
+        self.clean_title.zeroize();
+        self.clean_content.zeroize();
+        self.is_encrypted = true;
         self.locked = true;
         self.conflict = None;
         if let Some(rev) = base_revision {
@@ -119,6 +125,9 @@ impl DraftState {
             self.apply_detail(Some(detail));
             return DraftResolution::SwitchedItem;
         }
+
+        self.is_encrypted = detail.decryption_locked
+            || detail.item.encryption_mode == typica_model::EncryptionMode::E2eeV1;
 
         if detail.decryption_locked {
             self.redact_locked(Some(detail.item.revision));

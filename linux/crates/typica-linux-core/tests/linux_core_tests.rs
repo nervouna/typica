@@ -788,3 +788,164 @@ fn select_item_preserves_and_saves_dirty_drafts_and_aborts_on_save_error() {
     );
     assert_eq!(ws.layout().draft.content_draft, "Body A Must Survive Error");
 }
+
+#[test]
+fn lock_vault_saves_dirty_vault_draft_before_redacting_and_restores_on_unlock() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    ws.setup_vault("dirty-vault-pass").expect("setup vault");
+    let vault = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Vault Initial Title".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Initial encrypted body".to_string()),
+            folder_id: Some(vault.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create vault note");
+
+    ws.select_item(Some(&secret.item.id)).expect("select");
+    ws.layout_mut().draft.title_draft = "Vault Unsaved Title".to_string();
+    ws.layout_mut().draft.content_draft = "Unsaved dirty secret edits".to_string();
+    assert!(ws.layout().draft.is_dirty());
+
+    ws.lock_vault().expect("lock vault");
+
+    assert!(!ws.is_vault_unlocked());
+    assert!(ws.layout().draft.locked);
+    assert!(ws.layout().draft.title_draft.is_empty());
+    assert!(ws.layout().draft.content_draft.is_empty());
+    assert!(!ws.layout().draft.is_dirty());
+
+    let locked_snap = ws
+        .get_item_snapshot(&secret.item.id)
+        .expect("snapshot")
+        .expect("item exists");
+    assert!(locked_snap.decryption_locked);
+    assert_eq!(locked_snap.item.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(locked_snap.item.content_inline.is_none());
+    assert_eq!(locked_snap.item.revision, 2);
+
+    let verify_storage = Storage::open(&db_path).expect("open verify storage");
+    let raw = verify_storage
+        .get_item(&secret.item.id)
+        .expect("get raw")
+        .expect("exists");
+    assert_eq!(raw.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(
+        !raw.content_inline
+            .as_deref()
+            .unwrap_or("")
+            .contains("Unsaved dirty secret edits")
+    );
+    assert_eq!(
+        verify_storage
+            .raw_fts_count_for_item(&secret.item.id)
+            .expect("fts"),
+        0
+    );
+
+    assert!(ws.unlock_vault("dirty-vault-pass").expect("unlock"));
+    assert!(!ws.layout().draft.locked);
+    assert!(!ws.layout().draft.is_dirty());
+    assert_eq!(ws.layout().draft.title_draft, "Vault Unsaved Title");
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "Unsaved dirty secret edits"
+    );
+    assert_eq!(ws.layout().draft.base_revision, Some(2));
+}
+
+#[test]
+fn lock_vault_seals_conflicting_dirty_vault_draft_and_restores_conflict_on_unlock() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    ws.setup_vault("conflict-vault-pass").expect("setup vault");
+    let vault = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Vault Base Title".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Vault Base Content".to_string()),
+            folder_id: Some(vault.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create vault note");
+
+    ws.select_item(Some(&secret.item.id)).expect("select");
+    ws.layout_mut().draft.title_draft = "Local Conflict Title".to_string();
+    ws.layout_mut().draft.content_draft = "Local Conflict Secret Body".to_string();
+    assert!(ws.layout().draft.is_dirty());
+
+    ws.patch_item(
+        &secret.item.id,
+        LinuxItemPatch {
+            base_revision: secret.item.revision,
+            title: Some("Remote Concurrent Title".to_string()),
+            content_inline: Some("Remote Concurrent Body".to_string()),
+            ..Default::default()
+        },
+        "sync",
+    )
+    .expect("concurrent remote patch");
+
+    ws.lock_vault().expect("lock vault on conflict");
+
+    assert!(!ws.is_vault_unlocked());
+    assert!(ws.layout().draft.locked);
+    assert!(ws.layout().draft.title_draft.is_empty());
+    assert!(ws.layout().draft.content_draft.is_empty());
+    assert!(ws.layout().draft.conflict.is_none());
+
+    ws.lock_vault().expect("second lock vault is idempotent");
+    assert!(!ws.is_vault_unlocked());
+    assert!(ws.layout().draft.locked);
+
+    assert!(!ws.unlock_vault("wrong-pass").expect("wrong pass"));
+    assert!(!ws.is_vault_unlocked());
+
+    assert!(ws.unlock_vault("conflict-vault-pass").expect("unlock"));
+    assert!(!ws.layout().draft.locked);
+    assert!(ws.layout().draft.is_dirty());
+    assert_eq!(ws.layout().draft.title_draft, "Local Conflict Title");
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "Local Conflict Secret Body"
+    );
+    assert_eq!(ws.layout().draft.clean_title, "Remote Concurrent Title");
+    assert_eq!(ws.layout().draft.clean_content, "Remote Concurrent Body");
+    assert_eq!(ws.layout().draft.base_revision, Some(1));
+    let conflict = ws
+        .layout()
+        .draft
+        .conflict
+        .as_ref()
+        .expect("conflict restored");
+    assert_eq!(conflict.incoming_revision, 2);
+    assert_eq!(conflict.base_revision, Some(1));
+
+    let copy = ws
+        .resolve_draft_conflict_as_copy("owner")
+        .expect("resolve conflict copy");
+    assert_eq!(copy.item.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(
+        copy.item.content_inline.as_deref(),
+        Some("Local Conflict Secret Body")
+    );
+}

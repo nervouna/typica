@@ -8,8 +8,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    DecryptedItemData, KdfParams, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
-    hash_pin, setup_vault_credentials, verify_pin, verify_vault_key_check,
+    DecryptedItemData, EncryptedItemData, KdfParams, VaultMasterKey, decrypt_inline_item,
+    derive_vault_master_key, encrypt_inline_item, hash_pin, setup_vault_credentials, verify_pin,
+    verify_vault_key_check,
 };
 use typica_formats::{MarkdownDocument, extract_links_from_text};
 use typica_keymap::KeymapMode;
@@ -180,6 +181,12 @@ struct DecryptedFields {
     locked: bool,
 }
 
+struct SealedPendingDraft {
+    item_id: String,
+    base_revision: Option<u64>,
+    encrypted: EncryptedItemData,
+}
+
 pub struct LinuxWorkspaceState {
     storage: Arc<Storage>,
     blob_cache: Mutex<BlobCache>,
@@ -196,6 +203,7 @@ pub struct LinuxWorkspaceState {
     active_theme: ResolvedTheme,
     keymap_mode: KeymapMode,
     layout: AdaptiveLayoutState,
+    sealed_pending_draft: Option<SealedPendingDraft>,
     vault_configured: bool,
     vault_unlocked: bool,
     pin_configured: bool,
@@ -269,6 +277,7 @@ impl LinuxWorkspaceState {
             active_theme,
             keymap_mode: KeymapMode::Default,
             layout: AdaptiveLayoutState::default(),
+            sealed_pending_draft: None,
             vault_configured: false,
             vault_unlocked: false,
             pin_configured: false,
@@ -523,6 +532,10 @@ impl LinuxWorkspaceState {
         let detail = self.get_item_snapshot(id)?;
         self.layout.draft.apply_detail(detail.as_ref());
         self.layout.reset_cursor_tracking();
+        let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        if let Some(vmk) = vmk {
+            let _ = self.restore_sealed_pending_draft(&vmk)?;
+        }
         if detail.is_some() {
             self.set_last_open_item_id(Some(id.to_string()))?;
         }
@@ -1223,9 +1236,11 @@ impl LinuxWorkspaceState {
         if !verify_vault_key_check(&vmk, &check)? {
             return Ok(false);
         }
-        self.install_vault_index(Some(vmk))?;
+        self.install_vault_index(Some(vmk.clone()))?;
         self.vault_unlocked = true;
-        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+        if !self.restore_sealed_pending_draft(&vmk)?
+            && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+        {
             let detail = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(detail.as_ref());
         }
@@ -1234,6 +1249,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn lock_vault(&mut self) -> Result<(), LinuxCoreError> {
+        let sealed_draft = self.seal_dirty_draft_if_needed()?;
         {
             let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
             *vmk_guard = None;
@@ -1246,7 +1262,11 @@ impl LinuxWorkspaceState {
             }
         }
         self.vault_unlocked = false;
-        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+        if sealed_draft {
+            self.layout
+                .draft
+                .redact_locked(self.layout.draft.base_revision);
+        } else if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let detail = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(detail.as_ref());
         }
@@ -1800,6 +1820,111 @@ impl LinuxWorkspaceState {
         let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
         engine.set_vault_master_key(vmk);
         Ok(engine)
+    }
+
+    fn is_selected_draft_encrypted(&self, item_id: &str) -> Result<bool, LinuxCoreError> {
+        if self.layout.draft.is_encrypted {
+            return Ok(true);
+        }
+        if let Some(item) = self.storage.get_item(item_id)? {
+            if item.encryption_mode == EncryptionMode::E2eeV1 {
+                return Ok(true);
+            }
+            if self.is_vault_folder(item.folder_id.as_deref())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn seal_dirty_draft_if_needed(&mut self) -> Result<bool, LinuxCoreError> {
+        if !self.layout.draft.is_dirty() {
+            return Ok(false);
+        }
+        let Some(selected_id) = self.layout.draft.selected_item_id.clone() else {
+            return Ok(false);
+        };
+        let is_encrypted = self
+            .is_selected_draft_encrypted(&selected_id)
+            .unwrap_or(self.layout.draft.is_encrypted);
+        if !is_encrypted {
+            return Ok(false);
+        }
+        let Some(vmk) = self.vault_vmk.lock().expect("vmk lock").clone() else {
+            return Ok(false);
+        };
+
+        let should_seal = match self.save_dirty_draft("owner") {
+            Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => false,
+            Ok(SaveDraftOutcome::ConflictDetected { .. }) | Err(_) => true,
+        };
+        if !should_seal {
+            return Ok(false);
+        }
+
+        let encrypted = encrypt_inline_item(
+            &vmk,
+            DEFAULT_VAULT_KEY_ID,
+            &selected_id,
+            &self.layout.draft.title_draft,
+            Some(&self.layout.draft.content_draft),
+        )?;
+        self.sealed_pending_draft = Some(SealedPendingDraft {
+            item_id: selected_id,
+            base_revision: self.layout.draft.base_revision,
+            encrypted,
+        });
+        Ok(true)
+    }
+
+    fn restore_sealed_pending_draft(
+        &mut self,
+        vmk: &VaultMasterKey,
+    ) -> Result<bool, LinuxCoreError> {
+        let Some(sealed) = self.sealed_pending_draft.take() else {
+            return Ok(false);
+        };
+        if self.layout.draft.selected_item_id.as_deref() != Some(sealed.item_id.as_str()) {
+            self.sealed_pending_draft = Some(sealed);
+            return Ok(false);
+        }
+        let decrypted = decrypt_inline_item(
+            vmk,
+            &sealed.item_id,
+            sealed.encrypted.content_inline.as_deref(),
+            &sealed.encrypted.encryption_meta,
+        )?;
+        let detail = self.get_item_snapshot(&sealed.item_id)?;
+        let restored_content = decrypted.content_inline.unwrap_or_default();
+        match detail {
+            Some(ref d) => {
+                self.layout.draft.apply_detail(Some(d));
+                self.layout.draft.title_draft = decrypted.title;
+                self.layout.draft.content_draft = restored_content;
+                self.layout.draft.base_revision = sealed.base_revision.or(Some(d.item.revision));
+                if self.layout.draft.base_revision != Some(d.item.revision) {
+                    self.layout.draft.conflict = Some(DraftConflict {
+                        item_id: d.item.id.clone(),
+                        base_revision: self.layout.draft.base_revision,
+                        incoming_revision: d.item.revision,
+                        incoming_title: d.item.title.clone(),
+                        incoming_content: d.item.content_inline.clone(),
+                    });
+                }
+            }
+            None => {
+                self.layout.draft.selected_item_id = Some(sealed.item_id);
+                self.layout.draft.clean_title.clear();
+                self.layout.draft.clean_content.clear();
+                self.layout.draft.title_draft = decrypted.title;
+                self.layout.draft.content_draft = restored_content;
+                self.layout.draft.base_revision = sealed.base_revision;
+                self.layout.draft.locked = false;
+                self.layout.draft.is_encrypted = true;
+                self.layout.draft.conflict = None;
+            }
+        }
+        Ok(true)
     }
 
     fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
