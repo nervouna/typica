@@ -33,7 +33,7 @@ syncRoutes.get(
       return c.json({ error: "limit must be an integer between 1 and 500" }, 400);
     }
 
-    const result = await querySyncDelta(c.env.DB, auth, sinceSeq, limit, folderIdFilter);
+    const result = await querySyncDelta(c.env, auth, sinceSeq, limit, folderIdFilter);
     return c.json(result);
   },
 );

@@ -17,9 +17,8 @@ import {
   type FolderRow,
 } from "../sync/entities";
 import {
-  allocateSyncSeq,
   buildSyncLogStatement,
-  notifySyncHub,
+  runWithSyncSeq,
   type SyncLogEntryInput,
 } from "../sync/log";
 
@@ -128,37 +127,37 @@ folderRoutes.post("/", requireAuth(), requireScopes("items:write"), async (c) =>
 
   const now = Date.now();
   const isVault = input.is_vault === true || input.is_vault === 1 ? 1 : 0;
-  const seq = await allocateSyncSeq(c.env);
-  const syncEntry: SyncLogEntryInput = {
-    seq,
-    entityType: "folder",
-    entityId: folderId,
-    op: "upsert",
-    createdAt: now,
-  };
 
   try {
-    await c.env.DB.batch([
-      c.env.DB.prepare(
-        "INSERT INTO folders (id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-      ).bind(
-        folderId,
-        parentId,
-        input.name,
-        input.icon ?? null,
-        input.sort_order,
-        isVault,
-        input.ai_index_policy,
-        now,
-        now,
-      ),
-      buildSyncLogStatement(c.env.DB, syncEntry),
-    ]);
+    await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "folder",
+        entityId: folderId,
+        op: "upsert",
+        createdAt: now,
+      };
+      await c.env.DB.batch([
+        c.env.DB.prepare(
+          "INSERT INTO folders (id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        ).bind(
+          folderId,
+          parentId,
+          input.name,
+          input.icon ?? null,
+          input.sort_order,
+          isVault,
+          input.ai_index_policy,
+          now,
+          now,
+        ),
+        buildSyncLogStatement(c.env.DB, syncEntry),
+      ]);
+      return { value: true, broadcasts: [syncEntry] };
+    });
   } catch {
     return c.json({ error: "Folder already exists" }, 409);
   }
-
-  await notifySyncHub(c.env, [syncEntry]);
 
   const created = await c.env.DB.prepare(
     "SELECT id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at FROM folders WHERE id = ?",
@@ -226,32 +225,31 @@ folderRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c
       : existing.is_vault;
   const nextPolicy = input.ai_index_policy ?? existing.ai_index_policy;
   const updatedAt = Date.now();
-  const seq = await allocateSyncSeq(c.env);
-  const syncEntry: SyncLogEntryInput = {
-    seq,
-    entityType: "folder",
-    entityId: folderId,
-    op: "upsert",
-    createdAt: updatedAt,
-  };
-
-  await c.env.DB.batch([
-    c.env.DB.prepare(
-      "UPDATE folders SET parent_id = ?, name = ?, icon = ?, sort_order = ?, is_vault = ?, ai_index_policy = ?, updated_at = ? WHERE id = ?",
-    ).bind(
-      nextParentId,
-      nextName,
-      nextIcon,
-      nextSortOrder,
-      nextIsVault,
-      nextPolicy,
-      updatedAt,
-      folderId,
-    ),
-    buildSyncLogStatement(c.env.DB, syncEntry),
-  ]);
-
-  await notifySyncHub(c.env, [syncEntry]);
+  await runWithSyncSeq(c.env, async (seq) => {
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "folder",
+      entityId: folderId,
+      op: "upsert",
+      createdAt: updatedAt,
+    };
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE folders SET parent_id = ?, name = ?, icon = ?, sort_order = ?, is_vault = ?, ai_index_policy = ?, updated_at = ? WHERE id = ?",
+      ).bind(
+        nextParentId,
+        nextName,
+        nextIcon,
+        nextSortOrder,
+        nextIsVault,
+        nextPolicy,
+        updatedAt,
+        folderId,
+      ),
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+    return { value: true, broadcasts: [syncEntry] };
+  });
 
   const updated = await c.env.DB.prepare(
     "SELECT id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at FROM folders WHERE id = ?",
@@ -288,43 +286,45 @@ folderRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (
 
   const now = Date.now();
   if (permanent) {
-    const seq = await allocateSyncSeq(c.env);
-    const syncEntry: SyncLogEntryInput = {
-      seq,
-      entityType: "folder",
-      entityId: folderId,
-      op: "delete",
-      payload: { permanent: true },
-      createdAt: now,
-    };
-    await c.env.DB.batch([
-      c.env.DB.prepare("DELETE FROM folders WHERE id = ?").bind(folderId),
-      buildSyncLogStatement(c.env.DB, syncEntry),
-    ]);
-    await notifySyncHub(c.env, [syncEntry]);
+    await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "folder",
+        entityId: folderId,
+        op: "delete",
+        payload: { permanent: true },
+        createdAt: now,
+      };
+      await c.env.DB.batch([
+        c.env.DB.prepare("DELETE FROM folders WHERE id = ?").bind(folderId),
+        buildSyncLogStatement(c.env.DB, syncEntry),
+      ]);
+      return { value: true, broadcasts: [syncEntry] };
+    });
     return c.json({ ok: true, id: folderId, permanent: true, deleted_at: now });
   }
 
   const deletedAt = existing.deleted_at ?? now;
   if (existing.deleted_at === null) {
-    const seq = await allocateSyncSeq(c.env);
-    const syncEntry: SyncLogEntryInput = {
-      seq,
-      entityType: "folder",
-      entityId: folderId,
-      op: "delete",
-      payload: { permanent: false },
-      createdAt: now,
-    };
-    await c.env.DB.batch([
-      c.env.DB.prepare("UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(
-        deletedAt,
-        now,
-        folderId,
-      ),
-      buildSyncLogStatement(c.env.DB, syncEntry),
-    ]);
-    await notifySyncHub(c.env, [syncEntry]);
+    await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "folder",
+        entityId: folderId,
+        op: "delete",
+        payload: { permanent: false },
+        createdAt: now,
+      };
+      await c.env.DB.batch([
+        c.env.DB.prepare("UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(
+          deletedAt,
+          now,
+          folderId,
+        ),
+        buildSyncLogStatement(c.env.DB, syncEntry),
+      ]);
+      return { value: true, broadcasts: [syncEntry] };
+    });
   }
 
   return c.json({ ok: true, id: folderId, permanent: false, deleted_at: deletedAt });

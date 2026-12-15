@@ -11,6 +11,7 @@ import {
   type TagRow,
 } from "./entities";
 import type { SyncEntityType, SyncOp } from "./hub";
+import { getCommittedSyncSeq } from "./log";
 
 type SyncLogRow = {
   seq: number;
@@ -57,9 +58,10 @@ async function fetchByIdsChunked<T>(
   return out;
 }
 
-async function getMaxSyncSeq(db: D1Database): Promise<number> {
+async function getMaxSyncSeq(db: D1Database, committedSeq: number): Promise<number> {
   const row = await db
-    .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM sync_log")
+    .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM sync_log WHERE seq <= ?")
+    .bind(committedSeq)
     .first<{ max_seq: number }>();
   return row?.max_seq ?? 0;
 }
@@ -109,13 +111,14 @@ function toDeltaEntry(auth: AuthContext, row: SyncLogRow): DeltaEntry {
 async function fetchUnscopedDeltaRows(
   db: D1Database,
   sinceSeq: number,
+  committedSeq: number,
   limit: number,
 ): Promise<{ entries: SyncLogRow[]; hasMore: boolean; latestSeq: number }> {
   const rows = await db
     .prepare(
-      "SELECT seq, entity_type, entity_id, op, payload_json, created_at FROM sync_log WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+      "SELECT seq, entity_type, entity_id, op, payload_json, created_at FROM sync_log WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
     )
-    .bind(sinceSeq, limit + 1)
+    .bind(sinceSeq, committedSeq, limit + 1)
     .all<SyncLogRow>();
 
   const hasMore = rows.results.length > limit;
@@ -123,7 +126,7 @@ async function fetchUnscopedDeltaRows(
   const latestSeq =
     pageRows.length > 0
       ? pageRows[pageRows.length - 1].seq
-      : await getMaxSyncSeq(db);
+      : await getMaxSyncSeq(db, committedSeq);
 
   return { entries: pageRows, hasMore, latestSeq };
 }
@@ -132,11 +135,12 @@ async function fetchFilteredDeltaRows(
   db: D1Database,
   auth: AuthContext,
   sinceSeq: number,
+  committedSeq: number,
   limit: number,
   folderIdFilter?: string,
 ): Promise<{ entries: DeltaEntry[]; hasMore: boolean; latestSeq: number }> {
   if (auth.folderScope !== null && auth.folderScope.length === 0) {
-    const maxSeq = await getMaxSyncSeq(db);
+    const maxSeq = await getMaxSyncSeq(db, committedSeq);
     return { entries: [], hasMore: false, latestSeq: maxSeq };
   }
 
@@ -150,9 +154,9 @@ async function fetchFilteredDeltaRows(
   for (let chunkIndex = 0; chunkIndex < maxChunks; chunkIndex += 1) {
     const chunk = await db
       .prepare(
-        "SELECT seq, entity_type, entity_id, op, payload_json, created_at FROM sync_log WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+        "SELECT seq, entity_type, entity_id, op, payload_json, created_at FROM sync_log WHERE seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?",
       )
-      .bind(cursor, chunkLimit)
+      .bind(cursor, committedSeq, chunkLimit)
       .all<SyncLogRow>();
 
     if (chunk.results.length === 0) {
@@ -239,8 +243,8 @@ async function fetchFilteredDeltaRows(
 
   if (!hasMore && !reachedEnd) {
     const remaining = await db
-      .prepare("SELECT 1 AS ok FROM sync_log WHERE seq > ? LIMIT 1")
-      .bind(cursor)
+      .prepare("SELECT 1 AS ok FROM sync_log WHERE seq > ? AND seq <= ? LIMIT 1")
+      .bind(cursor, committedSeq)
       .first<{ ok: number }>();
     hasMore = remaining !== null;
   }
@@ -254,29 +258,38 @@ async function fetchFilteredDeltaRows(
       ? Math.max(cursor, entries[entries.length - 1].seq)
       : cursor > sinceSeq
         ? cursor
-        : await getMaxSyncSeq(db);
+        : await getMaxSyncSeq(db, committedSeq);
 
   return { entries, hasMore, latestSeq };
 }
 
 export async function querySyncDelta(
-  db: D1Database,
+  env: Cloudflare.Env,
   auth: AuthContext,
   sinceSeq: number,
   limit: number,
   folderIdFilter?: string,
 ) {
+  const db = env.DB;
+  const committedSeq = await getCommittedSyncSeq(env);
   let entries: DeltaEntry[];
   let hasMore: boolean;
   let latestSeq: number;
 
   if (auth.folderScope === null && !folderIdFilter) {
-    const raw = await fetchUnscopedDeltaRows(db, sinceSeq, limit);
+    const raw = await fetchUnscopedDeltaRows(db, sinceSeq, committedSeq, limit);
     entries = raw.entries.map((row) => toDeltaEntry(auth, row));
     hasMore = raw.hasMore;
     latestSeq = raw.latestSeq;
   } else {
-    const filtered = await fetchFilteredDeltaRows(db, auth, sinceSeq, limit, folderIdFilter);
+    const filtered = await fetchFilteredDeltaRows(
+      db,
+      auth,
+      sinceSeq,
+      committedSeq,
+      limit,
+      folderIdFilter,
+    );
     entries = filtered.entries;
     hasMore = filtered.hasMore;
     latestSeq = filtered.latestSeq;

@@ -12,10 +12,20 @@ export type SyncBroadcastEvent = {
   prev_folder_id?: string | null;
 };
 
+export type SyncSeqLease = {
+  lease_id: string;
+  start_seq: number;
+  end_seq: number;
+};
+
 type WsAttachment = {
   folderScope: string[] | null;
   tokenId: string;
 };
+
+const DEFAULT_LEASE_TTL_MS = 60_000;
+const MIN_LEASE_TTL_MS = 100;
+const MAX_LEASE_TTL_MS = 300_000;
 
 function parseFolderScopeHeader(raw: string | null): string[] | null {
   if (!raw) {
@@ -80,34 +90,97 @@ export class SyncHub extends DurableObject<Cloudflare.Env> {
       this.ctx.storage.sql.exec(
         "INSERT OR IGNORE INTO sync_state (id, last_seq) VALUES (1, 0)",
       );
+      this.ctx.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS sync_leases (lease_id TEXT PRIMARY KEY, start_seq INTEGER NOT NULL, end_seq INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sync_leases_start ON sync_leases(start_seq)",
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE INDEX IF NOT EXISTS idx_sync_leases_expires ON sync_leases(expires_at)",
+      );
+      this.ctx.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS pending_broadcasts (seq INTEGER PRIMARY KEY, event_json TEXT NOT NULL)",
+      );
     });
   }
 
-  async allocateSeq(count: number = 1): Promise<{ start_seq: number; end_seq: number }> {
-    if (!Number.isInteger(count) || count < 1 || count > 1000) {
-      throw new Error("count must be an integer between 1 and 1000");
-    }
-    const row = this.ctx.storage.sql
-      .exec<{ last_seq: number }>(
-        "UPDATE sync_state SET last_seq = last_seq + ? WHERE id = 1 RETURNING last_seq",
-        count,
-      )
-      .one();
-    return {
-      start_seq: row.last_seq - count + 1,
-      end_seq: row.last_seq,
-    };
+  private pruneExpiredLeasesSync(now: number): boolean {
+    const cursor = this.ctx.storage.sql.exec(
+      "DELETE FROM sync_leases WHERE expires_at <= ?",
+      now,
+    );
+    return cursor.rowsWritten > 0;
   }
 
-  async getLastSeq(): Promise<number> {
+  private getMinPendingStartSeqSync(): number | null {
     const row = this.ctx.storage.sql
+      .exec<{ min_seq: number | null }>("SELECT MIN(start_seq) AS min_seq FROM sync_leases")
+      .one();
+    return row.min_seq ?? null;
+  }
+
+  private readCommittedSeqSync(): number {
+    const stateRow = this.ctx.storage.sql
       .exec<{ last_seq: number }>("SELECT last_seq FROM sync_state WHERE id = 1")
       .one();
-    return row.last_seq;
+    const minPending = this.getMinPendingStartSeqSync();
+    if (minPending === null) {
+      return stateRow.last_seq;
+    }
+    return Math.max(0, minPending - 1);
   }
 
-  async broadcast(events: SyncBroadcastEvent | SyncBroadcastEvent[]): Promise<void> {
-    const list = Array.isArray(events) ? events : [events];
+  private stageAndDrainBroadcastsSync(newEvents: SyncBroadcastEvent[]): SyncBroadcastEvent[] {
+    const minPending = this.getMinPendingStartSeqSync();
+    const readyNew: SyncBroadcastEvent[] = [];
+    for (const event of newEvents) {
+      if (minPending === null || event.seq < minPending) {
+        readyNew.push(event);
+      } else {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO pending_broadcasts (seq, event_json) VALUES (?, ?) ON CONFLICT(seq) DO UPDATE SET event_json = excluded.event_json",
+          event.seq,
+          JSON.stringify(event),
+        );
+      }
+    }
+
+    const storedRows =
+      minPending === null
+        ? this.ctx.storage.sql
+            .exec<{ seq: number; event_json: string }>(
+              "SELECT seq, event_json FROM pending_broadcasts ORDER BY seq ASC",
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<{ seq: number; event_json: string }>(
+              "SELECT seq, event_json FROM pending_broadcasts WHERE seq < ? ORDER BY seq ASC",
+              minPending,
+            )
+            .toArray();
+
+    if (storedRows.length > 0) {
+      if (minPending === null) {
+        this.ctx.storage.sql.exec("DELETE FROM pending_broadcasts");
+      } else {
+        this.ctx.storage.sql.exec("DELETE FROM pending_broadcasts WHERE seq < ?", minPending);
+      }
+    }
+
+    const readyEvents: SyncBroadcastEvent[] = [];
+    for (const row of storedRows) {
+      try {
+        readyEvents.push(JSON.parse(row.event_json) as SyncBroadcastEvent);
+      } catch {
+      }
+    }
+    readyEvents.push(...readyNew);
+    readyEvents.sort((a, b) => a.seq - b.seq);
+    return readyEvents;
+  }
+
+  private deliverEvents(list: SyncBroadcastEvent[]): void {
     if (list.length === 0) {
       return;
     }
@@ -141,6 +214,112 @@ export class SyncHub extends DurableObject<Cloudflare.Env> {
     }
   }
 
+  async allocateSeq(count: number = 1): Promise<{ start_seq: number; end_seq: number }> {
+    if (!Number.isInteger(count) || count < 1 || count > 1000) {
+      throw new Error("count must be an integer between 1 and 1000");
+    }
+    const row = this.ctx.storage.sql
+      .exec<{ last_seq: number }>(
+        "UPDATE sync_state SET last_seq = last_seq + ? WHERE id = 1 RETURNING last_seq",
+        count,
+      )
+      .one();
+    return {
+      start_seq: row.last_seq - count + 1,
+      end_seq: row.last_seq,
+    };
+  }
+
+  async leaseSeq(count: number = 1, ttlMs: number = DEFAULT_LEASE_TTL_MS): Promise<SyncSeqLease> {
+    if (!Number.isInteger(count) || count < 1 || count > 1000) {
+      throw new Error("count must be an integer between 1 and 1000");
+    }
+    if (!Number.isInteger(ttlMs) || ttlMs < MIN_LEASE_TTL_MS || ttlMs > MAX_LEASE_TTL_MS) {
+      throw new Error("ttlMs out of range");
+    }
+    const now = Date.now();
+    const leaseId = crypto.randomUUID();
+    const { startSeq, endSeq, readyEvents } = this.ctx.storage.transactionSync(() => {
+      const pruned = this.pruneExpiredLeasesSync(now);
+      const row = this.ctx.storage.sql
+        .exec<{ last_seq: number }>(
+          "UPDATE sync_state SET last_seq = last_seq + ? WHERE id = 1 RETURNING last_seq",
+          count,
+        )
+        .one();
+      const nextStartSeq = row.last_seq - count + 1;
+      const nextEndSeq = row.last_seq;
+      this.ctx.storage.sql.exec(
+        "INSERT INTO sync_leases (lease_id, start_seq, end_seq, expires_at) VALUES (?, ?, ?, ?)",
+        leaseId,
+        nextStartSeq,
+        nextEndSeq,
+        now + ttlMs,
+      );
+      const ready = pruned ? this.stageAndDrainBroadcastsSync([]) : [];
+      return { startSeq: nextStartSeq, endSeq: nextEndSeq, readyEvents: ready };
+    });
+    this.deliverEvents(readyEvents);
+    return {
+      lease_id: leaseId,
+      start_seq: startSeq,
+      end_seq: endSeq,
+    };
+  }
+
+  async commitLease(
+    leaseId: string,
+    events: SyncBroadcastEvent | SyncBroadcastEvent[] = [],
+  ): Promise<{ committed_seq: number }> {
+    const list = Array.isArray(events) ? events : [events];
+    const now = Date.now();
+    const { committedSeq, readyEvents } = this.ctx.storage.transactionSync(() => {
+      this.pruneExpiredLeasesSync(now);
+      this.ctx.storage.sql.exec("DELETE FROM sync_leases WHERE lease_id = ?", leaseId);
+      const ready = this.stageAndDrainBroadcastsSync(list);
+      const committed = this.readCommittedSeqSync();
+      return { committedSeq: committed, readyEvents: ready };
+    });
+    this.deliverEvents(readyEvents);
+    return { committed_seq: committedSeq };
+  }
+
+  async releaseLease(leaseId: string): Promise<{ committed_seq: number }> {
+    return this.commitLease(leaseId, []);
+  }
+
+  async getLastSeq(): Promise<number> {
+    const row = this.ctx.storage.sql
+      .exec<{ last_seq: number }>("SELECT last_seq FROM sync_state WHERE id = 1")
+      .one();
+    return row.last_seq;
+  }
+
+  async getCommittedSeq(): Promise<number> {
+    const now = Date.now();
+    const { committedSeq, readyEvents } = this.ctx.storage.transactionSync(() => {
+      const pruned = this.pruneExpiredLeasesSync(now);
+      const ready = pruned ? this.stageAndDrainBroadcastsSync([]) : [];
+      const committed = this.readCommittedSeqSync();
+      return { committedSeq: committed, readyEvents: ready };
+    });
+    this.deliverEvents(readyEvents);
+    return committedSeq;
+  }
+
+  async broadcast(events: SyncBroadcastEvent | SyncBroadcastEvent[]): Promise<void> {
+    const list = Array.isArray(events) ? events : [events];
+    if (list.length === 0) {
+      return;
+    }
+    const now = Date.now();
+    const readyEvents = this.ctx.storage.transactionSync(() => {
+      this.pruneExpiredLeasesSync(now);
+      return this.stageAndDrainBroadcastsSync(list);
+    });
+    this.deliverEvents(readyEvents);
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -163,8 +342,11 @@ export class SyncHub extends DurableObject<Cloudflare.Env> {
     }
 
     if (url.pathname === "/seq" && request.method === "GET") {
-      const lastSeq = await this.getLastSeq();
-      return Response.json({ last_seq: lastSeq });
+      const [lastSeq, committedSeq] = await Promise.all([
+        this.getLastSeq(),
+        this.getCommittedSeq(),
+      ]);
+      return Response.json({ last_seq: lastSeq, committed_seq: committedSeq });
     }
 
     if (url.pathname === "/seq" && request.method === "POST") {
@@ -219,7 +401,7 @@ export class SyncHub extends DurableObject<Cloudflare.Env> {
     }
     if (message === "ping") {
       try {
-        ws.send(JSON.stringify({ type: "pong", last_seq: await this.getLastSeq() }));
+        ws.send(JSON.stringify({ type: "pong", last_seq: await this.getCommittedSeq() }));
       } catch {
       }
       return;
@@ -231,7 +413,7 @@ export class SyncHub extends DurableObject<Cloudflare.Env> {
         typeof parsed === "object" &&
         (parsed as { type?: unknown }).type === "ping"
       ) {
-        ws.send(JSON.stringify({ type: "pong", last_seq: await this.getLastSeq() }));
+        ws.send(JSON.stringify({ type: "pong", last_seq: await this.getCommittedSeq() }));
       }
     } catch {
     }

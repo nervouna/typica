@@ -11,26 +11,79 @@ export type SyncLogEntryInput = {
   prevFolderId?: string | null;
 };
 
+export type SyncedWriteResult<T> = {
+  value: T;
+  broadcasts: SyncLogEntryInput[];
+};
+
 export function getSyncHubStub(env: Cloudflare.Env): DurableObjectStub<SyncHub> {
   return env.SYNC_HUB.getByName("singleton");
 }
 
-export async function allocateSyncSeqs(env: Cloudflare.Env, count: number): Promise<number[]> {
-  if (count <= 0) {
-    return [];
-  }
+export async function getCommittedSyncSeq(env: Cloudflare.Env): Promise<number> {
   const stub = getSyncHubStub(env);
-  const { start_seq, end_seq } = await stub.allocateSeq(count);
-  const seqs: number[] = [];
-  for (let seq = start_seq; seq <= end_seq; seq += 1) {
-    seqs.push(seq);
-  }
-  return seqs;
+  return stub.getCommittedSeq();
 }
 
-export async function allocateSyncSeq(env: Cloudflare.Env): Promise<number> {
-  const [seq] = await allocateSyncSeqs(env, 1);
-  return seq;
+async function settleLeaseSafe(
+  stub: DurableObjectStub<SyncHub>,
+  leaseId: string,
+  events: SyncBroadcastEvent[],
+): Promise<void> {
+  try {
+    await stub.commitLease(leaseId, events);
+  } catch (firstError) {
+    try {
+      await stub.commitLease(leaseId, events);
+    } catch (secondError) {
+      if (events.length > 0) {
+        try {
+          await stub.releaseLease(leaseId);
+        } catch {
+        }
+      }
+      const error = secondError ?? firstError;
+      console.error(
+        JSON.stringify({
+          message: "sync lease settlement failed",
+          lease_id: leaseId,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+  }
+}
+
+export async function runWithSyncSeqs<T>(
+  env: Cloudflare.Env,
+  count: number,
+  fn: (seqs: number[]) => Promise<SyncedWriteResult<T>>,
+): Promise<T> {
+  if (count <= 0) {
+    const result = await fn([]);
+    return result.value;
+  }
+  const stub = getSyncHubStub(env);
+  const lease = await stub.leaseSeq(count);
+  const seqs: number[] = [];
+  for (let seq = lease.start_seq; seq <= lease.end_seq; seq += 1) {
+    seqs.push(seq);
+  }
+  let broadcasts: SyncBroadcastEvent[] = [];
+  try {
+    const result = await fn(seqs);
+    broadcasts = result.broadcasts.map(toBroadcastEvent);
+    return result.value;
+  } finally {
+    await settleLeaseSafe(stub, lease.lease_id, broadcasts);
+  }
+}
+
+export async function runWithSyncSeq<T>(
+  env: Cloudflare.Env,
+  fn: (seq: number) => Promise<SyncedWriteResult<T>>,
+): Promise<T> {
+  return runWithSyncSeqs(env, 1, (seqs) => fn(seqs[0]));
 }
 
 export function buildSyncLogStatement(
@@ -83,24 +136,4 @@ export function toBroadcastEvent(entry: SyncLogEntryInput): SyncBroadcastEvent {
     folder_id: entry.folderId,
     prev_folder_id: entry.prevFolderId,
   };
-}
-
-export async function notifySyncHub(
-  env: Cloudflare.Env,
-  entries: SyncLogEntryInput[],
-): Promise<void> {
-  if (entries.length === 0) {
-    return;
-  }
-  try {
-    const stub = getSyncHubStub(env);
-    await stub.broadcast(entries.map(toBroadcastEvent));
-  } catch (error) {
-    console.error(
-      JSON.stringify({
-        message: "sync broadcast failed",
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    );
-  }
 }

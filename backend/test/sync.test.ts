@@ -1,6 +1,10 @@
 import { applyD1Migrations, evictDurableObject, type D1Migration } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import type { AuthContext } from "../src/auth/index";
+import type { SyncHub } from "../src/sync/hub";
+import { buildSyncLogStatement } from "../src/sync/log";
+import { processSyncPush } from "../src/sync/push";
 
 interface TestEnv extends Cloudflare.Env {
   TEST_MIGRATIONS: D1Migration[];
@@ -1072,6 +1076,602 @@ describe("POST /v1/sync/push idempotency and conflict copies", () => {
       expect(scopedAfterMove.data.entities.items).toHaveLength(0);
     } finally {
       f1Ws.close(1000, "test complete");
+    }
+  });
+});
+
+describe("Sync ordering, lease recovery, delete revision guard, and partial push broadcasts", () => {
+  const ownerAuth: AuthContext = {
+    tokenId: "sync-test-token",
+    tokenName: "Sync Test Runner",
+    tokenType: "session",
+    actor: "owner",
+    scopes: ["owner", "items:read", "items:write", "search", "ai:read"],
+    folderScope: null,
+  };
+
+  it("never advances delta latest_seq or delivers WS broadcasts past an uncommitted in-flight seq", async () => {
+    const token = await setupOwnerAndToken();
+    const baseItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: { kind: "markdown", title: "Baseline", content_inline: "base" },
+    });
+    expect(baseItem.status).toBe(201);
+
+    const deltaBefore = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=50", {
+      token,
+    });
+    const baselineSeq = deltaBefore.data.latest_seq;
+
+    const ws = await connectSyncWs(token);
+    const collector = createWsCollector(ws);
+
+    try {
+      let releaseFirstBatch!: () => void;
+      let firstBatchEnteredResolve!: () => void;
+      const firstBatchEntered = new Promise<void>((resolve) => {
+        firstBatchEnteredResolve = resolve;
+      });
+      const firstBatchGate = new Promise<void>((resolve) => {
+        releaseFirstBatch = resolve;
+      });
+
+      const pausedDb = new Proxy(testEnv.DB, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              firstBatchEnteredResolve();
+              await firstBatchGate;
+              return target.batch(statements);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const pausedEnv: Cloudflare.Env = { ...testEnv, DB: pausedDb };
+
+      const firstItemId = "01JINFLIGHTITEM00000000001";
+      const inFlightPushPromise = processSyncPush(pausedEnv, ownerAuth, [
+        {
+          client_mutation_id: "mut-inflight-1",
+          entity_type: "item",
+          entity_id: firstItemId,
+          op: "upsert",
+          data: { kind: "markdown", title: "First In-Flight", content_inline: "first" },
+        },
+      ]);
+
+      await firstBatchEntered;
+
+      const laterItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token,
+        body: { kind: "markdown", title: "Committed Second", content_inline: "second" },
+      });
+      expect(laterItem.status).toBe(201);
+
+      const stub = testEnv.SYNC_HUB.getByName("singleton");
+      await evictDurableObject(stub);
+
+      const deltaWhilePaused = await apiJson<DeltaResponse>(
+        `/v1/sync/delta?since_seq=${baselineSeq}&limit=50`,
+        { token },
+      );
+      expect(deltaWhilePaused.status).toBe(200);
+      expect(deltaWhilePaused.data.entries).toHaveLength(0);
+      expect(deltaWhilePaused.data.latest_seq).toBe(baselineSeq);
+      expect(collector.messages).toHaveLength(0);
+
+      releaseFirstBatch();
+      const firstPushRes = await inFlightPushPromise;
+      const seq1 = firstPushRes.results[0].seq as number;
+      expect(typeof seq1).toBe("number");
+
+      const deltaAfterCommit = await apiJson<DeltaResponse>(
+        `/v1/sync/delta?since_seq=${baselineSeq}&limit=50`,
+        { token },
+      );
+      expect(deltaAfterCommit.status).toBe(200);
+      expect(deltaAfterCommit.data.entries).toHaveLength(2);
+      expect(deltaAfterCommit.data.entries[0].seq).toBe(seq1);
+      expect(deltaAfterCommit.data.entries[0].entity_id).toBe(firstItemId);
+      expect(deltaAfterCommit.data.entries[1].seq).toBe(seq1 + 1);
+      expect(deltaAfterCommit.data.entries[1].entity_id).toBe(laterItem.data.id);
+      expect(deltaAfterCommit.data.latest_seq).toBe(seq1 + 1);
+      expect(deltaAfterCommit.data.entities.items.map((item) => item.id).sort()).toEqual(
+        [firstItemId, laterItem.data.id].sort(),
+      );
+
+      await collector.waitForCount(2);
+      expect(collector.messages.map((m) => m.seq)).toEqual([seq1, seq1 + 1]);
+      expect(collector.messages.map((m) => m.entity_id)).toEqual([firstItemId, laterItem.data.id]);
+
+      const stub2 = testEnv.SYNC_HUB.getByName("singleton");
+      expect(await stub2.getCommittedSeq()).toBe(await stub2.getLastSeq());
+
+      const directSeqRes = await apiJson<DeltaResponse>(
+        `/v1/sync/delta?since_seq=${seq1 + 1}&limit=50`,
+        { token },
+      );
+      expect(directSeqRes.data.entries).toHaveLength(0);
+    } finally {
+      ws.close(1000, "test complete");
+    }
+  });
+
+  it("releases failed write leases immediately, expires abandoned leases, and stays monotonic under concurrent writes", async () => {
+    const token = await setupOwnerAndToken();
+    const baseItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: { kind: "markdown", title: "Seed", content_inline: "seed" },
+    });
+    expect(baseItem.status).toBe(201);
+
+    const delta0 = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=50", { token });
+    const cursor0 = delta0.data.latest_seq;
+
+    const failingDb = new Proxy(testEnv.DB, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async () => {
+            throw new Error("Simulated D1 batch failure");
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const failingEnv: Cloudflare.Env = { ...testEnv, DB: failingDb };
+
+    await expect(
+      processSyncPush(failingEnv, ownerAuth, [
+        {
+          client_mutation_id: "mut-d1-fail",
+          entity_type: "item",
+          entity_id: "01JD1FAILITEM0000000000001",
+          op: "upsert",
+          data: { kind: "markdown", title: "Should Fail", content_inline: "fail" },
+        },
+      ]),
+    ).rejects.toThrow("Simulated D1 batch failure");
+
+    const afterFailItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: { kind: "markdown", title: "After Failure", content_inline: "ok" },
+    });
+    expect(afterFailItem.status).toBe(201);
+
+    const deltaAfterFail = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${cursor0}&limit=50`,
+      { token },
+    );
+    expect(deltaAfterFail.data.entries).toHaveLength(1);
+    expect(deltaAfterFail.data.entries[0].entity_id).toBe(afterFailItem.data.id);
+    const cursor1 = deltaAfterFail.data.latest_seq;
+
+    const stub = testEnv.SYNC_HUB.getByName("singleton");
+    expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
+
+    const shortLease = await stub.leaseSeq(1, 100);
+    const itemDuringLease = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: { kind: "markdown", title: "During TTL Lease", content_inline: "ttl" },
+    });
+    expect(itemDuringLease.status).toBe(201);
+
+    const blockedDelta = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${cursor1}&limit=50`,
+      { token },
+    );
+    expect(blockedDelta.data.entries).toHaveLength(0);
+    expect(blockedDelta.data.latest_seq).toBe(cursor1);
+
+    await new Promise((resolve) => setTimeout(resolve, 140));
+
+    const unblockedDelta = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${cursor1}&limit=50`,
+      { token },
+    );
+    expect(unblockedDelta.data.entries).toHaveLength(1);
+    expect(unblockedDelta.data.entries[0].entity_id).toBe(itemDuringLease.data.id);
+    expect(unblockedDelta.data.entries[0].seq).toBeGreaterThan(shortLease.end_seq);
+    const cursor2 = unblockedDelta.data.latest_seq;
+
+    const batchWrites = await Promise.all([
+      apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token,
+        body: { kind: "markdown", title: "Concurrent 1", content_inline: "c1" },
+      }),
+      apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token,
+        body: { kind: "markdown", title: "Concurrent 2", content_inline: "c2" },
+      }),
+      apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token,
+        body: { kind: "markdown", title: "Concurrent 3", content_inline: "c3" },
+      }),
+      apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token,
+        body: { kind: "markdown", title: "Concurrent 4", content_inline: "c4" },
+      }),
+      apiJson<PushResponse>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-conc-push-1",
+              entity_type: "item",
+              entity_id: "01JCONCPUSH000000000000001",
+              op: "upsert",
+              data: { kind: "markdown", title: "Concurrent Push", content_inline: "cp" },
+            },
+          ],
+        },
+      }),
+      apiJson<{ revision: number }>(`/v1/items/${baseItem.data.id}`, {
+        method: "PATCH",
+        token,
+        body: { base_revision: 1, title: "Seed Race A" },
+      }),
+      apiJson<{ revision: number }>(`/v1/items/${baseItem.data.id}`, {
+        method: "PATCH",
+        token,
+        body: { base_revision: 1, title: "Seed Race B" },
+      }),
+    ]);
+
+    expect(batchWrites.slice(0, 5).every((r) => r.status === 201 || r.status === 200)).toBe(true);
+    const patchStatuses = [batchWrites[5].status, batchWrites[6].status].sort();
+    expect(patchStatuses).toEqual([200, 409]);
+
+    const concurrentDelta = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${cursor2}&limit=50`,
+      { token },
+    );
+    expect(concurrentDelta.status).toBe(200);
+    expect(concurrentDelta.data.entries).toHaveLength(6);
+    expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
+
+    const manualLease = await stub.leaseSeq(1);
+    const afterManual = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: { kind: "markdown", title: "Manual Commit Order", content_inline: "manual" },
+    });
+    expect(afterManual.status).toBe(201);
+
+    const beforeManualCommit = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${concurrentDelta.data.latest_seq}&limit=50`,
+      { token },
+    );
+    expect(beforeManualCommit.data.entries).toHaveLength(0);
+    expect(beforeManualCommit.data.latest_seq).toBe(concurrentDelta.data.latest_seq);
+
+    const manualItemId = "01JMANUALITEM0000000000001";
+    const manualNow = Date.now();
+    await testEnv.DB.batch([
+      testEnv.DB.prepare(
+        "INSERT INTO items (id, folder_id, kind, mime_type, title, content_inline, byte_size, metadata_json, encryption_mode, ai_index_status, revision, pinned, created_at, updated_at, deleted_at) VALUES (?, NULL, 'markdown', 'text/markdown', 'Manual Item', 'manual', 6, '{}', 'none', 'pending', 1, 0, ?, ?, NULL)",
+      ).bind(manualItemId, manualNow, manualNow),
+      buildSyncLogStatement(testEnv.DB, {
+        seq: manualLease.start_seq,
+        entityType: "item",
+        entityId: manualItemId,
+        op: "upsert",
+        payload: { folder_id: null, revision: 1 },
+        createdAt: manualNow,
+      }),
+    ]);
+    await stub.commitLease(manualLease.lease_id, [
+      {
+        seq: manualLease.start_seq,
+        entity_type: "item",
+        entity_id: manualItemId,
+        op: "upsert",
+        folder_id: null,
+      },
+    ]);
+
+    const afterManualCommit = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${concurrentDelta.data.latest_seq}&limit=50`,
+      { token },
+    );
+    expect(afterManualCommit.data.entries.map((e) => e.entity_id)).toEqual([
+      manualItemId,
+      afterManual.data.id,
+    ]);
+    expect(afterManualCommit.data.latest_seq).toBe(afterManualCommit.data.entries[1].seq);
+  });
+
+  it("enforces base_revision inside deleteItemMutation batches for both soft and permanent deletes", async () => {
+    const token = await setupOwnerAndToken();
+    const softTarget = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "SoftGuardMarker",
+        content_inline: "initial soft body",
+      },
+    });
+    const permTarget = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "PermGuardMarker",
+        content_inline: "initial perm body",
+      },
+    });
+    expect(softTarget.status).toBe(201);
+    expect(permTarget.status).toBe(201);
+
+    const createRacingPushEnv = (onBeforeLeaseReturn: () => Promise<void>): Cloudflare.Env => {
+      const realStub = testEnv.SYNC_HUB.getByName("singleton");
+      let triggered = false;
+      const wrappedStub = {
+        leaseSeq: async (count?: number, ttlMs?: number) => {
+          const lease = await realStub.leaseSeq(count, ttlMs);
+          if (!triggered) {
+            triggered = true;
+            await onBeforeLeaseReturn();
+          }
+          return lease;
+        },
+        commitLease: (leaseId: string, events?: Parameters<typeof realStub.commitLease>[1]) =>
+          realStub.commitLease(leaseId, events),
+        releaseLease: (leaseId: string) => realStub.releaseLease(leaseId),
+        getCommittedSeq: () => realStub.getCommittedSeq(),
+        getLastSeq: () => realStub.getLastSeq(),
+        broadcast: (events: Parameters<typeof realStub.broadcast>[0]) => realStub.broadcast(events),
+      };
+      const wrappedNamespace = {
+        getByName: () => wrappedStub,
+      } as unknown as DurableObjectNamespace<SyncHub>;
+      return { ...testEnv, SYNC_HUB: wrappedNamespace };
+    };
+
+    const softRaceEnv = createRacingPushEnv(async () => {
+      const patchRes = await apiJson<{ revision: number }>(`/v1/items/${softTarget.data.id}`, {
+        method: "PATCH",
+        token,
+        body: {
+          base_revision: 1,
+          title: "SoftGuardMarker v2",
+          content_inline: "concurrent winner soft",
+        },
+      });
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.data.revision).toBe(2);
+    });
+
+    const softDeleteRaceRes = await processSyncPush(softRaceEnv, ownerAuth, [
+      {
+        client_mutation_id: "mut-race-soft-delete",
+        entity_type: "item",
+        entity_id: softTarget.data.id,
+        op: "delete",
+        base_revision: 1,
+      },
+    ]);
+    expect(softDeleteRaceRes.conflicts).toHaveLength(1);
+    expect(softDeleteRaceRes.results[0]).toMatchObject({
+      client_mutation_id: "mut-race-soft-delete",
+      status: "conflict",
+      op: "delete",
+      seq: null,
+      base_revision: 1,
+      current_revision: 2,
+    });
+
+    const softStillAlive = await apiJson<{
+      revision: number;
+      deleted_at: number | null;
+      content_inline: string;
+    }>(`/v1/items/${softTarget.data.id}`, { token });
+    expect(softStillAlive.status).toBe(200);
+    expect(softStillAlive.data.revision).toBe(2);
+    expect(softStillAlive.data.deleted_at).toBeNull();
+    expect(softStillAlive.data.content_inline).toBe("concurrent winner soft");
+
+    const softFts = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+      .bind(softTarget.data.id)
+      .first();
+    expect(softFts).not.toBeNull();
+
+    const softDeleteLogs = await testEnv.DB.prepare(
+      "SELECT seq FROM sync_log WHERE entity_id = ? AND op = 'delete'",
+    )
+      .bind(softTarget.data.id)
+      .all();
+    expect(softDeleteLogs.results).toHaveLength(0);
+
+    const softReplay = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-race-soft-delete",
+            entity_type: "item",
+            entity_id: softTarget.data.id,
+            op: "delete",
+            base_revision: 1,
+          },
+        ],
+      },
+    });
+    expect(softReplay.status).toBe(200);
+    expect(softReplay.data.results[0]).toMatchObject({
+      status: "conflict",
+      replayed: true,
+      current_revision: 2,
+    });
+
+    const permRaceEnv = createRacingPushEnv(async () => {
+      const patchRes = await apiJson<{ revision: number }>(`/v1/items/${permTarget.data.id}`, {
+        method: "PATCH",
+        token,
+        body: {
+          base_revision: 1,
+          title: "PermGuardMarker v2",
+          content_inline: "concurrent winner perm",
+        },
+      });
+      expect(patchRes.status).toBe(200);
+      expect(patchRes.data.revision).toBe(2);
+    });
+
+    const permDeleteRaceRes = await processSyncPush(permRaceEnv, ownerAuth, [
+      {
+        client_mutation_id: "mut-race-perm-delete",
+        entity_type: "item",
+        entity_id: permTarget.data.id,
+        op: "delete",
+        base_revision: 1,
+        permanent: true,
+      },
+    ]);
+    expect(permDeleteRaceRes.conflicts).toHaveLength(1);
+    expect(permDeleteRaceRes.results[0]).toMatchObject({
+      client_mutation_id: "mut-race-perm-delete",
+      status: "conflict",
+      op: "delete",
+      seq: null,
+      base_revision: 1,
+      current_revision: 2,
+    });
+
+    const permStillAlive = await apiJson<{
+      revision: number;
+      deleted_at: number | null;
+      content_inline: string;
+    }>(`/v1/items/${permTarget.data.id}`, { token });
+    expect(permStillAlive.status).toBe(200);
+    expect(permStillAlive.data.revision).toBe(2);
+    expect(permStillAlive.data.deleted_at).toBeNull();
+    expect(permStillAlive.data.content_inline).toBe("concurrent winner perm");
+
+    const permFts = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+      .bind(permTarget.data.id)
+      .first();
+    expect(permFts).not.toBeNull();
+
+    const permDeleteLogs = await testEnv.DB.prepare(
+      "SELECT seq FROM sync_log WHERE entity_id = ? AND op = 'delete'",
+    )
+      .bind(permTarget.data.id)
+      .all();
+    expect(permDeleteLogs.results).toHaveLength(0);
+
+    const stub = testEnv.SYNC_HUB.getByName("singleton");
+    expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
+  });
+
+  it("broadcasts committed mutations when a later mutation in a push batch throws PushHttpError", async () => {
+    const token = await setupOwnerAndToken();
+    const ws = await connectSyncWs(token);
+    const collector = createWsCollector(ws);
+
+    try {
+      const committedItemId = "01JPARTIALPUSHITEM00000001";
+      const secondItemId = "01JPARTIALPUSHITEM00000002";
+
+      const failedBatch = await apiJson<{ error: string }>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-partial-commit-1",
+              entity_type: "item",
+              entity_id: committedItemId,
+              op: "upsert",
+              data: {
+                kind: "markdown",
+                title: "Committed Before Error",
+                content_inline: "saved",
+              },
+            },
+            {
+              client_mutation_id: "mut-partial-fail-2",
+              entity_type: "item",
+              entity_id: "01JMISSINGTARGET0000000001",
+              op: "delete",
+            },
+          ],
+        },
+      });
+      expect(failedBatch.status).toBe(404);
+
+      await collector.waitForCount(1);
+      expect(collector.messages[0]).toMatchObject({
+        entity_type: "item",
+        entity_id: committedItemId,
+        op: "upsert",
+      });
+
+      const deltaAfterPartial = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=50", {
+        token,
+      });
+      expect(deltaAfterPartial.data.entries.map((e) => e.entity_id)).toEqual([committedItemId]);
+
+      const retryBatch = await apiJson<PushResponse>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-partial-commit-1",
+              entity_type: "item",
+              entity_id: committedItemId,
+              op: "upsert",
+              data: {
+                kind: "markdown",
+                title: "Committed Before Error",
+                content_inline: "saved",
+              },
+            },
+            {
+              client_mutation_id: "mut-partial-commit-2",
+              entity_type: "item",
+              entity_id: secondItemId,
+              op: "upsert",
+              data: {
+                kind: "markdown",
+                title: "Second After Retry",
+                content_inline: "saved2",
+              },
+            },
+          ],
+        },
+      });
+      expect(retryBatch.status).toBe(200);
+      expect(retryBatch.data.results[0]).toMatchObject({
+        client_mutation_id: "mut-partial-commit-1",
+        status: "applied",
+        replayed: true,
+      });
+      expect(retryBatch.data.results[1]).toMatchObject({
+        client_mutation_id: "mut-partial-commit-2",
+        status: "applied",
+        replayed: false,
+      });
+
+      await collector.waitForCount(2);
+      expect(collector.messages.map((m) => m.entity_id)).toEqual([committedItemId, secondItemId]);
+    } finally {
+      ws.close(1000, "test complete");
     }
   });
 });

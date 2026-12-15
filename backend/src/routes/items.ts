@@ -44,11 +44,10 @@ import {
   type ItemRow,
 } from "../sync/entities";
 import {
-  allocateSyncSeq,
-  allocateSyncSeqs,
   buildConditionalSyncLogStatement,
   buildSyncLogStatement,
-  notifySyncHub,
+  runWithSyncSeq,
+  runWithSyncSeqs,
   type SyncLogEntryInput,
 } from "../sync/log";
 import { isBlobAccessibleForAuth } from "./blobs";
@@ -271,23 +270,24 @@ itemRoutes.post(
       encryptionMode === "e2ee_v1" ? "disabled" : (input.ai_index_status ?? "pending");
     const pinnedInt = input.pinned === true || input.pinned === 1 ? 1 : 0;
 
-    const seqs = await allocateSyncSeqs(c.env, 1 + tagResolution.mutatedTagIds.length);
-    const tagSyncEntries: SyncLogEntryInput[] = tagResolution.mutatedTagIds.map((tagId, idx) => ({
-      seq: seqs[idx],
-      entityType: "tag",
-      entityId: tagId,
-      op: "upsert",
-      createdAt: now,
-    }));
-    const itemSyncEntry: SyncLogEntryInput = {
-      seq: seqs[seqs.length - 1],
-      entityType: "item",
-      entityId: itemId,
-      op: "upsert",
-      payload: { folder_id: folderId, revision: 1 },
-      createdAt: now,
-      folderId,
-    };
+    const linkStatements = await buildItemLinkStatements(
+      c.env.DB,
+      itemId,
+      encryptionMode,
+      contentInline,
+    );
+    const ftsStatements = await buildFtsSyncStatements(
+      c.env.DB,
+      {
+        id: itemId,
+        title: input.title,
+        content_inline: contentInline,
+        extracted_text: input.extracted_text ?? null,
+        encryption_mode: encryptionMode,
+        deleted_at: null,
+      },
+      tagResolution.tagNames,
+    );
 
     const row: ItemRow = {
       id: itemId,
@@ -335,34 +335,32 @@ itemRoutes.post(
       ),
     ];
 
-    const linkStatements = await buildItemLinkStatements(
-      c.env.DB,
-      itemId,
-      encryptionMode,
-      contentInline,
-    );
-    const ftsStatements = await buildFtsSyncStatements(
-      c.env.DB,
-      {
-        id: itemId,
-        title: input.title,
-        content_inline: contentInline,
-        extracted_text: input.extracted_text ?? null,
-        encryption_mode: encryptionMode,
-        deleted_at: null,
-      },
-      tagResolution.tagNames,
-    );
-
-    await c.env.DB.batch([
-      ...statements,
-      ...linkStatements,
-      ...ftsStatements,
-      ...tagSyncEntries.map((entry) => buildSyncLogStatement(c.env.DB, entry)),
-      buildSyncLogStatement(c.env.DB, itemSyncEntry),
-    ]);
-
-    await notifySyncHub(c.env, [...tagSyncEntries, itemSyncEntry]);
+    await runWithSyncSeqs(c.env, 1 + tagResolution.mutatedTagIds.length, async (seqs) => {
+      const tagSyncEntries: SyncLogEntryInput[] = tagResolution.mutatedTagIds.map((tagId, idx) => ({
+        seq: seqs[idx],
+        entityType: "tag",
+        entityId: tagId,
+        op: "upsert",
+        createdAt: now,
+      }));
+      const itemSyncEntry: SyncLogEntryInput = {
+        seq: seqs[seqs.length - 1],
+        entityType: "item",
+        entityId: itemId,
+        op: "upsert",
+        payload: { folder_id: folderId, revision: 1 },
+        createdAt: now,
+        folderId,
+      };
+      await c.env.DB.batch([
+        ...statements,
+        ...linkStatements,
+        ...ftsStatements,
+        ...tagSyncEntries.map((entry) => buildSyncLogStatement(c.env.DB, entry)),
+        buildSyncLogStatement(c.env.DB, itemSyncEntry),
+      ]);
+      return { value: true, broadcasts: [...tagSyncEntries, itemSyncEntry] };
+    });
 
     const created = await fetchItemRow(c.env.DB, itemId);
     return c.json(await buildFullItemResponse(c.env.DB, created!, auth), 201);
@@ -530,29 +528,7 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     : [];
 
   const mutatedTagIds = tagResolution?.mutatedTagIds ?? [];
-  const seqs = await allocateSyncSeqs(c.env, 1 + mutatedTagIds.length);
-  const tagSyncEntries: SyncLogEntryInput[] = mutatedTagIds.map((tagId, idx) => ({
-    seq: seqs[idx],
-    entityType: "tag",
-    entityId: tagId,
-    op: "upsert",
-    createdAt: now,
-  }));
   const prevFolderId = existing.folder_id !== nextFolderId ? existing.folder_id : undefined;
-  const itemSyncEntry: SyncLogEntryInput = {
-    seq: seqs[seqs.length - 1],
-    entityType: "item",
-    entityId: itemId,
-    op: "upsert",
-    payload: {
-      folder_id: nextFolderId,
-      ...(prevFolderId !== undefined ? { prev_folder_id: prevFolderId } : {}),
-      revision: nextRevision,
-    },
-    createdAt: now,
-    folderId: nextFolderId,
-    prevFolderId,
-  };
 
   const linkStatements = await buildItemLinkStatements(
     c.env.DB,
@@ -613,29 +589,47 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   const existsSql = "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)";
   const existsBindings = [itemId, nextRevision];
 
+  let updatedOk = false;
   try {
-    const results = await c.env.DB.batch([
-      updateStmt,
-      revisionStmt,
-      ...tagStatements,
-      ...linkStatements,
-      ...ftsStatements,
-      ...tagSyncEntries.map((entry) =>
-        buildConditionalSyncLogStatement(c.env.DB, entry, existsSql, existsBindings),
-      ),
-      buildConditionalSyncLogStatement(c.env.DB, itemSyncEntry, existsSql, existsBindings),
-    ]);
-    if (results[0].meta.changes !== 1) {
-      const reloaded = await fetchItemRow(c.env.DB, itemId);
-      return c.json(
-        {
-          error: "Revision conflict",
-          current_revision: reloaded?.revision ?? existing.revision,
-          base_revision: input.base_revision,
+    updatedOk = await runWithSyncSeqs(c.env, 1 + mutatedTagIds.length, async (seqs) => {
+      const tagSyncEntries: SyncLogEntryInput[] = mutatedTagIds.map((tagId, idx) => ({
+        seq: seqs[idx],
+        entityType: "tag",
+        entityId: tagId,
+        op: "upsert",
+        createdAt: now,
+      }));
+      const itemSyncEntry: SyncLogEntryInput = {
+        seq: seqs[seqs.length - 1],
+        entityType: "item",
+        entityId: itemId,
+        op: "upsert",
+        payload: {
+          folder_id: nextFolderId,
+          ...(prevFolderId !== undefined ? { prev_folder_id: prevFolderId } : {}),
+          revision: nextRevision,
         },
-        409,
-      );
-    }
+        createdAt: now,
+        folderId: nextFolderId,
+        prevFolderId,
+      };
+      const results = await c.env.DB.batch([
+        updateStmt,
+        revisionStmt,
+        ...tagStatements,
+        ...linkStatements,
+        ...ftsStatements,
+        ...tagSyncEntries.map((entry) =>
+          buildConditionalSyncLogStatement(c.env.DB, entry, existsSql, existsBindings),
+        ),
+        buildConditionalSyncLogStatement(c.env.DB, itemSyncEntry, existsSql, existsBindings),
+      ]);
+      const applied = results[0].meta.changes === 1;
+      return {
+        value: applied,
+        broadcasts: applied ? [...tagSyncEntries, itemSyncEntry] : [],
+      };
+    });
   } catch {
     const reloaded = await fetchItemRow(c.env.DB, itemId);
     if (reloaded && reloaded.revision !== input.base_revision) {
@@ -651,7 +645,17 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     throw new Error("Failed to update item");
   }
 
-  await notifySyncHub(c.env, [...tagSyncEntries, itemSyncEntry]);
+  if (!updatedOk) {
+    const reloaded = await fetchItemRow(c.env.DB, itemId);
+    return c.json(
+      {
+        error: "Revision conflict",
+        current_revision: reloaded?.revision ?? existing.revision,
+        base_revision: input.base_revision,
+      },
+      409,
+    );
+  }
 
   const updated = await fetchItemRow(c.env.DB, itemId);
   return c.json(await buildFullItemResponse(c.env.DB, updated!, auth));
@@ -679,53 +683,54 @@ itemRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c)
 
   const now = Date.now();
   if (permanent) {
-    const seq = await allocateSyncSeq(c.env);
-    const syncEntry: SyncLogEntryInput = {
-      seq,
-      entityType: "item",
-      entityId: itemId,
-      op: "delete",
-      payload: { folder_id: existing.folder_id, permanent: true },
-      createdAt: now,
-      folderId: existing.folder_id,
-    };
-    await c.env.DB.batch([
-      c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
-      c.env.DB.prepare("DELETE FROM items WHERE id = ?").bind(itemId),
-      buildSyncLogStatement(c.env.DB, syncEntry),
-    ]);
-    await notifySyncHub(c.env, [syncEntry]);
+    await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "item",
+        entityId: itemId,
+        op: "delete",
+        payload: { folder_id: existing.folder_id, permanent: true },
+        createdAt: now,
+        folderId: existing.folder_id,
+      };
+      await c.env.DB.batch([
+        c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
+        c.env.DB.prepare("DELETE FROM items WHERE id = ?").bind(itemId),
+        buildSyncLogStatement(c.env.DB, syncEntry),
+      ]);
+      return { value: true, broadcasts: [syncEntry] };
+    });
     return c.json({ ok: true, id: itemId, permanent: true, deleted_at: now });
   }
 
   const deletedAt = existing.deleted_at ?? now;
   if (existing.deleted_at === null) {
     const nextRevision = existing.revision + 1;
-    const seq = await allocateSyncSeq(c.env);
-    const syncEntry: SyncLogEntryInput = {
-      seq,
-      entityType: "item",
-      entityId: itemId,
-      op: "delete",
-      payload: { folder_id: existing.folder_id, permanent: false, revision: nextRevision },
-      createdAt: now,
-      folderId: existing.folder_id,
-    };
-    const results = await c.env.DB.batch([
-      c.env.DB.prepare(
-        "UPDATE items SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND revision = ?",
-      ).bind(deletedAt, nextRevision, now, itemId, existing.revision),
-      c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
-      buildConditionalSyncLogStatement(
-        c.env.DB,
-        syncEntry,
-        "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
-        [itemId, nextRevision],
-      ),
-    ]);
-    if (results[0].meta.changes === 1) {
-      await notifySyncHub(c.env, [syncEntry]);
-    }
+    await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "item",
+        entityId: itemId,
+        op: "delete",
+        payload: { folder_id: existing.folder_id, permanent: false, revision: nextRevision },
+        createdAt: now,
+        folderId: existing.folder_id,
+      };
+      const results = await c.env.DB.batch([
+        c.env.DB.prepare(
+          "UPDATE items SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND revision = ?",
+        ).bind(deletedAt, nextRevision, now, itemId, existing.revision),
+        c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
+        buildConditionalSyncLogStatement(
+          c.env.DB,
+          syncEntry,
+          "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
+          [itemId, nextRevision],
+        ),
+      ]);
+      const applied = results[0].meta.changes === 1;
+      return { value: applied, broadcasts: applied ? [syncEntry] : [] };
+    });
   }
 
   return c.json({ ok: true, id: itemId, permanent: false, deleted_at: deletedAt });
@@ -866,17 +871,6 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   const restoredAiIndexStatus =
     targetRev.encryption_mode === "e2ee_v1" ? "disabled" : existing.ai_index_status;
 
-  const seq = await allocateSyncSeq(c.env);
-  const syncEntry: SyncLogEntryInput = {
-    seq,
-    entityType: "item",
-    entityId: itemId,
-    op: "upsert",
-    payload: { folder_id: existing.folder_id, revision: nextRevision },
-    createdAt: now,
-    folderId: existing.folder_id,
-  };
-
   const updateStmt = c.env.DB.prepare(
     "UPDATE items SET kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND revision = ?",
   ).bind(
@@ -911,27 +905,40 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
     createdAt: now,
   });
 
+  let restoredOk = false;
   try {
-    const results = await c.env.DB.batch([
-      updateStmt,
-      revisionStmt,
-      ...linkStatements,
-      ...ftsStatements,
-      buildConditionalSyncLogStatement(
-        c.env.DB,
-        syncEntry,
-        "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
-        [itemId, nextRevision],
-      ),
-    ]);
-    if (results[0].meta.changes !== 1) {
-      return c.json({ error: "Revision conflict" }, 409);
-    }
+    restoredOk = await runWithSyncSeq(c.env, async (seq) => {
+      const syncEntry: SyncLogEntryInput = {
+        seq,
+        entityType: "item",
+        entityId: itemId,
+        op: "upsert",
+        payload: { folder_id: existing.folder_id, revision: nextRevision },
+        createdAt: now,
+        folderId: existing.folder_id,
+      };
+      const results = await c.env.DB.batch([
+        updateStmt,
+        revisionStmt,
+        ...linkStatements,
+        ...ftsStatements,
+        buildConditionalSyncLogStatement(
+          c.env.DB,
+          syncEntry,
+          "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
+          [itemId, nextRevision],
+        ),
+      ]);
+      const applied = results[0].meta.changes === 1;
+      return { value: applied, broadcasts: applied ? [syncEntry] : [] };
+    });
   } catch {
     return c.json({ error: "Revision conflict" }, 409);
   }
 
-  await notifySyncHub(c.env, [syncEntry]);
+  if (!restoredOk) {
+    return c.json({ error: "Revision conflict" }, 409);
+  }
 
   const restored = await fetchItemRow(c.env.DB, itemId);
   return c.json(await buildFullItemResponse(c.env.DB, restored!, auth));
