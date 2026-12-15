@@ -1,11 +1,22 @@
 import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
+import type { AppEnv } from "./auth/index";
+import { authRoutes } from "./routes/auth";
 
-export type AppEnv = {
-  Bindings: Cloudflare.Env;
-};
+export type { AppEnv };
 
 export const app = new Hono<AppEnv>();
+
+app.onError((error, c) => {
+  console.error(
+    JSON.stringify({
+      message: "unhandled error",
+      path: new URL(c.req.url).pathname,
+      error: error instanceof Error ? error.message : String(error),
+    }),
+  );
+  return c.json({ error: "Internal server error" }, 500);
+});
 
 app.get("/health", async (c) => {
   try {
@@ -24,6 +35,8 @@ app.get("/health", async (c) => {
     return c.json({ status: "error", d1: "unavailable" }, 503);
   }
 });
+
+app.route("/v1/auth", authRoutes);
 
 export class SyncHub extends DurableObject<Cloudflare.Env> {
   async fetch(_request: Request): Promise<Response> {

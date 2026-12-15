@@ -6,6 +6,11 @@ declare namespace Cloudflare {
     AI_QUEUE: Queue<unknown>;
     VEC: Vectorize;
     AI: Ai;
+    SESSION_SECRET?: string;
+    WEBAUTHN_RP_ID?: string;
+    WEBAUTHN_ORIGIN?: string;
+    WEBAUTHN_RP_NAME?: string;
+    BYOK_AI_API_KEY?: string;
   }
 
   interface GlobalProps {
