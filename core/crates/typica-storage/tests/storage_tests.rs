@@ -920,3 +920,305 @@ fn blob_cache_get_path_remove_and_missing_disk_file_recovery() {
     assert!(!cache.blob_path(&entry2.sha256).unwrap().exists());
     assert_eq!(cache.stats(&storage).unwrap().entry_count, 0);
 }
+
+#[test]
+fn reviving_soft_deleted_tag_via_item_reindexes_existing_items() {
+    let storage = Storage::open_in_memory().unwrap();
+
+    let item1 = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JREVIVE00000000000000001".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Existing Tagged Note".to_owned()),
+                content_inline: Some("Body one".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: Some(vec!["revive-alpha".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    let tag_alpha_id = item1.tags[0].id.clone();
+
+    let item3 = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JREVIVE00000000000000003".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Existing Beta Note".to_owned()),
+                content_inline: Some("Body three".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: Some(vec!["revive-beta".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            110,
+        )
+        .unwrap();
+    let tag_beta_id = item3.tags[0].id.clone();
+
+    assert_eq!(
+        storage
+            .search_fts(&LocalSearchQuery::new("revive-alpha"))
+            .unwrap()
+            .total,
+        1
+    );
+
+    storage.delete_tag(&tag_alpha_id, false, 200).unwrap();
+    storage.delete_tag(&tag_beta_id, false, 200).unwrap();
+
+    assert_eq!(
+        storage
+            .search_fts(&LocalSearchQuery::new("revive-alpha"))
+            .unwrap()
+            .total,
+        0
+    );
+    assert_eq!(
+        storage
+            .search_fts(&LocalSearchQuery::new("revive-beta"))
+            .unwrap()
+            .total,
+        0
+    );
+
+    let item2 = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JREVIVE00000000000000002".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("New Note Reviving Alpha".to_owned()),
+                content_inline: Some("Body two".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: Some(vec!["revive-alpha".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            300,
+        )
+        .unwrap();
+    assert_eq!(item2.tags[0].id, tag_alpha_id);
+
+    let alpha_hits = storage
+        .search_fts(&LocalSearchQuery::new("revive-alpha"))
+        .unwrap();
+    assert_eq!(alpha_hits.total, 2);
+    let alpha_ids: Vec<&str> = alpha_hits
+        .results
+        .iter()
+        .map(|h| h.item_id.as_str())
+        .collect();
+    assert!(alpha_ids.contains(&item1.item.id.as_str()));
+    assert!(alpha_ids.contains(&item2.item.id.as_str()));
+
+    let item4 = storage
+        .create_item(
+            ItemCreate {
+                id: Some("01JREVIVE00000000000000004".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Patched Note Reviving Beta".to_owned()),
+                content_inline: Some("Body four".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            350,
+        )
+        .unwrap();
+
+    storage
+        .patch_item(
+            &item4.item.id,
+            ItemPatch {
+                base_revision: 1,
+                folder_id: None,
+                kind: None,
+                mime_type: None,
+                title: None,
+                content_inline: None,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: Some(vec!["revive-beta".to_owned()]),
+                tag_ids: None,
+            },
+            "owner",
+            400,
+        )
+        .unwrap();
+
+    let beta_hits = storage
+        .search_fts(&LocalSearchQuery::new("revive-beta"))
+        .unwrap();
+    assert_eq!(beta_hits.total, 2);
+    let beta_ids: Vec<&str> = beta_hits
+        .results
+        .iter()
+        .map(|h| h.item_id.as_str())
+        .collect();
+    assert!(beta_ids.contains(&item3.item.id.as_str()));
+    assert!(beta_ids.contains(&item4.item.id.as_str()));
+}
+
+#[test]
+fn search_with_vault_filters_by_tag_id_and_name_consistently() {
+    let storage = Storage::open_in_memory().unwrap();
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("tag-filter-passphrase", &salt).unwrap();
+
+    let tag_alpha = storage
+        .create_tag(Some("01JTAGFLT00000000000000001"), "alpha-vault", None, 100)
+        .unwrap();
+    let tag_beta = storage
+        .create_tag(Some("01JTAGFLT00000000000000002"), "beta-vault", None, 100)
+        .unwrap();
+    let tag_gone = storage
+        .create_tag(Some("01JTAGFLT00000000000000003"), "gone-vault", None, 100)
+        .unwrap();
+
+    let plain_id = "01JITMFLT00000000000000001";
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(plain_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Shared Filter Target Plain".to_owned()),
+                content_inline: Some("Vault tag filter parity".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: Some(vec![
+                    tag_alpha.id.clone(),
+                    tag_beta.id.clone(),
+                    tag_gone.id.clone(),
+                ]),
+            },
+            "owner",
+            200,
+        )
+        .unwrap();
+
+    let vault_id = "01JITMFLT00000000000000002";
+    let encrypted = encrypt_inline_item(
+        &vmk,
+        "k1",
+        vault_id,
+        "Shared Filter Target Vault",
+        Some("Vault tag filter parity"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(vault_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: encrypted.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&encrypted.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: Some(vec![
+                    tag_alpha.id.clone(),
+                    tag_beta.id.clone(),
+                    tag_gone.id.clone(),
+                ]),
+            },
+            "owner",
+            210,
+        )
+        .unwrap();
+
+    storage.delete_tag(&tag_gone.id, false, 250).unwrap();
+
+    let vault_idx = VaultSearchIndex::unlock_from_storage(&storage, &vmk).unwrap();
+
+    let mut by_id = LocalSearchQuery::new("parity");
+    by_id.tags = vec![tag_alpha.id.clone()];
+    let by_id_res = storage.search_with_vault(&by_id, Some(&vault_idx)).unwrap();
+    assert_eq!(by_id_res.total, 2);
+    for hit in &by_id_res.results {
+        assert_eq!(
+            hit.tags,
+            vec!["alpha-vault".to_owned(), "beta-vault".to_owned()]
+        );
+    }
+
+    let mut by_mixed = LocalSearchQuery::new("parity");
+    by_mixed.tags = vec![tag_alpha.id.clone(), "beta-vault".to_owned()];
+    let by_mixed_res = storage
+        .search_with_vault(&by_mixed, Some(&vault_idx))
+        .unwrap();
+    assert_eq!(by_mixed_res.total, 2);
+
+    let vault_only_by_id = vault_idx.search(&by_id).unwrap();
+    assert_eq!(vault_only_by_id.total, 1);
+    assert_eq!(vault_only_by_id.results[0].item_id, vault_id);
+    assert_eq!(
+        vault_only_by_id.results[0].tags,
+        vec!["alpha-vault".to_owned(), "beta-vault".to_owned()]
+    );
+
+    let mut by_deleted_id = LocalSearchQuery::new("parity");
+    by_deleted_id.tags = vec![tag_gone.id.clone()];
+    assert_eq!(
+        storage
+            .search_with_vault(&by_deleted_id, Some(&vault_idx))
+            .unwrap()
+            .total,
+        0
+    );
+}

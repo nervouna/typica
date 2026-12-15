@@ -28,6 +28,7 @@ impl VaultSearchIndex {
                content_inline TEXT,
                extracted_text TEXT,
                tags_json TEXT NOT NULL,
+               tag_ids_json TEXT NOT NULL DEFAULT '[]',
                created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL
              );
@@ -48,7 +49,7 @@ impl VaultSearchIndex {
         vmk: &VaultMasterKey,
     ) -> Result<Self, StorageError> {
         let mut index = Self::new()?;
-        let items = storage.list_encrypted_items_for_vault()?;
+        let items = storage.list_encrypted_items_with_tags_for_vault()?;
         for (item, tags) in items {
             let Some(meta_val) = item.encryption_meta.as_ref() else {
                 continue;
@@ -64,7 +65,9 @@ impl VaultSearchIndex {
                 )?,
                 _ => decrypt_inline_item(vmk, &item.id, item.content_inline.as_deref(), &meta)?,
             };
-            index.upsert_decrypted_item(&item, &decrypted, &tags)?;
+            let tag_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
+            let tag_ids: Vec<String> = tags.iter().map(|t| t.id.clone()).collect();
+            index.upsert_decrypted_item_with_tag_ids(&item, &decrypted, &tag_names, &tag_ids)?;
         }
         Ok(index)
     }
@@ -74,6 +77,16 @@ impl VaultSearchIndex {
         item: &Item,
         decrypted: &DecryptedItemData,
         tags: &[String],
+    ) -> Result<(), StorageError> {
+        self.upsert_decrypted_item_with_tag_ids(item, decrypted, tags, &[])
+    }
+
+    pub fn upsert_decrypted_item_with_tag_ids(
+        &mut self,
+        item: &Item,
+        decrypted: &DecryptedItemData,
+        tags: &[String],
+        tag_ids: &[String],
     ) -> Result<(), StorageError> {
         if item.encryption_mode != EncryptionMode::E2eeV1 {
             return Err(StorageError::Validation(
@@ -85,12 +98,13 @@ impl VaultSearchIndex {
         }
 
         let tags_json = serde_json::to_string(tags)?;
+        let tag_ids_json = serde_json::to_string(tag_ids)?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO vault_items (
                item_id, folder_id, kind, mime_type, title, content_inline, extracted_text,
-               tags_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+               tags_json, tag_ids_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(item_id) DO UPDATE SET
                folder_id = excluded.folder_id,
                kind = excluded.kind,
@@ -99,6 +113,7 @@ impl VaultSearchIndex {
                content_inline = excluded.content_inline,
                extracted_text = excluded.extracted_text,
                tags_json = excluded.tags_json,
+               tag_ids_json = excluded.tag_ids_json,
                updated_at = excluded.updated_at",
             params![
                 item.id,
@@ -109,6 +124,7 @@ impl VaultSearchIndex {
                 decrypted.content_inline,
                 item.extracted_text,
                 tags_json,
+                tag_ids_json,
                 item.created_at,
                 item.updated_at,
             ],
@@ -202,7 +218,7 @@ impl VaultSearchIndex {
         let where_sql = conditions.join(" AND ");
         let sql = format!(
             "SELECT v.item_id, v.folder_id, v.kind, v.mime_type, v.title, v.content_inline,
-                    v.extracted_text, v.tags_json, v.created_at, v.updated_at, bm25(vault_fts) AS rank_score
+                    v.extracted_text, v.tags_json, v.tag_ids_json, v.created_at, v.updated_at, bm25(vault_fts) AS rank_score
              FROM vault_fts
              JOIN vault_items v ON v.item_id = vault_fts.item_id
              WHERE {where_sql}
@@ -220,9 +236,10 @@ impl VaultSearchIndex {
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, String>(7)?,
-                row.get::<_, i64>(8)?,
+                row.get::<_, String>(8)?,
                 row.get::<_, i64>(9)?,
-                row.get::<_, f64>(10)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, f64>(11)?,
             ))
         })?;
 
@@ -237,12 +254,19 @@ impl VaultSearchIndex {
                 content_inline,
                 extracted_text,
                 tags_json,
+                tag_ids_json,
                 created_at,
                 updated_at,
                 rank_score,
             ) = row?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-            if !query.tags.is_empty() && !query.tags.iter().all(|req| tags.contains(req)) {
+            let tag_ids: Vec<String> = serde_json::from_str(&tag_ids_json).unwrap_or_default();
+            if !query.tags.is_empty()
+                && !query
+                    .tags
+                    .iter()
+                    .all(|req| tags.contains(req) || tag_ids.contains(req))
+            {
                 continue;
             }
             let kind = ItemKind::from_str(&kind_str)?;

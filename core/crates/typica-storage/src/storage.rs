@@ -521,10 +521,7 @@ impl Storage {
                 "UPDATE tags SET deleted_at = NULL, color = ?2 WHERE id = ?1",
                 params![existing.id, next_color],
             )?;
-            let affected_items = list_item_ids_for_tag_tx(&tx, &existing.id)?;
-            for item_id in affected_items {
-                sync_item_fts_tx(&tx, &item_id)?;
-            }
+            sync_tag_items_fts_tx(&tx, &existing.id)?;
             let revived = Tag {
                 id: existing.id,
                 name: existing.name,
@@ -578,10 +575,7 @@ impl Storage {
                deleted_at = excluded.deleted_at",
             params![tag.id, tag.name, tag.color, tag.created_at, tag.deleted_at],
         )?;
-        let affected_items = list_item_ids_for_tag_tx(&tx, &tag.id)?;
-        for item_id in affected_items {
-            sync_item_fts_tx(&tx, &item_id)?;
-        }
+        sync_tag_items_fts_tx(&tx, &tag.id)?;
         tx.commit()?;
         Ok(())
     }
@@ -664,9 +658,7 @@ impl Storage {
                 });
             }
         }
-        for item_id in affected {
-            sync_item_fts_tx(&tx, &item_id)?;
-        }
+        sync_items_fts_tx(&tx, &affected)?;
         tx.commit()?;
         Ok(())
     }
@@ -1355,7 +1347,9 @@ impl Storage {
         Ok(count.max(0) as usize)
     }
 
-    pub fn list_encrypted_items_for_vault(&self) -> Result<Vec<(Item, Vec<String>)>, StorageError> {
+    pub(crate) fn list_encrypted_items_with_tags_for_vault(
+        &self,
+    ) -> Result<Vec<(Item, Vec<TagSummary>)>, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, folder_id, kind, mime_type, title, content_inline, blob_sha256,
@@ -1371,13 +1365,21 @@ impl Storage {
             items.push(row?);
         }
         let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
-        let tag_map = fetch_item_tag_names_map_conn(&conn, &ids)?;
+        let tag_map = fetch_item_tags_map_conn(&conn, &ids)?;
         Ok(items
             .into_iter()
             .map(|item| {
                 let tags = tag_map.get(&item.id).cloned().unwrap_or_default();
                 (item, tags)
             })
+            .collect())
+    }
+
+    pub fn list_encrypted_items_for_vault(&self) -> Result<Vec<(Item, Vec<String>)>, StorageError> {
+        let items = self.list_encrypted_items_with_tags_for_vault()?;
+        Ok(items
+            .into_iter()
+            .map(|(item, tags)| (item, tags.into_iter().map(|t| t.name).collect()))
             .collect())
     }
 
@@ -1854,6 +1856,7 @@ fn resolve_tag_ids_tx(
             Some((eid, None)) => eid,
             Some((eid, Some(_))) => {
                 tx.execute("UPDATE tags SET deleted_at = NULL WHERE id = ?1", [&eid])?;
+                sync_tag_items_fts_tx(tx, &eid)?;
                 eid
             }
             None => {
@@ -1950,6 +1953,18 @@ fn sync_item_fts_tx(tx: &Transaction<'_>, item_id: &str) -> Result<(), StorageEr
     Ok(())
 }
 
+fn sync_items_fts_tx(tx: &Transaction<'_>, item_ids: &[String]) -> Result<(), StorageError> {
+    for item_id in item_ids {
+        sync_item_fts_tx(tx, item_id)?;
+    }
+    Ok(())
+}
+
+fn sync_tag_items_fts_tx(tx: &Transaction<'_>, tag_id: &str) -> Result<(), StorageError> {
+    let affected = list_item_ids_for_tag_tx(tx, tag_id)?;
+    sync_items_fts_tx(tx, &affected)
+}
+
 fn list_item_ids_for_tag_tx(
     tx: &Transaction<'_>,
     tag_id: &str,
@@ -2039,11 +2054,11 @@ fn fetch_item_tag_names_conn(
     Ok(out)
 }
 
-fn fetch_item_tag_names_map_conn(
+fn fetch_item_tags_map_conn(
     conn: &Connection,
     item_ids: &[String],
-) -> Result<HashMap<String, Vec<String>>, StorageError> {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+) -> Result<HashMap<String, Vec<TagSummary>>, StorageError> {
+    let mut map: HashMap<String, Vec<TagSummary>> = HashMap::new();
     if item_ids.is_empty() {
         return Ok(map);
     }
@@ -2055,23 +2070,41 @@ fn fetch_item_tag_names_map_conn(
             values.push(SqlValue::Text(id.clone()));
         }
         let sql = format!(
-            "SELECT it.item_id, t.name
+            "SELECT it.item_id, t.id, t.name, t.color
              FROM item_tags it
              JOIN tags t ON t.id = it.tag_id
              WHERE it.item_id IN ({}) AND t.deleted_at IS NULL
-             ORDER BY t.name ASC",
+             ORDER BY t.name ASC, t.id ASC",
             placeholders.join(", ")
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(values), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                TagSummary {
+                    id: row.get(1)?,
+                    name: row.get(2)?,
+                    color: row.get(3)?,
+                },
+            ))
         })?;
         for row in rows {
-            let (item_id, name) = row?;
-            map.entry(item_id).or_default().push(name);
+            let (item_id, tag) = row?;
+            map.entry(item_id).or_default().push(tag);
         }
     }
     Ok(map)
+}
+
+fn fetch_item_tag_names_map_conn(
+    conn: &Connection,
+    item_ids: &[String],
+) -> Result<HashMap<String, Vec<String>>, StorageError> {
+    let tag_map = fetch_item_tags_map_conn(conn, item_ids)?;
+    Ok(tag_map
+        .into_iter()
+        .map(|(item_id, tags)| (item_id, tags.into_iter().map(|t| t.name).collect()))
+        .collect())
 }
 
 fn fetch_backlinks_conn(

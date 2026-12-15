@@ -223,6 +223,18 @@ impl BlobCache {
         storage: &Storage,
         protected_sha256: Option<&str>,
     ) -> Result<EvictionReport, StorageError> {
+        self.evict_to_budget_with_hook(storage, protected_sha256, |_| {})
+    }
+
+    fn evict_to_budget_with_hook<F>(
+        &self,
+        storage: &Storage,
+        protected_sha256: Option<&str>,
+        mut before_delete: F,
+    ) -> Result<EvictionReport, StorageError>
+    where
+        F: FnMut(&str),
+    {
         let (mut total_bytes, candidates) = {
             let conn = storage.lock_conn()?;
             let total_i64: i64 = conn.query_row(
@@ -254,12 +266,16 @@ impl BlobCache {
             if protected_sha256 == Some(candidate.sha256.as_str()) {
                 continue;
             }
-            {
+            before_delete(&candidate.sha256);
+            let deleted = {
                 let conn = storage.lock_conn()?;
                 conn.execute(
                     "DELETE FROM blob_cache_entries WHERE sha256 = ?1 AND pinned = 0",
                     [&candidate.sha256],
-                )?;
+                )?
+            };
+            if deleted == 0 {
+                continue;
             }
             let abs_path = self.root_dir.join(&candidate.relative_path);
             if abs_path.exists() {
@@ -333,4 +349,51 @@ fn row_to_cache_entry(row: &Row<'_>) -> rusqlite::Result<BlobCacheEntry> {
         last_accessed_at: row.get(4)?,
         created_at: row.get(5)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn evict_to_budget_preserves_blob_when_pinned_concurrently() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("meta.db")).unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        let wide_cache = BlobCache::new(&blobs_dir, 100).unwrap();
+
+        let b1 = vec![1u8; 40];
+        let b2 = vec![2u8; 40];
+        let e1 = wide_cache.put(&storage, None, &b1, false, 100).unwrap();
+        let e2 = wide_cache.put(&storage, None, &b2, false, 200).unwrap();
+
+        let tight_cache = BlobCache::new(&blobs_dir, 50).unwrap();
+        let report = tight_cache
+            .evict_to_budget_with_hook(&storage, None, |sha| {
+                if sha == e1.sha256 {
+                    tight_cache.pin(&storage, sha, true).unwrap();
+                }
+            })
+            .unwrap();
+
+        assert_eq!(report.evicted_sha256s, vec![e2.sha256.clone()]);
+        assert_eq!(report.evicted_bytes, 40);
+        assert_eq!(report.remaining_bytes, 40);
+        assert!(tight_cache.blob_path(&e1.sha256).unwrap().exists());
+        assert_eq!(
+            tight_cache.get(&storage, &e1.sha256, 300).unwrap().unwrap(),
+            b1
+        );
+        assert!(
+            tight_cache
+                .get(&storage, &e2.sha256, 300)
+                .unwrap()
+                .is_none()
+        );
+        let stats = tight_cache.stats(&storage).unwrap();
+        assert_eq!(stats.entry_count, 1);
+        assert_eq!(stats.pinned_count, 1);
+        assert_eq!(stats.total_bytes, 40);
+    }
 }
