@@ -1,8 +1,7 @@
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import {
   requireAuth,
-  requireFolderAccess,
   requireScopes,
   type AppEnv,
 } from "../auth/index";
@@ -22,11 +21,22 @@ type ConfigRow = {
 
 export const configRoutes = new Hono<AppEnv>();
 
+const rejectFolderScopedToken: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const auth = c.get("auth");
+  if (auth.folderScope !== null) {
+    return c.json(
+      { error: "Forbidden", message: "Folder-scoped tokens cannot access global config" },
+      403,
+    );
+  }
+  await next();
+};
+
 configRoutes.get(
   "/:key",
   requireAuth(),
   requireScopes("items:read"),
-  requireFolderAccess(),
+  rejectFolderScopedToken,
   async (c) => {
     const key = c.req.param("key").trim();
     if (!key || key.length > 128) {
@@ -63,7 +73,7 @@ configRoutes.put(
   "/:key",
   requireAuth(),
   requireScopes("items:write"),
-  requireFolderAccess(),
+  rejectFolderScopedToken,
   async (c) => {
     const key = c.req.param("key").trim();
     if (!key || key.length > 128) {

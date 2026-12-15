@@ -115,13 +115,15 @@ async function isBlobAccessibleForAuth(
   if (auth.folderScope === null) {
     return true;
   }
-  const refs = await db
-    .prepare("SELECT folder_id FROM items WHERE blob_sha256 = ? AND deleted_at IS NULL")
-    .bind(sha256)
-    .all<{ folder_id: string | null }>();
-  if (refs.results.length === 0) {
-    return true;
+  if (auth.folderScope.length === 0) {
+    return false;
   }
+  const refs = await db
+    .prepare(
+      "SELECT folder_id FROM items WHERE blob_sha256 = ? UNION SELECT i.folder_id AS folder_id FROM item_revisions r JOIN items i ON i.id = r.item_id WHERE r.blob_sha256 = ?",
+    )
+    .bind(sha256, sha256)
+    .all<{ folder_id: string | null }>();
   return refs.results.some(
     (row) => row.folder_id !== null && auth.folderScope!.includes(row.folder_id),
   );

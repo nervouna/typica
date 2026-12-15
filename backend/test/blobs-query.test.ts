@@ -43,6 +43,67 @@ async function setupOwnerAndToken(): Promise<string> {
   return body.token;
 }
 
+async function createFolderAndToken(
+  ownerToken: string,
+  folderName: string,
+  scopes: string[],
+): Promise<{ folderId: string; token: string }> {
+  const folderRes = await exports.default.fetch("http://localhost:8787/v1/folders", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({ name: folderName }),
+  });
+  expect(folderRes.status).toBe(201);
+  const folderBody = await folderRes.json<{ id: string }>();
+
+  const tokenRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      name: `${folderName} token`,
+      token_type: "mcp",
+      scopes,
+      folder_scope: [folderBody.id],
+    }),
+  });
+  expect(tokenRes.status).toBe(201);
+  const tokenBody = await tokenRes.json<{ token: string }>();
+  return { folderId: folderBody.id, token: tokenBody.token };
+}
+
+async function uploadAndCommitBlob(ownerToken: string, text: string): Promise<string> {
+  const sha = await sha256Hex(text);
+  const uploadRes = await exports.default.fetch(`http://localhost:8787/v1/blobs/upload/${sha}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: text,
+  });
+  expect([200, 201]).toContain(uploadRes.status);
+  const commitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      sha256: sha,
+      mime_type: "application/octet-stream",
+      byte_size: new TextEncoder().encode(text).byteLength,
+    }),
+  });
+  expect([200, 201]).toContain(commitRes.status);
+  return sha;
+}
+
 beforeAll(async () => {
   await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
 });
@@ -226,6 +287,166 @@ describe("R2 Content-Addressed Blobs & Range 206 Streaming", () => {
       },
     });
     expect(rangeBad.status).toBe(416);
+  });
+
+  it("denies folder-scoped blob reads unless referenced in an allowed folder", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const { folderId: allowedFolderId, token: allowedReaderToken } = await createFolderAndToken(
+      ownerToken,
+      "Allowed",
+      ["items:read"],
+    );
+    const { folderId: restrictedFolderId } = await createFolderAndToken(
+      ownerToken,
+      "Restricted",
+      ["items:read"],
+    );
+
+    const unreferencedSha = await uploadAndCommitBlob(ownerToken, "unreferenced-secret-blob");
+    const restrictedSoftDeletedSha = await uploadAndCommitBlob(
+      ownerToken,
+      "soft-deleted-restricted-blob",
+    );
+    const restrictedHistorySha = await uploadAndCommitBlob(
+      ownerToken,
+      "historical-restricted-blob",
+    );
+    const restrictedReplacementSha = await uploadAndCommitBlob(
+      ownerToken,
+      "replacement-restricted-blob",
+    );
+    const allowedHistorySha = await uploadAndCommitBlob(ownerToken, "historical-allowed-blob");
+    const allowedReplacementSha = await uploadAndCommitBlob(
+      ownerToken,
+      "replacement-allowed-blob",
+    );
+
+    const unreferencedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${unreferencedSha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(unreferencedGet.status).toBe(403);
+
+    const softDeletedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "file",
+        title: "Soft Deleted Blob Item",
+        blob_sha256: restrictedSoftDeletedSha,
+      }),
+    });
+    expect(softDeletedItemRes.status).toBe(201);
+    const softDeletedItem = await softDeletedItemRes.json<{ id: string }>();
+
+    const softDelRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${softDeletedItem.id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      },
+    );
+    expect(softDelRes.status).toBe(200);
+
+    const deniedSoftDeletedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedSoftDeletedSha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(deniedSoftDeletedGet.status).toBe(403);
+
+    const restrictedHistItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "file",
+        title: "Restricted Historical Item",
+        blob_sha256: restrictedHistorySha,
+      }),
+    });
+    expect(restrictedHistItemRes.status).toBe(201);
+    const restrictedHistItem = await restrictedHistItemRes.json<{ id: string }>();
+
+    const patchRestrictedRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${restrictedHistItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: restrictedReplacementSha,
+        }),
+      },
+    );
+    expect(patchRestrictedRes.status).toBe(200);
+
+    const deniedHistGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedHistorySha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(deniedHistGet.status).toBe(403);
+
+    const allowedHistItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "file",
+        title: "Allowed Historical Item",
+        blob_sha256: allowedHistorySha,
+      }),
+    });
+    expect(allowedHistItemRes.status).toBe(201);
+    const allowedHistItem = await allowedHistItemRes.json<{ id: string }>();
+
+    const patchAllowedRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${allowedHistItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: allowedReplacementSha,
+        }),
+      },
+    );
+    expect(patchAllowedRes.status).toBe(200);
+
+    const allowedActiveGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${allowedReplacementSha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(allowedActiveGet.status).toBe(200);
+    expect(await allowedActiveGet.text()).toBe("replacement-allowed-blob");
+
+    const allowedHistGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${allowedHistorySha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(allowedHistGet.status).toBe(200);
+    expect(await allowedHistGet.text()).toBe("historical-allowed-blob");
+
+    const ownerUnreferencedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${unreferencedSha}`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(ownerUnreferencedGet.status).toBe(200);
   });
 });
 
@@ -465,5 +686,76 @@ describe("Structured Item Query (line-range, JSONPath, JSONL)", () => {
     expect(htmlSlice.status).toBe(200);
     const htmlSliceBody = await htmlSlice.json<{ lines: string[] }>();
     expect(htmlSliceBody.lines).toEqual(["<body>", "<h1>Hello</h1>"]);
+  });
+
+  it("rejects prototype-sensitive JSONL projection and filter paths without polluting Object.prototype", async () => {
+    const token = await setupOwnerAndToken();
+    const jsonlPayload = '{"__proto__":{"polluted":true},"name":"ok"}';
+
+    const itemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind: "jsonl",
+        mime_type: "application/x-ndjson",
+        title: "Proto Test JSONL",
+        content_inline: jsonlPayload,
+      }),
+    });
+    expect(itemRes.status).toBe(201);
+    const itemBody = await itemRes.json<{ id: string }>();
+
+    const protoFieldRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${itemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fields: ["__proto__.polluted", "name"],
+        }),
+      },
+    );
+    expect(protoFieldRes.status).toBe(400);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    const constructorFilterRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${itemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          where: { "constructor.prototype.polluted": true },
+        }),
+      },
+    );
+    expect(constructorFilterRes.status).toBe(400);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    const safeFieldsRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${itemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fields: ["name"],
+        }),
+      },
+    );
+    expect(safeFieldsRes.status).toBe(200);
+    const safeFieldsBody = await safeFieldsRes.json<{ rows: unknown[] }>();
+    expect(safeFieldsBody.rows).toEqual([{ name: "ok" }]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

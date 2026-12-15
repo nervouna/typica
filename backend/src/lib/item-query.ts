@@ -38,8 +38,20 @@ export type ItemQueryInput = z.infer<typeof itemQuerySchema>;
 
 type JsonlFilter = z.infer<typeof filterSchema>;
 
-function readDotPath(record: unknown, path: string): { found: boolean; value: unknown } {
+const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+
+function parseSafeDotPath(path: string): string[] {
   const segments = path.split(".");
+  for (const segment of segments) {
+    if (segment.length === 0 || FORBIDDEN_PATH_SEGMENTS.has(segment)) {
+      throw new QueryValidationError(`Invalid field path: ${path}`);
+    }
+  }
+  return segments;
+}
+
+function readDotPath(record: unknown, path: string): { found: boolean; value: unknown } {
+  const segments = parseSafeDotPath(path);
   let current: unknown = record;
   for (const segment of segments) {
     if (current === null || typeof current !== "object" || Array.isArray(current)) {
@@ -55,17 +67,32 @@ function readDotPath(record: unknown, path: string): { found: boolean; value: un
 }
 
 function setDotPath(target: Record<string, unknown>, path: string, value: unknown): void {
-  const segments = path.split(".");
+  const segments = parseSafeDotPath(path);
   let current = target;
   for (let i = 0; i < segments.length - 1; i += 1) {
     const key = segments[i];
-    const existing = current[key];
-    if (existing === null || typeof existing !== "object" || Array.isArray(existing)) {
-      current[key] = {};
+    const hasOwn = Object.prototype.hasOwnProperty.call(current, key);
+    const existing = hasOwn ? current[key] : undefined;
+    if (!hasOwn || existing === null || typeof existing !== "object" || Array.isArray(existing)) {
+      const nextObj = Object.create(null) as Record<string, unknown>;
+      Object.defineProperty(current, key, {
+        value: nextObj,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      current = nextObj;
+    } else {
+      current = existing as Record<string, unknown>;
     }
-    current = current[key] as Record<string, unknown>;
   }
-  current[segments[segments.length - 1]] = value;
+  const leafKey = segments[segments.length - 1];
+  Object.defineProperty(current, leafKey, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
 }
 
 function matchesJsonlFilter(row: unknown, filter: JsonlFilter): boolean {
@@ -133,7 +160,7 @@ function projectRow(row: unknown, fields: string[] | undefined): unknown {
   if (row === null || typeof row !== "object" || Array.isArray(row)) {
     return row;
   }
-  const projected: Record<string, unknown> = {};
+  const projected = Object.create(null) as Record<string, unknown>;
   for (const field of fields) {
     const resolved = readDotPath(row, field);
     if (resolved.found) {
@@ -199,6 +226,19 @@ function runJsonPathQuery(itemId: string, kind: string, content: string, jsonpat
 }
 
 function runJsonlQuery(itemId: string, kind: string, content: string, query: ItemQueryInput) {
+  const allFilters: JsonlFilter[] = [...(query.filters ?? [])];
+  if (query.where) {
+    for (const [field, value] of Object.entries(query.where)) {
+      allFilters.push({ field, op: "eq", value });
+    }
+  }
+  for (const filter of allFilters) {
+    parseSafeDotPath(filter.field);
+  }
+  for (const field of query.fields ?? []) {
+    parseSafeDotPath(field);
+  }
+
   const rawLines = content
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -210,13 +250,6 @@ function runJsonlQuery(itemId: string, kind: string, content: string, query: Ite
       parsedRows.push(JSON.parse(rawLines[i]));
     } catch {
       throw new QueryParseError(`Invalid JSONL at line ${i + 1}`);
-    }
-  }
-
-  const allFilters: JsonlFilter[] = [...(query.filters ?? [])];
-  if (query.where) {
-    for (const [field, value] of Object.entries(query.where)) {
-      allFilters.push({ field, op: "eq", value });
     }
   }
 

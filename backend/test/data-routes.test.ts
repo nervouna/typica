@@ -195,12 +195,44 @@ describe("Auth, scopes, and folder allowlists across /v1 data routes", () => {
     );
     expect(permDenied.status).toBe(403);
 
-    const configDeniedForScoped = await apiJson<{ error: string }>("/v1/config/theme.active", {
+    const ownerConfigPut = await apiJson<{ revision: number }>("/v1/config/theme.active", {
       method: "PUT",
-      token: scopedMcpToken,
-      body: { value: "dark" },
+      token: ownerToken,
+      body: { value: "light" },
     });
-    expect(configDeniedForScoped.status).toBe(403);
+    expect(ownerConfigPut.status).toBe(200);
+
+    const configPutDeniedForScoped = await apiJson<{ error: string; message: string }>(
+      "/v1/config/theme.active",
+      {
+        method: "PUT",
+        token: scopedMcpToken,
+        body: { value: "dark" },
+      },
+    );
+    expect(configPutDeniedForScoped.status).toBe(403);
+
+    const configPutBypassDenied = await apiJson<{ error: string; message: string }>(
+      `/v1/config/theme.active?folder_id=${encodeURIComponent(f1.data.id)}`,
+      {
+        method: "PUT",
+        token: scopedMcpToken,
+        body: { value: "dark" },
+      },
+    );
+    expect(configPutBypassDenied.status).toBe(403);
+    expect(configPutBypassDenied.data.message).toBe(
+      "Folder-scoped tokens cannot access global config",
+    );
+
+    const configGetBypassDenied = await apiJson<{ error: string; message: string }>(
+      `/v1/config/theme.active?folder_id=${encodeURIComponent(f1.data.id)}`,
+      { token: scopedMcpToken },
+    );
+    expect(configGetBypassDenied.status).toBe(403);
+    expect(configGetBypassDenied.data.message).toBe(
+      "Folder-scoped tokens cannot access global config",
+    );
   });
 });
 
@@ -563,6 +595,92 @@ describe("Vault isolation (e2ee_v1)", () => {
 
     const publicGet = await apiJson<{ error: string }>("/s/e2eeslug");
     expect(publicGet.status).toBe(403);
+  });
+
+  it("preserves encryption_mode and encryption_meta across item revisions and restore", async () => {
+    const token = await setupOwnerAndToken();
+    const rev1Meta = { nonce: "nonce-r1", wrapped_dek: "dek-r1", key_id: "key-1" };
+    const rev2Meta = { nonce: "nonce-r2", wrapped_dek: "dek-r2", key_id: "key-2" };
+
+    const created = await apiJson<{
+      id: string;
+      revision: number;
+      content_inline: string;
+      encryption_mode: string;
+      encryption_meta: Record<string, unknown> | null;
+    }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "[Encrypted v1]",
+        content_inline: "ciphertext-rev-1",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: rev1Meta,
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.data.revision).toBe(1);
+    expect(created.data.encryption_mode).toBe("e2ee_v1");
+    expect(created.data.encryption_meta).toEqual(rev1Meta);
+
+    const patched = await apiJson<{
+      revision: number;
+      content_inline: string;
+      encryption_mode: string;
+      encryption_meta: Record<string, unknown> | null;
+    }>(`/v1/items/${created.data.id}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        title: "[Encrypted v2]",
+        content_inline: "ciphertext-rev-2",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: rev2Meta,
+      },
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.data.revision).toBe(2);
+    expect(patched.data.content_inline).toBe("ciphertext-rev-2");
+    expect(patched.data.encryption_meta).toEqual(rev2Meta);
+
+    const revisionsRes = await apiJson<{
+      revisions: Array<{
+        revision: number;
+        encryption_mode: string;
+        encryption_meta: Record<string, unknown> | null;
+      }>;
+    }>(`/v1/items/${created.data.id}/revisions`, { token });
+    expect(revisionsRes.status).toBe(200);
+    expect(revisionsRes.data.revisions[0]).toMatchObject({
+      revision: 2,
+      encryption_mode: "e2ee_v1",
+      encryption_meta: rev2Meta,
+    });
+    expect(revisionsRes.data.revisions[1]).toMatchObject({
+      revision: 1,
+      encryption_mode: "e2ee_v1",
+      encryption_meta: rev1Meta,
+    });
+
+    const restored = await apiJson<{
+      revision: number;
+      title: string;
+      content_inline: string;
+      encryption_mode: string;
+      encryption_meta: Record<string, unknown> | null;
+    }>(`/v1/items/${created.data.id}/restore/1`, {
+      method: "POST",
+      token,
+      body: { base_revision: 2 },
+    });
+    expect(restored.status).toBe(200);
+    expect(restored.data.revision).toBe(3);
+    expect(restored.data.title).toBe("[Encrypted v1]");
+    expect(restored.data.content_inline).toBe("ciphertext-rev-1");
+    expect(restored.data.encryption_mode).toBe("e2ee_v1");
+    expect(restored.data.encryption_meta).toEqual(rev1Meta);
   });
 });
 

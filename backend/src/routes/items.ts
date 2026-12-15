@@ -102,6 +102,8 @@ type ItemRevisionRow = {
   content_inline: string | null;
   blob_sha256: string | null;
   metadata_json: string;
+  encryption_mode: string;
+  encryption_meta_json: string | null;
   actor: string;
   created_at: number;
 };
@@ -495,7 +497,7 @@ itemRoutes.post(
         now,
       ),
       c.env.DB.prepare(
-        "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, actor, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).bind(
         ulid(),
         itemId,
@@ -503,6 +505,8 @@ itemRoutes.post(
         contentInline,
         blobSha256,
         metadataJson,
+        encryptionMode,
+        encryptionMetaJson,
         auth.actor,
         now,
       ),
@@ -735,7 +739,7 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   );
 
   const revisionStmt = c.env.DB.prepare(
-    "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).bind(
     ulid(),
     itemId,
@@ -744,6 +748,8 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     nextContentInline,
     nextBlobSha,
     nextMetadataJson,
+    nextEncryptionMode,
+    nextEncryptionMetaJson,
     auth.actor,
     now,
   );
@@ -840,7 +846,7 @@ itemRoutes.get("/:id/revisions", requireAuth(), requireScopes("items:read"), asy
   }
 
   const rows = await c.env.DB.prepare(
-    "SELECT id, item_id, revision, title, content_inline, blob_sha256, metadata_json, actor, created_at FROM item_revisions WHERE item_id = ? ORDER BY revision DESC",
+    "SELECT id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? ORDER BY revision DESC",
   )
     .bind(itemId)
     .all<ItemRevisionRow>();
@@ -855,6 +861,8 @@ itemRoutes.get("/:id/revisions", requireAuth(), requireScopes("items:read"), asy
       content_inline: rev.content_inline,
       blob_sha256: rev.blob_sha256,
       metadata: parseJsonObject(rev.metadata_json),
+      encryption_mode: rev.encryption_mode,
+      encryption_meta: parseNullableJsonObject(rev.encryption_meta_json),
       actor: rev.actor,
       created_at: rev.created_at,
     })),
@@ -905,7 +913,7 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   }
 
   const targetRev = await c.env.DB.prepare(
-    "SELECT id, item_id, revision, title, content_inline, blob_sha256, metadata_json, actor, created_at FROM item_revisions WHERE item_id = ? AND revision = ?",
+    "SELECT id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? AND revision = ?",
   )
     .bind(itemId, targetRevNum)
     .first<ItemRevisionRow>();
@@ -938,7 +946,7 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   const linkStatements = await buildItemLinkStatements(
     c.env.DB,
     itemId,
-    existing.encryption_mode,
+    targetRev.encryption_mode,
     targetRev.content_inline,
   );
   const ftsStatements = await buildFtsSyncStatements(
@@ -948,20 +956,26 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
       title: targetRev.title,
       content_inline: targetRev.content_inline,
       extracted_text: existing.extracted_text,
-      encryption_mode: existing.encryption_mode,
+      encryption_mode: targetRev.encryption_mode,
       deleted_at: null,
     },
     tagNames,
   );
 
+  const restoredAiIndexStatus =
+    targetRev.encryption_mode === "e2ee_v1" ? "disabled" : existing.ai_index_status;
+
   const updateStmt = c.env.DB.prepare(
-    "UPDATE items SET title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND revision = ?",
+    "UPDATE items SET title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND revision = ?",
   ).bind(
     targetRev.title,
     targetRev.content_inline,
     targetRev.blob_sha256,
     restoredByteSize,
     targetRev.metadata_json,
+    targetRev.encryption_mode,
+    targetRev.encryption_meta_json,
+    restoredAiIndexStatus,
     nextRevision,
     now,
     itemId,
@@ -969,7 +983,7 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   );
 
   const revisionStmt = c.env.DB.prepare(
-    "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).bind(
     ulid(),
     itemId,
@@ -978,6 +992,8 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
     targetRev.content_inline,
     targetRev.blob_sha256,
     targetRev.metadata_json,
+    targetRev.encryption_mode,
+    targetRev.encryption_meta_json,
     auth.actor,
     now,
   );
