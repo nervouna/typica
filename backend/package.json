@@ -1,0 +1,24 @@
+{
+  "name": "typica-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit && wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "hono": "^5.0.3",
+    "ulidx": "^2.4.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.0",
+    "wrangler": "^4.173.1"
+  }
+}
