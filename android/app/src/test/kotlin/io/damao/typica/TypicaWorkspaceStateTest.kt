@@ -1,7 +1,9 @@
 package io.damao.typica
 
 import io.damao.typica.data.TypicaRepository
+import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.TypicaWorkspaceState
+import io.damao.typica.state.WindowGeometry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -242,6 +244,116 @@ class TypicaWorkspaceStateTest {
             state.bootstrapColdStart()
             state.selectTag("beyond-page")
             assertEquals(expectedIds, state.uiState.value.items.map { it.id }.toSet())
+        }
+    }
+
+    @Test
+    fun mediumModeCollapsesSidebarOnSelectOrCreateAndAllowsToggleWithSelection() {
+        val blobsDir = tempFolder.newFolder("blobs-medium-sidebar").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+            state.updateWindowGeometry(WindowGeometry(widthDp = 760, heightDp = 900))
+            assertEquals(AdaptiveLayoutMode.MEDIUM, state.uiState.value.layoutMode)
+            assertTrue(state.uiState.value.isSidebarVisible)
+
+            val first = state.createNote(title = "Medium First", content = "One")
+            val second = state.createNote(title = "Medium Second", content = "Two")
+            requireNotNull(first)
+            requireNotNull(second)
+            assertFalse(state.uiState.value.isSidebarVisible)
+
+            state.toggleSidebar()
+            assertTrue(state.uiState.value.isSidebarVisible)
+
+            state.selectItem(first.item.id)
+            assertEquals(first.item.id, state.uiState.value.selectedItemId)
+            assertFalse(state.uiState.value.isSidebarVisible)
+
+            state.toggleSidebar()
+            assertTrue(state.uiState.value.isSidebarVisible)
+
+            state.selectItem(first.item.id)
+            assertFalse(state.uiState.value.isSidebarVisible)
+        }
+    }
+
+    @Test
+    fun activeSearchHitsRefreshWhenChangingScopeOrKindFilter() {
+        val blobsDir = tempFolder.newFolder("blobs-search-refresh").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val workFolder = state.createFolder("Work")
+            val personalFolder = state.createFolder("Personal")
+            requireNotNull(workFolder)
+            requireNotNull(personalFolder)
+
+            val workMarkdown = state.createNote(
+                title = "Work Markdown Spec",
+                content = "syncprotocol details",
+                kind = FfiItemKind.MARKDOWN,
+                folderId = workFolder.id,
+                tagNames = listOf("alpha"),
+                pinned = true,
+            )
+            val workJson = state.createNote(
+                title = "Work Json Payload",
+                content = "{\"topic\":\"syncprotocol\"}",
+                kind = FfiItemKind.JSON,
+                folderId = workFolder.id,
+                tagNames = listOf("beta"),
+                pinned = false,
+            )
+            val personalMarkdown = state.createNote(
+                title = "Personal Markdown Note",
+                content = "syncprotocol personal",
+                kind = FfiItemKind.MARKDOWN,
+                folderId = personalFolder.id,
+                tagNames = listOf("alpha"),
+                pinned = false,
+            )
+            requireNotNull(workMarkdown)
+            requireNotNull(workJson)
+            requireNotNull(personalMarkdown)
+
+            state.updateSearchQuery("syncprotocol")
+            assertEquals(
+                setOf(workMarkdown.item.id, workJson.item.id, personalMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId }.toSet(),
+            )
+
+            state.selectKindFilter(FfiItemKind.JSON)
+            assertEquals(
+                listOf(workJson.item.id),
+                state.uiState.value.searchHits.map { it.itemId },
+            )
+
+            state.selectKindFilter(null)
+            state.selectFolder(workFolder.id)
+            assertEquals(
+                setOf(workMarkdown.item.id, workJson.item.id),
+                state.uiState.value.searchHits.map { it.itemId }.toSet(),
+            )
+
+            state.selectFolder(personalFolder.id)
+            assertEquals(
+                listOf(personalMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId },
+            )
+
+            state.selectTag("alpha")
+            assertEquals(
+                setOf(workMarkdown.item.id, personalMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId }.toSet(),
+            )
+
+            state.selectPinnedOnly()
+            assertEquals(
+                listOf(workMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId },
+            )
         }
     }
 }

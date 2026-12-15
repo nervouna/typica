@@ -97,6 +97,11 @@ class TypicaWorkspaceState(
             } else {
                 current.compactRoute
             }
+            val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && lastDetail != null) {
+                false
+            } else {
+                current.isSidebarVisible
+            }
             current.copy(
                 folders = snap.folders,
                 tags = snap.tags,
@@ -108,6 +113,7 @@ class TypicaWorkspaceState(
                 themePresets = presets,
                 keymapMode = snap.keymapMode,
                 commands = commands,
+                isSidebarVisible = nextSidebarVisible,
                 coldStartLatencyMs = loaded.elapsedMs,
                 outboxPending = snap.outboxPending,
                 vaultConfigured = snap.vaultConfigured,
@@ -129,10 +135,20 @@ class TypicaWorkspaceState(
                 selectedItemId = current.selectedItemId,
                 selectedFolderId = current.selectedFolderId,
             )
+            val nextSidebarVisible = if (
+                current.layoutMode != AdaptiveLayoutMode.MEDIUM &&
+                nextMode == AdaptiveLayoutMode.MEDIUM &&
+                current.selectedItemId != null
+            ) {
+                false
+            } else {
+                current.isSidebarVisible
+            }
             current.copy(
                 windowGeometry = geometry,
                 layoutMode = nextMode,
                 compactRoute = nextCompactRoute,
+                isSidebarVisible = nextSidebarVisible,
             )
         }
     }
@@ -142,105 +158,56 @@ class TypicaWorkspaceState(
     }
 
     fun selectFolder(folderId: String?) {
-        _uiState.update { current ->
-            val filtered = queryFilteredItems(
-                folderId = folderId,
-                tagName = null,
-                pinnedOnly = false,
-                kind = current.selectedKindFilter,
-            )
-            val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT) {
-                CompactRoute.ITEM_LIST
-            } else {
-                current.compactRoute
-            }
-            current.copy(
-                selectedFolderId = folderId,
-                selectedTagName = null,
-                pinnedOnly = false,
-                items = filtered,
-                listScrollIndex = 0,
-                listScrollOffsetPx = 0,
-                compactRoute = nextRoute,
-                lastError = null,
-            )
-        }
+        applyScopeFilter(
+            folderId = folderId,
+            tagName = null,
+            pinnedOnly = false,
+            kind = _uiState.value.selectedKindFilter,
+            navigateToListOnCompact = true,
+        )
     }
 
     fun selectTag(tagName: String?) {
-        _uiState.update { current ->
-            val filtered = queryFilteredItems(
-                folderId = null,
-                tagName = tagName,
-                pinnedOnly = false,
-                kind = current.selectedKindFilter,
-            )
-            val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT) {
-                CompactRoute.ITEM_LIST
-            } else {
-                current.compactRoute
-            }
-            current.copy(
-                selectedFolderId = null,
-                selectedTagName = tagName,
-                pinnedOnly = false,
-                items = filtered,
-                listScrollIndex = 0,
-                listScrollOffsetPx = 0,
-                compactRoute = nextRoute,
-                lastError = null,
-            )
-        }
+        applyScopeFilter(
+            folderId = null,
+            tagName = tagName,
+            pinnedOnly = false,
+            kind = _uiState.value.selectedKindFilter,
+            navigateToListOnCompact = true,
+        )
     }
 
     fun selectPinnedOnly() {
-        _uiState.update { current ->
-            val filtered = queryFilteredItems(
-                folderId = null,
-                tagName = null,
-                pinnedOnly = true,
-                kind = current.selectedKindFilter,
-            )
-            val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT) {
-                CompactRoute.ITEM_LIST
-            } else {
-                current.compactRoute
-            }
-            current.copy(
-                selectedFolderId = null,
-                selectedTagName = null,
-                pinnedOnly = true,
-                items = filtered,
-                listScrollIndex = 0,
-                listScrollOffsetPx = 0,
-                compactRoute = nextRoute,
-                lastError = null,
-            )
-        }
+        applyScopeFilter(
+            folderId = null,
+            tagName = null,
+            pinnedOnly = true,
+            kind = _uiState.value.selectedKindFilter,
+            navigateToListOnCompact = true,
+        )
     }
 
     fun selectKindFilter(kind: FfiItemKind?) {
-        _uiState.update { current ->
-            val filtered = queryFilteredItems(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = kind,
-            )
-            current.copy(
-                selectedKindFilter = kind,
-                items = filtered,
-                listScrollIndex = 0,
-                listScrollOffsetPx = 0,
-                lastError = null,
-            )
-        }
+        val current = _uiState.value
+        applyScopeFilter(
+            folderId = current.selectedFolderId,
+            tagName = current.selectedTagName,
+            pinnedOnly = current.pinnedOnly,
+            kind = kind,
+            navigateToListOnCompact = false,
+        )
     }
 
     fun selectItem(itemId: String?) {
         if (itemId == _uiState.value.selectedItemId) {
-            if (itemId != null && _uiState.value.layoutMode == AdaptiveLayoutMode.COMPACT) {
-                _uiState.update { it.copy(compactRoute = CompactRoute.EDITOR) }
+            if (itemId != null) {
+                _uiState.update { current ->
+                    when (current.layoutMode) {
+                        AdaptiveLayoutMode.COMPACT -> current.copy(compactRoute = CompactRoute.EDITOR)
+                        AdaptiveLayoutMode.MEDIUM -> current.copy(isSidebarVisible = false)
+                        AdaptiveLayoutMode.EXPANDED -> current
+                    }
+                }
             }
             return
         }
@@ -257,11 +224,17 @@ class TypicaWorkspaceState(
                 } else {
                     current.compactRoute
                 }
+                val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && detail != null) {
+                    false
+                } else {
+                    current.isSidebarVisible
+                }
                 current.copy(
                     selectedItemId = detail?.item?.id,
                     selectedItemDetail = detail,
                     editorDraft = nextDraft,
                     compactRoute = nextRoute,
+                    isSidebarVisible = nextSidebarVisible,
                     lastError = null,
                 )
             }
@@ -315,11 +288,12 @@ class TypicaWorkspaceState(
             )
             repository.setLastOpenItemId(created.item.id)
             val current = _uiState.value
-            val refreshedItems = queryFilteredItems(
+            val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
                 folderId = current.selectedFolderId,
                 tagName = current.selectedTagName,
                 pinnedOnly = current.pinnedOnly,
                 kind = current.selectedKindFilter,
+                searchQuery = current.searchQuery,
             )
             val refreshedTags = repository.listTags()
             val outbox = repository.outboxPendingCount()
@@ -330,14 +304,21 @@ class TypicaWorkspaceState(
                 } else {
                     state.compactRoute
                 }
+                val nextSidebarVisible = if (state.layoutMode == AdaptiveLayoutMode.MEDIUM) {
+                    false
+                } else {
+                    state.isSidebarVisible
+                }
                 state.copy(
                     items = refreshedItems,
+                    searchHits = refreshedHits,
                     tags = refreshedTags,
                     selectedItemId = created.item.id,
                     selectedItemDetail = created,
                     editorDraft = nextDraft,
                     outboxPending = outbox,
                     compactRoute = nextRoute,
+                    isSidebarVisible = nextSidebarVisible,
                     lastError = null,
                 )
             }
@@ -445,11 +426,12 @@ class TypicaWorkspaceState(
                 title = draft.title,
                 contentInline = draft.content,
             )
-            val refreshedItems = queryFilteredItems(
+            val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
                 folderId = current.selectedFolderId,
                 tagName = current.selectedTagName,
                 pinnedOnly = current.pinnedOnly,
                 kind = current.selectedKindFilter,
+                searchQuery = current.searchQuery,
             )
             val outbox = repository.outboxPendingCount()
             _uiState.update { state ->
@@ -484,6 +466,7 @@ class TypicaWorkspaceState(
                 val preservedFocus = state.editorDraft.isFocused
                 state.copy(
                     items = refreshedItems,
+                    searchHits = refreshedHits,
                     selectedItemDetail = updated,
                     editorDraft = EditorDraftState(
                         itemId = updated.item.id,
@@ -525,16 +508,18 @@ class TypicaWorkspaceState(
                 pinned = !latest.item.pinned,
             )
             val current = _uiState.value
-            val refreshedItems = queryFilteredItems(
+            val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
                 folderId = current.selectedFolderId,
                 tagName = current.selectedTagName,
                 pinnedOnly = current.pinnedOnly,
                 kind = current.selectedKindFilter,
+                searchQuery = current.searchQuery,
             )
             val outbox = repository.outboxPendingCount()
             _uiState.update {
                 it.copy(
                     items = refreshedItems,
+                    searchHits = refreshedHits,
                     selectedItemDetail = updated,
                     editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
                     outboxPending = outbox,
@@ -552,11 +537,12 @@ class TypicaWorkspaceState(
             repository.deleteItem(itemId)
             repository.setLastOpenItemId(null)
             val current = _uiState.value
-            val refreshedItems = queryFilteredItems(
+            val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
                 folderId = current.selectedFolderId,
                 tagName = current.selectedTagName,
                 pinnedOnly = current.pinnedOnly,
                 kind = current.selectedKindFilter,
+                searchQuery = current.searchQuery,
             )
             val outbox = repository.outboxPendingCount()
             _uiState.update { state ->
@@ -567,6 +553,7 @@ class TypicaWorkspaceState(
                 }
                 state.copy(
                     items = refreshedItems,
+                    searchHits = refreshedHits,
                     selectedItemId = null,
                     selectedItemDetail = null,
                     editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
@@ -592,6 +579,8 @@ class TypicaWorkspaceState(
                 query = trimmed,
                 kind = current.selectedKindFilter,
                 folderId = current.selectedFolderId,
+                tagName = current.selectedTagName,
+                pinnedOnly = current.pinnedOnly,
             )
             _uiState.update { it.copy(searchQuery = query, searchHits = hits, lastError = null) }
         } catch (err: Throwable) {
@@ -672,6 +661,73 @@ class TypicaWorkspaceState(
         } catch (err: Throwable) {
             _uiState.update { it.copy(lastError = err.message ?: "Failed to apply theme") }
         }
+    }
+
+    private fun applyScopeFilter(
+        folderId: String?,
+        tagName: String?,
+        pinnedOnly: Boolean,
+        kind: FfiItemKind?,
+        navigateToListOnCompact: Boolean,
+    ) {
+        _uiState.update { current ->
+            try {
+                val (filtered, hits) = queryFilteredItemsAndSearch(
+                    folderId = folderId,
+                    tagName = tagName,
+                    pinnedOnly = pinnedOnly,
+                    kind = kind,
+                    searchQuery = current.searchQuery,
+                )
+                val nextRoute = if (navigateToListOnCompact && current.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                    CompactRoute.ITEM_LIST
+                } else {
+                    current.compactRoute
+                }
+                current.copy(
+                    selectedFolderId = folderId,
+                    selectedTagName = tagName,
+                    pinnedOnly = pinnedOnly,
+                    selectedKindFilter = kind,
+                    items = filtered,
+                    searchHits = hits,
+                    listScrollIndex = 0,
+                    listScrollOffsetPx = 0,
+                    compactRoute = nextRoute,
+                    lastError = null,
+                )
+            } catch (err: Throwable) {
+                current.copy(lastError = err.message ?: "Failed to filter items")
+            }
+        }
+    }
+
+    private fun queryFilteredItemsAndSearch(
+        folderId: String?,
+        tagName: String?,
+        pinnedOnly: Boolean,
+        kind: FfiItemKind?,
+        searchQuery: String,
+    ): Pair<List<FfiItem>, List<FfiSearchHit>> {
+        val items = queryFilteredItems(
+            folderId = folderId,
+            tagName = tagName,
+            pinnedOnly = pinnedOnly,
+            kind = kind,
+        )
+        val trimmed = searchQuery.trim()
+        val hits = if (trimmed.isEmpty()) {
+            emptyList()
+        } else {
+            repository.search(
+                query = trimmed,
+                kind = kind,
+                folderId = folderId,
+                tagName = tagName,
+                pinnedOnly = pinnedOnly,
+            )
+        }
+        return items to hits
     }
 
     private fun queryFilteredItems(

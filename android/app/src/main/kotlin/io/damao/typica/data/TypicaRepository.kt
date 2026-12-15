@@ -213,10 +213,45 @@ class TypicaRepository(
         query: String,
         kind: FfiItemKind? = null,
         folderId: String? = null,
+        tagName: String? = null,
+        pinnedOnly: Boolean = false,
         limit: UInt = 50u,
         offset: UInt = 0u,
     ): List<FfiSearchHit> {
-        return workspace.search(query, kind, folderId, limit, offset)
+        if (tagName == null && !pinnedOnly) {
+            return workspace.search(query, kind, folderId, limit, offset)
+        }
+        val target = limit.toInt()
+        if (target <= 0) {
+            return emptyList()
+        }
+        val batchSize = 100u
+        val matches = mutableListOf<FfiSearchHit>()
+        var pageOffset = offset
+        while (matches.size < target) {
+            val page = workspace.search(query, kind, folderId, batchSize, pageOffset)
+            if (page.isEmpty()) {
+                break
+            }
+            for (hit in page) {
+                val detail = workspace.getItem(hit.itemId) ?: continue
+                if (pinnedOnly && !detail.item.pinned) {
+                    continue
+                }
+                if (tagName != null && detail.tags.none { tag -> tag.name == tagName }) {
+                    continue
+                }
+                matches.add(hit)
+                if (matches.size >= target) {
+                    break
+                }
+            }
+            if (page.size < batchSize.toInt()) {
+                break
+            }
+            pageOffset += batchSize
+        }
+        return matches
     }
 
     fun outboxPendingCount(): ULong {

@@ -177,7 +177,7 @@ fun TypicaWorkspaceScreen(
                             0.dp
                         }
                         Row(modifier = Modifier.fillMaxSize()) {
-                            if (state.isSidebarVisible && state.selectedItemId == null) {
+                            if (state.isSidebarVisible) {
                                 SidebarPane(
                                     state = state,
                                     onSelectAll = { workspaceState.selectFolder(null) },
