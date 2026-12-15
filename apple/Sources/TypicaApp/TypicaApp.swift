@@ -2,7 +2,6 @@ import SwiftUI
 import TypicaAuth
 import TypicaCore
 import TypicaSettings
-import TypicaShareExtension
 import TypicaUI
 
 @main
@@ -10,6 +9,7 @@ struct TypicaApp: App {
     private let store: TypicaWorkspaceStore?
     private let authStore: TypicaAuthStore?
     private let startupError: String?
+    private let shareFlushCoordinator = ShareBlobFlushCoordinator()
     @State private var layout: WorkspaceLayoutState
 
     init() {
@@ -40,14 +40,18 @@ struct TypicaApp: App {
     var body: some Scene {
         WindowGroup {
             if let store, let authStore {
-                TypicaWorkspaceView(store: store, layout: layout, authStore: authStore)
-                    .task {
-                        if !store.isAppLocked {
-                            authStore.loadPersistedSessionIfUnlocked()
-                            store.scheduleBackgroundRefresh()
-                            await flushPendingShareBlobsIfSignedIn(store: store, authStore: authStore)
-                        }
-                    }
+                TypicaWorkspaceView(
+                    store: store,
+                    layout: layout,
+                    authStore: authStore,
+                    shareFlushCoordinator: shareFlushCoordinator
+                )
+                .task {
+                    await shareFlushCoordinator.activateUnlockedWorkspace(
+                        store: store,
+                        authStore: authStore
+                    )
+                }
             } else {
                 ContentUnavailableView(
                     "Workspace Unavailable",
@@ -130,24 +134,6 @@ struct TypicaApp: App {
                 .keyboardShortcut("l", modifiers: [.command, .control])
                 .disabled(store == nil || store?.isAppLocked == true || store?.pinConfigured != true)
             }
-        }
-    }
-
-    private func flushPendingShareBlobsIfSignedIn(
-        store: TypicaWorkspaceStore,
-        authStore: TypicaAuthStore
-    ) async {
-        guard !store.isAppLocked,
-              authStore.isSignedIn,
-              let token = try? authStore.keychain.readString(account: TypicaKeychainAccounts.bearerToken),
-              !token.isEmpty else {
-            return
-        }
-        if let uploader = try? ShareBackgroundUploader() {
-            _ = try? await uploader.uploadPendingBlobs(
-                endpointURL: authStore.normalizedEndpointURL,
-                bearerToken: token
-            )
         }
     }
 }

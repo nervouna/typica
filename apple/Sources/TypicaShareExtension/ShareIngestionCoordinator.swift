@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import TypicaCore
 import UniformTypeIdentifiers
@@ -211,8 +210,13 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
                 pinned: pinned,
                 encrypt: encrypt
             ),
+            blobSha256: stagedBlob?.sha256,
+            mimeType: stagedBlob?.mimeType,
             actor: "share_extension"
         )
+        if let stagedBlob {
+            try persistStagedManifest(stagedBlob)
+        }
         let pendingCount = try bridge.outboxPendingCount()
         let nanos = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
         let elapsedMs = Double(nanos) / 1_000_000.0
@@ -274,15 +278,14 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
         mimeType: String,
         itemId: String
     ) throws -> StagedShareBlobDescriptor {
-        let sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let sha256 = try bridge.registerLocalBlob(mimeType: mimeType, bytes: data, pinned: true)
         let relativePath = "staged-blobs/\(sha256).blob"
         let blobURL = stagedBlobsDirectoryURL.appendingPathComponent("\(sha256).blob", isDirectory: false)
         if !fileManager.fileExists(atPath: blobURL.path) {
             try data.write(to: blobURL, options: .atomic)
         }
-        try? bridge.putCachedBlob(expectedSha256: sha256, bytes: data, pinned: true)
 
-        let descriptor = StagedShareBlobDescriptor(
+        return StagedShareBlobDescriptor(
             sha256: sha256,
             mimeType: mimeType,
             byteSize: data.count,
@@ -291,10 +294,12 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
             itemId: itemId,
             createdAtMs: Int64(Date().timeIntervalSince1970 * 1000)
         )
-        let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(sha256).json", isDirectory: false)
+    }
+
+    private func persistStagedManifest(_ descriptor: StagedShareBlobDescriptor) throws {
+        let manifestURL = stagedBlobsDirectoryURL.appendingPathComponent("\(descriptor.sha256).json", isDirectory: false)
         let manifestData = try JSONEncoder().encode(descriptor)
         try manifestData.write(to: manifestURL, options: .atomic)
-        return descriptor
     }
 
     private func resolvedTitle(payload: ShareIngestionPayload, override: String?) -> String {
@@ -359,8 +364,11 @@ public struct ShareBackgroundUploader: Sendable {
                 descriptor: descriptor
             )
             if !presignResponse.exists {
-                let uploadURL = presignResponse.uploadUrl.flatMap(URL.init(string:))
-                    ?? baseURL.appendingPathComponent("v1/blobs/upload/\(descriptor.sha256)")
+                let uploadURL = Self.resolveUploadURL(
+                    rawUploadURL: presignResponse.uploadUrl,
+                    baseURL: baseURL,
+                    sha256: descriptor.sha256
+                )
                 try await uploadBytes(
                     uploadURL: uploadURL,
                     token: bearerToken,
@@ -376,6 +384,23 @@ public struct ShareBackgroundUploader: Sendable {
             uploadedCount += 1
         }
         return uploadedCount
+    }
+
+    private static func resolveUploadURL(
+        rawUploadURL: String?,
+        baseURL: URL,
+        sha256: String
+    ) -> URL {
+        if let trimmed = rawUploadURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty,
+           let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+           let scheme = resolved.scheme?.lowercased(),
+           scheme == "http" || scheme == "https",
+           let host = resolved.host,
+           !host.isEmpty {
+            return resolved
+        }
+        return baseURL.appendingPathComponent("v1/blobs/upload/\(sha256)")
     }
 
     private struct PresignResponse: Decodable {

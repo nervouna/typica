@@ -3,19 +3,28 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 import XCTest
+@testable import TypicaAuth
 @testable import TypicaCore
 @testable import TypicaShareExtension
+@testable import TypicaUI
 @testable import TypicaViewers
 
 private final class MockShareUploadTransport: ShareBlobUploadTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var uploadedBytesBySha: [String: Data] = [:]
+    private var uploadedURLsBySha: [String: URL] = [:]
     private var committedShas: Set<String> = []
 
     func uploadedData(for sha256: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
         return uploadedBytesBySha[sha256]
+    }
+
+    func uploadURL(for sha256: String) -> URL? {
+        lock.lock()
+        defer { lock.unlock() }
+        return uploadedURLsBySha[sha256]
     }
 
     func isCommitted(_ sha256: String) -> Bool {
@@ -30,13 +39,14 @@ private final class MockShareUploadTransport: ShareBlobUploadTransport, @uncheck
         if path == "/v1/blobs/presign" {
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let sha = (obj?["sha256"] as? String) ?? ""
-            let responseJson = "{\"exists\":false,\"method\":\"PUT\",\"upload_url\":\"\(url.scheme ?? "https")://\(url.host ?? "sync.example.com")/v1/blobs/upload/\(sha)\"}"
+            let responseJson = "{\"exists\":false,\"method\":\"PUT\",\"upload_url\":\"/v1/blobs/upload/\(sha)\"}"
             return (Data(responseJson.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
         if path.hasPrefix("/v1/blobs/upload/") {
             let sha = String(path.dropFirst("/v1/blobs/upload/".count))
             lock.withLock {
                 uploadedBytesBySha[sha] = body ?? Data()
+                uploadedURLsBySha[sha] = url
             }
             let responseJson = "{\"sha256\":\"\(sha)\",\"uploaded\":true}"
             return (Data(responseJson.utf8), HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!)
@@ -139,6 +149,8 @@ final class ShareExtensionIngestionTests: XCTestCase {
         )
         XCTAssertEqual(imageResult.item.item.kind, .image)
         XCTAssertEqual(imageResult.stagedBlob?.sha256, expectedImgSha)
+        XCTAssertEqual(imageResult.item.item.blobSha256, imageResult.stagedBlob?.sha256)
+        XCTAssertEqual(imageResult.item.item.mimeType, "image/png")
         XCTAssertEqual(try coordinator.bridge.getCachedBlob(sha256: expectedImgSha), imageBytes)
         XCTAssertLessThan(imageResult.elapsedMilliseconds, 100.0)
 
@@ -149,7 +161,10 @@ final class ShareExtensionIngestionTests: XCTestCase {
             tagNames: []
         )
         XCTAssertEqual(audioResult.item.item.kind, .audio)
-        XCTAssertNotNil(audioResult.stagedBlob)
+        let audioSha = try XCTUnwrap(audioResult.stagedBlob?.sha256)
+        XCTAssertEqual(audioResult.item.item.blobSha256, audioSha)
+        XCTAssertEqual(audioResult.item.item.mimeType, "audio/m4a")
+        XCTAssertEqual(try coordinator.bridge.getCachedBlob(sha256: audioSha), audioBytes)
         XCTAssertLessThan(audioResult.elapsedMilliseconds, 100.0)
 
         let videoBytes = Data("ftypmp42video-clip".utf8)
@@ -159,7 +174,10 @@ final class ShareExtensionIngestionTests: XCTestCase {
             tagNames: []
         )
         XCTAssertEqual(videoResult.item.item.kind, .video)
-        XCTAssertNotNil(videoResult.stagedBlob)
+        let videoSha = try XCTUnwrap(videoResult.stagedBlob?.sha256)
+        XCTAssertEqual(videoResult.item.item.blobSha256, videoSha)
+        XCTAssertEqual(videoResult.item.item.mimeType, "video/mp4")
+        XCTAssertEqual(try coordinator.bridge.getCachedBlob(sha256: videoSha), videoBytes)
         XCTAssertLessThan(videoResult.elapsedMilliseconds, 100.0)
 
         let pdfBytes = Data("%PDF-1.7\n1 0 obj\n".utf8)
@@ -169,7 +187,10 @@ final class ShareExtensionIngestionTests: XCTestCase {
             tagNames: ["papers"]
         )
         XCTAssertEqual(fileResult.item.item.kind, .file)
-        XCTAssertNotNil(fileResult.stagedBlob)
+        let fileSha = try XCTUnwrap(fileResult.stagedBlob?.sha256)
+        XCTAssertEqual(fileResult.item.item.blobSha256, fileSha)
+        XCTAssertEqual(fileResult.item.item.mimeType, "application/pdf")
+        XCTAssertEqual(try coordinator.bridge.getCachedBlob(sha256: fileSha), pdfBytes)
         XCTAssertLessThan(fileResult.elapsedMilliseconds, 100.0)
 
         let storageLocations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
@@ -180,7 +201,8 @@ final class ShareExtensionIngestionTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(try mainAppBridge.outboxPendingCount(), 7)
         XCTAssertNotNil(try mainAppBridge.getItem(id: urlResult.item.item.id))
         XCTAssertNotNil(try mainAppBridge.getItem(id: markdownResult.item.item.id))
-        XCTAssertNotNil(try mainAppBridge.getItem(id: imageResult.item.item.id))
+        XCTAssertEqual(try mainAppBridge.getItem(id: imageResult.item.item.id)?.item.blobSha256, expectedImgSha)
+        XCTAssertEqual(try mainAppBridge.getItem(id: fileResult.item.item.id)?.item.blobSha256, fileSha)
         XCTAssertEqual(try mainAppBridge.getCachedBlob(sha256: expectedImgSha), imageBytes)
 
         let shareView = TypicaShareExtensionView(
@@ -212,6 +234,11 @@ final class ShareExtensionIngestionTests: XCTestCase {
             bearerToken: "tok_test"
         )
         XCTAssertEqual(uploadedCount, 1)
+        let putURL = transport.uploadURL(for: expectedSha)
+        XCTAssertEqual(putURL?.scheme, "https")
+        XCTAssertEqual(putURL?.host, "sync.example.com")
+        XCTAssertEqual(putURL?.path, "/v1/blobs/upload/\(expectedSha)")
+        XCTAssertEqual(putURL?.absoluteString, "https://sync.example.com/v1/blobs/upload/\(expectedSha)")
         XCTAssertEqual(transport.uploadedData(for: expectedSha), blobData)
         XCTAssertTrue(transport.isCommitted(expectedSha))
         XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
@@ -239,5 +266,79 @@ final class ShareExtensionIngestionTests: XCTestCase {
         } else {
             XCTFail("Expected text payload, got \(loaded[1])")
         }
+    }
+
+    @MainActor
+    func testStagedShareBlobsFlushWhenUnlockingFromPinLock() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let blobData = Data("pin-locked-staged-blob-payload".utf8)
+        let expectedSha = SHA256.hash(data: blobData).map { String(format: "%02x", $0) }.joined()
+        let ingested = try coordinator.ingest(
+            .image(data: blobData, filename: "locked-share.png", mimeType: "image/png", caption: nil)
+        )
+        XCTAssertEqual(ingested.item.item.blobSha256, expectedSha)
+        try coordinator.bridge.setLocalPin("246810")
+
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
+        let lockedBridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL
+        )
+        let store = TypicaWorkspaceStore(bridge: lockedBridge)
+        try store.bootstrapColdStart()
+        XCTAssertTrue(store.pinConfigured)
+        XCTAssertTrue(store.isAppLocked)
+
+        let suiteName = "typica-share-pin-flush-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("http://127.0.0.1:9", forKey: "typica.auth.endpoint_url")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_pin_unlock_test", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            settingsDefaults: defaults
+        )
+        authStore.loadPersistedSessionIfUnlocked()
+        XCTAssertFalse(authStore.isSignedIn)
+
+        let transport = MockShareUploadTransport()
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: containerBaseURL,
+            transport: transport
+        )
+
+        let lockedFlushCount = await flushCoordinator.activateUnlockedWorkspace(
+            store: store,
+            authStore: authStore
+        )
+        XCTAssertEqual(lockedFlushCount, 0)
+        XCTAssertFalse(authStore.isSignedIn)
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+        XCTAssertFalse(transport.isCommitted(expectedSha))
+
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        XCTAssertTrue(try authStore.unlockAppWithPin("246810"))
+        XCTAssertFalse(store.isAppLocked)
+        XCTAssertTrue(authStore.isSignedIn)
+
+        let unlockTask = flushCoordinator.handleLockStateChange(
+            wasLocked: true,
+            isLocked: store.isAppLocked,
+            store: store,
+            layout: layout,
+            authStore: authStore
+        )
+        let flushedAfterUnlock = await unlockTask?.value
+        XCTAssertEqual(flushedAfterUnlock, 1)
+        XCTAssertEqual(transport.uploadedData(for: expectedSha), blobData)
+        XCTAssertTrue(transport.isCommitted(expectedSha))
+        XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
+
+        let putURL = transport.uploadURL(for: expectedSha)
+        XCTAssertEqual(putURL?.absoluteString, "http://127.0.0.1:9/v1/blobs/upload/\(expectedSha)")
     }
 }

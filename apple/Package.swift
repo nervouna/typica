@@ -86,7 +86,7 @@ let package = Package(
         ),
         .target(
             name: "TypicaUI",
-            dependencies: ["TypicaCore", "TypicaEditor", "TypicaViewers", "TypicaSettings", "TypicaAuth"]
+            dependencies: ["TypicaCore", "TypicaEditor", "TypicaViewers", "TypicaSettings", "TypicaAuth", "TypicaShareExtension"]
         ),
         .executableTarget(
             name: "TypicaApp",

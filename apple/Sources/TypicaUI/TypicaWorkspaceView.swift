@@ -12,17 +12,20 @@ public struct TypicaWorkspaceView: View {
     @State private var quickCaptureText: String = ""
     @State private var newFolderName: String = ""
     @State private var isCreatingFolder: Bool = false
+    private let shareFlushCoordinator: ShareBlobFlushCoordinator
     @FocusState private var isDetailEditorFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     public init(
         store: TypicaWorkspaceStore,
         layout: WorkspaceLayoutState? = nil,
-        authStore: TypicaAuthStore? = nil
+        authStore: TypicaAuthStore? = nil,
+        shareFlushCoordinator: ShareBlobFlushCoordinator = ShareBlobFlushCoordinator()
     ) {
         self.store = store
         self._layout = State(initialValue: layout ?? WorkspaceLayoutState())
         self._authStore = State(initialValue: authStore ?? TypicaAuthStore(workspaceStore: store))
+        self.shareFlushCoordinator = shareFlushCoordinator
     }
 
     public static func shouldShowLockGate(for store: TypicaWorkspaceStore) -> Bool {
@@ -144,14 +147,14 @@ public struct TypicaWorkspaceView: View {
                 }
             }
         }
-        .onChange(of: store.isAppLocked) { _, locked in
-            if locked {
-                layout.workspaceStoreDidLockApp(store)
-            } else {
-                layout.bind(to: store)
-                authStore.loadPersistedSessionIfUnlocked()
-                store.scheduleBackgroundRefresh()
-            }
+        .onChange(of: store.isAppLocked) { wasLocked, locked in
+            _ = shareFlushCoordinator.handleLockStateChange(
+                wasLocked: wasLocked,
+                isLocked: locked,
+                store: store,
+                layout: layout,
+                authStore: authStore
+            )
         }
     }
 

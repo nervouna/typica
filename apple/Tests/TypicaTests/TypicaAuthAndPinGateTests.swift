@@ -468,4 +468,218 @@ final class TypicaAuthAndPinGateTests: XCTestCase {
         let lockView = DeviceLockGateView(workspaceStore: store, authStore: authStore)
         _ = lockView.body
     }
+
+    @MainActor
+    func testSetupPrivacyVaultPreventsOverwriteWhenServerAlreadyConfigured() async throws {
+        let serverBridge = try TypicaWorkspaceBridge(
+            inMemoryBlobsDirectoryURL: tempRoot.appendingPathComponent("server-blobs-a", isDirectory: true)
+        )
+        let serverVault = try serverBridge.setupVault(passphrase: "server-master-pass-1")
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_vault_a", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-vault-precheck-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let transport = MockAuthHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/auth/vault/params" && request.httpMethod == "GET" {
+                let payload = "{\"configured\":true,\"vault_kdf_salt\":\"\(serverVault.vaultKdfSalt)\",\"vault_key_check\":\"\(serverVault.vaultKeyCheck)\",\"updated_at\":1000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://notes.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        do {
+            _ = try await authStore.setupPrivacyVault(passphrase: "conflicting-local-pass", syncToServer: true)
+            XCTFail("Expected vaultAlreadyConfiguredOnServer error")
+        } catch let error as AuthFlowError {
+            XCTAssertEqual(error, .vaultAlreadyConfiguredOnServer)
+        }
+
+        XCTAssertFalse(store.vaultConfigured)
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertNil(authStore.pendingRecoverySetup)
+        XCTAssertFalse(authStore.vaultServerSyncPending)
+        XCTAssertFalse(transport.requests().contains(where: { $0.url.path == "/v1/auth/vault/setup" }))
+
+        try await authStore.syncVaultParamsFromServer()
+        XCTAssertTrue(store.vaultConfigured)
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(try authStore.unlockVault(passphrase: "conflicting-local-pass"))
+        XCTAssertTrue(try authStore.unlockVault(passphrase: "server-master-pass-1"))
+    }
+
+    @MainActor
+    func testSetupPrivacyVaultPersistsPendingSyncOnTransientFailureAndRecoversViaRetry() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_vault_b", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-vault-retry-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let transport = MockAuthHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/auth/vault/params" && request.httpMethod == "GET" {
+                let payload = "{\"configured\":false,\"vault_kdf_salt\":null,\"vault_key_check\":null,\"updated_at\":1000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/auth/vault/setup" && request.httpMethod == "PUT" {
+                return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data("{\"error\":\"service unavailable\"}".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://notes.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        do {
+            _ = try await authStore.setupPrivacyVault(passphrase: "local-transient-pass", syncToServer: true)
+            XCTFail("Expected HTTP 503 error")
+        } catch let error as AuthFlowError {
+            XCTAssertEqual(error, .httpError(status: 503, message: "service unavailable"))
+        }
+
+        XCTAssertTrue(store.vaultConfigured)
+        XCTAssertTrue(authStore.vaultServerSyncPending)
+        XCTAssertTrue(defaults.bool(forKey: "typica.auth.vault_server_sync_pending"))
+        let recoverySetup = try XCTUnwrap(authStore.pendingRecoverySetup)
+
+        let authView = TypicaAuthView(workspaceStore: store, authStore: authStore)
+        _ = authView.body
+
+        transport.setHandler { request in
+            let url = request.url!
+            if url.path == "/v1/auth/vault/setup" && request.httpMethod == "PUT" {
+                let obj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                let salt = (obj?["vault_kdf_salt"] as? String) ?? ""
+                let check = (obj?["vault_key_check"] as? String) ?? ""
+                let payload = "{\"configured\":true,\"vault_kdf_salt\":\"\(salt)\",\"vault_key_check\":\"\(check)\",\"updated_at\":2000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let restartedAuthStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        restartedAuthStore.endpointURL = "https://notes.example.com"
+        restartedAuthStore.loadPersistedSessionIfUnlocked()
+        XCTAssertTrue(restartedAuthStore.vaultServerSyncPending)
+        XCTAssertNil(restartedAuthStore.pendingRecoverySetup)
+
+        try await restartedAuthStore.retrySyncVaultParamsToServer()
+        XCTAssertFalse(restartedAuthStore.vaultServerSyncPending)
+        XCTAssertFalse(defaults.bool(forKey: "typica.auth.vault_server_sync_pending"))
+
+        let setupPut = try XCTUnwrap(transport.requests().last(where: { $0.url.path == "/v1/auth/vault/setup" }))
+        let putBody = try JSONSerialization.jsonObject(with: setupPut.body ?? Data()) as? [String: Any]
+        XCTAssertEqual(putBody?["vault_kdf_salt"] as? String, recoverySetup.vaultKdfSalt)
+        XCTAssertEqual(putBody?["vault_key_check"] as? String, recoverySetup.vaultKeyCheck)
+    }
+
+    @MainActor
+    func testSetupPrivacyVault409ConflictPreservesRecoveryPathToImportServerParams() async throws {
+        let serverBridge = try TypicaWorkspaceBridge(
+            inMemoryBlobsDirectoryURL: tempRoot.appendingPathComponent("server-blobs-c", isDirectory: true)
+        )
+        let serverVault = try serverBridge.setupVault(passphrase: "server-winning-pass")
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_vault_c", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-vault-409-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let transport = MockAuthHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/auth/vault/params" && request.httpMethod == "GET" {
+                let payload = "{\"configured\":false,\"vault_kdf_salt\":null,\"vault_key_check\":null,\"updated_at\":1000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/auth/vault/setup" && request.httpMethod == "PUT" {
+                return (HTTPURLResponse(url: url, statusCode: 409, httpVersion: nil, headerFields: nil)!, Data("{\"error\":\"Vault is already configured\"}".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://notes.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        do {
+            _ = try await authStore.setupPrivacyVault(passphrase: "local-losing-pass", syncToServer: true)
+            XCTFail("Expected HTTP 409 conflict")
+        } catch let error as AuthFlowError {
+            XCTAssertEqual(error, .httpError(status: 409, message: "Vault is already configured"))
+        }
+
+        XCTAssertTrue(store.vaultConfigured)
+        XCTAssertTrue(authStore.vaultServerSyncPending)
+        XCTAssertNotNil(authStore.pendingRecoverySetup)
+
+        transport.setHandler { request in
+            let url = request.url!
+            if url.path == "/v1/auth/vault/params" && request.httpMethod == "GET" {
+                let payload = "{\"configured\":true,\"vault_kdf_salt\":\"\(serverVault.vaultKdfSalt)\",\"vault_key_check\":\"\(serverVault.vaultKeyCheck)\",\"updated_at\":2000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let authView = TypicaAuthView(workspaceStore: store, authStore: authStore)
+        _ = authView.body
+
+        try await authStore.syncVaultParamsFromServer()
+        XCTAssertFalse(authStore.vaultServerSyncPending)
+        XCTAssertNil(authStore.pendingRecoverySetup)
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(try authStore.unlockVault(passphrase: "local-losing-pass"))
+        XCTAssertTrue(try authStore.unlockVault(passphrase: "server-winning-pass"))
+        XCTAssertTrue(store.vaultUnlocked)
+    }
 }

@@ -143,10 +143,20 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
 
     public func createItem(
         _ input: WorkspaceItemCreate,
+        blobSha256: String? = nil,
+        mimeType: String? = nil,
         actor: String = "owner"
     ) throws -> WorkspaceItemDetail {
         let detail = try Self.mapFfiCall {
-            try workspace.createItem(input: input.ffiValue, actor: actor)
+            if blobSha256 == nil && mimeType == nil {
+                return try workspace.createItem(input: input.ffiValue, actor: actor)
+            }
+            return try workspace.createItemWithBlob(
+                input: input.ffiValue,
+                blobSha256: blobSha256,
+                mimeType: mimeType,
+                actor: actor
+            )
         }
         return WorkspaceItemDetail(ffi: detail)
     }
@@ -314,6 +324,20 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     ) throws -> UInt64 {
         try Self.mapFfiCall {
             try workspace.setConfig(key: key, valueJson: valueJson, baseRevision: baseRevision)
+        }
+    }
+
+    public func registerLocalBlob(
+        mimeType: String,
+        bytes: Data,
+        pinned: Bool = false
+    ) throws -> String {
+        try Self.mapFfiCall {
+            try workspace.registerLocalBlob(
+                mimeType: mimeType,
+                bytes: bytes,
+                pinned: pinned
+            )
         }
     }
 

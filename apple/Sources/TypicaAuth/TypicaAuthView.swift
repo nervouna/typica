@@ -491,6 +491,42 @@ public struct TypicaAuthView: View {
 
     private var vaultSection: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if authStore.vaultServerSyncPending {
+                GroupBox("Privacy Vault Server Sync Pending") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Local Privacy Vault credentials have not been confirmed by the server. Retry syncing them or import the existing server vault parameters.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        HStack {
+                            Button("Retry Server Vault Sync") {
+                                Task {
+                                    do {
+                                        try await authStore.retrySyncVaultParamsToServer()
+                                    } catch {
+                                        authStore.errorMessage = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!authStore.isSignedIn || authStore.isBusy)
+
+                            Button("Import Existing Server Vault Params") {
+                                Task {
+                                    do {
+                                        try await authStore.syncVaultParamsFromServer()
+                                    } catch {
+                                        authStore.errorMessage = error.localizedDescription
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(!authStore.isSignedIn || authStore.isBusy)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
             if let recovery = authStore.pendingRecoverySetup {
                 GroupBox("24-Word Privacy Vault Recovery Key") {
                     VStack(alignment: .leading, spacing: 10) {

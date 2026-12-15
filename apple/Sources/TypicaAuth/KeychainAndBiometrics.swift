@@ -20,6 +20,7 @@ public enum AuthFlowError: Error, LocalizedError, Equatable, Sendable {
     case passkeyFailed(String)
     case notSignedIn
     case vaultNotConfigured
+    case vaultAlreadyConfiguredOnServer
 
     public var errorDescription: String? {
         switch self {
@@ -45,6 +46,8 @@ public enum AuthFlowError: Error, LocalizedError, Equatable, Sendable {
             return "Sign in or configure a bearer token first."
         case .vaultNotConfigured:
             return "Privacy Vault is not configured on the server yet."
+        case .vaultAlreadyConfiguredOnServer:
+            return "Privacy Vault is already configured on the server. Import the existing server vault parameters instead."
         }
     }
 }

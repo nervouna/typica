@@ -419,6 +419,7 @@ public final class TypicaWorkspaceStore {
         do {
             try bridge.importVaultParams(vaultKdfSalt: vaultKdfSalt, vaultKeyCheck: vaultKeyCheck)
             vaultConfigured = true
+            vaultUnlocked = bridge.isVaultUnlocked()
             lastError = nil
         } catch {
             lastError = error.localizedDescription

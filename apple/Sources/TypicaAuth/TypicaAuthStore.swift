@@ -10,6 +10,9 @@ public final class TypicaAuthStore {
         static let username = "typica.auth.username"
         static let biometricAppUnlock = "typica.auth.biometric_app_unlock"
         static let biometricVaultUnlock = "typica.auth.biometric_vault_unlock"
+        static let vaultServerSyncPending = "typica.auth.vault_server_sync_pending"
+        static let pendingVaultSalt = "typica.auth.pending_vault_salt"
+        static let pendingVaultKeyCheck = "typica.auth.pending_vault_key_check"
     }
 
     public let workspaceStore: TypicaWorkspaceStore
@@ -27,6 +30,7 @@ public final class TypicaAuthStore {
     public private(set) var biometricAppUnlockEnabled: Bool = true
     public private(set) var biometricVaultUnlockEnabled: Bool = false
     public private(set) var pendingRecoverySetup: WorkspaceVaultSetup?
+    public private(set) var vaultServerSyncPending: Bool = false
     public private(set) var isBusy: Bool = false
     public var statusMessage: String?
     public var errorMessage: String?
@@ -61,6 +65,7 @@ public final class TypicaAuthStore {
             self.biometricAppUnlockEnabled = settingsDefaults.bool(forKey: DefaultsKeys.biometricAppUnlock)
         }
         self.biometricVaultUnlockEnabled = settingsDefaults.bool(forKey: DefaultsKeys.biometricVaultUnlock)
+        self.vaultServerSyncPending = settingsDefaults.bool(forKey: DefaultsKeys.vaultServerSyncPending)
     }
 
     public func loadPersistedSessionIfUnlocked() {
@@ -288,37 +293,130 @@ public final class TypicaAuthStore {
         guard passphrase.count >= 8 else {
             throw AuthFlowError.invalidInput("Vault passphrase must be at least 8 characters.")
         }
+        isBusy = true
+        defer { isBusy = false }
+
+        let syncCredentials: (endpoint: URL, token: String)?
+        if syncToServer {
+            if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
+               let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+               !token.isEmpty {
+                do {
+                    let existingParams = try await apiClient.fetchVaultParams(
+                        endpoint: endpoint,
+                        token: token
+                    )
+                    if existingParams.configured {
+                        let conflictError = AuthFlowError.vaultAlreadyConfiguredOnServer
+                        errorMessage = conflictError.localizedDescription
+                        throw conflictError
+                    }
+                    syncCredentials = (endpoint, token)
+                } catch {
+                    errorMessage = error.localizedDescription
+                    throw error
+                }
+            } else if isSignedIn {
+                let authError = AuthFlowError.notSignedIn
+                errorMessage = authError.localizedDescription
+                throw authError
+            } else {
+                syncCredentials = nil
+            }
+        } else {
+            syncCredentials = nil
+        }
+
         let setup = try workspaceStore.setupVault(passphrase: passphrase)
         pendingRecoverySetup = setup
-        if syncToServer,
-           let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
-           let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
-           !token.isEmpty {
-            _ = try await apiClient.setupVaultParams(
-                endpoint: endpoint,
-                token: token,
-                vaultKdfSalt: setup.vaultKdfSalt,
-                vaultKeyCheck: setup.vaultKeyCheck,
-                overwrite: false
+
+        if let syncCredentials {
+            setVaultServerSyncPending(
+                true,
+                salt: setup.vaultKdfSalt,
+                check: setup.vaultKeyCheck
             )
+            do {
+                _ = try await apiClient.setupVaultParams(
+                    endpoint: syncCredentials.endpoint,
+                    token: syncCredentials.token,
+                    vaultKdfSalt: setup.vaultKdfSalt,
+                    vaultKeyCheck: setup.vaultKeyCheck,
+                    overwrite: false
+                )
+                setVaultServerSyncPending(false)
+            } catch {
+                errorMessage = error.localizedDescription
+                throw error
+            }
+        } else {
+            setVaultServerSyncPending(false)
         }
+
         statusMessage = "Privacy Vault created. Save your 24-word recovery key."
         errorMessage = nil
         return setup
     }
 
+    public func retrySyncVaultParamsToServer(
+        salt: String? = nil,
+        check: String? = nil
+    ) async throws {
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        let token = try requireBearerToken()
+        let resolvedSalt = salt
+            ?? pendingRecoverySetup?.vaultKdfSalt
+            ?? defaults.string(forKey: DefaultsKeys.pendingVaultSalt)
+        let resolvedCheck = check
+            ?? pendingRecoverySetup?.vaultKeyCheck
+            ?? defaults.string(forKey: DefaultsKeys.pendingVaultKeyCheck)
+        guard let resolvedSalt, !resolvedSalt.isEmpty,
+              let resolvedCheck, !resolvedCheck.isEmpty else {
+            throw AuthFlowError.invalidInput("No pending Privacy Vault parameters to sync.")
+        }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            _ = try await apiClient.setupVaultParams(
+                endpoint: endpoint,
+                token: token,
+                vaultKdfSalt: resolvedSalt,
+                vaultKeyCheck: resolvedCheck,
+                overwrite: false
+            )
+            setVaultServerSyncPending(false)
+            statusMessage = "Synced Privacy Vault parameters to server."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
     public func syncVaultParamsFromServer() async throws {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
         let token = try requireBearerToken()
-        let params = try await apiClient.fetchVaultParams(endpoint: endpoint, token: token)
-        guard params.configured,
-              let salt = params.vaultKdfSalt,
-              let check = params.vaultKeyCheck else {
-            throw AuthFlowError.vaultNotConfigured
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let params = try await apiClient.fetchVaultParams(endpoint: endpoint, token: token)
+            guard params.configured,
+                  let salt = params.vaultKdfSalt,
+                  let check = params.vaultKeyCheck else {
+                throw AuthFlowError.vaultNotConfigured
+            }
+            try workspaceStore.importVaultParams(vaultKdfSalt: salt, vaultKeyCheck: check)
+            if let pending = pendingRecoverySetup,
+               pending.vaultKdfSalt != salt || pending.vaultKeyCheck != check {
+                pendingRecoverySetup = nil
+            }
+            setVaultServerSyncPending(false)
+            statusMessage = "Imported Privacy Vault parameters from server."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
         }
-        try workspaceStore.importVaultParams(vaultKdfSalt: salt, vaultKeyCheck: check)
-        statusMessage = "Imported Privacy Vault parameters from server."
-        errorMessage = nil
     }
 
     public func acknowledgeRecoveryKeySaved() {
@@ -395,6 +493,26 @@ public final class TypicaAuthStore {
                 deviceId: "apple-client"
             )
         )
+    }
+
+    private func setVaultServerSyncPending(
+        _ pending: Bool,
+        salt: String? = nil,
+        check: String? = nil
+    ) {
+        vaultServerSyncPending = pending
+        defaults.set(pending, forKey: DefaultsKeys.vaultServerSyncPending)
+        if pending {
+            if let salt, !salt.isEmpty {
+                defaults.set(salt, forKey: DefaultsKeys.pendingVaultSalt)
+            }
+            if let check, !check.isEmpty {
+                defaults.set(check, forKey: DefaultsKeys.pendingVaultKeyCheck)
+            }
+        } else {
+            defaults.removeObject(forKey: DefaultsKeys.pendingVaultSalt)
+            defaults.removeObject(forKey: DefaultsKeys.pendingVaultKeyCheck)
+        }
     }
 
     private func requireBearerToken() throws -> String {
