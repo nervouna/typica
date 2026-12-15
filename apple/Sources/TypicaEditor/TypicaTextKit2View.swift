@@ -2,6 +2,30 @@ import SwiftUI
 import TypicaCore
 import TypicaFFI
 
+struct TypicaSelectionRestyleState {
+    var lastActiveLineRange: NSRange?
+    var lastStyledSpanWindow: MarkdownStyledSpanWindow?
+
+    mutating func reset() {
+        lastActiveLineRange = nil
+        lastStyledSpanWindow = nil
+    }
+
+    mutating func shouldRestyleOnSelectionChange(in ns: NSString, selection: NSRange) -> Bool {
+        let clampedLoc = max(0, min(selection.location, ns.length))
+        let activeLine = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+        if activeLine != lastActiveLineRange {
+            lastActiveLineRange = activeLine
+            return true
+        }
+        if let window = lastStyledSpanWindow,
+           window.needsRefresh(for: selection, utf16Length: ns.length) {
+            return true
+        }
+        return false
+    }
+}
+
 #if canImport(AppKit)
 import AppKit
 
@@ -251,7 +275,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         private var currentTheme: WorkspaceTheme
         private weak var containerScrollView: NSScrollView?
         private weak var textView: TypicaMacTextView?
-        private var lastActiveLineRange: NSRange?
+        private var selectionRestyleState = TypicaSelectionRestyleState()
+        private(set) var restyleCount = 0
         private var lastContainerWidth: CGFloat = 0
         private var isSyncingFromView = false
         private var isSyncingFromSwiftUI = false
@@ -357,7 +382,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 currentItemId = itemId
                 if itemChanged {
                     textView.undoManager?.removeAllActions()
-                    lastActiveLineRange = nil
+                    selectionRestyleState.reset()
                 }
                 if textChanged {
                     textView.string = text
@@ -367,7 +392,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 let clampedLoc = max(0, min(selectionStart, ns.length))
                 let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
                 textView.setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
-                lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
                 restoreScrollOffset(scrollOffset)
                 isSyncingFromSwiftUI = false
@@ -431,10 +456,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             }
             let sel = textView.selectedRange()
             let ns = textView.string as NSString
-            let clampedLoc = max(0, min(sel.location, ns.length))
-            let activeLine = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
-            if activeLine != lastActiveLineRange {
-                lastActiveLineRange = activeLine
+            if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: sel) {
                 restyleDocument()
             }
             DispatchQueue.main.async { [weak self] in
@@ -526,7 +548,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             }
             let marked: NSRange? = textView.hasMarkedText() ? textView.markedRange() : nil
             isApplyingAttributes = true
-            attributeMapper.applyAttributes(
+            restyleCount += 1
+            selectionRestyleState.lastStyledSpanWindow = attributeMapper.applyAttributesWithWindow(
                 to: storage,
                 document: doc,
                 theme: currentTheme,
@@ -770,7 +793,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         private let keymapCoordinator: TypicaKeymapCoordinator
         private var currentTheme: WorkspaceTheme
         private weak var textView: TypicaIOSTextView?
-        private var lastActiveLineRange: NSRange?
+        private var selectionRestyleState = TypicaSelectionRestyleState()
+        private(set) var restyleCount = 0
         private var lastContainerWidth: CGFloat = 0
         private var isSyncingFromView = false
         private var isSyncingFromSwiftUI = false
@@ -858,7 +882,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 currentItemId = itemId
                 if itemChanged {
                     textView.undoManager?.removeAllActions()
-                    lastActiveLineRange = nil
+                    selectionRestyleState.reset()
                 }
                 if textChanged {
                     textView.text = text
@@ -868,7 +892,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 let clampedLoc = max(0, min(selectionStart, ns.length))
                 let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
                 textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
-                lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
                 if scrollOffset > 0 {
                     if let layoutManager = textView.textLayoutManager {
@@ -938,10 +962,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             }
             let sel = textView.selectedRange
             let ns = (textView.text ?? "") as NSString
-            let clampedLoc = max(0, min(sel.location, ns.length))
-            let activeLine = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
-            if activeLine != lastActiveLineRange {
-                lastActiveLineRange = activeLine
+            if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: sel) {
                 restyleDocument()
             }
             DispatchQueue.main.async { [weak self] in
@@ -1012,7 +1033,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 doc = nil
             }
             isApplyingAttributes = true
-            attributeMapper.applyAttributes(
+            restyleCount += 1
+            selectionRestyleState.lastStyledSpanWindow = attributeMapper.applyAttributesWithWindow(
                 to: textView.textStorage,
                 document: doc,
                 theme: currentTheme,
