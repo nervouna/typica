@@ -13,6 +13,17 @@ public protocol TypicaWorkspaceStoreObserver: AnyObject {
         didCommitItem detail: WorkspaceItemDetail
     )
     func workspaceStoreDidLockVault(_ store: TypicaWorkspaceStore)
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateFilterSelectedFolderId folderId: String?
+    )
+}
+
+public extension TypicaWorkspaceStoreObserver {
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateFilterSelectedFolderId folderId: String?
+    ) {}
 }
 
 private final class WeakStoreObserver {
@@ -116,10 +127,12 @@ public final class TypicaWorkspaceStore {
         pinnedOnlyFilter = false
         do {
             try reloadFilteredItems()
+            try refreshSearchHitsIfActive()
             lastError = nil
         } catch {
             lastError = error.localizedDescription
         }
+        notifyFilterUpdated()
     }
 
     public func selectTag(_ tagName: String?) {
@@ -132,6 +145,7 @@ public final class TypicaWorkspaceStore {
         } catch {
             lastError = error.localizedDescription
         }
+        notifyFilterUpdated()
     }
 
     public func selectPinnedFilter() {
@@ -144,6 +158,7 @@ public final class TypicaWorkspaceStore {
         } catch {
             lastError = error.localizedDescription
         }
+        notifyFilterUpdated()
     }
 
     public func selectItem(_ itemId: String?) {
@@ -456,16 +471,52 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    private func notifyFilterUpdated() {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStore(self, didUpdateFilterSelectedFolderId: selectedFolderId)
+        }
+    }
+
+    private func refreshSearchHitsIfActive() throws {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            searchHits = []
+            return
+        }
+        searchHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+    }
+
     private func reloadFilteredItems() throws {
+        let displayLimit = 200
         if let tagName = selectedTagName {
-            let all = try bridge.listItems(WorkspaceItemFilter(limit: 200))
+            let pageSize: UInt32 = 200
+            var offset: UInt32 = 0
             var matched: [WorkspaceItem] = []
-            for item in all {
-                if let detail = try bridge.getItem(id: item.id),
-                   detail.tags.contains(where: { $0.name == tagName }) {
-                    matched.append(detail.item)
+
+            while matched.count < displayLimit {
+                let page = try bridge.listItems(
+                    WorkspaceItemFilter(limit: pageSize, offset: offset)
+                )
+                if page.isEmpty {
+                    break
                 }
+                for item in page {
+                    if let detail = try bridge.getItem(id: item.id),
+                       detail.tags.contains(where: { $0.name == tagName }) {
+                        matched.append(detail.item)
+                        if matched.count >= displayLimit {
+                            break
+                        }
+                    }
+                }
+                if page.count < Int(pageSize) {
+                    break
+                }
+                offset += pageSize
             }
+
             items = matched
             return
         }
@@ -474,7 +525,7 @@ public final class TypicaWorkspaceStore {
             WorkspaceItemFilter(
                 folderId: selectedFolderId,
                 pinnedOnly: pinnedOnlyFilter,
-                limit: 200
+                limit: UInt32(displayLimit)
             )
         )
     }

@@ -106,8 +106,9 @@ public struct WorkspaceCommandDispatcher {
             let created = try store.createQuickCapture(
                 text: text,
                 kind: kind,
-                folderId: layout.selectedFolderId ?? store.selectedFolderId
+                folderId: store.selectedFolderId
             )
+            layout.selectedFolderId = store.selectedFolderId
             layout.applyItemDetail(created)
             return true
         } catch {
@@ -135,8 +136,9 @@ public struct WorkspaceCommandDispatcher {
                     let created = try store.createItem(
                         title: "Untitled Note",
                         content: "",
-                        folderId: layout.selectedFolderId ?? store.selectedFolderId
+                        folderId: store.selectedFolderId
                     )
+                    layout.selectedFolderId = store.selectedFolderId
                     layout.applyItemDetail(created)
                 } catch {
                     store.lastError = error.localizedDescription

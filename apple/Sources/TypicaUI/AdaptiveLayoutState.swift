@@ -60,6 +60,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
 
     public func bind(to store: TypicaWorkspaceStore) {
         store.addObserver(self)
+        selectedFolderId = store.selectedFolderId
         reconcile(with: store.selectedItemDetail)
     }
 
@@ -241,6 +242,13 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             redactLockedDraft()
             editorDraftBaseRevision = nil
         }
+    }
+
+    public func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateFilterSelectedFolderId folderId: String?
+    ) {
+        selectedFolderId = folderId
     }
 
     public func toggleSidebar() {
