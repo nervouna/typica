@@ -309,7 +309,12 @@ public final class MarkdownAttributeMapper {
             let windowStart = max(0, clampedLoc - windowRadius)
             let windowEnd = min(totalLen, activeEndLoc + windowRadius)
             let visibleSpans = document.spansInUtf16Range(start: UInt32(windowStart), end: UInt32(windowEnd))
-            spansToApply = Array(visibleSpans.prefix(Self.maxStyledSpans))
+            spansToApply = Self.prioritizedSpans(
+                from: visibleSpans,
+                selectionStart: clampedLoc,
+                selectionEnd: activeEndLoc,
+                limit: Self.maxStyledSpans
+            )
         } else {
             spansToApply = allSpans
         }
@@ -1000,5 +1005,51 @@ public final class MarkdownAttributeMapper {
             }
         }
         return NSRange(location: range.location, length: length)
+    }
+
+    private static func prioritizedSpans(
+        from visibleSpans: [FfiMarkdownSpan],
+        selectionStart: Int,
+        selectionEnd: Int,
+        limit: Int
+    ) -> [FfiMarkdownSpan] {
+        guard visibleSpans.count > limit else {
+            return visibleSpans
+        }
+        let selected = visibleSpans
+            .enumerated()
+            .sorted { lhs, rhs in
+                let distL = spanDistance(lhs.element, selectionStart: selectionStart, selectionEnd: selectionEnd)
+                let distR = spanDistance(rhs.element, selectionStart: selectionStart, selectionEnd: selectionEnd)
+                if distL != distR {
+                    return distL < distR
+                }
+                if lhs.element.utf16Start != rhs.element.utf16Start {
+                    return lhs.element.utf16Start < rhs.element.utf16Start
+                }
+                if lhs.element.utf16End != rhs.element.utf16End {
+                    return lhs.element.utf16End < rhs.element.utf16End
+                }
+                return lhs.offset < rhs.offset
+            }
+            .prefix(limit)
+            .sorted { $0.offset < $1.offset }
+        return selected.map(\.element)
+    }
+
+    private static func spanDistance(
+        _ span: FfiMarkdownSpan,
+        selectionStart: Int,
+        selectionEnd: Int
+    ) -> Int {
+        let start = Int(span.utf16Start)
+        let end = Int(span.utf16End)
+        if start > selectionEnd {
+            return start - selectionEnd
+        }
+        if end < selectionStart {
+            return selectionStart - end
+        }
+        return 0
     }
 }

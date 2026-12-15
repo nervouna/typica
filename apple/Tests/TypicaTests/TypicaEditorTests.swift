@@ -1007,7 +1007,10 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertEqual(attr.string, payload)
 
         #if canImport(AppKit)
+        let expectedEdited = String(repeating: "[", count: depth) + "y" + String(repeating: "](https://x)", count: depth)
         var boundText = payload
+        var didFulfillEdit = false
+        let textChangedExpectation = expectation(description: "boundText updated after adversarial edit")
         let editorStart = ContinuousClock.now
         let container = TypicaTextKit2View.makePlatformContainer(
             initialText: payload,
@@ -1020,7 +1023,13 @@ final class TypicaEditorTests: XCTestCase {
             initialText: payload,
             theme: .fallbackLight,
             keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
-            onTextChange: { boundText = $0 },
+            onTextChange: { updated in
+                boundText = updated
+                if !didFulfillEdit && updated == expectedEdited {
+                    didFulfillEdit = true
+                    textChangedExpectation.fulfill()
+                }
+            },
             onSelectionChange: { _, _ in },
             onScrollChange: { _ in },
             onFocusChange: { _ in },
@@ -1045,8 +1054,7 @@ final class TypicaEditorTests: XCTestCase {
         container.textView.replaceUTF16Range(NSRange(location: depth, length: 1), with: "y")
         let editElapsed = ContinuousClock.now - editStart
         XCTAssertLessThan(editElapsed, .seconds(1))
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-        let expectedEdited = String(repeating: "[", count: depth) + "y" + String(repeating: "](https://x)", count: depth)
+        wait(for: [textChangedExpectation], timeout: 2.0)
         XCTAssertEqual(container.textView.string, expectedEdited)
         XCTAssertEqual(boundText, expectedEdited)
 
@@ -1094,7 +1102,10 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertLessThan(ContinuousClock.now - flatAttrStart, .seconds(1))
         XCTAssertEqual(flatAttr.string, manyFlatLinks)
         #elseif canImport(UIKit)
+        let expectedEdited = String(repeating: "[", count: depth) + "y" + String(repeating: "](https://x)", count: depth)
         var boundText = payload
+        var didFulfillEdit = false
+        let textChangedExpectation = expectation(description: "boundText updated after adversarial edit")
         let editorStart = ContinuousClock.now
         let container = TypicaTextKit2View.makePlatformContainer(
             initialText: payload,
@@ -1107,7 +1118,13 @@ final class TypicaEditorTests: XCTestCase {
             initialText: payload,
             theme: .fallbackLight,
             keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
-            onTextChange: { boundText = $0 },
+            onTextChange: { updated in
+                boundText = updated
+                if !didFulfillEdit && updated == expectedEdited {
+                    didFulfillEdit = true
+                    textChangedExpectation.fulfill()
+                }
+            },
             onSelectionChange: { _, _ in },
             onScrollChange: { _ in },
             onFocusChange: { _ in },
@@ -1132,10 +1149,71 @@ final class TypicaEditorTests: XCTestCase {
         container.textView.replaceUTF16Range(NSRange(location: depth, length: 1), with: "y")
         let editElapsed = ContinuousClock.now - editStart
         XCTAssertLessThan(editElapsed, .seconds(1))
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-        let expectedEdited = String(repeating: "[", count: depth) + "y" + String(repeating: "](https://x)", count: depth)
+        wait(for: [textChangedExpectation], timeout: 2.0)
         XCTAssertEqual(container.textView.bufferText, expectedEdited)
         XCTAssertEqual(boundText, expectedEdited)
         #endif
+    }
+
+    func testWindowedSpanCapPrioritizesSpansNearActiveSelectionAtEndOfDocument() throws {
+        let source = String(repeating: "- *a*\n", count: 3_000)
+        let doc = FfiMarkdownDocument.parse(source: source)
+        XCTAssertGreaterThan(doc.spans().count, MarkdownAttributeMapper.maxStyledSpans)
+
+        let ns = source as NSString
+        let lastEmphasisRange = ns.range(of: "*a*", options: .backwards)
+        XCTAssertNotEqual(lastEmphasisRange.location, NSNotFound)
+        let caretLocation = lastEmphasisRange.location + 1
+
+        let mapper = MarkdownAttributeMapper()
+        let attr = mapper.attributedString(
+            for: source,
+            document: doc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: caretLocation, length: 0)
+        )
+        XCTAssertEqual(attr.string, source)
+
+        let activeEmphasisRole = attr.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: caretLocation,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(activeEmphasisRole, MarkdownSpanRole.emphasis.rawIdentifier)
+
+        let activeListRole = attr.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: lastEmphasisRange.location - 2,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(activeListRole, MarkdownSpanRole.listItem.rawIdentifier)
+
+        let activeFont = attr.attribute(.font, at: caretLocation, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertNotNil(activeFont)
+        #if canImport(AppKit)
+        XCTAssertTrue(activeFont?.fontDescriptor.symbolicTraits.contains(.italic) == true)
+        #elseif canImport(UIKit)
+        XCTAssertTrue(activeFont?.fontDescriptor.symbolicTraits.contains(.traitItalic) == true)
+        #endif
+
+        let activeDelimiterHidden = attr.attribute(
+            TypicaAttributedKeys.syntaxHidden,
+            at: lastEmphasisRange.location,
+            effectiveRange: nil
+        ) as? Bool
+        XCTAssertEqual(activeDelimiterHidden, false)
+
+        let attrAtEnd = mapper.attributedString(
+            for: source,
+            document: doc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: ns.length, length: 0)
+        )
+        let trailingEmphasisRole = attrAtEnd.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: caretLocation,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(trailingEmphasisRole, MarkdownSpanRole.emphasis.rawIdentifier)
     }
 }
