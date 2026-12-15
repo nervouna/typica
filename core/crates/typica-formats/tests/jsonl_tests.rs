@@ -201,3 +201,118 @@ fn jsonl_rejects_malformed_lines_and_forbidden_field_paths() {
     let err = query_jsonl_stream(Cursor::new(good), &forbidden_query).unwrap_err();
     assert!(matches!(err, FormatError::InvalidQuery(_)));
 }
+
+#[test]
+fn jsonl_exact_mixed_int_float_comparisons() {
+    let raw = [
+        "{\"id\":\"exact_f\",\"v\":9007199254740992}",
+        "{\"id\":\"plus_one\",\"v\":9007199254740993}",
+        "{\"id\":\"neg_minus_one\",\"v\":-9007199254740993}",
+        "{\"id\":\"u64_max\",\"v\":18446744073709551615}",
+        "{\"id\":\"one\",\"v\":1}",
+        "{\"id\":\"neg_one\",\"v\":-1}",
+    ]
+    .join("\n");
+
+    let run = |filters: Vec<JsonlFilter>| -> Vec<String> {
+        let query = JsonlQuery {
+            filters,
+            ..JsonlQuery::default()
+        };
+        query_jsonl_stream(Cursor::new(raw.as_bytes()), &query)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    assert_eq!(
+        run(vec![JsonlFilter {
+            field: "v".to_owned(),
+            op: JsonlFilterOp::Eq,
+            value: Some(json!(9_007_199_254_740_992.0_f64)),
+        }]),
+        vec!["exact_f"]
+    );
+    assert_eq!(
+        run(vec![JsonlFilter {
+            field: "v".to_owned(),
+            op: JsonlFilterOp::Gt,
+            value: Some(json!(9_007_199_254_740_992.0_f64)),
+        }]),
+        vec!["plus_one", "u64_max"]
+    );
+    assert_eq!(
+        run(vec![JsonlFilter {
+            field: "v".to_owned(),
+            op: JsonlFilterOp::Lte,
+            value: Some(json!(9_007_199_254_740_992.0_f64)),
+        }]),
+        vec!["exact_f", "neg_minus_one", "one", "neg_one"]
+    );
+    assert_eq!(
+        run(vec![JsonlFilter {
+            field: "v".to_owned(),
+            op: JsonlFilterOp::Lt,
+            value: Some(json!(-9_007_199_254_740_992.0_f64)),
+        }]),
+        vec!["neg_minus_one"]
+    );
+    assert_eq!(
+        run(vec![
+            JsonlFilter {
+                field: "v".to_owned(),
+                op: JsonlFilterOp::Gt,
+                value: Some(json!(18_446_744_073_709_549_568.0_f64)),
+            },
+            JsonlFilter {
+                field: "v".to_owned(),
+                op: JsonlFilterOp::Lt,
+                value: Some(json!(u64::MAX as f64)),
+            },
+        ]),
+        vec!["u64_max"]
+    );
+    assert_eq!(
+        run(vec![
+            JsonlFilter {
+                field: "v".to_owned(),
+                op: JsonlFilterOp::Gt,
+                value: Some(json!(-0.5_f64)),
+            },
+            JsonlFilter {
+                field: "v".to_owned(),
+                op: JsonlFilterOp::Lt,
+                value: Some(json!(1.5_f64)),
+            },
+        ]),
+        vec!["one"]
+    );
+    assert_eq!(
+        run(vec![
+            JsonlFilter {
+                field: "v".to_owned(),
+                op: JsonlFilterOp::Gt,
+                value: Some(json!(-1.5_f64)),
+            },
+            JsonlFilter {
+                field: "v".to_owned(),
+                op: JsonlFilterOp::Lt,
+                value: Some(json!(-0.5_f64)),
+            },
+        ]),
+        vec!["neg_one"]
+    );
+    assert_eq!(
+        run(vec![JsonlFilter {
+            field: "v".to_owned(),
+            op: JsonlFilterOp::In,
+            value: Some(json!([
+                9_007_199_254_740_992.0_f64,
+                -9_007_199_254_740_992.0_f64
+            ])),
+        }]),
+        vec!["exact_f"]
+    );
+}
