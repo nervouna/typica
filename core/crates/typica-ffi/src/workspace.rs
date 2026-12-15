@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -11,8 +12,8 @@ use typica_crypto::{
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
-    ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, Item, ItemCreate, ItemDetail,
-    ItemLink, ItemPatch, PushMutation, SyncEntityType, SyncOp,
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, Item, ItemCreate,
+    ItemDetail, ItemLink, ItemPatch, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -145,9 +146,95 @@ impl TypicaWorkspace {
         Ok(ids)
     }
 
+    fn list_all_items(&self, mut filter: ItemFilter) -> Result<Vec<Item>, FfiError> {
+        const PAGE_SIZE: usize = 200;
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            filter.limit = PAGE_SIZE;
+            filter.offset = offset;
+            let page = self.storage.list_items(&filter)?;
+            let count = page.len();
+            all.extend(page);
+            if count < PAGE_SIZE {
+                break;
+            }
+            offset += count;
+        }
+        Ok(all)
+    }
+
+    fn is_vault_folder(&self, folder_id: Option<&str>) -> Result<bool, FfiError> {
+        let mut current = folder_id.map(str::to_string);
+        let mut visited = HashSet::new();
+        while let Some(fid) = current {
+            if !visited.insert(fid.clone()) {
+                break;
+            }
+            let Some(folder) = self.storage.get_folder(&fid)? else {
+                break;
+            };
+            if folder.is_vault {
+                return Ok(true);
+            }
+            current = folder.parent_id;
+        }
+        Ok(false)
+    }
+
+    fn update_vault_index_for_detail(
+        &self,
+        detail: &ItemDetail,
+        title: String,
+        content_inline: Option<String>,
+    ) -> Result<(), FfiError> {
+        if detail.item.encryption_mode != EncryptionMode::E2eeV1 {
+            return Ok(());
+        }
+        if let Some(idx) = self.vault_index.lock().expect("vault idx lock").as_mut() {
+            let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+            let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
+            idx.upsert_decrypted_item_with_tag_ids(
+                &detail.item,
+                &DecryptedItemData {
+                    title,
+                    content_inline,
+                },
+                &tag_names,
+                &tag_ids,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn encrypt_inline_fields(
+        &self,
+        item_id: &str,
+        title: &str,
+        content_inline: Option<&str>,
+        locked_message: &str,
+    ) -> Result<(String, Option<String>, Value), FfiError> {
+        let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        let vmk = vmk_guard.as_ref().ok_or_else(|| FfiError::VaultLocked {
+            message: locked_message.to_string(),
+        })?;
+        let enc = encrypt_inline_item(vmk, DEFAULT_VAULT_KEY_ID, item_id, title, content_inline)?;
+        let meta_val = serde_json::to_value(&enc.encryption_meta)?;
+        Ok((
+            ENCRYPTED_TITLE_PLACEHOLDER.to_string(),
+            enc.content_inline,
+            meta_val,
+        ))
+    }
+
     fn sync_links_for_item(&self, item: &Item) -> Result<(), FfiError> {
         if item.encryption_mode == EncryptionMode::E2eeV1 {
             self.storage.set_item_links(&item.id, &[])?;
+            for bl in self.storage.get_backlinks(&item.id)? {
+                let _ =
+                    self.storage
+                        .delete_item_link(&bl.source_item_id, &item.id, bl.link_type)?;
+            }
             return Ok(());
         }
         let text = item.content_inline.as_deref().unwrap_or("");
@@ -156,7 +243,7 @@ impl TypicaWorkspace {
             self.storage.set_item_links(&item.id, &[])?;
             return Ok(());
         }
-        let all_items = self.storage.list_items(&ItemFilter::default())?;
+        let all_items = self.list_all_items(ItemFilter::default())?;
         let mut links = Vec::new();
         for ex in extracted {
             let target_norm = ex.target_id.trim();
@@ -517,29 +604,20 @@ impl TypicaWorkspace {
         let ts = now_ms();
         let item_id = input.id.unwrap_or(new_uuid()?);
         let kind: typica_model::ItemKind = input.kind.into();
-        let folder_is_vault = match input.folder_id.as_deref() {
-            Some(fid) => self.storage.get_folder(fid)?.is_some_and(|f| f.is_vault),
-            None => false,
-        };
+        let folder_is_vault = self.is_vault_folder(input.folder_id.as_deref())?;
         let should_encrypt = input.encrypt || folder_is_vault;
         let tag_ids = self.resolve_or_create_tag_ids(&input.tag_names, ts)?;
 
         let (stored_title, stored_content, enc_mode, enc_meta, stored_tags) = if should_encrypt {
-            let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-            let vmk = vmk_guard.as_ref().ok_or_else(|| FfiError::VaultLocked {
-                message: "vault must be unlocked before creating E2EE items".to_string(),
-            })?;
-            let enc = encrypt_inline_item(
-                vmk,
-                DEFAULT_VAULT_KEY_ID,
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
                 &item_id,
                 &input.title,
                 input.content_inline.as_deref(),
+                "vault must be unlocked before creating E2EE items",
             )?;
-            let meta_val = serde_json::to_value(&enc.encryption_meta)?;
             (
-                Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
-                enc.content_inline,
+                Some(ph),
+                enc_content,
                 EncryptionMode::E2eeV1,
                 Some(meta_val),
                 None,
@@ -585,19 +663,7 @@ impl TypicaWorkspace {
         )?;
 
         self.sync_links_for_item(&detail.item)?;
-        if should_encrypt
-            && let Some(idx) = self.vault_index.lock().expect("vault idx lock").as_mut()
-        {
-            idx.upsert_decrypted_item_with_tag_ids(
-                &detail.item,
-                &DecryptedItemData {
-                    title: input.title,
-                    content_inline: input.content_inline,
-                },
-                &input.tag_names,
-                &tag_ids,
-            )?;
-        }
+        self.update_vault_index_for_detail(&detail, input.title, input.content_inline)?;
         self.enqueue_item_upsert(&detail, None, ts)?;
         let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
         self.to_ffi_detail(reloaded)
@@ -631,12 +697,35 @@ impl TypicaWorkspace {
         actor: String,
     ) -> Result<FfiItemDetail, FfiError> {
         let _ = patch.archived;
+        if patch.clear_folder && patch.folder_id.is_some() {
+            return Err(FfiError::InvalidInput {
+                message: "clear_folder and folder_id cannot both be set".to_string(),
+            });
+        }
         let existing = self
             .storage
             .get_item_detail(&id)?
             .ok_or_else(|| FfiError::NotFound {
                 message: format!("item not found: {id}"),
             })?;
+        let effective_folder_id = if patch.clear_folder {
+            None
+        } else {
+            patch
+                .folder_id
+                .as_deref()
+                .or(existing.item.folder_id.as_deref())
+        };
+        let dest_is_vault = self.is_vault_folder(effective_folder_id)?;
+        let was_e2ee = existing.item.encryption_mode == EncryptionMode::E2eeV1;
+        let should_be_e2ee = was_e2ee || dest_is_vault;
+
+        if !was_e2ee && dest_is_vault && existing.item.blob_sha256.is_some() {
+            return Err(FfiError::InvalidInput {
+                message: "cannot move unencrypted blob-backed item into a vault folder".to_string(),
+            });
+        }
+
         let ts = now_ms();
         let next_tag_ids = patch
             .tag_names
@@ -650,38 +739,62 @@ impl TypicaWorkspace {
             patch.folder_id.map(Some)
         };
 
-        let is_e2ee = existing.item.encryption_mode == EncryptionMode::E2eeV1;
-        let (title_patch, content_patch, meta_patch, plain_view) = if is_e2ee {
-            let dec = self.decrypt_for_ffi(&existing.item)?;
-            if dec.locked {
-                return Err(FfiError::VaultLocked {
-                    message: "vault must be unlocked to edit an E2EE item".to_string(),
-                });
-            }
-            let next_title = patch.title.unwrap_or_else(|| dec.title.unwrap_or_default());
+        let (
+            title_patch,
+            content_patch,
+            enc_mode_patch,
+            meta_patch,
+            ai_status_patch,
+            extracted_patch,
+            plain_view,
+        ) = if should_be_e2ee {
+            let (current_title, current_content) = if was_e2ee {
+                let dec = self.decrypt_for_ffi(&existing.item)?;
+                if dec.locked {
+                    return Err(FfiError::VaultLocked {
+                        message: "vault must be unlocked to edit an E2EE item".to_string(),
+                    });
+                }
+                (dec.title.unwrap_or_default(), dec.content.unwrap_or(None))
+            } else {
+                (
+                    existing.item.title.clone(),
+                    existing.item.content_inline.clone(),
+                )
+            };
+            let next_title = patch.title.unwrap_or(current_title);
             let next_content = if patch.clear_content {
                 None
             } else if patch.content_inline.is_some() {
                 patch.content_inline
             } else {
-                dec.content.unwrap_or(None)
+                current_content
             };
-            let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-            let vmk = vmk_guard.as_ref().ok_or_else(|| FfiError::VaultLocked {
-                message: "vault locked".to_string(),
-            })?;
-            let enc = encrypt_inline_item(
-                vmk,
-                DEFAULT_VAULT_KEY_ID,
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
                 &existing.item.id,
                 &next_title,
                 next_content.as_deref(),
+                if was_e2ee {
+                    "vault locked"
+                } else {
+                    "vault must be unlocked before moving items into a vault folder"
+                },
             )?;
-            let meta_val = serde_json::to_value(&enc.encryption_meta)?;
             (
-                Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
-                Some(enc.content_inline),
+                Some(ph),
+                Some(enc_content),
+                if was_e2ee {
+                    None
+                } else {
+                    Some(EncryptionMode::E2eeV1)
+                },
                 Some(Some(meta_val)),
+                if was_e2ee {
+                    None
+                } else {
+                    Some(AiIndexStatus::Disabled)
+                },
+                if was_e2ee { None } else { Some(None) },
                 Some((next_title, next_content)),
             )
         } else {
@@ -690,7 +803,7 @@ impl TypicaWorkspace {
             } else {
                 patch.content_inline.map(Some)
             };
-            (patch.title, content_p, None, None)
+            (patch.title, content_p, None, None, None, None, None)
         };
 
         let updated = self.storage.patch_item(
@@ -704,10 +817,10 @@ impl TypicaWorkspace {
                 content_inline: content_patch,
                 blob_sha256: None,
                 metadata: None,
-                extracted_text: None,
-                encryption_mode: None,
+                extracted_text: extracted_patch,
+                encryption_mode: enc_mode_patch,
                 encryption_meta: meta_patch,
-                ai_index_status: None,
+                ai_index_status: ai_status_patch,
                 pinned: patch.pinned,
                 tags: None,
                 tag_ids: next_tag_ids,
@@ -717,21 +830,8 @@ impl TypicaWorkspace {
         )?;
 
         self.sync_links_for_item(&updated.item)?;
-        if is_e2ee
-            && let Some((plain_title, plain_content)) = plain_view
-            && let Some(idx) = self.vault_index.lock().expect("vault idx lock").as_mut()
-        {
-            let t_names: Vec<String> = updated.tags.iter().map(|t| t.name.clone()).collect();
-            let t_ids: Vec<String> = updated.tags.iter().map(|t| t.id.clone()).collect();
-            idx.upsert_decrypted_item_with_tag_ids(
-                &updated.item,
-                &DecryptedItemData {
-                    title: plain_title,
-                    content_inline: plain_content,
-                },
-                &t_names,
-                &t_ids,
-            )?;
+        if let Some((plain_title, plain_content)) = plain_view {
+            self.update_vault_index_for_detail(&updated, plain_title, plain_content)?;
         }
         self.enqueue_item_upsert(&updated, Some(existing.item.revision), ts)?;
         self.to_ffi_detail(updated)
@@ -784,26 +884,112 @@ impl TypicaWorkspace {
             .ok_or_else(|| FfiError::NotFound {
                 message: format!("item not found: {item_id}"),
             })?;
+        let target_rev = self
+            .storage
+            .get_item_revision(&item_id, revision)?
+            .ok_or_else(|| FfiError::NotFound {
+                message: format!("item revision not found: {item_id}@{revision}"),
+            })?;
+        let in_vault = self.is_vault_folder(existing.folder_id.as_deref())?;
+        let was_or_is_e2ee = existing.encryption_mode == EncryptionMode::E2eeV1
+            || target_rev.encryption_mode == EncryptionMode::E2eeV1
+            || in_vault;
+        if was_or_is_e2ee && !self.is_vault_unlocked() {
+            return Err(FfiError::VaultLocked {
+                message: "vault must be unlocked before restoring an E2EE or vault item revision"
+                    .to_string(),
+            });
+        }
+
         let ts = now_ms();
+        let should_encrypt_plain_rev = (in_vault
+            || existing.encryption_mode == EncryptionMode::E2eeV1)
+            && target_rev.encryption_mode == EncryptionMode::None;
+        if should_encrypt_plain_rev {
+            if in_vault && target_rev.blob_sha256.is_some() {
+                return Err(FfiError::InvalidInput {
+                    message:
+                        "cannot restore unencrypted blob-backed revision inside a vault folder"
+                            .to_string(),
+                });
+            }
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                &item_id,
+                &target_rev.title,
+                target_rev.content_inline.as_deref(),
+                "vault must be unlocked before restoring into a vault folder",
+            )?;
+            let restored = if existing.deleted_at.is_none() {
+                self.storage.patch_item(
+                    &item_id,
+                    ItemPatch {
+                        base_revision: existing.revision,
+                        folder_id: None,
+                        kind: target_rev.kind,
+                        mime_type: target_rev.mime_type,
+                        title: Some(ph),
+                        content_inline: Some(enc_content),
+                        blob_sha256: Some(target_rev.blob_sha256),
+                        metadata: Some(target_rev.metadata),
+                        extracted_text: Some(None),
+                        encryption_mode: Some(EncryptionMode::E2eeV1),
+                        encryption_meta: Some(Some(meta_val)),
+                        ai_index_status: Some(AiIndexStatus::Disabled),
+                        pinned: None,
+                        tags: None,
+                        tag_ids: None,
+                    },
+                    &actor,
+                    ts,
+                )?
+            } else {
+                let raw_restored = self
+                    .storage
+                    .restore_item_revision(&item_id, revision, &actor, ts)?;
+                self.storage.patch_item(
+                    &item_id,
+                    ItemPatch {
+                        base_revision: raw_restored.item.revision,
+                        folder_id: None,
+                        kind: None,
+                        mime_type: None,
+                        title: Some(ph),
+                        content_inline: Some(enc_content),
+                        blob_sha256: None,
+                        metadata: None,
+                        extracted_text: Some(None),
+                        encryption_mode: Some(EncryptionMode::E2eeV1),
+                        encryption_meta: Some(Some(meta_val)),
+                        ai_index_status: Some(AiIndexStatus::Disabled),
+                        pinned: None,
+                        tags: None,
+                        tag_ids: None,
+                    },
+                    &actor,
+                    ts,
+                )?
+            };
+            self.sync_links_for_item(&restored.item)?;
+            self.update_vault_index_for_detail(
+                &restored,
+                target_rev.title,
+                target_rev.content_inline,
+            )?;
+            self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
+            return self.to_ffi_detail(restored);
+        }
+
         let restored = self
             .storage
             .restore_item_revision(&item_id, revision, &actor, ts)?;
         self.sync_links_for_item(&restored.item)?;
         if restored.item.encryption_mode == EncryptionMode::E2eeV1 {
             let dec = self.decrypt_for_ffi(&restored.item)?;
-            if !dec.locked
-                && let Some(idx) = self.vault_index.lock().expect("vault idx lock").as_mut()
-            {
-                let t_names: Vec<String> = restored.tags.iter().map(|t| t.name.clone()).collect();
-                let t_ids: Vec<String> = restored.tags.iter().map(|t| t.id.clone()).collect();
-                idx.upsert_decrypted_item_with_tag_ids(
-                    &restored.item,
-                    &DecryptedItemData {
-                        title: dec.title.unwrap_or_default(),
-                        content_inline: dec.content.unwrap_or(None),
-                    },
-                    &t_names,
-                    &t_ids,
+            if !dec.locked {
+                self.update_vault_index_for_detail(
+                    &restored,
+                    dec.title.unwrap_or_default(),
+                    dec.content.unwrap_or(None),
                 )?;
             }
         }
@@ -848,21 +1034,53 @@ impl TypicaWorkspace {
     }
 
     pub fn setup_vault(&self, passphrase: String) -> Result<FfiVaultSetupResult, FfiError> {
+        let has_salt = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_SALT)?
+            .is_some();
+        let has_check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .is_some();
+        if has_salt || has_check {
+            return Err(FfiError::Conflict {
+                message: "vault is already configured".to_string(),
+            });
+        }
+        let has_encrypted = !self
+            .storage
+            .list_items(&ItemFilter {
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                include_deleted: true,
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })?
+            .is_empty();
+        if has_encrypted {
+            return Err(FfiError::Conflict {
+                message: "cannot initialize vault credentials when encrypted items already exist"
+                    .to_string(),
+            });
+        }
+
         let bundle = setup_vault_credentials(&passphrase, KdfParams::interactive())?;
+        let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
+        let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
+        let idx = VaultSearchIndex::unlock_from_storage(&self.storage, &bundle.vmk)?;
         let ts = now_ms();
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
-        let idx = VaultSearchIndex::unlock_from_storage(&self.storage, &bundle.vmk)?;
         *self.vault_vmk.lock().expect("vmk lock") = Some(bundle.vmk);
         *self.vault_index.lock().expect("vault idx lock") = Some(idx);
 
         Ok(FfiVaultSetupResult {
             vault_kdf_salt: bundle.vault_kdf_salt,
             vault_key_check: bundle.vault_key_check,
-            recovery_key_mnemonic: bundle.recovery_key.to_mnemonic()?,
-            recovery_key_base32: bundle.recovery_key.to_base32_grouped(),
+            recovery_key_mnemonic,
+            recovery_key_base32,
         })
     }
 

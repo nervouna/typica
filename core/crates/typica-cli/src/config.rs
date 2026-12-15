@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +15,7 @@ use typica_model::{
     ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemDetail, ItemKind, ItemLink, ModelError,
     PushMutation, SyncEntityType, SyncOp,
 };
-use typica_storage::{Storage, VaultSearchIndex};
+use typica_storage::{ItemFilter, Storage, VaultSearchIndex};
 
 pub const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
 pub const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
@@ -245,12 +246,38 @@ pub fn unlock_vault_context(
     Ok((vmk, index))
 }
 
+pub fn list_all_items(storage: &Storage, mut filter: ItemFilter) -> Result<Vec<Item>, CliError> {
+    const PAGE_SIZE: usize = 200;
+    let mut all = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        filter.limit = PAGE_SIZE;
+        filter.offset = offset;
+        let page = storage.list_items(&filter)?;
+        let count = page.len();
+        all.extend(page);
+        if count < PAGE_SIZE {
+            break;
+        }
+        offset += count;
+    }
+    Ok(all)
+}
+
 pub fn is_vault_folder(storage: &Storage, folder_id: Option<&str>) -> Result<bool, CliError> {
-    let Some(fid) = folder_id else {
-        return Ok(false);
-    };
-    if let Some(folder) = storage.get_folder(fid)? {
-        return Ok(folder.is_vault);
+    let mut current = folder_id.map(str::to_string);
+    let mut visited = HashSet::new();
+    while let Some(fid) = current {
+        if !visited.insert(fid.clone()) {
+            break;
+        }
+        let Some(folder) = storage.get_folder(&fid)? else {
+            break;
+        };
+        if folder.is_vault {
+            return Ok(true);
+        }
+        current = folder.parent_id;
     }
     Ok(false)
 }
@@ -262,6 +289,9 @@ pub fn sync_links_for_item(
 ) -> Result<(), CliError> {
     if item.encryption_mode == EncryptionMode::E2eeV1 {
         storage.set_item_links(&item.id, &[])?;
+        for bl in storage.get_backlinks(&item.id)? {
+            let _ = storage.delete_item_link(&bl.source_item_id, &item.id, bl.link_type)?;
+        }
         return Ok(());
     }
     let text = content_override
@@ -272,7 +302,7 @@ pub fn sync_links_for_item(
         storage.set_item_links(&item.id, &[])?;
         return Ok(());
     }
-    let all_items = storage.list_items(&Default::default())?;
+    let all_items = list_all_items(storage, ItemFilter::default())?;
     let mut links = Vec::new();
     for ex in extracted {
         let target_norm = ex.target_id.trim();

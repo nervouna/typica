@@ -3,12 +3,15 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use typica_crypto::VaultMasterKey;
-use typica_model::{ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate, ItemPatch};
+use typica_model::{
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate, ItemLinkNeighbor,
+    ItemPatch,
+};
 use typica_storage::{DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex};
 
 use crate::config::{
     CliError, decrypt_item_fields, encrypt_item_fields, enqueue_item_delete, enqueue_item_upsert,
-    into_decrypted_data, is_vault_folder, new_uuid, now_ms, parse_item_kind,
+    into_decrypted_data, is_vault_folder, list_all_items, new_uuid, now_ms, parse_item_kind,
     resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context,
 };
 use crate::query::{
@@ -94,7 +97,10 @@ impl McpState {
 
     fn ensure_item_accessible(&self, item: &Item) -> Result<(), CliError> {
         self.check_folder_scope(item.folder_id.as_deref())?;
-        if item.encryption_mode == EncryptionMode::E2eeV1 && self.vmk.is_none() {
+        if self.vmk.is_none()
+            && (item.encryption_mode == EncryptionMode::E2eeV1
+                || is_vault_folder(&self.storage, item.folder_id.as_deref())?)
+        {
             return Err(CliError::VaultLocked(
                 "vault is locked: E2EE item is isolated unless --unlock-vault is enabled"
                     .to_string(),
@@ -111,6 +117,55 @@ impl McpState {
             ));
         }
         Ok(())
+    }
+
+    fn is_item_accessible_in_scope(
+        &self,
+        item_id: &str,
+        folder_id: Option<&str>,
+        encryption_mode: Option<EncryptionMode>,
+        allowed: Option<&HashSet<String>>,
+    ) -> Result<bool, CliError> {
+        if let Some(allowed_set) = allowed
+            && !folder_id.is_some_and(|fid| allowed_set.contains(fid))
+        {
+            return Ok(false);
+        }
+        if self.vmk.is_none() {
+            if is_vault_folder(&self.storage, folder_id)? {
+                return Ok(false);
+            }
+            let enc = match encryption_mode {
+                Some(mode) => mode,
+                None => match self.storage.get_item(item_id)? {
+                    Some(item) => item.encryption_mode,
+                    None => return Ok(false),
+                },
+            };
+            if enc == EncryptionMode::E2eeV1 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn filter_accessible_links(
+        &self,
+        links: Vec<ItemLinkNeighbor>,
+    ) -> Result<Vec<ItemLinkNeighbor>, CliError> {
+        let allowed = self.allowed_folder_ids()?;
+        let mut out = Vec::with_capacity(links.len());
+        for link in links {
+            if self.is_item_accessible_in_scope(
+                &link.item.id,
+                link.item.folder_id.as_deref(),
+                None,
+                allowed.as_ref(),
+            )? {
+                out.push(link);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -346,18 +401,12 @@ fn tool_search_items(state: &McpState, args: &Value) -> Result<Value, ToolDispat
     let allowed = state.allowed_folder_ids()?;
     let mut hits = Vec::new();
     for hit in res.results {
-        if let Some(allowed_set) = &allowed
-            && !hit
-                .folder_id
-                .as_deref()
-                .is_some_and(|fid| allowed_set.contains(fid))
-        {
-            continue;
-        }
-        if state.vmk.is_none()
-            && let Some(item) = state.storage.get_item(&hit.item_id)?
-            && item.encryption_mode == EncryptionMode::E2eeV1
-        {
+        if !state.is_item_accessible_in_scope(
+            &hit.item_id,
+            hit.folder_id.as_deref(),
+            Some(hit.encryption_mode),
+            allowed.as_ref(),
+        )? {
             continue;
         }
         hits.push(json!({
@@ -402,6 +451,9 @@ fn tool_get_item(state: &McpState, args: &Value) -> Result<Value, ToolDispatchEr
         None => (Value::Null, false, 0, None),
     };
 
+    let backlinks = state.filter_accessible_links(detail.backlinks)?;
+    let outgoing_links = state.filter_accessible_links(detail.outgoing_links)?;
+
     Ok(json!({
         "id": detail.item.id,
         "title": dec.title,
@@ -409,8 +461,8 @@ fn tool_get_item(state: &McpState, args: &Value) -> Result<Value, ToolDispatchEr
         "mime_type": detail.item.mime_type,
         "folder_id": detail.item.folder_id,
         "tags": detail.tags,
-        "backlinks": detail.backlinks,
-        "outgoing_links": detail.outgoing_links,
+        "backlinks": backlinks,
+        "outgoing_links": outgoing_links,
         "content": content_val,
         "truncated": truncated,
         "total_chars": total_chars,
@@ -486,26 +538,26 @@ fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatch
         .min(200) as usize;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
-    let raw_items = state.storage.list_items(&ItemFilter {
-        folder_id,
-        kind,
-        pinned: pinned_only.then_some(true),
-        include_deleted: false,
-        ..Default::default()
-    })?;
+    let raw_items = list_all_items(
+        &state.storage,
+        ItemFilter {
+            folder_id,
+            kind,
+            pinned: pinned_only.then_some(true),
+            include_deleted: false,
+            ..Default::default()
+        },
+    )?;
 
     let allowed = state.allowed_folder_ids()?;
     let mut visible = Vec::new();
     for item in raw_items {
-        if let Some(allowed_set) = &allowed
-            && !item
-                .folder_id
-                .as_deref()
-                .is_some_and(|fid| allowed_set.contains(fid))
-        {
-            continue;
-        }
-        if item.encryption_mode == EncryptionMode::E2eeV1 && state.vmk.is_none() {
+        if !state.is_item_accessible_in_scope(
+            &item.id,
+            item.folder_id.as_deref(),
+            Some(item.encryption_mode),
+            allowed.as_ref(),
+        )? {
             continue;
         }
         let detail = state.storage.get_item_detail(&item.id)?;
@@ -546,18 +598,18 @@ fn tool_list_folders(state: &McpState, args: &Value) -> Result<Value, ToolDispat
     let parent_id = args.get("parent_id").and_then(Value::as_str);
     let folders = state.storage.list_folders(parent_id, false)?;
     let allowed = state.allowed_folder_ids()?;
-    let filtered: Vec<_> = folders
-        .into_iter()
-        .filter(|f| {
-            if f.is_vault && state.vmk.is_none() {
-                return false;
-            }
-            if let Some(allowed_set) = &allowed {
-                return allowed_set.contains(&f.id);
-            }
-            true
-        })
-        .collect();
+    let mut filtered = Vec::new();
+    for f in folders {
+        if state.vmk.is_none() && (f.is_vault || is_vault_folder(&state.storage, Some(&f.id))?) {
+            continue;
+        }
+        if let Some(allowed_set) = &allowed
+            && !allowed_set.contains(&f.id)
+        {
+            continue;
+        }
+        filtered.push(f);
+    }
     Ok(json!({ "folders": filtered }))
 }
 
@@ -755,6 +807,22 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         }
     };
 
+    let effective_folder_id = match &folder_patch {
+        None => existing.item.folder_id.as_deref(),
+        Some(None) => None,
+        Some(Some(fid)) => Some(fid.as_str()),
+    };
+    let dest_is_vault = is_vault_folder(&state.storage, effective_folder_id)?;
+    let was_e2ee = existing.item.encryption_mode == EncryptionMode::E2eeV1;
+    let should_be_e2ee = was_e2ee || dest_is_vault;
+
+    if !was_e2ee && dest_is_vault && existing.item.blob_sha256.is_some() {
+        return Err(CliError::InvalidInput(
+            "cannot move unencrypted blob-backed item into a vault folder".to_string(),
+        )
+        .into());
+    }
+
     let ts = now_ms();
     let next_tag_ids = if let Some(arr) = args.get("tags").and_then(Value::as_array) {
         let names: Vec<String> = arr
@@ -767,8 +835,14 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         None
     };
 
-    let is_e2ee = existing.item.encryption_mode == EncryptionMode::E2eeV1;
-    let (patch_title, patch_content, patch_enc_meta) = if is_e2ee {
+    let (
+        patch_title,
+        patch_content,
+        patch_enc_mode,
+        patch_enc_meta,
+        patch_ai_status,
+        patch_extracted_text,
+    ) = if should_be_e2ee {
         let vmk = state
             .vmk
             .as_ref()
@@ -782,7 +856,18 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         (
             Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
             Some(enc_content),
+            if was_e2ee {
+                None
+            } else {
+                Some(EncryptionMode::E2eeV1)
+            },
             Some(Some(meta)),
+            if was_e2ee {
+                None
+            } else {
+                Some(AiIndexStatus::Disabled)
+            },
+            if was_e2ee { None } else { Some(None) },
         )
     } else {
         (
@@ -790,6 +875,9 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
                 .and_then(Value::as_str)
                 .map(str::to_string),
             next_body_opt.map(Some),
+            None,
+            None,
+            None,
             None,
         )
     };
@@ -801,11 +889,11 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         blob_sha256: None,
         mime_type: None,
         metadata: None,
-        extracted_text: None,
+        extracted_text: patch_extracted_text,
         folder_id: folder_patch,
-        encryption_mode: None,
+        encryption_mode: patch_enc_mode,
         encryption_meta: patch_enc_meta,
-        ai_index_status: None,
+        ai_index_status: patch_ai_status,
         pinned: args.get("pinned").and_then(Value::as_bool),
         tags: None,
         tag_ids: next_tag_ids.clone(),
@@ -815,7 +903,7 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     let updated = state.storage.patch_item(item_id, patch, MCP_ACTOR, ts)?;
     sync_links_for_item(&state.storage, &updated.item, None)?;
 
-    if is_e2ee && let Some(idx) = state.vault_index.as_mut() {
+    if should_be_e2ee && let Some(idx) = state.vault_index.as_mut() {
         let tag_id_refs: Vec<String> = updated.tags.iter().map(|t| t.id.clone()).collect();
         let tag_name_refs: Vec<String> = updated.tags.iter().map(|t| t.name.clone()).collect();
         idx.upsert_decrypted_item_with_tag_ids(
@@ -876,8 +964,8 @@ fn tool_get_backlinks(state: &McpState, args: &Value) -> Result<Value, ToolDispa
         .ok_or_else(|| CliError::NotFound(format!("item not found: {item_id}")))?;
     state.ensure_item_accessible(&item)?;
 
-    let backlinks = state.storage.get_backlinks(item_id)?;
-    let outgoing = state.storage.get_outgoing_links(item_id)?;
+    let backlinks = state.filter_accessible_links(state.storage.get_backlinks(item_id)?)?;
+    let outgoing = state.filter_accessible_links(state.storage.get_outgoing_links(item_id)?)?;
     Ok(json!({
         "item_id": item_id,
         "backlinks": backlinks,
@@ -911,8 +999,87 @@ fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, To
         .get_item(item_id)?
         .ok_or_else(|| CliError::NotFound(format!("item not found: {item_id}")))?;
     state.ensure_item_accessible(&existing)?;
+    let target_rev = state
+        .storage
+        .get_item_revision(item_id, revision)?
+        .ok_or_else(|| {
+            CliError::NotFound(format!("item revision not found: {item_id}@{revision}"))
+        })?;
+    let in_vault = is_vault_folder(&state.storage, existing.folder_id.as_deref())?;
+    let needs_vault = existing.encryption_mode == EncryptionMode::E2eeV1
+        || target_rev.encryption_mode == EncryptionMode::E2eeV1
+        || in_vault;
+    if needs_vault && state.vmk.is_none() {
+        return Err(CliError::VaultLocked(
+            "vault is locked: cannot restore E2EE or vault revision without --unlock-vault"
+                .to_string(),
+        )
+        .into());
+    }
 
     let ts = now_ms();
+    let should_encrypt_plain_rev = (in_vault || existing.encryption_mode == EncryptionMode::E2eeV1)
+        && target_rev.encryption_mode == EncryptionMode::None;
+    if should_encrypt_plain_rev {
+        if in_vault && target_rev.blob_sha256.is_some() {
+            return Err(CliError::InvalidInput(
+                "cannot restore unencrypted blob-backed revision inside a vault folder".to_string(),
+            )
+            .into());
+        }
+        let vmk = state
+            .vmk
+            .as_ref()
+            .ok_or_else(|| CliError::VaultLocked("vault is locked".to_string()))?;
+        let (ph, enc_content, meta) = encrypt_item_fields(
+            vmk,
+            item_id,
+            &target_rev.title,
+            target_rev.content_inline.as_deref(),
+        )?;
+        let restored = state.storage.patch_item(
+            item_id,
+            ItemPatch {
+                base_revision: existing.revision,
+                folder_id: None,
+                kind: target_rev.kind,
+                mime_type: target_rev.mime_type,
+                title: Some(ph),
+                content_inline: Some(enc_content),
+                blob_sha256: Some(target_rev.blob_sha256),
+                metadata: Some(target_rev.metadata),
+                extracted_text: Some(None),
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(meta)),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            MCP_ACTOR,
+            ts,
+        )?;
+        sync_links_for_item(&state.storage, &restored.item, None)?;
+        if let Some(idx) = state.vault_index.as_mut() {
+            let tag_ids: Vec<String> = restored.tags.iter().map(|t| t.id.clone()).collect();
+            let tag_names: Vec<String> = restored.tags.iter().map(|t| t.name.clone()).collect();
+            idx.upsert_decrypted_item_with_tag_ids(
+                &restored.item,
+                &into_decrypted_data(target_rev.title.clone(), target_rev.content_inline.clone()),
+                &tag_names,
+                &tag_ids,
+            )?;
+        }
+        enqueue_item_upsert(&state.storage, &restored, Some(existing.revision), ts)?;
+        return Ok(json!({
+            "id": restored.item.id,
+            "title": target_rev.title,
+            "revision": restored.item.revision,
+            "restored_from_revision": revision,
+            "updated_at": restored.item.updated_at
+        }));
+    }
+
     let restored = state
         .storage
         .restore_item_revision(item_id, revision, MCP_ACTOR, ts)?;
@@ -947,43 +1114,45 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
     };
 
     if uri == "typica://recent" {
-        match state.storage.list_items(&ItemFilter {
-            include_deleted: false,
-            ..Default::default()
-        }) {
+        match list_all_items(
+            &state.storage,
+            ItemFilter {
+                include_deleted: false,
+                ..Default::default()
+            },
+        ) {
             Ok(items) => {
                 let allowed = match state.allowed_folder_ids() {
                     Ok(a) => a,
                     Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
                 };
-                let recent: Vec<Value> = items
-                    .into_iter()
-                    .filter(|item| {
-                        if let Some(set) = &allowed
-                            && !item
-                                .folder_id
-                                .as_deref()
-                                .is_some_and(|fid| set.contains(fid))
-                        {
-                            return false;
-                        }
-                        !(item.encryption_mode == EncryptionMode::E2eeV1 && state.vmk.is_none())
-                    })
-                    .take(25)
-                    .map(|item| {
-                        let title = decrypt_item_fields(state.vmk.as_ref(), &item)
-                            .map(|d| d.title)
-                            .unwrap_or(item.title);
-                        json!({
-                            "id": item.id,
-                            "title": title,
-                            "kind": item.kind,
-                            "folder_id": item.folder_id,
-                            "revision": item.revision,
-                            "updated_at": item.updated_at
-                        })
-                    })
-                    .collect();
+                let mut recent = Vec::new();
+                for item in items {
+                    match state.is_item_accessible_in_scope(
+                        &item.id,
+                        item.folder_id.as_deref(),
+                        Some(item.encryption_mode),
+                        allowed.as_ref(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
+                    }
+                    let title = decrypt_item_fields(state.vmk.as_ref(), &item)
+                        .map(|d| d.title)
+                        .unwrap_or(item.title);
+                    recent.push(json!({
+                        "id": item.id,
+                        "title": title,
+                        "kind": item.kind,
+                        "folder_id": item.folder_id,
+                        "revision": item.revision,
+                        "updated_at": item.updated_at
+                    }));
+                    if recent.len() >= 25 {
+                        break;
+                    }
+                }
                 return jsonrpc_ok(
                     req_id,
                     json!({
@@ -1040,41 +1209,41 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
             Ok(a) => a,
             Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
         };
-        let items = match state.storage.list_items(&ItemFilter {
-            folder_id: target_folder,
-            include_deleted: false,
-            ..Default::default()
-        }) {
+        let items = match list_all_items(
+            &state.storage,
+            ItemFilter {
+                folder_id: target_folder,
+                include_deleted: false,
+                ..Default::default()
+            },
+        ) {
             Ok(list) => list,
             Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
         };
-        let payload: Vec<Value> = items
-            .into_iter()
-            .filter(|item| {
-                if let Some(set) = &allowed
-                    && !item
-                        .folder_id
-                        .as_deref()
-                        .is_some_and(|fid| set.contains(fid))
-                {
-                    return false;
-                }
-                !(item.encryption_mode == EncryptionMode::E2eeV1 && state.vmk.is_none())
-            })
-            .map(|item| {
-                let title = decrypt_item_fields(state.vmk.as_ref(), &item)
-                    .map(|d| d.title)
-                    .unwrap_or(item.title);
-                json!({
-                    "id": item.id,
-                    "title": title,
-                    "kind": item.kind,
-                    "folder_id": item.folder_id,
-                    "revision": item.revision,
-                    "updated_at": item.updated_at
-                })
-            })
-            .collect();
+        let mut payload = Vec::new();
+        for item in items {
+            match state.is_item_accessible_in_scope(
+                &item.id,
+                item.folder_id.as_deref(),
+                Some(item.encryption_mode),
+                allowed.as_ref(),
+            ) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
+            }
+            let title = decrypt_item_fields(state.vmk.as_ref(), &item)
+                .map(|d| d.title)
+                .unwrap_or(item.title);
+            payload.push(json!({
+                "id": item.id,
+                "title": title,
+                "kind": item.kind,
+                "folder_id": item.folder_id,
+                "revision": item.revision,
+                "updated_at": item.updated_at
+            }));
+        }
         return jsonrpc_ok(
             req_id,
             json!({

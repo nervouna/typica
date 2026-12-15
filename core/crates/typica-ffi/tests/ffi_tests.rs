@@ -6,14 +6,19 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
 use typica_ffi::{
-    FfiEncryptionMode, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch, FfiKeyModifiers,
-    FfiKeymapEngine, FfiKeymapMode, FfiMarkdownDocument, FfiSyncConfig, FfiThemeAppearance,
-    FfiVimMode, TypicaWorkspace, apply_json_patch_json, builtin_theme_presets,
+    FfiEncryptionMode, FfiError, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch,
+    FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiMarkdownDocument, FfiSyncConfig,
+    FfiThemeAppearance, FfiVimMode, TypicaWorkspace, apply_json_patch_json, builtin_theme_presets,
     evaluate_jsonpath_json, extract_links, format_json, list_keymap_commands, query_jsonl_text,
     query_jsonl_viewport_from_file, query_xml_nodes, resolve_custom_theme_json, resolve_theme,
     sniff_jsonl_schema_from_file, validate_json,
 };
+use typica_model::{
+    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
+};
+use typica_storage::{LocalSearchQuery, Storage};
 use uniffi_bindgen::bindings::{GenerateOptions, TargetLanguage, generate};
 
 #[test]
@@ -476,4 +481,439 @@ fn ffi_uniffi_swift_binding_generation_check() {
         );
     }
     let _: Arc<FfiMarkdownDocument>;
+}
+
+#[test]
+fn ffi_setup_vault_rejects_repeated_setup_and_preserves_credentials() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("vault-repeat.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir.clone(), 8 * 1024 * 1024)
+        .expect("open workspace");
+    let setup = ws
+        .setup_vault("initial-passphrase-123".to_string())
+        .expect("initial setup");
+
+    let created = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-e2ee-keep".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Kept Secret".to_string(),
+                content_inline: Some("VaultSecretPayload91".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create encrypted item");
+    assert_eq!(created.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+
+    let repeat_unlocked = ws.setup_vault("attacker-pass-1".to_string());
+    assert!(matches!(repeat_unlocked, Err(FfiError::Conflict { .. })));
+
+    ws.lock_vault();
+    let repeat_locked = ws.setup_vault("attacker-pass-2".to_string());
+    assert!(matches!(repeat_locked, Err(FfiError::Conflict { .. })));
+    drop(ws);
+
+    let raw_storage = Storage::open(&db_path).expect("open storage");
+    assert_eq!(
+        raw_storage
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(setup.vault_kdf_salt.as_str())
+    );
+    assert_eq!(
+        raw_storage
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(setup.vault_key_check.as_str())
+    );
+    drop(raw_storage);
+
+    let reopened = TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("reopen");
+    assert!(
+        !reopened
+            .unlock_vault("attacker-pass-1".to_string())
+            .expect("wrong unlock")
+    );
+    assert!(
+        reopened
+            .unlock_vault("initial-passphrase-123".to_string())
+            .expect("original unlock")
+    );
+    let fetched = reopened
+        .get_item("ffi-e2ee-keep".to_string())
+        .expect("get item")
+        .expect("item exists");
+    assert_eq!(fetched.item.title, "Kept Secret");
+    assert_eq!(
+        fetched.item.content_inline.as_deref(),
+        Some("VaultSecretPayload91")
+    );
+
+    let unconfigured_dir = TempDir::new().expect("tempdir 2");
+    let orphan_db = unconfigured_dir
+        .path()
+        .join("orphan-e2ee.db")
+        .to_string_lossy()
+        .to_string();
+    let orphan_blobs = unconfigured_dir
+        .path()
+        .join("blobs")
+        .to_string_lossy()
+        .to_string();
+    let orphan_storage = Storage::open(&orphan_db).expect("open orphan");
+    let bundle =
+        setup_vault_credentials("origin-pass", KdfParams::interactive()).expect("vault creds");
+    let enc = encrypt_inline_item(&bundle.vmk, "vk_1", "orphan-1", "Orphan", Some("Body"))
+        .expect("encrypt");
+    orphan_storage
+        .create_item(
+            ItemCreate {
+                id: Some("orphan-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc.encryption_meta).expect("meta")),
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("create orphan item");
+    drop(orphan_storage);
+
+    let orphan_ws = TypicaWorkspace::open(orphan_db.clone(), orphan_blobs, 8 * 1024 * 1024)
+        .expect("open orphan ws");
+    let err = orphan_ws.setup_vault("new-pass".to_string());
+    assert!(matches!(err, Err(FfiError::Conflict { .. })));
+    drop(orphan_ws);
+
+    let verify_orphan = Storage::open(&orphan_db).expect("verify orphan");
+    assert!(
+        verify_orphan
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .is_none()
+    );
+    assert!(
+        verify_orphan
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .is_none()
+    );
+}
+
+#[test]
+fn ffi_patch_item_and_restore_preserve_vault_isolation_across_moves() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("vault-move.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws =
+        TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    ws.setup_vault("move-vault-pass".to_string())
+        .expect("setup vault");
+
+    let inbox = ws
+        .create_folder("Inbox".to_string(), None, false)
+        .expect("inbox");
+    let vault = ws
+        .create_folder("Vault".to_string(), None, true)
+        .expect("vault");
+    let vault_sub = ws
+        .create_folder("VaultSub".to_string(), Some(vault.id.clone()), false)
+        .expect("vault sub");
+
+    let target_plain = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-plain-target".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Plain Target".to_string(),
+                content_inline: Some("Mentions [[ffi-move-me]]".to_string()),
+                folder_id: Some(inbox.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create target");
+
+    let created = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-move-me".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Plain Move Title".to_string(),
+                content_inline: Some("SensitiveMovePhrase77 [[ffi-plain-target]]".to_string()),
+                folder_id: Some(inbox.id.clone()),
+                tag_names: vec!["private".to_string()],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create move item");
+    assert_eq!(created.item.encryption_mode, FfiEncryptionMode::None);
+
+    ws.lock_vault();
+    let locked_move = ws.patch_item(
+        created.item.id.clone(),
+        FfiItemPatch {
+            title: None,
+            content_inline: None,
+            clear_content: false,
+            folder_id: Some(vault.id.clone()),
+            clear_folder: false,
+            pinned: None,
+            archived: None,
+            tag_names: None,
+            base_revision: 1,
+        },
+        "apple".to_string(),
+    );
+    assert!(matches!(locked_move, Err(FfiError::VaultLocked { .. })));
+
+    let locked_sub_move = ws.patch_item(
+        created.item.id.clone(),
+        FfiItemPatch {
+            title: None,
+            content_inline: None,
+            clear_content: false,
+            folder_id: Some(vault_sub.id.clone()),
+            clear_folder: false,
+            pinned: None,
+            archived: None,
+            tag_names: None,
+            base_revision: 1,
+        },
+        "apple".to_string(),
+    );
+    assert!(matches!(locked_sub_move, Err(FfiError::VaultLocked { .. })));
+
+    assert!(
+        ws.unlock_vault("move-vault-pass".to_string())
+            .expect("unlock")
+    );
+    let moved_in = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: None,
+                content_inline: None,
+                clear_content: false,
+                folder_id: Some(vault_sub.id.clone()),
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 1,
+            },
+            "apple".to_string(),
+        )
+        .expect("move into vault while unlocked");
+    assert_eq!(moved_in.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+    assert_eq!(moved_in.item.title, "Plain Move Title");
+    assert_eq!(
+        moved_in.item.content_inline.as_deref(),
+        Some("SensitiveMovePhrase77 [[ffi-plain-target]]")
+    );
+
+    let vault_hits = ws
+        .search("SensitiveMovePhrase77".to_string(), None, None, 20, 0)
+        .expect("unlocked search");
+    assert_eq!(vault_hits.len(), 1);
+    assert!(vault_hits[0].from_vault);
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let raw_row = storage
+        .get_item(&created.item.id)
+        .expect("get raw")
+        .expect("exists");
+    assert_eq!(raw_row.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_row.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_ne!(
+        raw_row.content_inline.as_deref(),
+        Some("SensitiveMovePhrase77 [[ffi-plain-target]]")
+    );
+    assert_eq!(raw_row.ai_index_status, AiIndexStatus::Disabled);
+    assert_eq!(
+        storage
+            .raw_fts_count_for_item(&created.item.id)
+            .expect("fts count"),
+        0
+    );
+    assert!(
+        storage
+            .search_fts(&LocalSearchQuery::new("SensitiveMovePhrase77"))
+            .expect("search fts")
+            .results
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_outgoing_links(&created.item.id)
+            .expect("outgoing")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_backlinks(&created.item.id)
+            .expect("backlinks")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_outgoing_links(&target_plain.item.id)
+            .expect("target outgoing")
+            .is_empty()
+    );
+    let outbox = storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek outbox")
+        .into_iter()
+        .filter(|m| m.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .collect::<Vec<_>>();
+    let latest_outbox = outbox.last().expect("latest outbox");
+    let data = latest_outbox.data.as_ref().expect("data");
+    assert_eq!(data["title"], ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(data["encryption_mode"], "e2ee_v1");
+
+    let blob_sha = "a".repeat(64);
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: blob_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&blob_sha).expect("r2 key"),
+            mime_type: "image/png".to_string(),
+            byte_size: 16,
+            is_encrypted: false,
+            thumb_r2_key: None,
+            created_at: 100,
+        })
+        .expect("blob meta");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("ffi-blob-plain".to_string()),
+                kind: ItemKind::Image,
+                title: Some("Blob Img".to_string()),
+                content_inline: None,
+                blob_sha256: Some(blob_sha),
+                mime_type: Some("image/png".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(inbox.id.clone()),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "apple",
+            100,
+        )
+        .expect("create blob item");
+    drop(storage);
+
+    let blob_move = ws.patch_item(
+        "ffi-blob-plain".to_string(),
+        FfiItemPatch {
+            title: None,
+            content_inline: None,
+            clear_content: false,
+            folder_id: Some(vault.id.clone()),
+            clear_folder: false,
+            pinned: None,
+            archived: None,
+            tag_names: None,
+            base_revision: 1,
+        },
+        "apple".to_string(),
+    );
+    assert!(matches!(blob_move, Err(FfiError::InvalidInput { .. })));
+
+    ws.lock_vault();
+    let locked_restore = ws.restore_item_revision(created.item.id.clone(), 1, "apple".to_string());
+    assert!(matches!(locked_restore, Err(FfiError::VaultLocked { .. })));
+    let locked_move_out = ws.patch_item(
+        created.item.id.clone(),
+        FfiItemPatch {
+            title: None,
+            content_inline: None,
+            clear_content: false,
+            folder_id: None,
+            clear_folder: true,
+            pinned: None,
+            archived: None,
+            tag_names: None,
+            base_revision: 2,
+        },
+        "apple".to_string(),
+    );
+    assert!(matches!(locked_move_out, Err(FfiError::VaultLocked { .. })));
+
+    assert!(
+        ws.unlock_vault("move-vault-pass".to_string())
+            .expect("unlock again")
+    );
+    let restored = ws
+        .restore_item_revision(created.item.id.clone(), 1, "apple".to_string())
+        .expect("restore revision 1 inside vault");
+    assert_eq!(restored.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+    assert_eq!(restored.item.title, "Plain Move Title");
+
+    let moved_out = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: None,
+                content_inline: None,
+                clear_content: false,
+                folder_id: None,
+                clear_folder: true,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: restored.item.revision,
+            },
+            "apple".to_string(),
+        )
+        .expect("move out keeps encryption");
+    assert_eq!(moved_out.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+    assert!(moved_out.item.folder_id.is_none());
+
+    let verify_storage = Storage::open(&db_path).expect("verify storage");
+    assert_eq!(
+        verify_storage
+            .raw_fts_count_for_item(&created.item.id)
+            .expect("fts"),
+        0
+    );
 }

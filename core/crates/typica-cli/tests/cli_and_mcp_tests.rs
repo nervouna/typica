@@ -10,9 +10,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
 use typica_model::{
-    ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, ItemCreate, ItemKind, SyncOp,
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, ItemCreate, ItemKind,
+    SyncOp,
 };
-use typica_storage::Storage;
+use typica_storage::{LocalSearchQuery, Storage};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_typica")
@@ -176,6 +177,7 @@ impl McpSession {
 struct MockServerState {
     requests: Vec<(String, String, String)>,
     items: HashMap<String, Value>,
+    blobs: HashMap<String, Vec<u8>>,
     shares: HashMap<String, Value>,
     tokens: Vec<Value>,
     vault_params: Option<Value>,
@@ -241,6 +243,35 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                     let body_bytes = &buf[header_end..buf.len().min(header_end + content_len)];
                     let body_str = String::from_utf8_lossy(body_bytes).to_string();
 
+                    let route = path.split('?').next().unwrap_or(&path);
+                    if method == "PUT" && route.starts_with("/v1/blobs/upload/") {
+                        let sha = route.trim_start_matches("/v1/blobs/upload/").to_string();
+                        st.lock()
+                            .expect("lock")
+                            .blobs
+                            .insert(sha, body_bytes.to_vec());
+                    }
+                    if method == "GET" && route.starts_with("/v1/blobs/") {
+                        let sha = route.trim_start_matches("/v1/blobs/").to_string();
+                        let found_blob = {
+                            let mut guard = st.lock().expect("lock");
+                            guard
+                                .requests
+                                .push((method.to_string(), path.to_string(), String::new()));
+                            guard.blobs.get(&sha).cloned()
+                        };
+                        if let Some(raw_blob) = found_blob {
+                            let head_raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                raw_blob.len()
+                            );
+                            let _ = stream.write_all(head_raw.as_bytes()).await;
+                            let _ = stream.write_all(&raw_blob).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+
                     let (status_code, resp_json) =
                         handle_mock_request(&st, &method, &path, &body_str);
                     let resp_body = serde_json::to_string(&resp_json).expect("resp json");
@@ -248,6 +279,7 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                         200 => "OK",
                         201 => "Created",
                         404 => "Not Found",
+                        409 => "Conflict",
                         _ => "Bad Request",
                     };
                     let raw = format!(
@@ -326,14 +358,19 @@ fn handle_mock_request(
         }
         ("PUT", "/v1/auth/vault/setup") => {
             let v: Value = serde_json::from_str(body).unwrap_or_default();
-            let stored = json!({
-                "configured": true,
-                "vault_kdf_salt": v["vault_kdf_salt"],
-                "vault_key_check": v["vault_key_check"],
-                "updated_at": 1700000000000_i64
-            });
-            guard.vault_params = Some(stored.clone());
-            (200, stored)
+            let overwrite = v["overwrite"].as_bool() == Some(true);
+            if guard.vault_params.is_some() && !overwrite {
+                (409, json!({ "error": "Vault is already configured" }))
+            } else {
+                let stored = json!({
+                    "configured": true,
+                    "vault_kdf_salt": v["vault_kdf_salt"],
+                    "vault_key_check": v["vault_key_check"],
+                    "updated_at": 1700000000000_i64
+                });
+                guard.vault_params = Some(stored.clone());
+                (200, stored)
+            }
         }
         ("GET", "/v1/auth/vault/params") => match &guard.vault_params {
             Some(v) => (200, v.clone()),
@@ -1323,4 +1360,692 @@ fn mcp_stdio_folder_scope_and_xml_slice_isolation() {
     assert_eq!(list_res["items"][0]["id"], "item-allowed-xml");
 
     mcp.close();
+}
+
+#[test]
+fn cli_vault_setup_preserves_credentials_on_repeat_or_remote_rejection() {
+    let env = TestEnv::new();
+    let (url, state, _handle) = spawn_mock_server();
+
+    let (ok, _, err) = env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "pat_vault_test",
+    ]);
+    assert!(ok, "login failed: {err}");
+
+    let (ok, first_setup, err) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "initial-cli-pass",
+        "--interactive-kdf",
+        "--sync-remote",
+    ]);
+    assert!(ok, "first vault-setup failed: {err}");
+    let orig_salt = first_setup["vault_kdf_salt"]
+        .as_str()
+        .expect("salt")
+        .to_string();
+    let orig_check = first_setup["vault_key_check"]
+        .as_str()
+        .expect("check")
+        .to_string();
+
+    let (ok, _, _) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "second-cli-pass",
+        "--interactive-kdf",
+    ]);
+    assert!(
+        !ok,
+        "repeated vault-setup without --overwrite must be rejected"
+    );
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    assert_eq!(
+        storage
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(orig_salt.as_str())
+    );
+    assert_eq!(
+        storage
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(orig_check.as_str())
+    );
+    drop(storage);
+
+    let env_remote_conflict = TestEnv::new();
+    let (ok, _, err) = env_remote_conflict.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "pat_vault_test_2",
+    ]);
+    assert!(ok, "login 2 failed: {err}");
+
+    let (ok, _, _) = env_remote_conflict.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "conflict-pass",
+        "--interactive-kdf",
+        "--sync-remote",
+    ]);
+    assert!(
+        !ok,
+        "remote 409 conflict without overwrite must fail local setup"
+    );
+    let conflict_storage = Storage::open(env_remote_conflict.db_path()).expect("open conflict db");
+    assert!(
+        conflict_storage
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .is_none()
+    );
+    assert!(
+        conflict_storage
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .is_none()
+    );
+    drop(conflict_storage);
+
+    let (ok, _, err) = env.run_cli(&["auth", "logout", "--local-only"]);
+    assert!(ok, "logout failed: {err}");
+    let (ok, _, _) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "overwrite-failed-remote",
+        "--interactive-kdf",
+        "--sync-remote",
+        "--overwrite",
+    ]);
+    assert!(!ok, "remote auth failure during overwrite must fail");
+    let after_remote_fail = Storage::open(env.db_path()).expect("reopen db");
+    assert_eq!(
+        after_remote_fail
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(orig_salt.as_str())
+    );
+    assert_eq!(
+        after_remote_fail
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(orig_check.as_str())
+    );
+
+    after_remote_fail
+        .create_folder(
+            FolderCreate {
+                id: Some("cli-vault-folder".to_string()),
+                parent_id: None,
+                name: "CliVault".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault folder");
+    drop(after_remote_fail);
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Encrypted Note",
+        "--folder",
+        "cli-vault-folder",
+        "--content",
+        "SecretBody",
+        "--vault-passphrase",
+        "initial-cli-pass",
+    ]);
+    assert!(ok, "new vault note failed: {err}");
+
+    let (ok, _, _) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "overwrite-with-items",
+        "--interactive-kdf",
+        "--overwrite",
+    ]);
+    assert!(
+        !ok,
+        "vault-setup --overwrite must fail when encrypted items exist"
+    );
+    let verify_preserved = Storage::open(env.db_path()).expect("verify preserved");
+    assert_eq!(
+        verify_preserved
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(orig_salt.as_str())
+    );
+    assert_eq!(
+        verify_preserved
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(orig_check.as_str())
+    );
+    let _ = state.lock().expect("lock").requests.len();
+}
+
+#[test]
+fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
+    let env = TestEnv::new();
+    let passphrase = "move-vault-passphrase";
+    let (ok, _, err) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        passphrase,
+        "--interactive-kdf",
+    ]);
+    assert!(ok, "vault setup failed: {err}");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("fld-plain".to_string()),
+                parent_id: None,
+                name: "Inbox".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("plain folder");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("fld-vault".to_string()),
+                parent_id: None,
+                name: "Vault".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault folder");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("fld-vault-sub".to_string()),
+                parent_id: Some(Some("fld-vault".to_string())),
+                name: "VaultSub".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault subfolder");
+    drop(storage);
+
+    let (ok, cli_plain, err) = env.run_cli(&[
+        "new",
+        "CLI Plain Note",
+        "--id",
+        "cli-move-1",
+        "--folder",
+        "fld-plain",
+        "--content",
+        "CliMoveSecretPhrase33",
+    ]);
+    assert!(ok, "cli new failed: {err}");
+    assert_eq!(cli_plain["encryption_mode"], "none");
+
+    let sample_file = env.dir.path().join("unencrypted.txt");
+    std::fs::write(&sample_file, b"plain upload").expect("write sample");
+    let sample_str = sample_file.to_string_lossy().to_string();
+    let (ok, _, _) = env.run_cli(&["push", &sample_str, "--folder", "fld-vault", "--local-only"]);
+    assert!(!ok, "push into vault folder must be rejected");
+
+    let (ok, _, _) = env.run_cli(&["edit", "cli-move-1", "--folder", "fld-vault"]);
+    assert!(
+        !ok,
+        "cli edit moving plaintext into vault without passphrase must fail"
+    );
+
+    let (ok, cli_moved, err) = env.run_cli(&[
+        "edit",
+        "cli-move-1",
+        "--folder",
+        "fld-vault-sub",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli edit moving plaintext into vault failed: {err}");
+    assert_eq!(cli_moved["encryption_mode"], "e2ee_v1");
+    assert_eq!(cli_moved["title"], "CLI Plain Note");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let raw_cli = storage
+        .get_item("cli-move-1")
+        .expect("get cli")
+        .expect("exists");
+    assert_eq!(raw_cli.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_cli.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(raw_cli.ai_index_status, AiIndexStatus::Disabled);
+    assert_eq!(
+        storage.raw_fts_count_for_item("cli-move-1").expect("fts"),
+        0
+    );
+    drop(storage);
+
+    let (ok, _, _) = env.run_cli(&["edit", "cli-move-1", "--clear-folder"]);
+    assert!(
+        !ok,
+        "cli edit moving E2EE item out of vault without passphrase must fail"
+    );
+
+    let (ok, cli_out, err) = env.run_cli(&[
+        "edit",
+        "cli-move-1",
+        "--clear-folder",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli edit moving out of vault failed: {err}");
+    assert_eq!(cli_out["encryption_mode"], "e2ee_v1");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "MCP Plain Note",
+        "--id",
+        "mcp-move-1",
+        "--folder",
+        "fld-plain",
+        "--content",
+        "McpMoveSecretPhrase44",
+    ]);
+    assert!(ok, "create mcp-move-1 failed: {err}");
+
+    let mut locked_mcp = McpSession::spawn(&env, &[], &[]);
+    let _ = locked_mcp.request(1, "initialize", Some(json!({})));
+    let (is_err, locked_move_res) = locked_mcp.call_tool(
+        2,
+        "update_item",
+        json!({ "item_id": "mcp-move-1", "folder_id": "fld-vault" }),
+    );
+    assert!(
+        is_err,
+        "locked MCP must reject moving plaintext into vault: {locked_move_res}"
+    );
+    locked_mcp.close();
+
+    let mut unlocked_mcp = McpSession::spawn(
+        &env,
+        &["--unlock-vault", "--vault-passphrase", passphrase],
+        &[],
+    );
+    let _ = unlocked_mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, moved_res) = unlocked_mcp.call_tool(
+        2,
+        "update_item",
+        json!({ "item_id": "mcp-move-1", "folder_id": "fld-vault" }),
+    );
+    assert!(!is_err, "unlocked MCP move into vault failed: {moved_res}");
+    assert_eq!(moved_res["title"], "MCP Plain Note");
+
+    let (is_err, search_res) = unlocked_mcp.call_tool(
+        3,
+        "search_items",
+        json!({ "query": "McpMoveSecretPhrase44" }),
+    );
+    assert!(!is_err);
+    assert_eq!(search_res["results"].as_array().map(Vec::len), Some(1));
+    assert_eq!(search_res["results"][0]["from_vault"], true);
+
+    let (is_err, restored_res) = unlocked_mcp.call_tool(
+        4,
+        "restore_revision",
+        json!({ "item_id": "mcp-move-1", "revision": 1 }),
+    );
+    assert!(!is_err, "restore revision in vault failed: {restored_res}");
+    assert_eq!(restored_res["title"], "MCP Plain Note");
+
+    let (is_err, moved_out_res) = unlocked_mcp.call_tool(
+        5,
+        "update_item",
+        json!({ "item_id": "mcp-move-1", "folder_id": null }),
+    );
+    assert!(!is_err, "move out failed: {moved_out_res}");
+    unlocked_mcp.close();
+
+    let verify_storage = Storage::open(env.db_path()).expect("reopen");
+    let raw_mcp = verify_storage
+        .get_item("mcp-move-1")
+        .expect("get mcp")
+        .expect("exists");
+    assert_eq!(raw_mcp.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_mcp.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(
+        verify_storage
+            .raw_fts_count_for_item("mcp-move-1")
+            .expect("fts"),
+        0
+    );
+    assert!(
+        verify_storage
+            .search_fts(&LocalSearchQuery::new("McpMoveSecretPhrase44"))
+            .expect("fts search")
+            .results
+            .is_empty()
+    );
+}
+
+#[test]
+fn mcp_stdio_filters_link_neighbors_by_folder_scope() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("scope-root".to_string()),
+                parent_id: None,
+                name: "ScopeRoot".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("scope root");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("scope-sub".to_string()),
+                parent_id: Some(Some("scope-root".to_string())),
+                name: "ScopeSub".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("scope sub");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("outside-folder".to_string()),
+                parent_id: None,
+                name: "Outside".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("outside");
+    drop(storage);
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "In Scope Sub",
+        "--id",
+        "item-in-sub",
+        "--folder",
+        "scope-sub",
+        "--content",
+        "Sub links to [[item-center]]",
+    ]);
+    assert!(ok, "create sub item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Secret Outside",
+        "--id",
+        "item-out-1",
+        "--folder",
+        "outside-folder",
+        "--content",
+        "Outside secret snippet linking [[item-center]]",
+    ]);
+    assert!(ok, "create outside item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Root Unscoped",
+        "--id",
+        "item-root-1",
+        "--content",
+        "Root secret snippet linking [[item-center]]",
+    ]);
+    assert!(ok, "create root item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Center Scoped",
+        "--id",
+        "item-center",
+        "--folder",
+        "scope-root",
+        "--content",
+        "Links out to [[item-in-sub]] and [[item-out-1]] and [[item-root-1]]",
+    ]);
+    assert!(ok, "create center item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&["edit", "item-in-sub", "--append", "\nPing [[item-center]]"]);
+    assert!(ok, "refresh sub links failed: {err}");
+    let (ok, _, err) = env.run_cli(&["edit", "item-out-1", "--append", "\nPing [[item-center]]"]);
+    assert!(ok, "refresh out links failed: {err}");
+    let (ok, _, err) = env.run_cli(&["edit", "item-root-1", "--append", "\nPing [[item-center]]"]);
+    assert!(ok, "refresh root links failed: {err}");
+
+    let mut mcp = McpSession::spawn(&env, &["--folder-scope", "scope-root"], &[]);
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, backlinks_res) =
+        mcp.call_tool(2, "get_backlinks", json!({ "item_id": "item-center" }));
+    assert!(!is_err, "get_backlinks failed: {backlinks_res}");
+    let bl_ids: Vec<&str> = backlinks_res["backlinks"]
+        .as_array()
+        .expect("backlinks")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    let out_ids: Vec<&str> = backlinks_res["outgoing_links"]
+        .as_array()
+        .expect("outgoing")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    assert_eq!(bl_ids, vec!["item-in-sub"]);
+    assert_eq!(out_ids, vec!["item-in-sub"]);
+
+    let (is_err, detail_res) = mcp.call_tool(3, "get_item", json!({ "item_id": "item-center" }));
+    assert!(!is_err, "get_item failed: {detail_res}");
+    let detail_bl_ids: Vec<&str> = detail_res["backlinks"]
+        .as_array()
+        .expect("detail backlinks")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    let detail_out_ids: Vec<&str> = detail_res["outgoing_links"]
+        .as_array()
+        .expect("detail outgoing")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    assert_eq!(detail_bl_ids, vec!["item-in-sub"]);
+    assert_eq!(detail_out_ids, vec!["item-in-sub"]);
+
+    mcp.close();
+}
+
+#[test]
+fn cli_export_paginates_all_pages_and_resolves_blob_content() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+    for i in 0..65 {
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(format!("paged-{i:03}")),
+                    kind: ItemKind::Markdown,
+                    title: Some(format!("Note {i:03}")),
+                    content_inline: Some(format!("Body for note {i:03}")),
+                    blob_sha256: None,
+                    mime_type: Some("text/markdown".to_string()),
+                    metadata: None,
+                    extracted_text: None,
+                    folder_id: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(false),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "cli",
+                1000 + i as i64,
+            )
+            .expect("seed item");
+    }
+    drop(storage);
+
+    let files_out = env.dir.path().join("export-files-65");
+    let files_str = files_out.to_string_lossy().to_string();
+    let (ok, res_files, err) = env.run_cli(&["export", &files_str, "--format", "files"]);
+    assert!(ok, "export files 65 failed: {err}");
+    assert_eq!(res_files["exported_count"], 65);
+    assert_eq!(res_files["unavailable_count"], 0);
+    assert_eq!(std::fs::read_dir(&files_out).expect("read_dir").count(), 65);
+
+    let md_out = env.dir.path().join("export-md-65");
+    let md_str = md_out.to_string_lossy().to_string();
+    let (ok, res_md, err) = env.run_cli(&["export", &md_str, "--format", "markdown"]);
+    assert!(ok, "export md 65 failed: {err}");
+    assert_eq!(res_md["exported_count"], 65);
+    assert_eq!(std::fs::read_dir(&md_out).expect("read_dir").count(), 65);
+
+    let (ok, raw_json, err) = env.run_cli_raw(&["export", "-", "--format", "json"]);
+    assert!(ok, "export json 65 failed: {err}");
+    let bundle: Value = serde_json::from_str(&raw_json).expect("bundle");
+    assert_eq!(bundle["count"], 65);
+    assert_eq!(bundle["items"].as_array().map(Vec::len), Some(65));
+
+    let (ok, ls_res, err) = env.run_cli(&["ls", "--limit", "100"]);
+    assert!(ok, "ls 100 failed: {err}");
+    assert_eq!(ls_res["total"], 65);
+    assert_eq!(ls_res["items"].as_array().map(Vec::len), Some(65));
+
+    let blob_env = TestEnv::new();
+    let (url, _state, _handle) = spawn_mock_server();
+    let (ok, _, err) = blob_env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "pat_blob_export",
+    ]);
+    assert!(ok, "login failed: {err}");
+
+    let img_path = blob_env.dir.path().join("picture.png");
+    let img_bytes = b"\x89PNG\r\n\x1a\nMOCK_IMAGE_BYTES";
+    std::fs::write(&img_path, img_bytes).expect("write img");
+    let img_str = img_path.to_string_lossy().to_string();
+    let (ok, pushed_img, err) = blob_env.run_cli(&["push", &img_str, "--title", "Picture"]);
+    assert!(ok, "push img failed: {err}");
+    let img_id = pushed_img["id"].as_str().expect("img id").to_string();
+
+    let big_text_path = blob_env.dir.path().join("huge.md");
+    let big_text = format!("HEADER\n{}\nTAIL", "A".repeat(270 * 1024));
+    std::fs::write(&big_text_path, big_text.as_bytes()).expect("write big md");
+    let big_str = big_text_path.to_string_lossy().to_string();
+    let (ok, pushed_big, err) = blob_env.run_cli(&["push", &big_str, "--title", "Huge Note"]);
+    assert!(ok, "push big md failed: {err}");
+    let big_id = pushed_big["id"].as_str().expect("big id").to_string();
+    assert!(pushed_big["content_inline"].is_null());
+    assert!(pushed_big["blob_sha256"].is_string());
+
+    let cached_export = blob_env.dir.path().join("blob-export-cached");
+    let cached_str = cached_export.to_string_lossy().to_string();
+    let (ok, cached_res, err) = blob_env.run_cli(&["export", &cached_str, "--format", "files"]);
+    assert!(ok, "blob export cached failed: {err}");
+    assert_eq!(cached_res["exported_count"], 2);
+    assert_eq!(cached_res["unavailable_count"], 0);
+    let img_short: String = img_id.chars().take(8).collect();
+    let big_short: String = big_id.chars().take(8).collect();
+    let exported_img =
+        std::fs::read(cached_export.join(format!("{img_short}-Picture.png"))).expect("read png");
+    assert_eq!(exported_img, img_bytes);
+    let exported_big =
+        std::fs::read_to_string(cached_export.join(format!("{big_short}-Huge-Note.md")))
+            .expect("read big md");
+    assert_eq!(exported_big, big_text);
+
+    let (ok, json_res, err) = blob_env.run_cli_raw(&["export", "-", "--format", "json"]);
+    assert!(ok, "blob json export failed: {err}");
+    let json_bundle: Value = serde_json::from_str(&json_res).expect("json bundle");
+    let big_entry = json_bundle["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|v| v["id"] == big_id)
+        .expect("big entry");
+    assert_eq!(big_entry["content_inline"], big_text);
+
+    std::fs::remove_dir_all(blob_env.blobs_dir()).expect("clear blobs dir");
+    std::fs::create_dir_all(blob_env.blobs_dir()).expect("recreate blobs dir");
+
+    let remote_export = blob_env.dir.path().join("blob-export-remote");
+    let remote_str = remote_export.to_string_lossy().to_string();
+    let (ok, remote_res, err) = blob_env.run_cli(&["export", &remote_str, "--format", "files"]);
+    assert!(ok, "blob export remote failed: {err}");
+    assert_eq!(remote_res["exported_count"], 2);
+    assert_eq!(remote_res["unavailable_count"], 0);
+    assert_eq!(
+        std::fs::read(remote_export.join(format!("{img_short}-Picture.png"))).expect("read png"),
+        img_bytes
+    );
+
+    std::fs::remove_dir_all(blob_env.blobs_dir()).expect("clear blobs dir 2");
+    std::fs::create_dir_all(blob_env.blobs_dir()).expect("recreate blobs dir 2");
+    std::fs::remove_file(blob_env.dir.path().join("config").join("config.json"))
+        .expect("remove config");
+
+    let missing_export = blob_env.dir.path().join("blob-export-missing");
+    let missing_str = missing_export.to_string_lossy().to_string();
+    let (ok, missing_res, err) = blob_env.run_cli(&["export", &missing_str, "--format", "files"]);
+    assert!(ok, "blob export missing failed: {err}");
+    assert_eq!(missing_res["exported_count"], 0);
+    assert_eq!(missing_res["unavailable_count"], 2);
+    assert_eq!(missing_res["unavailable"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        std::fs::read_dir(&missing_export)
+            .expect("read_dir")
+            .count(),
+        0
+    );
 }

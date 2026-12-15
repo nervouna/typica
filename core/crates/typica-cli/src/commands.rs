@@ -6,10 +6,13 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use typica_crypto::{KdfParams, hash_pin, setup_vault_credentials, verify_pin};
+use typica_crypto::{
+    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_item_blob, hash_pin,
+    setup_vault_credentials, unwrap_dek, verify_pin,
+};
 use typica_model::{
-    BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate, ItemKind, ItemPatch,
-    MAX_INLINE_CONTENT_BYTES,
+    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate,
+    ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -18,9 +21,9 @@ use typica_sync::{SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient
 
 use crate::config::{
     CliError, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT,
-    SavedConfig, decrypt_item_fields, encrypt_item_fields, enqueue_item_upsert, load_config,
-    new_uuid, now_ms, parse_item_kind, resolve_or_create_tag_ids, resolve_paths, save_config,
-    sync_links_for_item, unlock_vault_context,
+    SavedConfig, decrypt_item_fields, encrypt_item_fields, enqueue_item_upsert, is_vault_folder,
+    list_all_items, load_config, new_uuid, now_ms, parse_item_kind, resolve_or_create_tag_ids,
+    resolve_paths, save_config, sync_links_for_item, unlock_vault_context,
 };
 use crate::mcp::{McpServerConfig, run_stdio};
 use crate::query::{ContentEditSpec, SliceRequest, apply_content_edit, slice_item};
@@ -471,8 +474,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             print_output(cli.json, &out)
         }
         Command::Export(args) => {
-            let storage = Storage::open(&paths.db_path)?;
-            let out = cmd_export(&storage, args, cli.json)?;
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
+            let out = cmd_export(
+                storage,
+                &paths.blobs_dir,
+                args,
+                server_override.as_deref(),
+                token_override.as_deref(),
+                cli.json,
+            )
+            .await?;
             if !out.is_null() {
                 print_output(cli.json, &out)?;
             }
@@ -681,13 +692,39 @@ async fn cmd_get(
 }
 
 fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
+    if args.clear_folder && args.folder.is_some() {
+        return Err(CliError::InvalidInput(
+            "--folder and --clear-folder cannot be used together".to_string(),
+        ));
+    }
     let existing = storage
         .get_item_detail(&args.id)?
         .ok_or_else(|| CliError::NotFound(format!("item not found: {}", args.id)))?;
 
-    let vmk = if existing.item.encryption_mode == EncryptionMode::E2eeV1 {
+    let effective_folder_id = if args.clear_folder {
+        None
+    } else {
+        args.folder
+            .as_deref()
+            .or(existing.item.folder_id.as_deref())
+    };
+    let dest_is_vault = is_vault_folder(storage, effective_folder_id)?;
+    let was_e2ee = existing.item.encryption_mode == EncryptionMode::E2eeV1;
+    let should_be_e2ee = was_e2ee || dest_is_vault;
+
+    if !was_e2ee && dest_is_vault && existing.item.blob_sha256.is_some() {
+        return Err(CliError::InvalidInput(
+            "cannot move unencrypted blob-backed item into a vault folder".to_string(),
+        ));
+    }
+
+    let vmk = if should_be_e2ee {
         let pass = args.vault_passphrase.as_deref().ok_or_else(|| {
-            CliError::VaultLocked("editing an E2EE item requires --vault-passphrase".to_string())
+            CliError::VaultLocked(if was_e2ee {
+                "editing an E2EE item requires --vault-passphrase".to_string()
+            } else {
+                "moving an item into a vault folder requires --vault-passphrase".to_string()
+            })
         })?;
         Some(unlock_vault_context(storage, pass)?.0)
     } else {
@@ -757,7 +794,14 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
     let next_title = args.title.clone().unwrap_or_else(|| current.title.clone());
     let next_plain_body = next_body_opt.clone().or(current.content_inline);
 
-    let (patch_title, patch_content, patch_meta) = if let Some(master_key) = &vmk {
+    let (
+        patch_title,
+        patch_content,
+        patch_enc_mode,
+        patch_meta,
+        patch_ai_status,
+        patch_extracted_text,
+    ) = if let Some(master_key) = &vmk {
         let (_, enc_content, meta) = encrypt_item_fields(
             master_key,
             &existing.item.id,
@@ -767,10 +811,21 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
         (
             Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
             Some(enc_content),
+            if was_e2ee {
+                None
+            } else {
+                Some(EncryptionMode::E2eeV1)
+            },
             Some(Some(meta)),
+            if was_e2ee {
+                None
+            } else {
+                Some(AiIndexStatus::Disabled)
+            },
+            if was_e2ee { None } else { Some(None) },
         )
     } else {
-        (args.title, next_body_opt.map(Some), None)
+        (args.title, next_body_opt.map(Some), None, None, None, None)
     };
 
     let updated = storage.patch_item(
@@ -782,11 +837,11 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
             blob_sha256: None,
             mime_type: None,
             metadata: None,
-            extracted_text: None,
+            extracted_text: patch_extracted_text,
             folder_id,
-            encryption_mode: None,
+            encryption_mode: patch_enc_mode,
             encryption_meta: patch_meta,
-            ai_index_status: None,
+            ai_index_status: patch_ai_status,
             pinned,
             tags: None,
             tag_ids,
@@ -824,13 +879,16 @@ fn cmd_ls(storage: &Storage, args: LsArgs) -> Result<Value, CliError> {
         }
         LsTarget::Items => {
             let kind = args.kind.as_deref().map(parse_item_kind).transpose()?;
-            let mut items = storage.list_items(&ItemFilter {
-                folder_id: args.folder,
-                kind,
-                pinned: args.pinned.then_some(true),
-                include_deleted: args.include_deleted,
-                ..Default::default()
-            })?;
+            let mut items = list_all_items(
+                storage,
+                ItemFilter {
+                    folder_id: args.folder,
+                    kind,
+                    pinned: args.pinned.then_some(true),
+                    include_deleted: args.include_deleted,
+                    ..Default::default()
+                },
+            )?;
             if let Some(tag_name) = args.tag.as_deref() {
                 let mut filtered = Vec::new();
                 for item in items {
@@ -1019,6 +1077,12 @@ async fn cmd_push(
         }));
     };
 
+    if is_vault_folder(&storage, args.folder.as_deref())? {
+        return Err(CliError::VaultLocked(
+            "cannot push unencrypted items into a vault folder".to_string(),
+        ));
+    }
+
     let bytes = fs::read(&file_path)?;
     let (detected_kind, detected_mime) = infer_kind_from_path(&file_path);
     let kind = args
@@ -1122,8 +1186,21 @@ async fn cmd_push(
     Ok(val)
 }
 
-fn extension_for_kind(kind: ItemKind) -> &'static str {
-    match kind {
+fn is_text_item_kind(kind: ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Markdown
+            | ItemKind::Plaintext
+            | ItemKind::Link
+            | ItemKind::Html
+            | ItemKind::Json
+            | ItemKind::Jsonl
+            | ItemKind::Xml
+    )
+}
+
+fn extension_for_item(item: &Item) -> &'static str {
+    match item.kind {
         ItemKind::Markdown => "md",
         ItemKind::Plaintext => "txt",
         ItemKind::Link => "url.txt",
@@ -1131,7 +1208,22 @@ fn extension_for_kind(kind: ItemKind) -> &'static str {
         ItemKind::Json => "json",
         ItemKind::Jsonl => "jsonl",
         ItemKind::Xml => "xml",
-        _ => "txt",
+        ItemKind::Image => match item.mime_type.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        },
+        ItemKind::Audio => match item.mime_type.as_str() {
+            "audio/wav" => "wav",
+            "audio/mp4" => "m4a",
+            _ => "mp3",
+        },
+        ItemKind::Video => match item.mime_type.as_str() {
+            "video/quicktime" => "mov",
+            _ => "mp4",
+        },
+        ItemKind::File => "bin",
     }
 }
 
@@ -1151,25 +1243,128 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn cmd_export(storage: &Storage, args: ExportArgs, as_json: bool) -> Result<Value, CliError> {
+struct ExportBlobContext<'a> {
+    storage: &'a Arc<Storage>,
+    blobs_dir: &'a Path,
+    cache: BlobCache,
+    engine: Option<SyncEngine>,
+    server: Option<&'a str>,
+    token: Option<&'a str>,
+    vmk: Option<&'a VaultMasterKey>,
+    ts: i64,
+}
+
+impl<'a> ExportBlobContext<'a> {
+    fn new(
+        storage: &'a Arc<Storage>,
+        blobs_dir: &'a Path,
+        server: Option<&'a str>,
+        token: Option<&'a str>,
+        vmk: Option<&'a VaultMasterKey>,
+        ts: i64,
+    ) -> Result<Self, CliError> {
+        let cache = BlobCache::new(blobs_dir, 512 * 1024 * 1024)?;
+        Ok(Self {
+            storage,
+            blobs_dir,
+            cache,
+            engine: None,
+            server,
+            token,
+            vmk,
+            ts,
+        })
+    }
+
+    async fn resolve(&mut self, item: &Item, sha256: &str) -> Result<Vec<u8>, String> {
+        let raw_bytes = match self
+            .cache
+            .get(self.storage.as_ref(), sha256, self.ts)
+            .map_err(|e| e.to_string())?
+        {
+            Some(bytes) => bytes,
+            None => {
+                let Some(srv) = self.server else {
+                    return Err(
+                        "blob not found in local cache and remote server is not configured"
+                            .to_string(),
+                    );
+                };
+                if self.engine.is_none() {
+                    let engine = build_sync_engine(
+                        self.storage.clone(),
+                        self.blobs_dir,
+                        Some(srv),
+                        self.token,
+                        512,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.engine = Some(engine);
+                }
+                let engine = self.engine.as_ref().expect("sync engine initialized");
+                engine
+                    .download_blob_cached(&self.cache, sha256, false)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        };
+
+        if item.encryption_mode == EncryptionMode::E2eeV1 {
+            let blob_encrypted = self
+                .storage
+                .get_blob_meta(sha256)
+                .map_err(|e| e.to_string())?
+                .is_none_or(|m| m.is_encrypted);
+            if blob_encrypted {
+                let master_key = self.vmk.ok_or_else(|| "vault is locked".to_string())?;
+                let meta_val = item
+                    .encryption_meta
+                    .as_ref()
+                    .ok_or_else(|| "missing encryption_meta".to_string())?;
+                let meta: EncryptionMeta =
+                    serde_json::from_value(meta_val.clone()).map_err(|e| e.to_string())?;
+                let dek = unwrap_dek(master_key, &meta.wrapped_dek, &item.id)
+                    .map_err(|e| e.to_string())?;
+                return decrypt_item_blob(&dek, &item.id, &raw_bytes).map_err(|e| e.to_string());
+            }
+        }
+
+        Ok(raw_bytes)
+    }
+}
+
+async fn cmd_export(
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
+    args: ExportArgs,
+    server: Option<&str>,
+    token: Option<&str>,
+    as_json: bool,
+) -> Result<Value, CliError> {
     let vmk = if args.unlock_vault {
         let pass = args.vault_passphrase.as_deref().ok_or_else(|| {
             CliError::Auth("--unlock-vault requires --vault-passphrase".to_string())
         })?;
-        Some(unlock_vault_context(storage, pass)?.0)
+        Some(unlock_vault_context(&storage, pass)?.0)
     } else {
         None
     };
 
-    let items = storage.list_items(&ItemFilter {
-        folder_id: args.folder,
-        include_deleted: args.include_deleted,
-        ..Default::default()
-    })?;
+    let items = list_all_items(
+        &storage,
+        ItemFilter {
+            folder_id: args.folder,
+            include_deleted: args.include_deleted,
+            ..Default::default()
+        },
+    )?;
 
     let mut exported_items = Vec::new();
     for item in items {
-        if item.encryption_mode == EncryptionMode::E2eeV1 && vmk.is_none() {
+        if vmk.is_none()
+            && (item.encryption_mode == EncryptionMode::E2eeV1
+                || is_vault_folder(&storage, item.folder_id.as_deref())?)
+        {
             continue;
         }
         let dec = decrypt_item_fields(vmk.as_ref(), &item)?;
@@ -1180,24 +1375,57 @@ fn cmd_export(storage: &Storage, args: ExportArgs, as_json: bool) -> Result<Valu
         exported_items.push((item, dec.title, dec.content_inline, tags));
     }
 
+    let ts = now_ms();
+    let mut blob_ctx =
+        ExportBlobContext::new(&storage, blobs_dir, server, token, vmk.as_ref(), ts)?;
+    let mut unavailable = Vec::new();
+
     match args.format {
         ExportFormat::Json => {
+            let mut json_items = Vec::with_capacity(exported_items.len());
+            for (item, title, mut body, tags) in exported_items {
+                if body.is_none()
+                    && let Some(sha) = item.blob_sha256.as_deref()
+                    && is_text_item_kind(item.kind)
+                {
+                    match blob_ctx.resolve(&item, sha).await {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(text) => body = Some(text),
+                            Err(_) => unavailable.push(json!({
+                                "item_id": item.id,
+                                "title": title,
+                                "blob_sha256": sha,
+                                "reason": "blob content is not valid UTF-8 text"
+                            })),
+                        },
+                        Err(reason) => unavailable.push(json!({
+                            "item_id": item.id,
+                            "title": title,
+                            "blob_sha256": sha,
+                            "reason": reason
+                        })),
+                    }
+                }
+                json_items.push(json!({
+                    "id": item.id,
+                    "kind": item.kind,
+                    "mime_type": item.mime_type,
+                    "title": title,
+                    "content_inline": body,
+                    "blob_sha256": item.blob_sha256,
+                    "folder_id": item.folder_id,
+                    "tags": tags,
+                    "revision": item.revision,
+                    "created_at": item.created_at,
+                    "updated_at": item.updated_at
+                }));
+            }
             let bundle = json!({
-                "exported_at": now_ms(),
-                "count": exported_items.len(),
-                "items": exported_items.iter().map(|(item, title, body, tags)| {
-                    json!({
-                        "id": item.id,
-                        "kind": item.kind,
-                        "title": title,
-                        "content_inline": body,
-                        "folder_id": item.folder_id,
-                        "tags": tags,
-                        "revision": item.revision,
-                        "created_at": item.created_at,
-                        "updated_at": item.updated_at
-                    })
-                }).collect::<Vec<Value>>()
+                "exported_at": ts,
+                "count": json_items.len(),
+                "unavailable_count": unavailable.len(),
+                "unavailable": unavailable,
+                "items": json_items
             });
             if args.out_dir.as_os_str() == "-" {
                 println!("{}", serde_json::to_string_pretty(&bundle)?);
@@ -1208,7 +1436,9 @@ fn cmd_export(storage: &Storage, args: ExportArgs, as_json: bool) -> Result<Valu
             fs::write(&out_file, serde_json::to_string_pretty(&bundle)?)?;
             if as_json {
                 return Ok(json!({
-                    "exported_count": exported_items.len(),
+                    "exported_count": bundle["count"],
+                    "unavailable_count": bundle["unavailable_count"],
+                    "unavailable": bundle["unavailable"],
                     "file": out_file.to_string_lossy()
                 }));
             }
@@ -1218,22 +1448,57 @@ fn cmd_export(storage: &Storage, args: ExportArgs, as_json: bool) -> Result<Valu
             fs::create_dir_all(&args.out_dir)?;
             let mut written = Vec::new();
             for (item, title, body, _tags) in exported_items {
-                let ext = if matches!(args.format, ExportFormat::Markdown) {
-                    "md"
-                } else {
-                    extension_for_kind(item.kind)
-                };
                 let short_id: String = item.id.chars().take(8).collect();
                 let slug = sanitize_filename(&title);
+                let (ext, bytes): (&str, Vec<u8>) = if let Some(text) = body {
+                    let ext = if matches!(args.format, ExportFormat::Markdown) {
+                        "md"
+                    } else {
+                        extension_for_item(&item)
+                    };
+                    (ext, text.into_bytes())
+                } else if let Some(sha) = item.blob_sha256.as_deref() {
+                    match blob_ctx.resolve(&item, sha).await {
+                        Ok(raw) => {
+                            let ext = if matches!(args.format, ExportFormat::Markdown)
+                                && is_text_item_kind(item.kind)
+                                && std::str::from_utf8(&raw).is_ok()
+                            {
+                                "md"
+                            } else {
+                                extension_for_item(&item)
+                            };
+                            (ext, raw)
+                        }
+                        Err(reason) => {
+                            unavailable.push(json!({
+                                "item_id": item.id,
+                                "title": title,
+                                "blob_sha256": sha,
+                                "reason": reason
+                            }));
+                            continue;
+                        }
+                    }
+                } else {
+                    let ext = if matches!(args.format, ExportFormat::Markdown) {
+                        "md"
+                    } else {
+                        extension_for_item(&item)
+                    };
+                    (ext, Vec::new())
+                };
+
                 let filename = format!("{short_id}-{slug}.{ext}");
                 let dest = args.out_dir.join(&filename);
-                let content = body.unwrap_or_default();
-                fs::write(&dest, content)?;
+                fs::write(&dest, bytes)?;
                 written.push(filename);
             }
             Ok(json!({
                 "exported_count": written.len(),
-                "files": written
+                "files": written,
+                "unavailable_count": unavailable.len(),
+                "unavailable": unavailable
             }))
         }
     }
@@ -1466,15 +1731,39 @@ async fn cmd_auth(
             sync_remote,
             overwrite,
         } => {
+            let already_configured = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?.is_some()
+                || storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?.is_some();
+            if already_configured && !overwrite {
+                return Err(CliError::Conflict(
+                    "vault is already configured locally; pass --overwrite to reset credentials"
+                        .to_string(),
+                ));
+            }
+            let has_encrypted = !storage
+                .list_items(&ItemFilter {
+                    encryption_mode: Some(EncryptionMode::E2eeV1),
+                    include_deleted: true,
+                    limit: 1,
+                    offset: 0,
+                    ..Default::default()
+                })?
+                .is_empty();
+            if has_encrypted {
+                return Err(CliError::Conflict(
+                    "cannot overwrite vault credentials while encrypted items exist in storage"
+                        .to_string(),
+                ));
+            }
+
             let params = if interactive_kdf {
                 KdfParams::interactive()
             } else {
                 KdfParams::default()
             };
             let bundle = setup_vault_credentials(&passphrase, params)?;
-            let ts = now_ms();
-            storage.set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
-            storage.set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
+            let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
+            let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
+            let _ = VaultSearchIndex::unlock_from_storage(storage, &bundle.vmk)?;
 
             if sync_remote {
                 let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
@@ -1490,12 +1779,16 @@ async fn cmd_auth(
                 let _ = parse_json_response(resp).await?;
             }
 
+            let ts = now_ms();
+            storage.set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
+            storage.set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
+
             Ok(json!({
                 "configured": true,
                 "vault_kdf_salt": bundle.vault_kdf_salt,
                 "vault_key_check": bundle.vault_key_check,
-                "recovery_key_mnemonic": bundle.recovery_key.to_mnemonic()?,
-                "recovery_key_base32": bundle.recovery_key.to_base32_grouped()
+                "recovery_key_mnemonic": recovery_key_mnemonic,
+                "recovery_key_base32": recovery_key_base32
             }))
         }
         AuthCommand::VaultSync => {
