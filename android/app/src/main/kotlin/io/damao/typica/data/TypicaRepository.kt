@@ -27,7 +27,7 @@ class TypicaRepository(
 ) : AutoCloseable {
 
     companion object {
-        const val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
+        val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
 
         fun open(
             dbPath: String,
