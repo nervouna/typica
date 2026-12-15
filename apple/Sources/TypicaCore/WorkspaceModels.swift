@@ -168,6 +168,14 @@ public enum KeymapMode: String, CaseIterable, Hashable, Sendable {
         }
     }
 
+    public var ffiValue: FfiKeymapMode {
+        switch self {
+        case .default: return .default
+        case .vim: return .vim
+        case .emacs: return .emacs
+        }
+    }
+
     public var displayTitle: String {
         switch self {
         case .default: return "Default"
@@ -689,6 +697,91 @@ public struct WorkspaceThemeTypography: Hashable, Sendable {
     }
 }
 
+public struct WorkspaceSyntaxColors: Hashable, Sendable {
+    public let heading: String
+    public let link: String
+    public let code: String
+    public let codeBg: String
+    public let blockquote: String
+    public let keyword: String
+    public let string: String
+    public let number: String
+    public let comment: String
+    public let typeName: String
+    public let function: String
+    public let `operator`: String
+    public let tag: String
+    public let attribute: String
+
+    public init(
+        heading: String,
+        link: String,
+        code: String,
+        codeBg: String,
+        blockquote: String,
+        keyword: String,
+        string: String,
+        number: String,
+        comment: String,
+        typeName: String,
+        function: String,
+        `operator`: String,
+        tag: String,
+        attribute: String
+    ) {
+        self.heading = heading
+        self.link = link
+        self.code = code
+        self.codeBg = codeBg
+        self.blockquote = blockquote
+        self.keyword = keyword
+        self.string = string
+        self.number = number
+        self.comment = comment
+        self.typeName = typeName
+        self.function = function
+        self.`operator` = `operator`
+        self.tag = tag
+        self.attribute = attribute
+    }
+
+    init(ffi: FfiSyntaxColors) {
+        self.heading = ffi.heading
+        self.link = ffi.link
+        self.code = ffi.code
+        self.codeBg = ffi.codeBg
+        self.blockquote = ffi.blockquote
+        self.keyword = ffi.keyword
+        self.string = ffi.string
+        self.number = ffi.number
+        self.comment = ffi.comment
+        self.typeName = ffi.typeName
+        self.function = ffi.function
+        self.`operator` = ffi.`operator`
+        self.tag = ffi.tag
+        self.attribute = ffi.attribute
+    }
+
+    public static var fallbackLight: WorkspaceSyntaxColors {
+        WorkspaceSyntaxColors(
+            heading: "#111827",
+            link: "#2563EB",
+            code: "#B42318",
+            codeBg: "#F3F4F6",
+            blockquote: "#4B5563",
+            keyword: "#7C3AED",
+            string: "#15803D",
+            number: "#C2410C",
+            comment: "#6B7280",
+            typeName: "#0369A1",
+            function: "#1D4ED8",
+            operator: "#374151",
+            tag: "#B91C1C",
+            attribute: "#9A3412"
+        )
+    }
+}
+
 public struct WorkspaceTheme: Identifiable, Hashable, Sendable {
     public let version: UInt32
     public let id: String
@@ -696,6 +789,7 @@ public struct WorkspaceTheme: Identifiable, Hashable, Sendable {
     public let appearance: ThemeAppearance
     public let tokens: WorkspaceSemanticColors
     public let typography: WorkspaceThemeTypography
+    public let syntax: WorkspaceSyntaxColors
 
     public init(
         version: UInt32,
@@ -703,7 +797,8 @@ public struct WorkspaceTheme: Identifiable, Hashable, Sendable {
         name: String,
         appearance: ThemeAppearance,
         tokens: WorkspaceSemanticColors,
-        typography: WorkspaceThemeTypography
+        typography: WorkspaceThemeTypography,
+        syntax: WorkspaceSyntaxColors = .fallbackLight
     ) {
         self.version = version
         self.id = id
@@ -711,6 +806,7 @@ public struct WorkspaceTheme: Identifiable, Hashable, Sendable {
         self.appearance = appearance
         self.tokens = tokens
         self.typography = typography
+        self.syntax = syntax
     }
 
     init(ffi: FfiResolvedTheme) {
@@ -720,6 +816,7 @@ public struct WorkspaceTheme: Identifiable, Hashable, Sendable {
         self.appearance = ThemeAppearance(ffi: ffi.appearance)
         self.tokens = WorkspaceSemanticColors(ffi: ffi.tokens)
         self.typography = WorkspaceThemeTypography(ffi: ffi.typography)
+        self.syntax = WorkspaceSyntaxColors(ffi: ffi.syntax)
     }
 
     public static var fallbackLight: WorkspaceTheme {
