@@ -15,13 +15,13 @@ This repository is developed with the `orchestrate` skill (`scripts/orch.py`).
 1. **Zero code comments**: Source, test, script, and SQL files must contain zero comments. Enforced by `node scripts/check-gates.mjs` and `.github/workflows/ci.yml`.
 2. **Zero local machine info**: Never include host absolute paths or local machine details in tracked files, commits, issues, or PRs. Enforced by `node scripts/check-gates.mjs`.
 3. **Minimal documentation**: Only keep `AGENTS.md`, minimal `README.md`, `docs/ARCHITECTURE.md`, and machine-validated specs in `specs/`. Encode every invariant as runnable code, linters, contract tests, or CI gates rather than prose.
-4. **Concise specs**: Keep Issue specs and briefs minimal; reference section numbers in `docs/ARCHITECTURE.md` instead of repeating architecture prose.
+4. **Concise, substantial specs**: Keep Issue specs and briefs minimal; reference section numbers in `docs/ARCHITECTURE.md` instead of repeating architecture prose. Size each issue as a substantial, self-contained vertical slice (~15-25 min implementation, not 5-minute micro-PRs) so hourly ticks make meaningful progress.
 5. **Worktrees**: Place all git worktrees under `.worktrees/` (`orch.py worktree --parent .worktrees --issue <N>`). Implementers work strictly inside `.worktrees/<N>-<slug>`.
 6. **Concurrency & tick budget**:
    - Hard cap: **at most 2 concurrent open PRs** (parallelize only strictly disjoint files; never dispatch new issues while 2 PRs are open).
-   - At most **1 new dispatch batch per hourly tick**; cap blocking gate waits at `--wait 180`.
-   - Acquire the atomic lock at tick start (`node scripts/tick-lock.mjs acquire`, which auto-generates a UUID `owner`, 40m soft budget, and 55m hard TTL). If exit code `2`, stop immediately.
-   - Run `node scripts/tick-lock.mjs check --owner <owner>` before every new dispatch or rework; if exit code `4` (soft budget exceeded), dispatch nothing new, finish wrap-up, and release.
+   - Cap blocking gate waits at `--wait 180`.
+   - Acquire the atomic lock at tick start (`node scripts/tick-lock.mjs acquire`, which records `ANTIGRAVITY_CONVERSATION_ID`, auto-generates a UUID `owner`, 35m soft dispatch budget, and 55m hard TTL, and automatically reclaims orphaned locks whose owning conversation is `RUN_STATE_IDLE` or gone). If exit code `2`, stop immediately.
+   - Run `node scripts/tick-lock.mjs check --owner <owner>` before every new dispatch or rework cycle; while exit code is `0` (within the 35m budget), continue reviewing/merging newly opened PRs and dispatching next unblocked slices up to the 2-PR cap. When exit code is `4` (soft budget exceeded), dispatch nothing new, finish wrap-up, and release.
    - Always release (`node scripts/tick-lock.mjs release --owner <owner>`) before ending a tick.
 7. **Codex review gate (mandatory, max 2 rounds)**:
    - Never skip Codex review (`orch.py gates --pr <N>` without `--no-codex`).
