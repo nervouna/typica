@@ -6,7 +6,8 @@ const ROOT = process.cwd();
 const WORKTREES_DIR = path.join(ROOT, ".worktrees");
 const LOCK_PATH = path.join(WORKTREES_DIR, ".tick.lock");
 const DEFAULT_TTL_SECONDS = 3300;
-const DEFAULT_BUDGET_SECONDS = 2400;
+const DEFAULT_BUDGET_SECONDS = 2100;
+const CONVERSATION_PROBE_TIMEOUT_MS = 2000;
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) {
@@ -31,23 +32,74 @@ function readLock() {
   }
 }
 
-function computeTiming(lock, fallbackTtl, fallbackBudget) {
+async function probeConversationAlive(conversationId) {
+  if (!conversationId) {
+    return { checked: false, alive: true, reason: null };
+  }
+  if (process.env.ANTIGRAVITY_CONVERSATION_ID && conversationId === process.env.ANTIGRAVITY_CONVERSATION_ID) {
+    return { checked: true, alive: true, reason: "self_conversation" };
+  }
+  const address = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  if (!address || !csrf) {
+    return { checked: false, alive: true, reason: null };
+  }
+  try {
+    const response = await fetch(`http://${address}/product.v1.ConversationService/GetConversation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+      },
+      body: JSON.stringify({ conversationId }),
+      signal: AbortSignal.timeout(CONVERSATION_PROBE_TIMEOUT_MS),
+    });
+    if (response.status === 404) {
+      return { checked: true, alive: false, reason: "conversation_not_found" };
+    }
+    if (!response.ok) {
+      return { checked: false, alive: true, reason: null };
+    }
+    const data = await response.json();
+    const runState = data?.state?.runState;
+    if (runState === "RUN_STATE_IDLE") {
+      return { checked: true, alive: false, reason: "conversation_idle" };
+    }
+    return { checked: true, alive: true, reason: runState ?? "running" };
+  } catch {
+    return { checked: false, alive: true, reason: null };
+  }
+}
+
+async function computeTiming(lock, fallbackTtl, fallbackBudget) {
   const ttlSeconds = Number.isFinite(lock?.ttlSeconds) ? lock.ttlSeconds : fallbackTtl;
   const softBudgetSeconds = Number.isFinite(lock?.softBudgetSeconds) ? lock.softBudgetSeconds : fallbackBudget;
   const elapsedSeconds = (Date.now() - Date.parse(lock?.acquiredAt ?? "")) / 1000;
   const validElapsed = Number.isFinite(elapsedSeconds) && elapsedSeconds >= 0;
-  const stale =
-    !lock ||
-    Boolean(lock.corrupt) ||
-    !validElapsed ||
-    elapsedSeconds > ttlSeconds ||
-    Boolean(lock.holderPid && !isPidAlive(lock.holderPid));
+
+  let staleReason = null;
+  if (!lock || lock.corrupt) {
+    staleReason = "corrupt_lock";
+  } else if (!validElapsed || elapsedSeconds > ttlSeconds) {
+    staleReason = "ttl_expired";
+  } else if (lock.holderPid && !isPidAlive(lock.holderPid)) {
+    staleReason = "pid_dead";
+  } else if (lock.conversationId) {
+    const probe = await probeConversationAlive(lock.conversationId);
+    if (probe.checked && !probe.alive) {
+      staleReason = probe.reason;
+    }
+  }
+
+  const stale = staleReason !== null;
   const roundedElapsed = validElapsed ? Math.floor(elapsedSeconds) : null;
   const remainingBudgetSeconds = validElapsed ? Math.max(0, Math.floor(softBudgetSeconds - elapsedSeconds)) : 0;
   const remainingTtlSeconds = validElapsed ? Math.max(0, Math.floor(ttlSeconds - elapsedSeconds)) : 0;
   const canDispatch = !stale && validElapsed && elapsedSeconds < softBudgetSeconds;
   return {
     stale,
+    staleReason,
     elapsedSeconds: roundedElapsed,
     softBudgetSeconds,
     ttlSeconds,
@@ -65,11 +117,12 @@ function parseArg(flag, fallback) {
   return process.argv[idx + 1];
 }
 
-function acquire() {
+async function acquire() {
   const ttlSeconds = Number(parseArg("--ttl", String(DEFAULT_TTL_SECONDS)));
   const softBudgetSeconds = Number(parseArg("--budget", String(DEFAULT_BUDGET_SECONDS)));
   const owner = parseArg("--owner", `tick-${crypto.randomUUID()}`);
   const holderPid = Number(parseArg("--pid", "0"));
+  const conversationId = parseArg("--conversation-id", process.env.ANTIGRAVITY_CONVERSATION_ID ?? "");
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -78,6 +131,7 @@ function acquire() {
       const payload = {
         owner,
         holderPid,
+        conversationId: conversationId || null,
         acquiredAt: new Date().toISOString(),
         softBudgetSeconds,
         ttlSeconds,
@@ -91,7 +145,7 @@ function acquire() {
         throw err;
       }
       const existing = readLock();
-      const timing = computeTiming(existing, ttlSeconds, softBudgetSeconds);
+      const timing = await computeTiming(existing, ttlSeconds, softBudgetSeconds);
       if (timing.stale) {
         try {
           fs.unlinkSync(LOCK_PATH);
@@ -107,7 +161,7 @@ function acquire() {
   process.exit(2);
 }
 
-function check() {
+async function check() {
   const owner = parseArg("--owner", "");
   const existing = readLock();
   if (!existing) {
@@ -118,9 +172,9 @@ function check() {
     console.log(JSON.stringify({ ok: false, canDispatch: false, reason: "owner_mismatch", existing }));
     process.exit(3);
   }
-  const timing = computeTiming(existing, DEFAULT_TTL_SECONDS, DEFAULT_BUDGET_SECONDS);
+  const timing = await computeTiming(existing, DEFAULT_TTL_SECONDS, DEFAULT_BUDGET_SECONDS);
   if (timing.stale) {
-    console.log(JSON.stringify({ ok: false, reason: "stale_lock", existing, ...timing }));
+    console.log(JSON.stringify({ ok: false, reason: timing.staleReason ?? "stale_lock", existing, ...timing }));
     process.exit(1);
   }
   console.log(JSON.stringify({ ok: true, owner: existing.owner, ...timing }));
@@ -144,26 +198,30 @@ function release() {
   console.log(JSON.stringify({ released: true, existed: true, removed: existing }));
 }
 
-function status() {
+async function status() {
   const existing = readLock();
   if (!existing) {
     console.log(JSON.stringify({ locked: false, canDispatch: true, lockPath: LOCK_PATH }));
     return;
   }
-  const timing = computeTiming(existing, DEFAULT_TTL_SECONDS, DEFAULT_BUDGET_SECONDS);
+  const timing = await computeTiming(existing, DEFAULT_TTL_SECONDS, DEFAULT_BUDGET_SECONDS);
   console.log(JSON.stringify({ locked: !timing.stale, lockPath: LOCK_PATH, existing, ...timing }));
 }
 
-const cmd = process.argv[2];
-if (cmd === "acquire") {
-  acquire();
-} else if (cmd === "check") {
-  check();
-} else if (cmd === "release") {
-  release();
-} else if (cmd === "status") {
-  status();
-} else {
-  console.error("usage: node scripts/tick-lock.mjs <acquire|check|release|status> [--owner ID] [--pid PID] [--budget SEC] [--ttl SEC]");
-  process.exit(1);
+async function main() {
+  const cmd = process.argv[2];
+  if (cmd === "acquire") {
+    await acquire();
+  } else if (cmd === "check") {
+    await check();
+  } else if (cmd === "release") {
+    release();
+  } else if (cmd === "status") {
+    await status();
+  } else {
+    console.error("usage: node scripts/tick-lock.mjs <acquire|check|release|status> [--owner ID] [--pid PID] [--conversation-id ID] [--budget SEC] [--ttl SEC]");
+    process.exit(1);
+  }
 }
+
+main();
