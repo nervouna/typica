@@ -1,0 +1,373 @@
+use crate::error::SyncError;
+use serde::{Deserialize, Serialize};
+use typica_model::{BlobMeta, ConfigEntry, Folder, ItemDetail, SyncEntityType, SyncOp, Tag};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresignBlobRequest {
+    pub sha256: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub is_encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresignBlobResponse {
+    pub exists: bool,
+    #[serde(default)]
+    pub deduplicated: bool,
+    pub sha256: String,
+    pub r2_key: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub byte_size: Option<u64>,
+    #[serde(default)]
+    pub upload_method: Option<String>,
+    #[serde(default)]
+    pub upload_url: Option<String>,
+    #[serde(default)]
+    pub commit_url: Option<String>,
+    #[serde(default)]
+    pub blob: Option<BlobMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadBlobResponse {
+    pub sha256: String,
+    pub r2_key: String,
+    pub byte_size: u64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitBlobRequest {
+    pub sha256: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+    pub is_encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_r2_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitBlobResponse {
+    #[serde(flatten)]
+    pub blob: BlobMeta,
+    #[serde(default)]
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadBlobResult {
+    pub blob: BlobMeta,
+    pub deduplicated: bool,
+    pub uploaded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    Inclusive { start: u64, end: u64 },
+    From { start: u64 },
+    Suffix { length: u64 },
+}
+
+impl ByteRange {
+    pub fn to_header_value(self) -> Result<String, SyncError> {
+        match self {
+            Self::Inclusive { start, end } => {
+                if end < start {
+                    return Err(SyncError::InvalidRange(format!(
+                        "range end ({end}) must be >= start ({start})"
+                    )));
+                }
+                Ok(format!("bytes={start}-{end}"))
+            }
+            Self::From { start } => Ok(format!("bytes={start}-")),
+            Self::Suffix { length } => {
+                if length == 0 {
+                    return Err(SyncError::InvalidRange(
+                        "suffix range length must be > 0".to_owned(),
+                    ));
+                }
+                Ok(format!("bytes=-{length}"))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total_size: Option<u64>,
+}
+
+impl ContentRange {
+    pub fn parse(raw: &str) -> Result<Self, SyncError> {
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("bytes ")
+            .or_else(|| trimmed.strip_prefix("BYTES "))
+            .ok_or_else(|| SyncError::InvalidResponse(format!("invalid Content-Range: {raw}")))?;
+        let (span, total_raw) = rest
+            .split_once('/')
+            .ok_or_else(|| SyncError::InvalidResponse(format!("invalid Content-Range: {raw}")))?;
+        let (start_raw, end_raw) = span
+            .split_once('-')
+            .ok_or_else(|| SyncError::InvalidResponse(format!("invalid Content-Range: {raw}")))?;
+        let start = start_raw.trim().parse::<u64>().map_err(|_| {
+            SyncError::InvalidResponse(format!("invalid Content-Range start: {raw}"))
+        })?;
+        let end = end_raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| SyncError::InvalidResponse(format!("invalid Content-Range end: {raw}")))?;
+        if end < start {
+            return Err(SyncError::InvalidResponse(format!(
+                "Content-Range end < start: {raw}"
+            )));
+        }
+        let total_size = if total_raw.trim() == "*" {
+            None
+        } else {
+            Some(total_raw.trim().parse::<u64>().map_err(|_| {
+                SyncError::InvalidResponse(format!("invalid Content-Range total: {raw}"))
+            })?)
+        };
+        Ok(Self {
+            start,
+            end,
+            total_size,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedBlob {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub etag: Option<String>,
+    pub accept_ranges: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobRangeChunk {
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+    pub status: u16,
+    pub content_range: Option<ContentRange>,
+    pub total_size: Option<u64>,
+    pub content_type: String,
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushMutationStatus {
+    Applied,
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushConflictDetail {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub base_revision: Option<u64>,
+    #[serde(default)]
+    pub current_revision: Option<u64>,
+    #[serde(default)]
+    pub conflict_item_id: Option<String>,
+    #[serde(default)]
+    pub conflict_item: Option<ItemDetail>,
+    #[serde(default)]
+    pub current_item: Option<ItemDetail>,
+    #[serde(default)]
+    pub current_entry: Option<ConfigEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PushMutationResult {
+    pub client_mutation_id: String,
+    pub status: PushMutationStatus,
+    #[serde(default)]
+    pub replayed: bool,
+    pub entity_type: SyncEntityType,
+    pub entity_id: String,
+    pub op: SyncOp,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub permanent: Option<bool>,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    #[serde(default)]
+    pub item: Option<ItemDetail>,
+    #[serde(default)]
+    pub folder: Option<Folder>,
+    #[serde(default)]
+    pub tag: Option<Tag>,
+    #[serde(default)]
+    pub entry: Option<ConfigEntry>,
+    #[serde(default)]
+    pub base_revision: Option<u64>,
+    #[serde(default)]
+    pub current_revision: Option<u64>,
+    #[serde(default)]
+    pub conflict_item_id: Option<String>,
+    #[serde(default)]
+    pub conflict_item: Option<ItemDetail>,
+    #[serde(default)]
+    pub current_item: Option<ItemDetail>,
+    #[serde(default)]
+    pub current_entry: Option<ConfigEntry>,
+    #[serde(default)]
+    pub conflict: Option<PushConflictDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeltaPageStats {
+    pub since_seq: u64,
+    pub latest_seq: u64,
+    pub entries_applied: usize,
+    pub items_upserted: usize,
+    pub items_deleted: usize,
+    pub folders_upserted: usize,
+    pub folders_deleted: usize,
+    pub tags_upserted: usize,
+    pub tags_deleted: usize,
+    pub configs_upserted: usize,
+    pub configs_deleted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeltaPullReport {
+    pub starting_seq: u64,
+    pub latest_seq: u64,
+    pub pages_fetched: usize,
+    pub entries_applied: usize,
+    pub items_upserted: usize,
+    pub items_deleted: usize,
+    pub folders_upserted: usize,
+    pub folders_deleted: usize,
+    pub tags_upserted: usize,
+    pub tags_deleted: usize,
+    pub configs_upserted: usize,
+    pub configs_deleted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushOutcomeKind {
+    Applied {
+        seq: Option<u64>,
+        replayed: bool,
+    },
+    Conflict {
+        conflict_item_id: Option<String>,
+        reason: String,
+    },
+    Retried {
+        attempt_count: u32,
+        next_retry_at: i64,
+        error: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushMutationOutcome {
+    pub client_mutation_id: String,
+    pub entity_type: SyncEntityType,
+    pub entity_id: Option<String>,
+    pub op: SyncOp,
+    pub kind: PushOutcomeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutboxPushReport {
+    pub batches_sent: usize,
+    pub mutations_processed: usize,
+    pub applied_count: usize,
+    pub conflict_count: usize,
+    pub retried_count: usize,
+    pub failed_count: usize,
+    pub latest_seq: u64,
+    pub outcomes: Vec<PushMutationOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncCycleReport {
+    pub initial_pull: DeltaPullReport,
+    pub push: OutboxPushReport,
+    pub follow_up_pull: Option<DeltaPullReport>,
+    pub final_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWsEvent {
+    pub seq: u64,
+    pub entity_type: SyncEntityType,
+    pub entity_id: String,
+    pub op: SyncOp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWsPong {
+    #[serde(rename = "type")]
+    pub msg_type: String,
+    pub last_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncWsMessage {
+    Event(SyncWsEvent),
+    Pong(SyncWsPong),
+}
+
+impl SyncWsMessage {
+    pub fn parse_text(raw: &str) -> Result<Self, SyncError> {
+        let val: serde_json::Value = serde_json::from_str(raw)?;
+        if val.get("type").and_then(|v| v.as_str()) == Some("pong") {
+            let pong: SyncWsPong = serde_json::from_value(val)?;
+            return Ok(Self::Pong(pong));
+        }
+        let event: SyncWsEvent = serde_json::from_value(val)?;
+        Ok(Self::Event(event))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncNotification {
+    Connected {
+        reconnect_attempt: u32,
+    },
+    WsEvent(SyncWsEvent),
+    GapDetected {
+        expected_min_seq: u64,
+        received_seq: u64,
+    },
+    PongSeqBehind {
+        local_seq: u64,
+        remote_seq: u64,
+    },
+    DeltaSynced(DeltaPullReport),
+    OutboxPushed(OutboxPushReport),
+    Disconnected {
+        reason: String,
+    },
+    Reconnecting {
+        attempt: u32,
+        delay_ms: i64,
+    },
+    Error {
+        message: String,
+    },
+}

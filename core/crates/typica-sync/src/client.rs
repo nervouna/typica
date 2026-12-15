@@ -1,0 +1,508 @@
+use crate::config::SyncClientConfig;
+use crate::error::SyncError;
+use crate::types::{
+    BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DownloadedBlob,
+    PresignBlobRequest, PresignBlobResponse, UploadBlobResponse, UploadBlobResult,
+};
+use reqwest::Method;
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE, RETRY_AFTER};
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, RwLock};
+use typica_model::{
+    BlobMeta, ModelError, PushMutation, SyncDeltaResponse, SyncPushRequest, SyncPushResponse,
+};
+use typica_storage::{BlobCache, Storage};
+use url::Url;
+
+#[derive(Clone)]
+pub struct SyncHttpClient {
+    http: reqwest::Client,
+    base_url: Url,
+    bearer_token: Arc<RwLock<Option<String>>>,
+}
+
+impl SyncHttpClient {
+    pub fn new(config: SyncClientConfig) -> Result<Self, SyncError> {
+        let mut normalized = config.base_url.trim().to_owned();
+        if !normalized.ends_with('/') {
+            normalized.push('/');
+        }
+        let base_url = Url::parse(&normalized)?;
+        let http = reqwest::Client::builder()
+            .timeout(config.request_timeout)
+            .connect_timeout(config.connect_timeout)
+            .build()?;
+        Ok(Self {
+            http,
+            base_url,
+            bearer_token: Arc::new(RwLock::new(config.bearer_token)),
+        })
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    pub fn bearer_token(&self) -> Option<String> {
+        self.bearer_token.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_bearer_token(&self, token: Option<String>) {
+        if let Ok(mut guard) = self.bearer_token.write() {
+            *guard = token;
+        }
+    }
+
+    pub fn ws_url(&self) -> Result<Url, SyncError> {
+        let mut url = self.endpoint_url("v1/sync/ws")?;
+        let next_scheme = match url.scheme() {
+            "http" | "ws" => "ws",
+            "https" | "wss" => "wss",
+            other => {
+                return Err(SyncError::InvalidResponse(format!(
+                    "unsupported URL scheme for websocket: {other}"
+                )));
+            }
+        };
+        url.set_scheme(next_scheme).map_err(|_| {
+            SyncError::InvalidResponse("failed to switch scheme for websocket URL".to_owned())
+        })?;
+        Ok(url)
+    }
+
+    pub async fn fetch_delta(
+        &self,
+        since_seq: u64,
+        limit: usize,
+        folder_id: Option<&str>,
+    ) -> Result<SyncDeltaResponse, SyncError> {
+        let mut url = self.endpoint_url("v1/sync/delta")?;
+        let clamped_limit = limit.clamp(1, 500);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("since_seq", &since_seq.to_string());
+            pairs.append_pair("limit", &clamped_limit.to_string());
+            if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+                pairs.append_pair("folder_id", fid);
+            }
+        }
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<SyncDeltaResponse>().await?)
+    }
+
+    pub async fn push_mutations(
+        &self,
+        mutations: &[PushMutation],
+    ) -> Result<SyncPushResponse, SyncError> {
+        let url = self.endpoint_url("v1/sync/push")?;
+        let payload = SyncPushRequest {
+            mutations: mutations.to_vec(),
+        };
+        let resp = self
+            .request_builder(Method::POST, url, true)
+            .json(&payload)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<SyncPushResponse>().await?)
+    }
+
+    pub async fn presign_blob(
+        &self,
+        request: &PresignBlobRequest,
+    ) -> Result<PresignBlobResponse, SyncError> {
+        validate_sha256(&request.sha256)?;
+        let url = self.endpoint_url("v1/blobs/presign")?;
+        let resp = self
+            .request_builder(Method::POST, url, true)
+            .json(request)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<PresignBlobResponse>().await?)
+    }
+
+    pub async fn upload_blob_to_url(
+        &self,
+        upload_url: &str,
+        method: Option<&str>,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<Option<UploadBlobResponse>, SyncError> {
+        let target = self.base_url.join(upload_url)?;
+        let attach_auth = self.same_origin(&target);
+        let http_method = match method.unwrap_or("PUT").trim().to_ascii_uppercase().as_str() {
+            "PUT" => Method::PUT,
+            "POST" => Method::POST,
+            other => {
+                return Err(SyncError::InvalidResponse(format!(
+                    "unsupported blob upload HTTP method: {other}"
+                )));
+            }
+        };
+        let resp = self
+            .request_builder(http_method, target, attach_auth)
+            .header(CONTENT_TYPE, mime_type)
+            .body(bytes.to_vec())
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        let body = ok_resp.bytes().await?;
+        if body.is_empty() {
+            return Ok(None);
+        }
+        let parsed = serde_json::from_slice::<UploadBlobResponse>(&body)?;
+        Ok(Some(parsed))
+    }
+
+    pub async fn commit_blob(
+        &self,
+        request: &CommitBlobRequest,
+    ) -> Result<CommitBlobResponse, SyncError> {
+        validate_sha256(&request.sha256)?;
+        let url = self.endpoint_url("v1/blobs/commit")?;
+        let resp = self
+            .request_builder(Method::POST, url, true)
+            .json(request)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<CommitBlobResponse>().await?)
+    }
+
+    pub async fn upload_blob(
+        &self,
+        bytes: &[u8],
+        mime_type: &str,
+        is_encrypted: bool,
+        thumb_r2_key: Option<&str>,
+    ) -> Result<UploadBlobResult, SyncError> {
+        let sha256 = sha256_hex(bytes);
+        let byte_size = bytes.len() as u64;
+        let presign = self
+            .presign_blob(&PresignBlobRequest {
+                sha256: sha256.clone(),
+                mime_type: mime_type.to_owned(),
+                byte_size,
+                is_encrypted,
+            })
+            .await?;
+
+        if presign.exists
+            && let Some(blob) = presign.blob
+        {
+            return Ok(UploadBlobResult {
+                blob,
+                deduplicated: true,
+                uploaded: false,
+            });
+        }
+
+        let mut uploaded = false;
+        if !presign.exists {
+            let upload_url = presign.upload_url.as_deref().ok_or_else(|| {
+                SyncError::InvalidResponse("presign response missing upload_url".to_owned())
+            })?;
+            self.upload_blob_to_url(
+                upload_url,
+                presign.upload_method.as_deref(),
+                mime_type,
+                bytes,
+            )
+            .await?;
+            uploaded = true;
+        }
+
+        let commit_target = presign.commit_url.as_deref().unwrap_or("/v1/blobs/commit");
+        let commit_url = self.base_url.join(commit_target)?;
+        let commit_req = CommitBlobRequest {
+            sha256,
+            mime_type: mime_type.to_owned(),
+            byte_size: Some(byte_size),
+            is_encrypted,
+            thumb_r2_key: thumb_r2_key.map(ToOwned::to_owned),
+        };
+        let attach_auth = self.same_origin(&commit_url);
+        let resp = self
+            .request_builder(Method::POST, commit_url, attach_auth)
+            .json(&commit_req)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        let committed = ok_resp.json::<CommitBlobResponse>().await?;
+
+        Ok(UploadBlobResult {
+            blob: committed.blob,
+            deduplicated: committed.deduplicated,
+            uploaded,
+        })
+    }
+
+    pub async fn download_blob(&self, sha256: &str) -> Result<DownloadedBlob, SyncError> {
+        validate_sha256(sha256)?;
+        let url = self.endpoint_url(&format!("v1/blobs/{sha256}"))?;
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        let ok_resp = ensure_success(resp).await?;
+
+        let headers = ok_resp.headers().clone();
+        let content_type = header_str(&headers, CONTENT_TYPE)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let etag = header_str(&headers, ETAG).map(ToOwned::to_owned);
+        let accept_ranges = headers
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+        let bytes = ok_resp.bytes().await?.to_vec();
+
+        let actual = sha256_hex(&bytes);
+        if actual != sha256 {
+            return Err(SyncError::Sha256Mismatch {
+                expected: sha256.to_owned(),
+                actual,
+            });
+        }
+
+        Ok(DownloadedBlob {
+            sha256: sha256.to_owned(),
+            bytes,
+            content_type,
+            etag,
+            accept_ranges,
+        })
+    }
+
+    pub async fn download_blob_range(
+        &self,
+        sha256: &str,
+        range: ByteRange,
+    ) -> Result<BlobRangeChunk, SyncError> {
+        validate_sha256(sha256)?;
+        let range_header = range.to_header_value()?;
+        let url = self.endpoint_url(&format!("v1/blobs/{sha256}"))?;
+        let resp = self
+            .request_builder(Method::GET, url, true)
+            .header(RANGE, range_header)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+
+        let status = ok_resp.status().as_u16();
+        let headers = ok_resp.headers().clone();
+        let content_type = header_str(&headers, CONTENT_TYPE)
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let etag = header_str(&headers, ETAG).map(ToOwned::to_owned);
+        let content_range = match header_str(&headers, CONTENT_RANGE) {
+            Some(raw) => Some(ContentRange::parse(raw)?),
+            None => None,
+        };
+        let bytes = ok_resp.bytes().await?.to_vec();
+        let total_size = content_range
+            .and_then(|cr| cr.total_size)
+            .or_else(|| (status == 200).then_some(bytes.len() as u64));
+
+        Ok(BlobRangeChunk {
+            sha256: sha256.to_owned(),
+            bytes,
+            status,
+            content_range,
+            total_size,
+            content_type,
+            etag,
+        })
+    }
+
+    pub async fn download_blob_chunked(
+        &self,
+        sha256: &str,
+        chunk_size: u64,
+    ) -> Result<DownloadedBlob, SyncError> {
+        validate_sha256(sha256)?;
+        if chunk_size == 0 {
+            return Err(SyncError::InvalidRange("chunk_size must be > 0".to_owned()));
+        }
+
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        let mut content_type = "application/octet-stream".to_owned();
+        let mut etag = None;
+        let mut accept_ranges = false;
+
+        loop {
+            let range = ByteRange::Inclusive {
+                start: offset,
+                end: offset.saturating_add(chunk_size - 1),
+            };
+            let chunk = match self.download_blob_range(sha256, range).await {
+                Ok(chunk) => chunk,
+                Err(SyncError::HttpStatus { status: 416, .. }) if offset == 0 => {
+                    return self.download_blob(sha256).await;
+                }
+                Err(SyncError::HttpStatus { status: 416, .. }) => break,
+                Err(err) => return Err(err),
+            };
+
+            if offset == 0 {
+                content_type = chunk.content_type.clone();
+                etag = chunk.etag.clone();
+            }
+
+            if chunk.status == 200 {
+                assembled = chunk.bytes;
+                break;
+            }
+
+            accept_ranges = true;
+            if chunk.bytes.is_empty() {
+                break;
+            }
+            assembled.extend_from_slice(&chunk.bytes);
+            offset = assembled.len() as u64;
+
+            if let Some(total) = chunk.total_size {
+                if offset >= total {
+                    break;
+                }
+            } else if (chunk.bytes.len() as u64) < chunk_size {
+                break;
+            }
+        }
+
+        let actual = sha256_hex(&assembled);
+        if actual != sha256 {
+            return Err(SyncError::Sha256Mismatch {
+                expected: sha256.to_owned(),
+                actual,
+            });
+        }
+
+        Ok(DownloadedBlob {
+            sha256: sha256.to_owned(),
+            bytes: assembled,
+            content_type,
+            etag,
+            accept_ranges,
+        })
+    }
+
+    pub async fn download_blob_cached(
+        &self,
+        storage: &Storage,
+        cache: &BlobCache,
+        sha256: &str,
+        pinned: bool,
+        now_ms: i64,
+    ) -> Result<Vec<u8>, SyncError> {
+        validate_sha256(sha256)?;
+        if let Some(cached) = cache.get(storage, sha256, now_ms)? {
+            return Ok(cached);
+        }
+        let downloaded = self.download_blob(sha256).await?;
+        if (downloaded.bytes.len() as u64) <= cache.max_bytes() {
+            cache.put(storage, Some(sha256), &downloaded.bytes, pinned, now_ms)?;
+        }
+        Ok(downloaded.bytes)
+    }
+
+    fn endpoint_url(&self, path: &str) -> Result<Url, SyncError> {
+        let clean = path.trim_start_matches('/');
+        Ok(self.base_url.join(clean)?)
+    }
+
+    fn same_origin(&self, target: &Url) -> bool {
+        self.base_url.scheme() == target.scheme()
+            && self.base_url.host_str() == target.host_str()
+            && self.base_url.port_or_known_default() == target.port_or_known_default()
+    }
+
+    fn request_builder(
+        &self,
+        method: Method,
+        url: Url,
+        attach_auth: bool,
+    ) -> reqwest::RequestBuilder {
+        let builder = self.http.request(method, url);
+        if attach_auth && let Some(token) = self.bearer_token() {
+            builder.header(AUTHORIZATION, format!("Bearer {token}"))
+        } else {
+            builder
+        }
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn validate_sha256(sha256: &str) -> Result<(), SyncError> {
+    if !BlobMeta::is_valid_sha256(sha256) {
+        return Err(SyncError::Model(ModelError::InvalidSha256(
+            sha256.to_owned(),
+        )));
+    }
+    Ok(())
+}
+
+fn header_str(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<&str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    let raw = header_str(headers, RETRY_AFTER)?;
+    raw.parse::<i64>()
+        .ok()
+        .map(|secs| secs.max(0).saturating_mul(1000))
+}
+
+async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, SyncError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let code = status.as_u16();
+    let retry_after_ms = parse_retry_after_ms(resp.headers());
+    let body_bytes = resp.bytes().await.unwrap_or_default();
+    let parsed_json = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+    let message = parsed_json
+        .as_ref()
+        .and_then(|v| {
+            v.get("message")
+                .or_else(|| v.get("error"))
+                .and_then(|s| s.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let text = String::from_utf8_lossy(&body_bytes).trim().to_owned();
+            if text.is_empty() {
+                status.canonical_reason().unwrap_or("HTTP error").to_owned()
+            } else {
+                text
+            }
+        });
+
+    if code == 401 {
+        return Err(SyncError::Unauthorized {
+            status: code,
+            message,
+        });
+    }
+
+    Err(SyncError::HttpStatus {
+        status: code,
+        message,
+        body: parsed_json,
+        retry_after_ms,
+    })
+}
