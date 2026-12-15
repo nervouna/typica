@@ -409,4 +409,191 @@ final class TypicaViewersTests: XCTestCase {
         XCTAssertEqual(pdfView.document?.pageCount, 2)
         XCTAssertFalse(coordinator.shouldReload(for: data2))
     }
+
+    func testExternalSourceTextReloadAndLoopPreventionForMediaAndFileViewers() throws {
+        let blobsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-external-draft-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: blobsURL) }
+
+        let bridge = try TypicaWorkspaceBridge(inMemoryBlobsDirectoryURL: blobsURL)
+
+        let mediaItem = WorkspaceItem(
+            id: "media-sync-1",
+            kind: .audio,
+            mimeType: "audio/mpeg",
+            title: "Sync Audio",
+            contentInline: "{\"notes\":\"Initial\",\"transcript\":\"[00:01] Intro\",\"url\":\"https://cdn.example.com/a.mp3\"}"
+        )
+        var mediaDraft = mediaItem.contentInline ?? ""
+        let mediaVm = MediaPlayerViewModel(kind: .audio)
+        let mediaSync = ViewerDraftSyncCoordinator()
+        mediaVm.load(item: mediaItem, bridge: bridge, contentOverride: mediaDraft)
+        mediaSync.recordLoadedBaseline(mediaVm.serializedContentInline())
+
+        let initialCompactMediaDraft = mediaDraft
+        mediaSync.pushModelDraft(mediaVm.serializedContentInline(), into: &mediaDraft)
+        XCTAssertEqual(mediaDraft, initialCompactMediaDraft)
+
+        mediaVm.notesText = "Local edit"
+        mediaSync.pushModelDraft(mediaVm.serializedContentInline(), into: &mediaDraft)
+        XCTAssertFalse(mediaSync.shouldReloadForSourceTextChange(mediaDraft))
+
+        mediaDraft = "{\"notes\":\"Remote sync\",\"transcript\":\"[00:05] Synced\",\"url\":\"https://cdn.example.com/b.mp3\"}"
+        XCTAssertTrue(mediaSync.shouldReloadForSourceTextChange(mediaDraft))
+        mediaVm.load(item: mediaItem, bridge: bridge, contentOverride: mediaDraft)
+        mediaSync.recordLoadedBaseline(mediaVm.serializedContentInline())
+        XCTAssertEqual(mediaVm.notesText, "Remote sync")
+        XCTAssertEqual(mediaVm.transcriptText, "[00:05] Synced")
+        XCTAssertEqual(mediaVm.segments.first?.timestampSeconds, 5.0)
+        XCTAssertEqual(mediaVm.sourceURL?.absoluteString, "https://cdn.example.com/b.mp3")
+
+        mediaVm.notesText = "Pending local"
+        mediaSync.pushModelDraft(mediaVm.serializedContentInline(), into: &mediaDraft)
+        mediaDraft = "{\"notes\":\"Overwritten before onChange\"}"
+        XCTAssertTrue(mediaSync.shouldReloadForSourceTextChange(mediaDraft))
+
+        let csvData = Data("name,score\nAda,99\n".utf8)
+        let fileItem = WorkspaceItem(
+            id: "file-sync-1",
+            kind: .file,
+            mimeType: "text/csv",
+            title: "report.csv",
+            contentInline: "{\"filename\":\"report.csv\",\"notes\":\"V1\"}"
+        )
+        var fileDraft = fileItem.contentInline ?? ""
+        let fileVm = FileViewerViewModel()
+        let fileSync = ViewerDraftSyncCoordinator()
+        fileVm.load(item: fileItem, cachedBlobData: csvData, contentOverride: fileDraft)
+        fileSync.recordLoadedBaseline(fileVm.serializedContentInline())
+
+        let initialCompactFileDraft = fileDraft
+        fileSync.pushModelDraft(fileVm.serializedContentInline(), into: &fileDraft)
+        XCTAssertEqual(fileDraft, initialCompactFileDraft)
+
+        fileVm.notesText = "Local file note"
+        fileSync.pushModelDraft(fileVm.serializedContentInline(), into: &fileDraft)
+        XCTAssertFalse(fileSync.shouldReloadForSourceTextChange(fileDraft))
+
+        fileDraft = "{\"filename\":\"report-v2.csv\",\"notes\":\"Synced file note\"}"
+        XCTAssertTrue(fileSync.shouldReloadForSourceTextChange(fileDraft))
+        fileVm.load(item: fileItem, cachedBlobData: csvData, contentOverride: fileDraft)
+        fileSync.recordLoadedBaseline(fileVm.serializedContentInline())
+        XCTAssertEqual(fileVm.filename, "report-v2.csv")
+        XCTAssertEqual(fileVm.notesText, "Synced file note")
+
+        _ = AVMediaPlayerView(
+            item: mediaItem,
+            sourceText: .constant(mediaDraft),
+            bridge: bridge,
+            theme: .fallbackLight
+        )
+        _ = FileViewerView(
+            item: fileItem,
+            sourceText: .constant(fileDraft),
+            bridge: bridge,
+            theme: .fallbackLight
+        )
+    }
+
+    func testBlobBackedJsonlSourceModeIsReadOnlyAndReflectsBlobViewport() throws {
+        let blobsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-jsonl-blob-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: blobsURL) }
+
+        let bridge = try TypicaWorkspaceBridge(inMemoryBlobsDirectoryURL: blobsURL)
+        let blobLines = [
+            "{\"id\":1,\"name\":\"alpha\"}",
+            "{\"id\":2,\"name\":\"beta\"}",
+            "{\"id\":3,\"name\":\"gamma\"}"
+        ].joined(separator: "\n")
+        let blobBytes = Data(blobLines.utf8)
+        let sha = SHA256.hash(data: blobBytes).map { String(format: "%02x", $0) }.joined()
+        try bridge.putCachedBlob(expectedSha256: sha, bytes: blobBytes, pinned: false)
+
+        let blobItem = WorkspaceItem(
+            id: "jsonl-blob-1",
+            kind: .jsonl,
+            mimeType: "application/x-ndjson",
+            title: "events.jsonl",
+            contentInline: "",
+            blobSha256: sha
+        )
+        let cachedURL = try XCTUnwrap(
+            BlobTempFileStore.writeCachedFile(
+                data: blobBytes,
+                itemId: blobItem.id,
+                preferredExtension: "jsonl"
+            )
+        )
+        defer { try? FileManager.default.removeItem(at: cachedURL) }
+
+        let vm = JsonlViewerViewModel(pageSize: 2)
+        vm.loadFile(path: cachedURL.path)
+        XCTAssertTrue(vm.isFileBacked)
+        XCTAssertFalse(vm.isSourceEditable)
+        XCTAssertTrue(vm.viewportSourceText.contains("alpha"))
+        XCTAssertTrue(vm.viewportSourceText.contains("beta"))
+        XCTAssertFalse(vm.viewportSourceText.contains("gamma"))
+
+        vm.nextPage()
+        XCTAssertTrue(vm.viewportSourceText.contains("gamma"))
+        XCTAssertFalse(vm.viewportSourceText.contains("alpha"))
+
+        vm.loadInline("{\"id\":10}")
+        XCTAssertFalse(vm.isFileBacked)
+        XCTAssertTrue(vm.isSourceEditable)
+        XCTAssertTrue(vm.viewportSourceText.contains("\"id\":10"))
+
+        _ = JsonlViewerView(
+            item: blobItem,
+            sourceText: .constant(""),
+            bridge: bridge,
+            theme: .fallbackLight
+        )
+    }
+
+    func testFileBackedJsonlAlignsNestedObjectHeadersWithFlattenedCells() throws {
+        let lines = [
+            "{\"id\":1,\"user\":{\"name\":\"Ada\",\"role\":\"admin\"},\"meta\":{\"region\":\"us\"}}",
+            "{\"id\":2,\"user\":{\"name\":\"Bob\",\"role\":\"editor\"}}",
+            "{\"id\":3,\"user\":{\"name\":\"Cara\"},\"meta\":{\"region\":\"eu\",\"tier\":\"pro\"}}"
+        ].joined(separator: "\n")
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-nested-\(UUID().uuidString).jsonl")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try lines.write(to: tempURL, atomically: true, encoding: .utf8)
+
+        let vm = JsonlViewerViewModel(pageSize: 2)
+        vm.loadFile(path: tempURL.path)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.displayedColumns, ["id", "meta.region", "meta.tier", "user.name", "user.role"])
+        XCTAssertEqual(vm.rows.count, 2)
+        XCTAssertEqual(vm.rows[0].cells["id"], "1")
+        XCTAssertEqual(vm.rows[0].cells["user.name"], "Ada")
+        XCTAssertEqual(vm.rows[0].cells["user.role"], "admin")
+        XCTAssertEqual(vm.rows[0].cells["meta.region"], "us")
+        XCTAssertEqual(vm.rows[1].cells["user.name"], "Bob")
+        XCTAssertEqual(vm.rows[1].cells["user.role"], "editor")
+
+        for row in vm.rows {
+            for key in row.cells.keys {
+                XCTAssertTrue(vm.displayedColumns.contains(key))
+            }
+        }
+
+        vm.nextPage()
+        XCTAssertEqual(vm.rows.count, 1)
+        XCTAssertEqual(vm.rows[0].cells["id"], "3")
+        XCTAssertEqual(vm.rows[0].cells["user.name"], "Cara")
+        XCTAssertEqual(vm.rows[0].cells["meta.region"], "eu")
+        XCTAssertEqual(vm.rows[0].cells["meta.tier"], "pro")
+
+        vm.applyFilter(field: "user.role", op: .eq, value: "admin", projectedFields: ["id", "user.name"])
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertEqual(vm.matchedRows, 1)
+        XCTAssertEqual(vm.displayedColumns, ["id", "user.name"])
+        XCTAssertEqual(vm.rows.first?.cells["id"], "1")
+        XCTAssertEqual(vm.rows.first?.cells["user.name"], "Ada")
+    }
 }

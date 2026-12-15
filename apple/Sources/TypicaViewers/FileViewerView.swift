@@ -16,7 +16,7 @@ public struct FileViewerView: View {
 
     @State private var viewModel = FileViewerViewModel()
     @State private var useQuickLook: Bool = false
-    @State private var isSyncingFromViewModel: Bool = false
+    @State private var draftSyncCoordinator = ViewerDraftSyncCoordinator()
 
     public init(
         item: WorkspaceItem,
@@ -47,6 +47,12 @@ public struct FileViewerView: View {
             loadItem()
         }
         .onChange(of: item.id) { _, _ in
+            loadItem()
+        }
+        .onChange(of: sourceText) { _, newValue in
+            guard draftSyncCoordinator.shouldReloadForSourceTextChange(newValue) else {
+                return
+            }
             loadItem()
         }
     }
@@ -194,6 +200,7 @@ public struct FileViewerView: View {
     }
 
     private func loadItem() {
+        draftSyncCoordinator.reset()
         let cachedData: Data?
         if let sha = item.blobSha256, let bridge {
             cachedData = try? bridge.getCachedBlob(sha256: sha)
@@ -201,14 +208,12 @@ public struct FileViewerView: View {
             cachedData = nil
         }
         viewModel.load(item: item, cachedBlobData: cachedData, contentOverride: sourceText)
+        draftSyncCoordinator.recordLoadedBaseline(viewModel.serializedContentInline())
     }
 
     private func syncDraft() {
         let serialized = viewModel.serializedContentInline()
-        if serialized != sourceText {
-            isSyncingFromViewModel = true
-            sourceText = serialized
-        }
+        draftSyncCoordinator.pushModelDraft(serialized, into: &sourceText)
     }
 }
 
