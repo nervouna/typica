@@ -32,6 +32,7 @@ import {
   itemQuerySchema,
 } from "../lib/item-query";
 import { buildItemLinkStatements } from "../lib/links";
+import { isBlobAccessibleForAuth } from "./blobs";
 
 const createItemSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
@@ -98,6 +99,8 @@ type ItemRevisionRow = {
   id: string;
   item_id: string;
   revision: number;
+  kind: string | null;
+  mime_type: string | null;
   title: string;
   content_inline: string | null;
   blob_sha256: string | null;
@@ -441,6 +444,9 @@ itemRoutes.post(
       if (!blobRow) {
         return c.json({ error: "Referenced blob not found" }, 404);
       }
+      if (!(await isBlobAccessibleForAuth(c.env.DB, auth, blobSha256))) {
+        return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+      }
       blobSize = blobRow.byte_size;
     }
 
@@ -497,10 +503,12 @@ itemRoutes.post(
         now,
       ),
       c.env.DB.prepare(
-        "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).bind(
         ulid(),
         itemId,
+        input.kind,
+        mimeType,
         input.title,
         contentInline,
         blobSha256,
@@ -632,6 +640,13 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     if (!blobRow) {
       return c.json({ error: "Referenced blob not found" }, 404);
     }
+    if (
+      input.blob_sha256 !== undefined &&
+      input.blob_sha256 !== null &&
+      !(await isBlobAccessibleForAuth(c.env.DB, auth, nextBlobSha))
+    ) {
+      return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+    }
     nextBlobSize = blobRow.byte_size;
   }
 
@@ -739,11 +754,13 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   );
 
   const revisionStmt = c.env.DB.prepare(
-    "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).bind(
     ulid(),
     itemId,
     nextRevision,
+    nextKind,
+    nextMimeType,
     nextTitle,
     nextContentInline,
     nextBlobSha,
@@ -846,7 +863,7 @@ itemRoutes.get("/:id/revisions", requireAuth(), requireScopes("items:read"), asy
   }
 
   const rows = await c.env.DB.prepare(
-    "SELECT id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? ORDER BY revision DESC",
+    "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? ORDER BY revision DESC",
   )
     .bind(itemId)
     .all<ItemRevisionRow>();
@@ -857,6 +874,8 @@ itemRoutes.get("/:id/revisions", requireAuth(), requireScopes("items:read"), asy
       id: rev.id,
       item_id: rev.item_id,
       revision: rev.revision,
+      kind: rev.kind,
+      mime_type: rev.mime_type,
       title: rev.title,
       content_inline: rev.content_inline,
       blob_sha256: rev.blob_sha256,
@@ -913,7 +932,7 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   }
 
   const targetRev = await c.env.DB.prepare(
-    "SELECT id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? AND revision = ?",
+    "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? AND revision = ?",
   )
     .bind(itemId, targetRevNum)
     .first<ItemRevisionRow>();
@@ -962,12 +981,16 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
     tagNames,
   );
 
+  const restoredKind = targetRev.kind ?? existing.kind;
+  const restoredMimeType = targetRev.mime_type ?? existing.mime_type;
   const restoredAiIndexStatus =
     targetRev.encryption_mode === "e2ee_v1" ? "disabled" : existing.ai_index_status;
 
   const updateStmt = c.env.DB.prepare(
-    "UPDATE items SET title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND revision = ?",
+    "UPDATE items SET kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND revision = ?",
   ).bind(
+    restoredKind,
+    restoredMimeType,
     targetRev.title,
     targetRev.content_inline,
     targetRev.blob_sha256,
@@ -983,11 +1006,13 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   );
 
   const revisionStmt = c.env.DB.prepare(
-    "INSERT INTO item_revisions (id, item_id, revision, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   ).bind(
     ulid(),
     itemId,
     nextRevision,
+    restoredKind,
+    restoredMimeType,
     targetRev.title,
     targetRev.content_inline,
     targetRev.blob_sha256,

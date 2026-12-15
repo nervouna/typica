@@ -107,12 +107,19 @@ function parseHttpByteRange(rangeHeader: string, totalSize: number): ParsedRange
   return { ok: true, start, end };
 }
 
-async function isBlobAccessibleForAuth(
+export async function isBlobAccessibleForAuth(
   db: D1Database,
   auth: AuthContext,
   sha256: string,
 ): Promise<boolean> {
   if (auth.folderScope === null) {
+    return true;
+  }
+  const grant = await db
+    .prepare("SELECT 1 AS ok FROM blob_grants WHERE sha256 = ? AND token_id = ?")
+    .bind(sha256, auth.tokenId)
+    .first<{ ok: number }>();
+  if (grant) {
     return true;
   }
   if (auth.folderScope.length === 0) {
@@ -129,6 +136,13 @@ async function isBlobAccessibleForAuth(
   );
 }
 
+async function grantBlobAccess(db: D1Database, sha256: string, tokenId: string): Promise<void> {
+  await db
+    .prepare("INSERT OR IGNORE INTO blob_grants (sha256, token_id, created_at) VALUES (?, ?, ?)")
+    .bind(sha256, tokenId, Date.now())
+    .run();
+}
+
 export const blobRoutes = new Hono<AppEnv>();
 
 blobRoutes.post(
@@ -137,6 +151,7 @@ blobRoutes.post(
   requireScopes("items:write"),
   requireFolderAccess({ allowUnscoped: true }),
   async (c) => {
+    const auth = c.get("auth");
     const bodyResult = await parseJsonBody(c, presignSchema);
     if (!bodyResult.ok) {
       return bodyResult.response;
@@ -155,7 +170,7 @@ blobRoutes.post(
 
     if (existing) {
       const r2Head = await c.env.BLOBS.head(existing.r2_key);
-      if (r2Head) {
+      if (r2Head && (await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
         return c.json({
           exists: true,
           deduplicated: true,
@@ -189,6 +204,7 @@ blobRoutes.put(
   requireScopes("items:write"),
   requireFolderAccess({ allowUnscoped: true }),
   async (c) => {
+    const auth = c.get("auth");
     const sha256 = c.req.param("sha256").trim();
     if (!isValidSha256(sha256)) {
       return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
@@ -213,6 +229,7 @@ blobRoutes.put(
     const contentType = c.req.header("Content-Type")?.trim() || "application/octet-stream";
     const existingHead = await c.env.BLOBS.head(r2Key);
     if (existingHead) {
+      await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
       return c.json({
         sha256,
         r2_key: r2Key,
@@ -226,6 +243,7 @@ blobRoutes.put(
       httpMetadata: { contentType },
       customMetadata: { sha256 },
     });
+    await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
 
     return c.json(
       {
@@ -246,6 +264,7 @@ blobRoutes.post(
   requireScopes("items:write"),
   requireFolderAccess({ allowUnscoped: true }),
   async (c) => {
+    const auth = c.get("auth");
     const bodyResult = await parseJsonBody(c, commitSchema);
     if (!bodyResult.ok) {
       return bodyResult.response;
@@ -253,6 +272,10 @@ blobRoutes.post(
     const { sha256, mime_type, byte_size, is_encrypted, thumb_r2_key } = bodyResult.data;
     if (!isValidSha256(sha256)) {
       return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    if (!(await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
+      return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
     }
 
     const r2Key = blobR2Key(sha256);

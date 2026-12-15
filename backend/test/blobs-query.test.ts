@@ -18,6 +18,7 @@ async function resetTables() {
     testEnv.DB.prepare("DELETE FROM item_revisions"),
     testEnv.DB.prepare("DELETE FROM items_fts"),
     testEnv.DB.prepare("DELETE FROM items"),
+    testEnv.DB.prepare("DELETE FROM blob_grants"),
     testEnv.DB.prepare("DELETE FROM blobs"),
     testEnv.DB.prepare("DELETE FROM tags"),
     testEnv.DB.prepare("DELETE FROM folders"),
@@ -447,6 +448,221 @@ describe("R2 Content-Addressed Blobs & Range 206 Streaming", () => {
       { headers: { Authorization: `Bearer ${ownerToken}` } },
     );
     expect(ownerUnreferencedGet.status).toBe(200);
+  });
+
+  it("enforces blob provenance across presign, commit, and item attachment for scoped tokens", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const { folderId: allowedFolderId, token: scopedToken } = await createFolderAndToken(
+      ownerToken,
+      "Allowed",
+      ["items:read", "items:write"],
+    );
+    const { folderId: restrictedFolderId } = await createFolderAndToken(
+      ownerToken,
+      "Restricted",
+      ["items:read", "items:write"],
+    );
+
+    const outOfScopeText = "secret-restricted-blob-payload";
+    const outOfScopeBytes = new TextEncoder().encode(outOfScopeText);
+    const outOfScopeSha = await uploadAndCommitBlob(ownerToken, outOfScopeText);
+
+    const restrictedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "file",
+        title: "Restricted Blob Item",
+        blob_sha256: outOfScopeSha,
+      }),
+    });
+    expect(restrictedItemRes.status).toBe(201);
+
+    const presignProbe = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: outOfScopeSha,
+        mime_type: "application/octet-stream",
+        byte_size: outOfScopeBytes.byteLength,
+      }),
+    });
+    expect(presignProbe.status).toBe(200);
+    const presignProbeBody = await presignProbe.json<{
+      exists: boolean;
+      deduplicated: boolean;
+      upload_url: string | null;
+    }>();
+    expect(presignProbeBody.exists).toBe(false);
+    expect(presignProbeBody.deduplicated).toBe(false);
+    expect(presignProbeBody.upload_url).toBe(`/v1/blobs/upload/${outOfScopeSha}`);
+
+    const commitWithoutUpload = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/commit",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: outOfScopeSha,
+          mime_type: "application/octet-stream",
+          byte_size: outOfScopeBytes.byteLength,
+        }),
+      },
+    );
+    expect(commitWithoutUpload.status).toBe(403);
+
+    const createAttachDenied = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "file",
+        title: "Attempted Attach",
+        blob_sha256: outOfScopeSha,
+      }),
+    });
+    expect(createAttachDenied.status).toBe(403);
+
+    const allowedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "markdown",
+        title: "Allowed Note",
+        content_inline: "initial text",
+      }),
+    });
+    expect(allowedItemRes.status).toBe(201);
+    const allowedItem = await allowedItemRes.json<{ id: string }>();
+
+    const patchAttachDenied = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${allowedItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: outOfScopeSha,
+        }),
+      },
+    );
+    expect(patchAttachDenied.status).toBe(403);
+
+    const scopedText = "scoped-token-genuine-upload-bytes";
+    const scopedBytes = new TextEncoder().encode(scopedText);
+    const scopedSha = await sha256Hex(scopedText);
+
+    const scopedUploadRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/upload/${scopedSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: scopedText,
+      },
+    );
+    expect(scopedUploadRes.status).toBe(201);
+
+    const scopedCommitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: scopedSha,
+        mime_type: "application/octet-stream",
+        byte_size: scopedBytes.byteLength,
+      }),
+    });
+    expect(scopedCommitRes.status).toBe(201);
+
+    const scopedAttachRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "file",
+        title: "Scoped Uploaded File",
+        blob_sha256: scopedSha,
+      }),
+    });
+    expect(scopedAttachRes.status).toBe(201);
+
+    const scopedReadRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${scopedSha}`,
+      { headers: { Authorization: `Bearer ${scopedToken}` } },
+    );
+    expect(scopedReadRes.status).toBe(200);
+    expect(await scopedReadRes.text()).toBe(scopedText);
+
+    const dedupUploadRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/upload/${outOfScopeSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: outOfScopeText,
+      },
+    );
+    expect(dedupUploadRes.status).toBe(200);
+
+    const dedupCommitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: outOfScopeSha,
+        mime_type: "application/octet-stream",
+        byte_size: outOfScopeBytes.byteLength,
+      }),
+    });
+    expect(dedupCommitRes.status).toBe(200);
+
+    const dedupPatchRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${allowedItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: outOfScopeSha,
+        }),
+      },
+    );
+    expect(dedupPatchRes.status).toBe(200);
   });
 });
 

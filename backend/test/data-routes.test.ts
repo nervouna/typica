@@ -18,6 +18,7 @@ async function resetAllTables() {
     testEnv.DB.prepare("DELETE FROM item_revisions"),
     testEnv.DB.prepare("DELETE FROM items_fts"),
     testEnv.DB.prepare("DELETE FROM items"),
+    testEnv.DB.prepare("DELETE FROM blob_grants"),
     testEnv.DB.prepare("DELETE FROM blobs"),
     testEnv.DB.prepare("DELETE FROM tags"),
     testEnv.DB.prepare("DELETE FROM folders"),
@@ -328,6 +329,65 @@ describe("Folders and Tags CRUD", () => {
     const afterDel = await apiJson<{ tags: Array<{ id: string }> }>("/v1/tags", { token });
     expect(afterDel.data.tags).toHaveLength(0);
   });
+
+  it("rebuilds FTS entries when soft-deleting and reviving a tag", async () => {
+    const token = await setupOwnerAndToken();
+
+    const tagRes = await apiJson<{ id: string; name: string }>("/v1/tags", {
+      method: "POST",
+      token,
+      body: { name: "tagftskeyword", color: "#10b981" },
+    });
+    expect(tagRes.status).toBe(201);
+
+    const itemRes = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "Untagged Title",
+        content_inline: "plain body content",
+        tag_ids: [tagRes.data.id],
+      },
+    });
+    expect(itemRes.status).toBe(201);
+
+    const beforeDelete = await apiJson<{ items: Array<{ id: string }> }>(
+      "/v1/items?q=tagftskeyword",
+      { token },
+    );
+    expect(beforeDelete.status).toBe(200);
+    expect(beforeDelete.data.items.map((i) => i.id)).toEqual([itemRes.data.id]);
+
+    const softDeleteTag = await apiJson<{ ok: boolean }>(`/v1/tags/${tagRes.data.id}`, {
+      method: "DELETE",
+      token,
+    });
+    expect(softDeleteTag.status).toBe(200);
+
+    const afterDelete = await apiJson<{ items: Array<{ id: string }> }>(
+      "/v1/items?q=tagftskeyword",
+      { token },
+    );
+    expect(afterDelete.status).toBe(200);
+    expect(afterDelete.data.items).toHaveLength(0);
+
+    const reviveTag = await apiJson<{ id: string; deleted_at: number | null }>("/v1/tags", {
+      method: "POST",
+      token,
+      body: { name: "tagftskeyword" },
+    });
+    expect(reviveTag.status).toBe(201);
+    expect(reviveTag.data.id).toBe(tagRes.data.id);
+    expect(reviveTag.data.deleted_at).toBeNull();
+
+    const afterRevive = await apiJson<{ items: Array<{ id: string }> }>(
+      "/v1/items?q=tagftskeyword",
+      { token },
+    );
+    expect(afterRevive.status).toBe(200);
+    expect(afterRevive.data.items.map((i) => i.id)).toEqual([itemRes.data.id]);
+  });
 });
 
 describe("Items, optimistic 409, revisions/restore, 256KB limit, and FTS", () => {
@@ -483,6 +543,80 @@ describe("Items, optimistic 409, revisions/restore, 256KB limit, and FTS", () =>
       token,
     });
     expect(getAfterPerm.status).toBe(404);
+  });
+
+  it("snapshots and restores kind and mime_type across item revisions", async () => {
+    const token = await setupOwnerAndToken();
+
+    const created = await apiJson<{
+      id: string;
+      revision: number;
+      kind: string;
+      mime_type: string;
+    }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        mime_type: "text/markdown",
+        title: "Format Shift",
+        content_inline: "# Markdown v1",
+      },
+    });
+    expect(created.status).toBe(201);
+    expect(created.data.kind).toBe("markdown");
+    expect(created.data.mime_type).toBe("text/markdown");
+
+    const patched = await apiJson<{
+      revision: number;
+      kind: string;
+      mime_type: string;
+    }>(`/v1/items/${created.data.id}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        kind: "audio",
+        mime_type: "audio/mpeg",
+        title: "Format Shift Audio",
+        content_inline: null,
+      },
+    });
+    expect(patched.status).toBe(200);
+    expect(patched.data.revision).toBe(2);
+    expect(patched.data.kind).toBe("audio");
+    expect(patched.data.mime_type).toBe("audio/mpeg");
+
+    const revisions = await apiJson<{
+      revisions: Array<{ revision: number; kind: string | null; mime_type: string | null }>;
+    }>(`/v1/items/${created.data.id}/revisions`, { token });
+    expect(revisions.status).toBe(200);
+    expect(revisions.data.revisions[0]).toMatchObject({
+      revision: 2,
+      kind: "audio",
+      mime_type: "audio/mpeg",
+    });
+    expect(revisions.data.revisions[1]).toMatchObject({
+      revision: 1,
+      kind: "markdown",
+      mime_type: "text/markdown",
+    });
+
+    const restored = await apiJson<{
+      revision: number;
+      kind: string;
+      mime_type: string;
+      content_inline: string | null;
+    }>(`/v1/items/${created.data.id}/restore/1`, {
+      method: "POST",
+      token,
+      body: { base_revision: 2 },
+    });
+    expect(restored.status).toBe(200);
+    expect(restored.data.revision).toBe(3);
+    expect(restored.data.kind).toBe("markdown");
+    expect(restored.data.mime_type).toBe("text/markdown");
+    expect(restored.data.content_inline).toBe("# Markdown v1");
   });
 });
 

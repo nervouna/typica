@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { ulid } from "ulidx";
 import { z } from "zod";
 import { hasScope, requireAuth, requireScopes, type AppEnv } from "../auth/index";
-import { buildFtsSyncStatements } from "../lib/fts";
+import { buildFtsSyncStatements, type FtsItemInput } from "../lib/fts";
 import { isTruthyQuery, parseJsonBody } from "../lib/http";
 
 const createTagSchema = z.object({
@@ -18,6 +18,31 @@ type TagRow = {
   created_at: number;
   deleted_at: number | null;
 };
+
+async function loadTagFtsItems(db: D1Database, tagId: string): Promise<FtsItemInput[]> {
+  const affectedItems = await db
+    .prepare(
+      "SELECT i.id, i.title, i.content_inline, i.extracted_text, i.encryption_mode, i.deleted_at FROM items i JOIN item_tags it ON it.item_id = i.id WHERE it.tag_id = ? AND i.deleted_at IS NULL AND i.encryption_mode = 'none'",
+    )
+    .bind(tagId)
+    .all<FtsItemInput>();
+  return affectedItems.results;
+}
+
+async function rebuildFtsForTag(
+  db: D1Database,
+  tagId: string,
+  preloadedItems?: FtsItemInput[],
+): Promise<void> {
+  const items = preloadedItems ?? (await loadTagFtsItems(db, tagId));
+  const ftsUpdates: D1PreparedStatement[] = [];
+  for (const item of items) {
+    ftsUpdates.push(...(await buildFtsSyncStatements(db, item)));
+  }
+  if (ftsUpdates.length > 0) {
+    await db.batch(ftsUpdates);
+  }
+}
 
 export const tagRoutes = new Hono<AppEnv>();
 
@@ -67,6 +92,7 @@ tagRoutes.post("/", requireAuth(), requireScopes("items:write"), async (c) => {
     await c.env.DB.prepare("UPDATE tags SET deleted_at = NULL, color = ? WHERE id = ?")
       .bind(nextColor, existingByName.id)
       .run();
+    await rebuildFtsForTag(c.env.DB, existingByName.id);
     const revived = await c.env.DB.prepare(
       "SELECT id, name, color, created_at, deleted_at FROM tags WHERE id = ?",
     )
@@ -117,29 +143,11 @@ tagRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     return c.json({ error: "Tag not found" }, 404);
   }
 
-  const affectedItems = await c.env.DB.prepare(
-    "SELECT i.id, i.title, i.content_inline, i.extracted_text, i.encryption_mode, i.deleted_at FROM items i JOIN item_tags it ON it.item_id = i.id WHERE it.tag_id = ? AND i.deleted_at IS NULL AND i.encryption_mode = 'none'",
-  )
-    .bind(tagId)
-    .all<{
-      id: string;
-      title: string;
-      content_inline: string | null;
-      extracted_text: string | null;
-      encryption_mode: string;
-      deleted_at: number | null;
-    }>();
-
   const now = Date.now();
   if (permanent) {
+    const affectedItems = await loadTagFtsItems(c.env.DB, tagId);
     await c.env.DB.prepare("DELETE FROM tags WHERE id = ?").bind(tagId).run();
-    const ftsUpdates: D1PreparedStatement[] = [];
-    for (const item of affectedItems.results) {
-      ftsUpdates.push(...(await buildFtsSyncStatements(c.env.DB, item)));
-    }
-    if (ftsUpdates.length > 0) {
-      await c.env.DB.batch(ftsUpdates);
-    }
+    await rebuildFtsForTag(c.env.DB, tagId, affectedItems);
     return c.json({ ok: true, id: tagId, permanent: true, deleted_at: now });
   }
 
@@ -148,13 +156,7 @@ tagRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     await c.env.DB.prepare("UPDATE tags SET deleted_at = ? WHERE id = ?")
       .bind(deletedAt, tagId)
       .run();
-    const ftsUpdates: D1PreparedStatement[] = [];
-    for (const item of affectedItems.results) {
-      ftsUpdates.push(...(await buildFtsSyncStatements(c.env.DB, item)));
-    }
-    if (ftsUpdates.length > 0) {
-      await c.env.DB.batch(ftsUpdates);
-    }
+    await rebuildFtsForTag(c.env.DB, tagId);
   }
 
   return c.json({ ok: true, id: tagId, permanent: false, deleted_at: deletedAt });
