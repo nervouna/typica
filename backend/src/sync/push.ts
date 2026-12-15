@@ -10,6 +10,8 @@ import {
   ITEM_KINDS,
   MAX_INLINE_CONTENT_BYTES,
   isValidSha256,
+  parseJsonObject,
+  parseNullableJsonObject,
   utf8ByteLength,
 } from "../lib/http";
 import {
@@ -395,9 +397,13 @@ async function createConflictCopyItem(
     existing?.mime_type ??
     DEFAULT_MIME_BY_KIND[kind as keyof typeof DEFAULT_MIME_BY_KIND] ??
     "text/plain";
+  const encryptionMode = input.encryption_mode ?? existing?.encryption_mode ?? "none";
   const rawSourceTitle = input.title ?? existing?.title ?? "";
   const baseTitle = rawSourceTitle.length > 0 ? rawSourceTitle : "Untitled";
-  const conflictTitle = `${baseTitle} (Conflict ${formatUtcConflictTimestamp(now)})`;
+  const conflictTitle =
+    encryptionMode === "e2ee_v1"
+      ? "[Encrypted]"
+      : `${baseTitle} (Conflict ${formatUtcConflictTimestamp(now)})`;
   const contentInline =
     input.content_inline !== undefined ? input.content_inline : (existing?.content_inline ?? null);
   const blobSha256 =
@@ -409,19 +415,41 @@ async function createConflictCopyItem(
     input.blob_sha256 !== undefined && input.blob_sha256 !== null,
   );
   const byteSize = contentInline !== null ? utf8ByteLength(contentInline) : blobSize;
-  const metadataJson =
+  const rawMetadataJson =
     input.metadata !== undefined
       ? JSON.stringify(input.metadata)
       : (existing?.metadata_json ?? "{}");
+  const metadataJson =
+    encryptionMode === "e2ee_v1"
+      ? JSON.stringify({
+          ...parseJsonObject(rawMetadataJson),
+          conflict_of: params.targetItemId,
+          conflict_at: now,
+        })
+      : rawMetadataJson;
   const extractedText =
     input.extracted_text !== undefined ? input.extracted_text : (existing?.extracted_text ?? null);
-  const encryptionMode = input.encryption_mode ?? existing?.encryption_mode ?? "none";
-  const encryptionMetaJson =
+  const rawEncryptionMetaJson =
     input.encryption_meta !== undefined
       ? input.encryption_meta === null
         ? null
         : JSON.stringify(input.encryption_meta)
       : (existing?.encryption_meta_json ?? null);
+  let encryptionMetaJson = rawEncryptionMetaJson;
+  if (encryptionMode === "e2ee_v1" && rawEncryptionMetaJson !== null) {
+    const parsedEncryptionMeta = parseNullableJsonObject(rawEncryptionMetaJson);
+    if (parsedEncryptionMeta !== null) {
+      const existingSourceItemId =
+        typeof parsedEncryptionMeta.source_item_id === "string" &&
+        parsedEncryptionMeta.source_item_id.trim().length > 0
+          ? parsedEncryptionMeta.source_item_id
+          : undefined;
+      encryptionMetaJson = JSON.stringify({
+        ...parsedEncryptionMeta,
+        source_item_id: existingSourceItemId ?? params.targetItemId,
+      });
+    }
+  }
   const aiIndexStatus =
     encryptionMode === "e2ee_v1"
       ? "disabled"
