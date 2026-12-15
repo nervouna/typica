@@ -10,8 +10,18 @@ import {
   type AppEnv,
 } from "../auth/index";
 import { isTruthyQuery, parseJsonBody } from "../lib/http";
-
-const AI_INDEX_POLICIES = ["inherit", "enabled", "disabled"] as const;
+import {
+  AI_INDEX_POLICIES,
+  serializeFolder,
+  wouldCreateCycle,
+  type FolderRow,
+} from "../sync/entities";
+import {
+  allocateSyncSeq,
+  buildSyncLogStatement,
+  notifySyncHub,
+  type SyncLogEntryInput,
+} from "../sync/log";
 
 const createFolderSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
@@ -31,61 +41,6 @@ const patchFolderSchema = z.object({
   is_vault: z.union([z.boolean(), z.literal(0), z.literal(1)]).optional(),
   ai_index_policy: z.enum(AI_INDEX_POLICIES).optional(),
 });
-
-type FolderRow = {
-  id: string;
-  parent_id: string | null;
-  name: string;
-  icon: string | null;
-  sort_order: number;
-  is_vault: number;
-  ai_index_policy: string;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-};
-
-function serializeFolder(row: FolderRow) {
-  return {
-    id: row.id,
-    parent_id: row.parent_id,
-    name: row.name,
-    icon: row.icon,
-    sort_order: row.sort_order,
-    is_vault: row.is_vault === 1,
-    ai_index_policy: row.ai_index_policy,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-    deleted_at: row.deleted_at,
-  };
-}
-
-async function wouldCreateCycle(
-  db: D1Database,
-  folderId: string,
-  newParentId: string,
-): Promise<boolean> {
-  if (folderId === newParentId) {
-    return true;
-  }
-  const visited = new Set<string>([folderId]);
-  let current: string | null = newParentId;
-  for (let depth = 0; depth < 128 && current !== null; depth += 1) {
-    if (visited.has(current)) {
-      return true;
-    }
-    visited.add(current);
-    const parentRow: { parent_id: string | null } | null = await db
-      .prepare("SELECT parent_id FROM folders WHERE id = ?")
-      .bind(current)
-      .first<{ parent_id: string | null }>();
-    if (!parentRow) {
-      return false;
-    }
-    current = parentRow.parent_id;
-  }
-  return false;
-}
 
 export const folderRoutes = new Hono<AppEnv>();
 
@@ -164,28 +119,46 @@ folderRoutes.post("/", requireAuth(), requireScopes("items:write"), async (c) =>
     }
   }
 
-  const now = Date.now();
-  const isVault = input.is_vault === true || input.is_vault === 1 ? 1 : 0;
-
-  const res = await c.env.DB.prepare(
-    "INSERT INTO folders (id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(id) DO NOTHING",
-  )
-    .bind(
-      folderId,
-      parentId,
-      input.name,
-      input.icon ?? null,
-      input.sort_order,
-      isVault,
-      input.ai_index_policy,
-      now,
-      now,
-    )
-    .run();
-
-  if (res.meta.changes !== 1) {
+  const existingFolder = await c.env.DB.prepare("SELECT id FROM folders WHERE id = ?")
+    .bind(folderId)
+    .first<{ id: string }>();
+  if (existingFolder) {
     return c.json({ error: "Folder already exists" }, 409);
   }
+
+  const now = Date.now();
+  const isVault = input.is_vault === true || input.is_vault === 1 ? 1 : 0;
+  const seq = await allocateSyncSeq(c.env);
+  const syncEntry: SyncLogEntryInput = {
+    seq,
+    entityType: "folder",
+    entityId: folderId,
+    op: "upsert",
+    createdAt: now,
+  };
+
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        "INSERT INTO folders (id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+      ).bind(
+        folderId,
+        parentId,
+        input.name,
+        input.icon ?? null,
+        input.sort_order,
+        isVault,
+        input.ai_index_policy,
+        now,
+        now,
+      ),
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+  } catch {
+    return c.json({ error: "Folder already exists" }, 409);
+  }
+
+  await notifySyncHub(c.env, [syncEntry]);
 
   const created = await c.env.DB.prepare(
     "SELECT id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at FROM folders WHERE id = ?",
@@ -253,11 +226,19 @@ folderRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c
       : existing.is_vault;
   const nextPolicy = input.ai_index_policy ?? existing.ai_index_policy;
   const updatedAt = Date.now();
+  const seq = await allocateSyncSeq(c.env);
+  const syncEntry: SyncLogEntryInput = {
+    seq,
+    entityType: "folder",
+    entityId: folderId,
+    op: "upsert",
+    createdAt: updatedAt,
+  };
 
-  await c.env.DB.prepare(
-    "UPDATE folders SET parent_id = ?, name = ?, icon = ?, sort_order = ?, is_vault = ?, ai_index_policy = ?, updated_at = ? WHERE id = ?",
-  )
-    .bind(
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      "UPDATE folders SET parent_id = ?, name = ?, icon = ?, sort_order = ?, is_vault = ?, ai_index_policy = ?, updated_at = ? WHERE id = ?",
+    ).bind(
       nextParentId,
       nextName,
       nextIcon,
@@ -266,8 +247,11 @@ folderRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c
       nextPolicy,
       updatedAt,
       folderId,
-    )
-    .run();
+    ),
+    buildSyncLogStatement(c.env.DB, syncEntry),
+  ]);
+
+  await notifySyncHub(c.env, [syncEntry]);
 
   const updated = await c.env.DB.prepare(
     "SELECT id, parent_id, name, icon, sort_order, is_vault, ai_index_policy, created_at, updated_at, deleted_at FROM folders WHERE id = ?",
@@ -304,15 +288,43 @@ folderRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (
 
   const now = Date.now();
   if (permanent) {
-    await c.env.DB.prepare("DELETE FROM folders WHERE id = ?").bind(folderId).run();
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "folder",
+      entityId: folderId,
+      op: "delete",
+      payload: { permanent: true },
+      createdAt: now,
+    };
+    await c.env.DB.batch([
+      c.env.DB.prepare("DELETE FROM folders WHERE id = ?").bind(folderId),
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+    await notifySyncHub(c.env, [syncEntry]);
     return c.json({ ok: true, id: folderId, permanent: true, deleted_at: now });
   }
 
   const deletedAt = existing.deleted_at ?? now;
   if (existing.deleted_at === null) {
-    await c.env.DB.prepare("UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ?")
-      .bind(deletedAt, now, folderId)
-      .run();
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "folder",
+      entityId: folderId,
+      op: "delete",
+      payload: { permanent: false },
+      createdAt: now,
+    };
+    await c.env.DB.batch([
+      c.env.DB.prepare("UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(
+        deletedAt,
+        now,
+        folderId,
+      ),
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+    await notifySyncHub(c.env, [syncEntry]);
   }
 
   return c.json({ ok: true, id: folderId, permanent: false, deleted_at: deletedAt });

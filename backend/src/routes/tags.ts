@@ -2,47 +2,20 @@ import { Hono } from "hono";
 import { ulid } from "ulidx";
 import { z } from "zod";
 import { hasScope, requireAuth, requireScopes, type AppEnv } from "../auth/index";
-import { buildFtsSyncStatements, type FtsItemInput } from "../lib/fts";
 import { isTruthyQuery, parseJsonBody } from "../lib/http";
+import { collectTagFtsStatements, type TagRow } from "../sync/entities";
+import {
+  allocateSyncSeq,
+  buildSyncLogStatement,
+  notifySyncHub,
+  type SyncLogEntryInput,
+} from "../sync/log";
 
 const createTagSchema = z.object({
   id: z.string().trim().min(1).max(128).optional(),
   name: z.string().trim().min(1).max(128),
   color: z.string().trim().min(1).max(64).nullable().optional(),
 });
-
-type TagRow = {
-  id: string;
-  name: string;
-  color: string | null;
-  created_at: number;
-  deleted_at: number | null;
-};
-
-async function loadTagFtsItems(db: D1Database, tagId: string): Promise<FtsItemInput[]> {
-  const affectedItems = await db
-    .prepare(
-      "SELECT i.id, i.title, i.content_inline, i.extracted_text, i.encryption_mode, i.deleted_at FROM items i JOIN item_tags it ON it.item_id = i.id WHERE it.tag_id = ? AND i.deleted_at IS NULL AND i.encryption_mode = 'none'",
-    )
-    .bind(tagId)
-    .all<FtsItemInput>();
-  return affectedItems.results;
-}
-
-async function rebuildFtsForTag(
-  db: D1Database,
-  tagId: string,
-  preloadedItems?: FtsItemInput[],
-): Promise<void> {
-  const items = preloadedItems ?? (await loadTagFtsItems(db, tagId));
-  const ftsUpdates: D1PreparedStatement[] = [];
-  for (const item of items) {
-    ftsUpdates.push(...(await buildFtsSyncStatements(db, item)));
-  }
-  if (ftsUpdates.length > 0) {
-    await db.batch(ftsUpdates);
-  }
-}
 
 export const tagRoutes = new Hono<AppEnv>();
 
@@ -88,11 +61,31 @@ tagRoutes.post("/", requireAuth(), requireScopes("items:write"), async (c) => {
     if (existingByName.deleted_at === null) {
       return c.json({ error: "Tag already exists", tag: existingByName }, 409);
     }
+    const now = Date.now();
     const nextColor = color !== undefined ? color : existingByName.color;
-    await c.env.DB.prepare("UPDATE tags SET deleted_at = NULL, color = ? WHERE id = ?")
-      .bind(nextColor, existingByName.id)
-      .run();
-    await rebuildFtsForTag(c.env.DB, existingByName.id);
+    const ftsStatements = await collectTagFtsStatements(
+      c.env.DB,
+      existingByName.id,
+      "include",
+      existingByName.name,
+    );
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "tag",
+      entityId: existingByName.id,
+      op: "upsert",
+      createdAt: now,
+    };
+    await c.env.DB.batch([
+      c.env.DB.prepare("UPDATE tags SET deleted_at = NULL, color = ? WHERE id = ?").bind(
+        nextColor,
+        existingByName.id,
+      ),
+      ...ftsStatements,
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+    await notifySyncHub(c.env, [syncEntry]);
     const revived = await c.env.DB.prepare(
       "SELECT id, name, color, created_at, deleted_at FROM tags WHERE id = ?",
     )
@@ -102,16 +95,35 @@ tagRoutes.post("/", requireAuth(), requireScopes("items:write"), async (c) => {
   }
 
   const tagId = id ?? ulid();
-  const createdAt = Date.now();
-  const res = await c.env.DB.prepare(
-    "INSERT INTO tags (id, name, color, created_at, deleted_at) VALUES (?, ?, ?, ?, NULL) ON CONFLICT(id) DO NOTHING",
-  )
-    .bind(tagId, name, color ?? null, createdAt)
-    .run();
-
-  if (res.meta.changes !== 1) {
+  const existingById = await c.env.DB.prepare("SELECT id FROM tags WHERE id = ?")
+    .bind(tagId)
+    .first<{ id: string }>();
+  if (existingById) {
     return c.json({ error: "Tag id already exists" }, 409);
   }
+
+  const createdAt = Date.now();
+  const seq = await allocateSyncSeq(c.env);
+  const syncEntry: SyncLogEntryInput = {
+    seq,
+    entityType: "tag",
+    entityId: tagId,
+    op: "upsert",
+    createdAt,
+  };
+
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        "INSERT INTO tags (id, name, color, created_at, deleted_at) VALUES (?, ?, ?, ?, NULL)",
+      ).bind(tagId, name, color ?? null, createdAt),
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+  } catch {
+    return c.json({ error: "Tag id already exists" }, 409);
+  }
+
+  await notifySyncHub(c.env, [syncEntry]);
 
   const created = await c.env.DB.prepare(
     "SELECT id, name, color, created_at, deleted_at FROM tags WHERE id = ?",
@@ -145,18 +157,43 @@ tagRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c) 
 
   const now = Date.now();
   if (permanent) {
-    const affectedItems = await loadTagFtsItems(c.env.DB, tagId);
-    await c.env.DB.prepare("DELETE FROM tags WHERE id = ?").bind(tagId).run();
-    await rebuildFtsForTag(c.env.DB, tagId, affectedItems);
+    const ftsStatements = await collectTagFtsStatements(c.env.DB, tagId, "exclude");
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "tag",
+      entityId: tagId,
+      op: "delete",
+      payload: { permanent: true },
+      createdAt: now,
+    };
+    await c.env.DB.batch([
+      c.env.DB.prepare("DELETE FROM tags WHERE id = ?").bind(tagId),
+      ...ftsStatements,
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+    await notifySyncHub(c.env, [syncEntry]);
     return c.json({ ok: true, id: tagId, permanent: true, deleted_at: now });
   }
 
   const deletedAt = existing.deleted_at ?? now;
   if (existing.deleted_at === null) {
-    await c.env.DB.prepare("UPDATE tags SET deleted_at = ? WHERE id = ?")
-      .bind(deletedAt, tagId)
-      .run();
-    await rebuildFtsForTag(c.env.DB, tagId);
+    const ftsStatements = await collectTagFtsStatements(c.env.DB, tagId, "exclude");
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "tag",
+      entityId: tagId,
+      op: "delete",
+      payload: { permanent: false },
+      createdAt: now,
+    };
+    await c.env.DB.batch([
+      c.env.DB.prepare("UPDATE tags SET deleted_at = ? WHERE id = ?").bind(deletedAt, tagId),
+      ...ftsStatements,
+      buildSyncLogStatement(c.env.DB, syncEntry),
+    ]);
+    await notifySyncHub(c.env, [syncEntry]);
   }
 
   return c.json({ ok: true, id: tagId, permanent: false, deleted_at: deletedAt });

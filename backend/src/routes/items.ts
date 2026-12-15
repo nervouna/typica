@@ -1,4 +1,4 @@
-import { Hono, type Context } from "hono";
+import { Hono } from "hono";
 import { ulid } from "ulidx";
 import { z } from "zod";
 import {
@@ -8,7 +8,6 @@ import {
   requireFolderAccess,
   requireScopes,
   type AppEnv,
-  type AuthContext,
 } from "../auth/index";
 import { buildFtsMatchQuery, buildFtsSyncStatements, loadItemTagNames } from "../lib/fts";
 import {
@@ -32,6 +31,26 @@ import {
   itemQuerySchema,
 } from "../lib/item-query";
 import { buildItemLinkStatements } from "../lib/links";
+import {
+  buildFullItemResponse,
+  buildItemInsertStatement,
+  buildItemRevisionStatement,
+  fetchItemLinks,
+  fetchItemRow,
+  inlineLimitResponse,
+  resolveTagAssignments,
+  serializeItemBase,
+  type ItemRevisionRow,
+  type ItemRow,
+} from "../sync/entities";
+import {
+  allocateSyncSeq,
+  allocateSyncSeqs,
+  buildConditionalSyncLogStatement,
+  buildSyncLogStatement,
+  notifySyncHub,
+  type SyncLogEntryInput,
+} from "../sync/log";
 import { isBlobAccessibleForAuth } from "./blobs";
 
 const createItemSchema = z.object({
@@ -73,235 +92,6 @@ const patchItemSchema = z.object({
 const restoreBodySchema = z.object({
   base_revision: z.number().int().min(1).optional(),
 });
-
-type ItemRow = {
-  id: string;
-  folder_id: string | null;
-  kind: string;
-  mime_type: string;
-  title: string;
-  content_inline: string | null;
-  blob_sha256: string | null;
-  byte_size: number;
-  metadata_json: string;
-  extracted_text: string | null;
-  encryption_mode: string;
-  encryption_meta_json: string | null;
-  ai_index_status: string;
-  revision: number;
-  pinned: number;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-};
-
-type ItemRevisionRow = {
-  id: string;
-  item_id: string;
-  revision: number;
-  kind: string | null;
-  mime_type: string | null;
-  title: string;
-  content_inline: string | null;
-  blob_sha256: string | null;
-  metadata_json: string;
-  encryption_mode: string;
-  encryption_meta_json: string | null;
-  actor: string;
-  created_at: number;
-};
-
-type TagSummary = {
-  id: string;
-  name: string;
-  color: string | null;
-};
-
-type LinkNeighborRow = {
-  source_item_id: string;
-  target_item_id: string;
-  link_type: string;
-  context_snippet: string | null;
-  neighbor_id: string;
-  neighbor_title: string;
-  neighbor_kind: string;
-  neighbor_folder_id: string | null;
-  neighbor_updated_at: number;
-};
-
-function serializeItemBase(row: ItemRow) {
-  return {
-    id: row.id,
-    folder_id: row.folder_id,
-    kind: row.kind,
-    mime_type: row.mime_type,
-    title: row.title,
-    content_inline: row.content_inline,
-    blob_sha256: row.blob_sha256,
-    blob_url: row.blob_sha256 ? `/v1/blobs/${row.blob_sha256}` : null,
-    byte_size: row.byte_size,
-    metadata: parseJsonObject(row.metadata_json),
-    extracted_text: row.extracted_text,
-    encryption_mode: row.encryption_mode,
-    encryption_meta: parseNullableJsonObject(row.encryption_meta_json),
-    ai_index_status: row.ai_index_status,
-    revision: row.revision,
-    pinned: row.pinned === 1,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-    deleted_at: row.deleted_at,
-  };
-}
-
-async function fetchItemRow(db: D1Database, id: string): Promise<ItemRow | null> {
-  return db
-    .prepare(
-      "SELECT id, folder_id, kind, mime_type, title, content_inline, blob_sha256, byte_size, metadata_json, extracted_text, encryption_mode, encryption_meta_json, ai_index_status, revision, pinned, created_at, updated_at, deleted_at FROM items WHERE id = ?",
-    )
-    .bind(id)
-    .first<ItemRow>();
-}
-
-async function fetchItemTags(db: D1Database, itemId: string): Promise<TagSummary[]> {
-  const rows = await db
-    .prepare(
-      "SELECT t.id, t.name, t.color FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = ? AND t.deleted_at IS NULL ORDER BY t.name ASC",
-    )
-    .bind(itemId)
-    .all<TagSummary>();
-  return rows.results;
-}
-
-async function fetchItemLinks(db: D1Database, itemId: string, auth: AuthContext) {
-  const incomingRows = await db
-    .prepare(
-      "SELECT l.source_item_id, l.target_item_id, l.link_type, l.context_snippet, i.id AS neighbor_id, i.title AS neighbor_title, i.kind AS neighbor_kind, i.folder_id AS neighbor_folder_id, i.updated_at AS neighbor_updated_at FROM item_links l JOIN items i ON i.id = l.source_item_id WHERE l.target_item_id = ? AND i.deleted_at IS NULL ORDER BY i.updated_at DESC",
-    )
-    .bind(itemId)
-    .all<LinkNeighborRow>();
-
-  const outgoingRows = await db
-    .prepare(
-      "SELECT l.source_item_id, l.target_item_id, l.link_type, l.context_snippet, i.id AS neighbor_id, i.title AS neighbor_title, i.kind AS neighbor_kind, i.folder_id AS neighbor_folder_id, i.updated_at AS neighbor_updated_at FROM item_links l JOIN items i ON i.id = l.target_item_id WHERE l.source_item_id = ? AND i.deleted_at IS NULL ORDER BY i.updated_at DESC",
-    )
-    .bind(itemId)
-    .all<LinkNeighborRow>();
-
-  const mapRows = (rows: LinkNeighborRow[]) =>
-    rows
-      .filter((row) => isFolderAllowed(auth, row.neighbor_folder_id))
-      .map((row) => ({
-        source_item_id: row.source_item_id,
-        target_item_id: row.target_item_id,
-        link_type: row.link_type,
-        context_snippet: row.context_snippet,
-        item: {
-          id: row.neighbor_id,
-          title: row.neighbor_title,
-          kind: row.neighbor_kind,
-          folder_id: row.neighbor_folder_id,
-          updated_at: row.neighbor_updated_at,
-        },
-      }));
-
-  return {
-    backlinks: mapRows(incomingRows.results),
-    outgoing_links: mapRows(outgoingRows.results),
-  };
-}
-
-async function buildFullItemResponse(db: D1Database, row: ItemRow, auth: AuthContext) {
-  const [tags, links] = await Promise.all([
-    fetchItemTags(db, row.id),
-    fetchItemLinks(db, row.id, auth),
-  ]);
-  return {
-    ...serializeItemBase(row),
-    tags,
-    backlinks: links.backlinks,
-    outgoing_links: links.outgoing_links,
-  };
-}
-
-async function resolveTagAssignments(
-  db: D1Database,
-  tagsInput: string[] | undefined,
-  tagIdsInput: string[] | undefined,
-  now: number,
-): Promise<
-  | {
-      ok: true;
-      tagIds: string[];
-      tagNames: string[];
-      createStatements: D1PreparedStatement[];
-    }
-  | { ok: false; status: 404; error: string }
-> {
-  const resolvedIds = new Set<string>();
-  const resolvedNames = new Set<string>();
-  const createStatements: D1PreparedStatement[] = [];
-
-  if (tagIdsInput && tagIdsInput.length > 0) {
-    for (const tagId of tagIdsInput) {
-      const existing = await db
-        .prepare("SELECT id, name FROM tags WHERE id = ? AND deleted_at IS NULL")
-        .bind(tagId)
-        .first<{ id: string; name: string }>();
-      if (!existing) {
-        return { ok: false, status: 404, error: `Tag not found: ${tagId}` };
-      }
-      resolvedIds.add(existing.id);
-      resolvedNames.add(existing.name);
-    }
-  }
-
-  if (tagsInput && tagsInput.length > 0) {
-    for (const entry of tagsInput) {
-      const existing = await db
-        .prepare("SELECT id, name, deleted_at FROM tags WHERE id = ? OR name = ?")
-        .bind(entry, entry)
-        .first<{ id: string; name: string; deleted_at: number | null }>();
-      if (existing) {
-        if (existing.deleted_at !== null) {
-          createStatements.push(
-            db.prepare("UPDATE tags SET deleted_at = NULL WHERE id = ?").bind(existing.id),
-          );
-        }
-        resolvedIds.add(existing.id);
-        resolvedNames.add(existing.name);
-      } else {
-        const newId = ulid();
-        createStatements.push(
-          db
-            .prepare(
-              "INSERT INTO tags (id, name, color, created_at, deleted_at) VALUES (?, ?, NULL, ?, NULL)",
-            )
-            .bind(newId, entry, now),
-        );
-        resolvedIds.add(newId);
-        resolvedNames.add(entry);
-      }
-    }
-  }
-
-  return {
-    ok: true,
-    tagIds: Array.from(resolvedIds),
-    tagNames: Array.from(resolvedNames),
-    createStatements,
-  };
-}
-
-function inlineLimitResponse(c: Context<AppEnv>, actualBytes: number) {
-  return c.json(
-    {
-      error: "Inline content exceeds 256 KB limit",
-      max_bytes: MAX_INLINE_CONTENT_BYTES,
-      actual_bytes: actualBytes,
-    },
-    413,
-  );
-}
 
 export const itemRoutes = new Hono<AppEnv>();
 
@@ -481,43 +271,61 @@ itemRoutes.post(
       encryptionMode === "e2ee_v1" ? "disabled" : (input.ai_index_status ?? "pending");
     const pinnedInt = input.pinned === true || input.pinned === 1 ? 1 : 0;
 
+    const seqs = await allocateSyncSeqs(c.env, 1 + tagResolution.mutatedTagIds.length);
+    const tagSyncEntries: SyncLogEntryInput[] = tagResolution.mutatedTagIds.map((tagId, idx) => ({
+      seq: seqs[idx],
+      entityType: "tag",
+      entityId: tagId,
+      op: "upsert",
+      createdAt: now,
+    }));
+    const itemSyncEntry: SyncLogEntryInput = {
+      seq: seqs[seqs.length - 1],
+      entityType: "item",
+      entityId: itemId,
+      op: "upsert",
+      payload: { folder_id: folderId, revision: 1 },
+      createdAt: now,
+      folderId,
+    };
+
+    const row: ItemRow = {
+      id: itemId,
+      folder_id: folderId,
+      kind: input.kind,
+      mime_type: mimeType,
+      title: input.title,
+      content_inline: contentInline,
+      blob_sha256: blobSha256,
+      byte_size: byteSize,
+      metadata_json: metadataJson,
+      extracted_text: input.extracted_text ?? null,
+      encryption_mode: encryptionMode,
+      encryption_meta_json: encryptionMetaJson,
+      ai_index_status: aiIndexStatus,
+      revision: 1,
+      pinned: pinnedInt,
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+    };
+
     const statements: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        "INSERT INTO items (id, folder_id, kind, mime_type, title, content_inline, blob_sha256, byte_size, metadata_json, extracted_text, encryption_mode, encryption_meta_json, ai_index_status, revision, pinned, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, NULL)",
-      ).bind(
+      buildItemInsertStatement(c.env.DB, row),
+      buildItemRevisionStatement(c.env.DB, {
         itemId,
-        folderId,
-        input.kind,
+        revision: 1,
+        kind: input.kind,
         mimeType,
-        input.title,
-        contentInline,
-        blobSha256,
-        byteSize,
-        metadataJson,
-        input.extracted_text ?? null,
-        encryptionMode,
-        encryptionMetaJson,
-        aiIndexStatus,
-        pinnedInt,
-        now,
-        now,
-      ),
-      c.env.DB.prepare(
-        "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      ).bind(
-        ulid(),
-        itemId,
-        input.kind,
-        mimeType,
-        input.title,
+        title: input.title,
         contentInline,
         blobSha256,
         metadataJson,
         encryptionMode,
         encryptionMetaJson,
-        auth.actor,
-        now,
-      ),
+        actor: auth.actor,
+        createdAt: now,
+      }),
       ...tagResolution.createStatements,
       ...tagResolution.tagIds.map((tagId) =>
         c.env.DB.prepare("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)").bind(
@@ -546,7 +354,15 @@ itemRoutes.post(
       tagResolution.tagNames,
     );
 
-    await c.env.DB.batch([...statements, ...linkStatements, ...ftsStatements]);
+    await c.env.DB.batch([
+      ...statements,
+      ...linkStatements,
+      ...ftsStatements,
+      ...tagSyncEntries.map((entry) => buildSyncLogStatement(c.env.DB, entry)),
+      buildSyncLogStatement(c.env.DB, itemSyncEntry),
+    ]);
+
+    await notifySyncHub(c.env, [...tagSyncEntries, itemSyncEntry]);
 
     const created = await fetchItemRow(c.env.DB, itemId);
     return c.json(await buildFullItemResponse(c.env.DB, created!, auth), 201);
@@ -683,6 +499,7 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
         tagIds: string[];
         tagNames: string[];
         createStatements: D1PreparedStatement[];
+        mutatedTagIds: string[];
       }
     | undefined;
 
@@ -711,6 +528,31 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
         ),
       ]
     : [];
+
+  const mutatedTagIds = tagResolution?.mutatedTagIds ?? [];
+  const seqs = await allocateSyncSeqs(c.env, 1 + mutatedTagIds.length);
+  const tagSyncEntries: SyncLogEntryInput[] = mutatedTagIds.map((tagId, idx) => ({
+    seq: seqs[idx],
+    entityType: "tag",
+    entityId: tagId,
+    op: "upsert",
+    createdAt: now,
+  }));
+  const prevFolderId = existing.folder_id !== nextFolderId ? existing.folder_id : undefined;
+  const itemSyncEntry: SyncLogEntryInput = {
+    seq: seqs[seqs.length - 1],
+    entityType: "item",
+    entityId: itemId,
+    op: "upsert",
+    payload: {
+      folder_id: nextFolderId,
+      ...(prevFolderId !== undefined ? { prev_folder_id: prevFolderId } : {}),
+      revision: nextRevision,
+    },
+    createdAt: now,
+    folderId: nextFolderId,
+    prevFolderId,
+  };
 
   const linkStatements = await buildItemLinkStatements(
     c.env.DB,
@@ -753,23 +595,23 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     input.base_revision,
   );
 
-  const revisionStmt = c.env.DB.prepare(
-    "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-  ).bind(
-    ulid(),
+  const revisionStmt = buildItemRevisionStatement(c.env.DB, {
     itemId,
-    nextRevision,
-    nextKind,
-    nextMimeType,
-    nextTitle,
-    nextContentInline,
-    nextBlobSha,
-    nextMetadataJson,
-    nextEncryptionMode,
-    nextEncryptionMetaJson,
-    auth.actor,
-    now,
-  );
+    revision: nextRevision,
+    kind: nextKind,
+    mimeType: nextMimeType,
+    title: nextTitle,
+    contentInline: nextContentInline,
+    blobSha256: nextBlobSha,
+    metadataJson: nextMetadataJson,
+    encryptionMode: nextEncryptionMode,
+    encryptionMetaJson: nextEncryptionMetaJson,
+    actor: auth.actor,
+    createdAt: now,
+  });
+
+  const existsSql = "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)";
+  const existsBindings = [itemId, nextRevision];
 
   try {
     const results = await c.env.DB.batch([
@@ -778,6 +620,10 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
       ...tagStatements,
       ...linkStatements,
       ...ftsStatements,
+      ...tagSyncEntries.map((entry) =>
+        buildConditionalSyncLogStatement(c.env.DB, entry, existsSql, existsBindings),
+      ),
+      buildConditionalSyncLogStatement(c.env.DB, itemSyncEntry, existsSql, existsBindings),
     ]);
     if (results[0].meta.changes !== 1) {
       const reloaded = await fetchItemRow(c.env.DB, itemId);
@@ -805,6 +651,8 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     throw new Error("Failed to update item");
   }
 
+  await notifySyncHub(c.env, [...tagSyncEntries, itemSyncEntry]);
+
   const updated = await fetchItemRow(c.env.DB, itemId);
   return c.json(await buildFullItemResponse(c.env.DB, updated!, auth));
 });
@@ -831,22 +679,54 @@ itemRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c)
 
   const now = Date.now();
   if (permanent) {
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "item",
+      entityId: itemId,
+      op: "delete",
+      payload: { folder_id: existing.folder_id, permanent: true },
+      createdAt: now,
+      folderId: existing.folder_id,
+    };
     await c.env.DB.batch([
       c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
       c.env.DB.prepare("DELETE FROM items WHERE id = ?").bind(itemId),
+      buildSyncLogStatement(c.env.DB, syncEntry),
     ]);
+    await notifySyncHub(c.env, [syncEntry]);
     return c.json({ ok: true, id: itemId, permanent: true, deleted_at: now });
   }
 
   const deletedAt = existing.deleted_at ?? now;
-  await c.env.DB.batch([
-    c.env.DB.prepare("UPDATE items SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(
-      deletedAt,
-      now,
-      itemId,
-    ),
-    c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
-  ]);
+  if (existing.deleted_at === null) {
+    const nextRevision = existing.revision + 1;
+    const seq = await allocateSyncSeq(c.env);
+    const syncEntry: SyncLogEntryInput = {
+      seq,
+      entityType: "item",
+      entityId: itemId,
+      op: "delete",
+      payload: { folder_id: existing.folder_id, permanent: false, revision: nextRevision },
+      createdAt: now,
+      folderId: existing.folder_id,
+    };
+    const results = await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE items SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL AND revision = ?",
+      ).bind(deletedAt, nextRevision, now, itemId, existing.revision),
+      c.env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(itemId),
+      buildConditionalSyncLogStatement(
+        c.env.DB,
+        syncEntry,
+        "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
+        [itemId, nextRevision],
+      ),
+    ]);
+    if (results[0].meta.changes === 1) {
+      await notifySyncHub(c.env, [syncEntry]);
+    }
+  }
 
   return c.json({ ok: true, id: itemId, permanent: false, deleted_at: deletedAt });
 });
@@ -986,6 +866,17 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   const restoredAiIndexStatus =
     targetRev.encryption_mode === "e2ee_v1" ? "disabled" : existing.ai_index_status;
 
+  const seq = await allocateSyncSeq(c.env);
+  const syncEntry: SyncLogEntryInput = {
+    seq,
+    entityType: "item",
+    entityId: itemId,
+    op: "upsert",
+    payload: { folder_id: existing.folder_id, revision: nextRevision },
+    createdAt: now,
+    folderId: existing.folder_id,
+  };
+
   const updateStmt = c.env.DB.prepare(
     "UPDATE items SET kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND revision = ?",
   ).bind(
@@ -1005,23 +896,20 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
     existing.revision,
   );
 
-  const revisionStmt = c.env.DB.prepare(
-    "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-  ).bind(
-    ulid(),
+  const revisionStmt = buildItemRevisionStatement(c.env.DB, {
     itemId,
-    nextRevision,
-    restoredKind,
-    restoredMimeType,
-    targetRev.title,
-    targetRev.content_inline,
-    targetRev.blob_sha256,
-    targetRev.metadata_json,
-    targetRev.encryption_mode,
-    targetRev.encryption_meta_json,
-    auth.actor,
-    now,
-  );
+    revision: nextRevision,
+    kind: restoredKind,
+    mimeType: restoredMimeType,
+    title: targetRev.title,
+    contentInline: targetRev.content_inline,
+    blobSha256: targetRev.blob_sha256,
+    metadataJson: targetRev.metadata_json,
+    encryptionMode: targetRev.encryption_mode,
+    encryptionMetaJson: targetRev.encryption_meta_json,
+    actor: auth.actor,
+    createdAt: now,
+  });
 
   try {
     const results = await c.env.DB.batch([
@@ -1029,6 +917,12 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
       revisionStmt,
       ...linkStatements,
       ...ftsStatements,
+      buildConditionalSyncLogStatement(
+        c.env.DB,
+        syncEntry,
+        "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
+        [itemId, nextRevision],
+      ),
     ]);
     if (results[0].meta.changes !== 1) {
       return c.json({ error: "Revision conflict" }, 409);
@@ -1036,6 +930,8 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   } catch {
     return c.json({ error: "Revision conflict" }, 409);
   }
+
+  await notifySyncHub(c.env, [syncEntry]);
 
   const restored = await fetchItemRow(c.env.DB, itemId);
   return c.json(await buildFullItemResponse(c.env.DB, restored!, auth));

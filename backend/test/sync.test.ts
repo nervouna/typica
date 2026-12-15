@@ -1,0 +1,1077 @@
+import { applyD1Migrations, evictDurableObject, type D1Migration } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+interface TestEnv extends Cloudflare.Env {
+  TEST_MIGRATIONS: D1Migration[];
+}
+
+const testEnv = env as TestEnv;
+const TEST_BOOTSTRAP_SECRET = testEnv.BOOTSTRAP_SECRET ?? "test-bootstrap-secret-1234";
+
+async function resetAllTables() {
+  await testEnv.DB.batch([
+    testEnv.DB.prepare("DELETE FROM public_shares"),
+    testEnv.DB.prepare("DELETE FROM item_links"),
+    testEnv.DB.prepare("DELETE FROM item_tags"),
+    testEnv.DB.prepare("DELETE FROM item_revisions"),
+    testEnv.DB.prepare("DELETE FROM items_fts"),
+    testEnv.DB.prepare("DELETE FROM items"),
+    testEnv.DB.prepare("DELETE FROM blob_grants"),
+    testEnv.DB.prepare("DELETE FROM blobs"),
+    testEnv.DB.prepare("DELETE FROM tags"),
+    testEnv.DB.prepare("DELETE FROM folders"),
+    testEnv.DB.prepare("DELETE FROM config_entries"),
+    testEnv.DB.prepare("DELETE FROM sync_mutations"),
+    testEnv.DB.prepare("DELETE FROM sync_log"),
+    testEnv.DB.prepare("DELETE FROM auth_rate_limits"),
+    testEnv.DB.prepare("DELETE FROM auth_challenges"),
+    testEnv.DB.prepare("DELETE FROM auth_passkeys"),
+    testEnv.DB.prepare("DELETE FROM auth_tokens"),
+    testEnv.DB.prepare("DELETE FROM auth_owner"),
+  ]);
+}
+
+async function setupOwnerAndToken(): Promise<string> {
+  const response = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+    },
+    body: JSON.stringify({
+      username: "owner",
+      password: "correct-horse-battery-staple",
+      device_name: "Sync Test Runner",
+    }),
+  });
+  expect(response.status).toBe(201);
+  const body = await response.json<{ token: string }>();
+  return body.token;
+}
+
+async function createScopedToken(
+  ownerToken: string,
+  payload: {
+    name: string;
+    token_type?: "pat" | "mcp";
+    scopes: string[];
+    folder_scope?: string[] | null;
+  },
+): Promise<string> {
+  const response = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      name: payload.name,
+      token_type: payload.token_type ?? "pat",
+      scopes: payload.scopes,
+      folder_scope: payload.folder_scope ?? null,
+    }),
+  });
+  expect(response.status).toBe(201);
+  const body = await response.json<{ token: string }>();
+  return body.token;
+}
+
+async function apiJson<T>(
+  path: string,
+  options: {
+    method?: string;
+    token?: string;
+    body?: unknown;
+    headers?: Record<string, string>;
+  } = {},
+): Promise<{ status: number; data: T; headers: Headers }> {
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const response = await exports.default.fetch(`http://localhost:8787${path}`, {
+    method: options.method ?? "GET",
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const data = (await response.json()) as T;
+  return { status: response.status, data, headers: response.headers };
+}
+
+async function connectSyncWs(token: string): Promise<WebSocket> {
+  const response = await exports.default.fetch("http://localhost:8787/v1/sync/ws", {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Upgrade: "websocket",
+    },
+  });
+  expect(response.status).toBe(101);
+  expect(response.webSocket).toBeTruthy();
+  const ws = response.webSocket!;
+  ws.accept();
+  return ws;
+}
+
+function createWsCollector(ws: WebSocket) {
+  const messages: Array<Record<string, unknown>> = [];
+  const waiters: Array<() => void> = [];
+  ws.addEventListener("message", (event) => {
+    const raw = typeof event.data === "string" ? event.data : "";
+    if (!raw) {
+      return;
+    }
+    messages.push(JSON.parse(raw) as Record<string, unknown>);
+    while (waiters.length > 0) {
+      const resolve = waiters.shift();
+      resolve?.();
+    }
+  });
+  return {
+    messages,
+    async waitForCount(expectedCount: number, timeoutMs: number = 3000): Promise<void> {
+      const deadline = Date.now() + timeoutMs;
+      while (messages.length < expectedCount) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for ${expectedCount} WS messages; got ${messages.length}`);
+        }
+        await Promise.race([
+          new Promise<void>((resolve) => waiters.push(resolve)),
+          new Promise<void>((resolve) => setTimeout(resolve, Math.min(remaining, 50))),
+        ]);
+      }
+    },
+  };
+}
+
+type DeltaResponse = {
+  since_seq: number;
+  latest_seq: number;
+  has_more: boolean;
+  entries: Array<{
+    seq: number;
+    entity_type: "item" | "folder" | "tag" | "config";
+    entity_id: string;
+    op: "upsert" | "delete";
+    payload: Record<string, unknown> | null;
+    created_at: number;
+  }>;
+  entities: {
+    items: Array<{
+      id: string;
+      folder_id: string | null;
+      title: string;
+      content_inline: string | null;
+      revision: number;
+      deleted_at: number | null;
+      tags: Array<{ id: string; name: string }>;
+    }>;
+    folders: Array<{
+      id: string;
+      name: string;
+      deleted_at: number | null;
+    }>;
+    tags: Array<{
+      id: string;
+      name: string;
+      deleted_at: number | null;
+    }>;
+    config: Array<{
+      key: string;
+      value: unknown;
+      revision: number;
+    }>;
+  };
+};
+
+type PushResponse = {
+  results: Array<{
+    client_mutation_id: string;
+    status: "applied" | "conflict";
+    replayed: boolean;
+    entity_type: "item" | "folder" | "tag" | "config";
+    entity_id: string;
+    op: "upsert" | "delete";
+    seq: number;
+    revision?: number;
+    current_revision?: number;
+    base_revision?: number;
+    conflict_item_id?: string;
+    conflict_item?: {
+      id: string;
+      title: string;
+      content_inline: string | null;
+      revision: number;
+      encryption_mode: string;
+      ai_index_status: string;
+      tags?: Array<{ id: string; name: string }>;
+    };
+    current_item?: {
+      id: string;
+      title: string;
+      content_inline: string | null;
+      revision: number;
+    };
+    conflict?: {
+      reason: string;
+      base_revision: number;
+      current_revision: number;
+      conflict_item_id: string;
+      conflict_item: Record<string, unknown>;
+      current_item: Record<string, unknown>;
+    } | null;
+  }>;
+  conflicts: Array<Record<string, unknown>>;
+  latest_seq: number;
+};
+
+beforeAll(async () => {
+  await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+});
+
+beforeEach(async () => {
+  await resetAllTables();
+});
+
+describe("SyncHub Durable Object", () => {
+  it("allocates strictly monotonic seq persisted in durable storage across DO eviction", async () => {
+    const stub = testEnv.SYNC_HUB.getByName("singleton");
+
+    const res1 = await stub.fetch("https://synchub.internal/seq", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ count: 1 }),
+    });
+    expect(res1.status).toBe(200);
+    const body1 = await res1.json<{ start_seq: number; end_seq: number; seq: number }>();
+
+    const res2 = await stub.fetch("https://synchub.internal/seq", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ count: 3 }),
+    });
+    expect(res2.status).toBe(200);
+    const body2 = await res2.json<{ start_seq: number; end_seq: number; seq: number }>();
+    expect(body2.start_seq).toBe(body1.end_seq + 1);
+    expect(body2.end_seq).toBe(body1.end_seq + 3);
+
+    await evictDurableObject(stub);
+
+    const res3 = await stub.fetch("https://synchub.internal/seq", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ count: 1 }),
+    });
+    expect(res3.status).toBe(200);
+    const body3 = await res3.json<{ start_seq: number; end_seq: number; seq: number }>();
+    expect(body3.seq).toBe(body2.end_seq + 1);
+  });
+
+  it("enforces auth, upgrades WebSockets, survives DO hibernation, and filters broadcasts by folder scope", async () => {
+    const unauth = await exports.default.fetch("http://localhost:8787/v1/sync/ws", {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(unauth.status).toBe(401);
+
+    const ownerToken = await setupOwnerAndToken();
+    const noUpgrade = await exports.default.fetch("http://localhost:8787/v1/sync/ws", {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(noUpgrade.status).toBe(426);
+
+    const f1 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Allowed Folder" },
+    });
+    const f2 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Secret Folder" },
+    });
+    expect(f1.status).toBe(201);
+    expect(f2.status).toBe(201);
+
+    const scopedToken = await createScopedToken(ownerToken, {
+      name: "Scoped WS Reader",
+      scopes: ["items:read"],
+      folder_scope: [f1.data.id],
+    });
+
+    const ownerWs = await connectSyncWs(ownerToken);
+    const scopedWs = await connectSyncWs(scopedToken);
+    const ownerCollector = createWsCollector(ownerWs);
+    const scopedCollector = createWsCollector(scopedWs);
+
+    try {
+      ownerWs.send(JSON.stringify({ type: "ping" }));
+      await ownerCollector.waitForCount(1);
+      expect(ownerCollector.messages[0]).toMatchObject({ type: "pong" });
+      ownerCollector.messages.length = 0;
+
+      const stub = testEnv.SYNC_HUB.getByName("singleton");
+      await evictDurableObject(stub);
+
+      const secretItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token: ownerToken,
+        body: { folder_id: f2.data.id, kind: "markdown", title: "Secret", content_inline: "hidden" },
+      });
+      expect(secretItem.status).toBe(201);
+
+      const cfgPut = await apiJson<{ revision: number }>("/v1/config/theme.active", {
+        method: "PUT",
+        token: ownerToken,
+        body: { value: "nord" },
+      });
+      expect(cfgPut.status).toBe(200);
+
+      const visibleItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token: ownerToken,
+        body: { folder_id: f1.data.id, kind: "markdown", title: "Visible", content_inline: "ok" },
+      });
+      expect(visibleItem.status).toBe(201);
+
+      await ownerCollector.waitForCount(3);
+      await scopedCollector.waitForCount(1);
+
+      expect(ownerCollector.messages.map((m) => m.entity_id)).toEqual([
+        secretItem.data.id,
+        "theme.active",
+        visibleItem.data.id,
+      ]);
+      expect(ownerCollector.messages[2]).toMatchObject({
+        entity_type: "item",
+        entity_id: visibleItem.data.id,
+        op: "upsert",
+      });
+      expect(typeof ownerCollector.messages[2].seq).toBe("number");
+
+      expect(scopedCollector.messages).toHaveLength(1);
+      expect(scopedCollector.messages[0]).toMatchObject({
+        entity_type: "item",
+        entity_id: visibleItem.data.id,
+        op: "upsert",
+      });
+    } finally {
+      ownerWs.close(1000, "test complete");
+      scopedWs.close(1000, "test complete");
+    }
+  });
+});
+
+describe("REST write sync_log wiring and GET /v1/sync/delta", () => {
+  it("records ordered sync_log entries for items, folders, tags, config and supports paginated delta pull", async () => {
+    const token = await setupOwnerAndToken();
+
+    const folderRes = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token,
+      body: { name: "Notes" },
+    });
+    expect(folderRes.status).toBe(201);
+
+    const tagRes = await apiJson<{ id: string }>("/v1/tags", {
+      method: "POST",
+      token,
+      body: { name: "inbox" },
+    });
+    expect(tagRes.status).toBe(201);
+
+    const itemRes = await apiJson<{ id: string; revision: number }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        folder_id: folderRes.data.id,
+        kind: "markdown",
+        title: "First Note",
+        content_inline: "Body v1",
+        tag_ids: [tagRes.data.id],
+      },
+    });
+    expect(itemRes.status).toBe(201);
+
+    const patchRes = await apiJson<{ revision: number }>(`/v1/items/${itemRes.data.id}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        title: "First Note v2",
+        content_inline: "Body v2",
+      },
+    });
+    expect(patchRes.status).toBe(200);
+
+    const failedPatch = await apiJson<{ error: string }>(`/v1/items/${itemRes.data.id}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        title: "Stale should not log",
+      },
+    });
+    expect(failedPatch.status).toBe(409);
+
+    const cfgRes = await apiJson<{ revision: number }>("/v1/config/keymap.mode", {
+      method: "PUT",
+      token,
+      body: { value: "vim" },
+    });
+    expect(cfgRes.status).toBe(200);
+
+    const page1 = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=3", { token });
+    expect(page1.status).toBe(200);
+    expect(page1.data.entries).toHaveLength(3);
+    expect(page1.data.has_more).toBe(true);
+    expect(page1.data.latest_seq).toBe(page1.data.entries[2].seq);
+    expect(page1.data.entries[0].seq).toBeLessThan(page1.data.entries[1].seq);
+    expect(page1.data.entries[1].seq).toBeLessThan(page1.data.entries[2].seq);
+
+    const page2 = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${page1.data.latest_seq}&limit=3`,
+      { token },
+    );
+    expect(page2.status).toBe(200);
+    expect(page2.data.entries).toHaveLength(2);
+    expect(page2.data.has_more).toBe(false);
+    expect(page2.data.latest_seq).toBe(page2.data.entries[1].seq);
+
+    const allEntries = [...page1.data.entries, ...page2.data.entries];
+    expect(
+      allEntries.map((e) => `${e.entity_type}:${e.entity_id}:${e.op}`),
+    ).toEqual([
+      `folder:${folderRes.data.id}:upsert`,
+      `tag:${tagRes.data.id}:upsert`,
+      `item:${itemRes.data.id}:upsert`,
+      `item:${itemRes.data.id}:upsert`,
+      `config:keymap.mode:upsert`,
+    ]);
+
+    expect(page2.data.entities.items).toHaveLength(1);
+    expect(page2.data.entities.items[0]).toMatchObject({
+      id: itemRes.data.id,
+      title: "First Note v2",
+      content_inline: "Body v2",
+      revision: 2,
+    });
+    expect(page2.data.entities.items[0].tags.map((t) => t.name)).toEqual(["inbox"]);
+    expect(page2.data.entities.config).toEqual([
+      expect.objectContaining({ key: "keymap.mode", value: "vim", revision: 1 }),
+    ]);
+
+    const delRes = await apiJson<{ ok: boolean }>(
+      `/v1/items/${itemRes.data.id}?permanent=true`,
+      { method: "DELETE", token },
+    );
+    expect(delRes.status).toBe(200);
+
+    const page3 = await apiJson<DeltaResponse>(
+      `/v1/sync/delta?since_seq=${page2.data.latest_seq}&limit=10`,
+      { token },
+    );
+    expect(page3.status).toBe(200);
+    expect(page3.data.entries).toHaveLength(1);
+    expect(page3.data.entries[0]).toMatchObject({
+      entity_type: "item",
+      entity_id: itemRes.data.id,
+      op: "delete",
+    });
+    expect(page3.data.entities.items).toHaveLength(0);
+  });
+
+  it("filters delta entries and hydrated entities for folder-scoped tokens", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const f1 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "F1" },
+    });
+    const f2 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "F2" },
+    });
+
+    const item1 = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: { folder_id: f1.data.id, kind: "markdown", title: "In F1", content_inline: "a" },
+    });
+    const item2 = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: { folder_id: f2.data.id, kind: "markdown", title: "In F2", content_inline: "b" },
+    });
+    await apiJson("/v1/config/theme.active", {
+      method: "PUT",
+      token: ownerToken,
+      body: { value: "dark" },
+    });
+
+    const scopedToken = await createScopedToken(ownerToken, {
+      name: "Folder Sync",
+      scopes: ["items:read"],
+      folder_scope: [f1.data.id],
+    });
+
+    const forbiddenFolderDelta = await apiJson<{ error: string }>(
+      `/v1/sync/delta?folder_id=${encodeURIComponent(f2.data.id)}`,
+      { token: scopedToken },
+    );
+    expect(forbiddenFolderDelta.status).toBe(403);
+
+    const delta = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=2", {
+      token: scopedToken,
+    });
+    expect(delta.status).toBe(200);
+    expect(delta.data.entries.map((e) => e.entity_id)).toEqual([f1.data.id, item1.data.id]);
+    expect(delta.data.entities.folders.map((f) => f.id)).toEqual([f1.data.id]);
+    expect(delta.data.entities.items.map((i) => i.id)).toEqual([item1.data.id]);
+    expect(delta.data.entities.config).toEqual([]);
+    expect(delta.data.entries.some((e) => e.entity_id === item2.data.id)).toBe(false);
+    expect(delta.data.entries.some((e) => e.entity_id === f2.data.id)).toBe(false);
+  });
+});
+
+describe("POST /v1/sync/push idempotency and conflict copies", () => {
+  it("applies batched mutations, replays idempotently on duplicate client_mutation_id, and creates conflict copies with actor = 'conflict_backup'", async () => {
+    const token = await setupOwnerAndToken();
+
+    const folderId = "01JTESTFOLDER0000000000001";
+    const itemId = "01JTESTITEM000000000000001";
+
+    const pushCreate = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-folder-1",
+            entity_type: "folder",
+            entity_id: folderId,
+            op: "upsert",
+            data: { name: "Outbox Folder" },
+          },
+          {
+            client_mutation_id: "mut-item-1",
+            entity_type: "item",
+            entity_id: itemId,
+            op: "upsert",
+            data: {
+              folder_id: folderId,
+              kind: "markdown",
+              title: "Offline Draft",
+              content_inline: "Initial offline text",
+              tags: ["sync", "draft"],
+            },
+          },
+          {
+            client_mutation_id: "mut-cfg-1",
+            entity_type: "config",
+            entity_id: "theme.active",
+            op: "upsert",
+            data: { value: "solarized" },
+          },
+        ],
+      },
+    });
+    expect(pushCreate.status).toBe(200);
+    expect(pushCreate.data.results).toHaveLength(3);
+    expect(pushCreate.data.results[0]).toMatchObject({
+      client_mutation_id: "mut-folder-1",
+      status: "applied",
+      replayed: false,
+    });
+    expect(pushCreate.data.results[1]).toMatchObject({
+      client_mutation_id: "mut-item-1",
+      status: "applied",
+      replayed: false,
+      revision: 1,
+    });
+
+    const replayCreate = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-item-1",
+            entity_type: "item",
+            entity_id: itemId,
+            op: "upsert",
+            data: {
+              folder_id: folderId,
+              kind: "markdown",
+              title: "Offline Draft",
+              content_inline: "Initial offline text",
+            },
+          },
+        ],
+      },
+    });
+    expect(replayCreate.status).toBe(200);
+    expect(replayCreate.data.results[0]).toMatchObject({
+      client_mutation_id: "mut-item-1",
+      status: "applied",
+      replayed: true,
+      seq: pushCreate.data.results[1].seq,
+      revision: 1,
+    });
+
+    const serverUpdate = await apiJson<{ revision: number }>(`/v1/items/${itemId}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        title: "Offline Draft",
+        content_inline: "Server winning text",
+      },
+    });
+    expect(serverUpdate.status).toBe(200);
+    expect(serverUpdate.data.revision).toBe(2);
+
+    const conflictPush = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-1",
+            entity_type: "item",
+            entity_id: itemId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "Offline Draft",
+              content_inline: "Offline conflicting edit",
+            },
+          },
+        ],
+      },
+    });
+    expect(conflictPush.status).toBe(200);
+    expect(conflictPush.data.conflicts).toHaveLength(1);
+    const conflictResult = conflictPush.data.results[0];
+    expect(conflictResult).toMatchObject({
+      client_mutation_id: "mut-conflict-1",
+      status: "conflict",
+      replayed: false,
+      entity_type: "item",
+      entity_id: itemId,
+      base_revision: 1,
+      current_revision: 2,
+    });
+    expect(conflictResult.conflict_item_id).toBeTruthy();
+    expect(conflictResult.conflict_item_id).not.toBe(itemId);
+    expect(conflictResult.conflict_item?.title).toMatch(
+      /^Offline Draft \(Conflict \d{4}-\d{2}-\d{2} \d{2}:\d{2}\)$/,
+    );
+    expect(conflictResult.conflict_item?.content_inline).toBe("Offline conflicting edit");
+    expect(conflictResult.current_item?.content_inline).toBe("Server winning text");
+
+    const serverItemAfter = await apiJson<{ revision: number; content_inline: string }>(
+      `/v1/items/${itemId}`,
+      { token },
+    );
+    expect(serverItemAfter.data.revision).toBe(2);
+    expect(serverItemAfter.data.content_inline).toBe("Server winning text");
+
+    const conflictRevisions = await apiJson<{
+      revisions: Array<{ revision: number; actor: string; content_inline: string }>;
+    }>(`/v1/items/${conflictResult.conflict_item_id}/revisions`, { token });
+    expect(conflictRevisions.status).toBe(200);
+    expect(conflictRevisions.data.revisions).toHaveLength(1);
+    expect(conflictRevisions.data.revisions[0]).toMatchObject({
+      revision: 1,
+      actor: "conflict_backup",
+      content_inline: "Offline conflicting edit",
+    });
+
+    const replayConflict = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-1",
+            entity_type: "item",
+            entity_id: itemId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "Offline Draft",
+              content_inline: "Offline conflicting edit",
+            },
+          },
+        ],
+      },
+    });
+    expect(replayConflict.status).toBe(200);
+    expect(replayConflict.data.results[0]).toMatchObject({
+      client_mutation_id: "mut-conflict-1",
+      status: "conflict",
+      replayed: true,
+      seq: conflictResult.seq,
+      conflict_item_id: conflictResult.conflict_item_id,
+    });
+
+    const allItems = await apiJson<{ items: Array<{ id: string }> }>("/v1/items", { token });
+    expect(allItems.data.items).toHaveLength(2);
+  });
+
+  it("preserves e2ee_v1 vault isolation on conflict copies and enforces folder/scope checks on push", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const f1 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Allowed" },
+    });
+    const f2 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Restricted" },
+    });
+
+    const vaultItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        folder_id: f1.data.id,
+        kind: "markdown",
+        title: "[Encrypted]",
+        content_inline: "cipher-v1",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: { nonce: "n1", wrapped_dek: "d1", key_id: "k1" },
+      },
+    });
+    expect(vaultItem.status).toBe(201);
+
+    await apiJson(`/v1/items/${vaultItem.data.id}`, {
+      method: "PATCH",
+      token: ownerToken,
+      body: {
+        base_revision: 1,
+        content_inline: "cipher-v2",
+        encryption_meta: { nonce: "n2", wrapped_dek: "d2", key_id: "k1" },
+      },
+    });
+
+    const vaultConflict = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-vault-conflict",
+            entity_type: "item",
+            entity_id: vaultItem.data.id,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "[Encrypted]",
+              content_inline: "cipher-offline-secret-marker",
+              encryption_mode: "e2ee_v1",
+              encryption_meta: { nonce: "n3", wrapped_dek: "d3", key_id: "k1" },
+            },
+          },
+        ],
+      },
+    });
+    expect(vaultConflict.status).toBe(200);
+    const conflictItemId = vaultConflict.data.results[0].conflict_item_id!;
+    expect(vaultConflict.data.results[0].conflict_item).toMatchObject({
+      encryption_mode: "e2ee_v1",
+      ai_index_status: "disabled",
+    });
+
+    const ftsHit = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+      .bind(conflictItemId)
+      .first();
+    expect(ftsHit).toBeNull();
+
+    const scopedToken = await createScopedToken(ownerToken, {
+      name: "Scoped Writer",
+      scopes: ["items:read", "items:write"],
+      folder_scope: [f1.data.id],
+    });
+
+    const cfgRejected = await apiJson<{ error: string }>("/v1/sync/push", {
+      method: "POST",
+      token: scopedToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-scoped-cfg",
+            entity_type: "config",
+            entity_id: "theme.active",
+            op: "upsert",
+            data: { value: "hacked" },
+          },
+        ],
+      },
+    });
+    expect(cfgRejected.status).toBe(403);
+
+    const folderRejected = await apiJson<{ error: string }>("/v1/sync/push", {
+      method: "POST",
+      token: scopedToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-scoped-item",
+            entity_type: "item",
+            entity_id: "01JSCOPEDITEM0000000000001",
+            op: "upsert",
+            data: {
+              folder_id: f2.data.id,
+              kind: "markdown",
+              title: "Unauthorized",
+              content_inline: "nope",
+            },
+          },
+        ],
+      },
+    });
+    expect(folderRejected.status).toBe(403);
+
+    const sameBatchItemId = "01JSCOPEDBATCHITEM00000001";
+    const sameBatchAllowed = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: scopedToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-scoped-create",
+            entity_type: "item",
+            entity_id: sameBatchItemId,
+            op: "upsert",
+            data: {
+              folder_id: f1.data.id,
+              kind: "markdown",
+              title: "Batch v1",
+              content_inline: "first",
+            },
+          },
+          {
+            client_mutation_id: "mut-scoped-update",
+            entity_type: "item",
+            entity_id: sameBatchItemId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "Batch v2",
+              content_inline: "second",
+            },
+          },
+        ],
+      },
+    });
+    expect(sameBatchAllowed.status).toBe(200);
+    expect(sameBatchAllowed.data.results[0]).toMatchObject({ status: "applied", revision: 1 });
+    expect(sameBatchAllowed.data.results[1]).toMatchObject({ status: "applied", revision: 2 });
+
+    const permDeleteDenied = await apiJson<{ error: string }>("/v1/sync/push", {
+      method: "POST",
+      token: scopedToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-scoped-perm-del",
+            entity_type: "item",
+            entity_id: sameBatchItemId,
+            op: "delete",
+            permanent: true,
+          },
+        ],
+      },
+    });
+    expect(permDeleteDenied.status).toBe(403);
+  });
+
+  it("protects against stale deletes, soft-deleted item edits, config conflicts, and cross-folder moves", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const f1 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Inbox" },
+    });
+    const f2 = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "Vault" },
+    });
+
+    const item = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        folder_id: f1.data.id,
+        kind: "markdown",
+        title: "Moving Note",
+        content_inline: "hello",
+        tags: ["auto-tag"],
+      },
+    });
+    expect(item.status).toBe(201);
+
+    const softDeleted = await apiJson<{ ok: boolean }>(`/v1/items/${item.data.id}`, {
+      method: "DELETE",
+      token: ownerToken,
+    });
+    expect(softDeleted.status).toBe(200);
+
+    const offlineEditAfterTrash = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-edit-trashed",
+            entity_type: "item",
+            entity_id: item.data.id,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "Moving Note",
+              content_inline: "saved offline work",
+            },
+          },
+        ],
+      },
+    });
+    expect(offlineEditAfterTrash.status).toBe(200);
+    expect(offlineEditAfterTrash.data.results[0]).toMatchObject({
+      status: "conflict",
+      current_revision: 2,
+      base_revision: 1,
+    });
+    expect(offlineEditAfterTrash.data.results[0].conflict_item?.content_inline).toBe("saved offline work");
+
+    const restored = await apiJson<{ revision: number }>(`/v1/items/${item.data.id}/restore/1`, {
+      method: "POST",
+      token: ownerToken,
+      body: { base_revision: 2 },
+    });
+    expect(restored.status).toBe(200);
+    expect(restored.data.revision).toBe(3);
+
+    const staleDelete = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-stale-del",
+            entity_type: "item",
+            entity_id: item.data.id,
+            op: "delete",
+            base_revision: 1,
+          },
+        ],
+      },
+    });
+    expect(staleDelete.status).toBe(200);
+    expect(staleDelete.data.results[0]).toMatchObject({
+      status: "conflict",
+      entity_id: item.data.id,
+      op: "delete",
+      current_revision: 3,
+      base_revision: 1,
+    });
+    const stillAlive = await apiJson<{ deleted_at: number | null; revision: number }>(
+      `/v1/items/${item.data.id}`,
+      { token: ownerToken },
+    );
+    expect(stillAlive.data.deleted_at).toBeNull();
+    expect(stillAlive.data.revision).toBe(3);
+
+    await apiJson("/v1/config/theme.active", {
+      method: "PUT",
+      token: ownerToken,
+      body: { value: "light" },
+    });
+    const cfgConflict = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-cfg-conflict",
+            entity_type: "config",
+            entity_id: "theme.active",
+            op: "upsert",
+            base_revision: 99,
+            data: { value: "dark" },
+          },
+        ],
+      },
+    });
+    expect(cfgConflict.status).toBe(200);
+    expect(cfgConflict.data.results[0]).toMatchObject({
+      status: "conflict",
+      entity_type: "config",
+      entity_id: "theme.active",
+      current_revision: 1,
+    });
+
+    const scopedWsToken = await createScopedToken(ownerToken, {
+      name: "F1 Watcher",
+      scopes: ["items:read"],
+      folder_scope: [f1.data.id],
+    });
+    const noReadScopeToken = await createScopedToken(ownerToken, {
+      name: "Search Only",
+      scopes: ["search"],
+    });
+    const wsForbidden = await exports.default.fetch("http://localhost:8787/v1/sync/ws", {
+      headers: {
+        Authorization: `Bearer ${noReadScopeToken}`,
+        Upgrade: "websocket",
+      },
+    });
+    expect(wsForbidden.status).toBe(403);
+
+    const preMoveDelta = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=50", {
+      token: ownerToken,
+    });
+    const cursorBeforeMove = preMoveDelta.data.latest_seq;
+
+    const f1Ws = await connectSyncWs(scopedWsToken);
+    const f1Collector = createWsCollector(f1Ws);
+    try {
+      const moved = await apiJson<{ folder_id: string }>(`/v1/items/${item.data.id}`, {
+        method: "PATCH",
+        token: ownerToken,
+        body: { base_revision: 3, folder_id: f2.data.id },
+      });
+      expect(moved.status).toBe(200);
+
+      await f1Collector.waitForCount(1);
+      expect(f1Collector.messages[0]).toMatchObject({
+        entity_type: "item",
+        entity_id: item.data.id,
+        op: "delete",
+      });
+
+      const scopedAfterMove = await apiJson<DeltaResponse>(
+        `/v1/sync/delta?since_seq=${cursorBeforeMove}&limit=50`,
+        { token: scopedWsToken },
+      );
+      expect(scopedAfterMove.data.entries).toHaveLength(1);
+      expect(scopedAfterMove.data.entries[0]).toMatchObject({
+        entity_type: "item",
+        entity_id: item.data.id,
+        op: "delete",
+        payload: { moved_out: true },
+      });
+      expect(scopedAfterMove.data.entities.items).toHaveLength(0);
+    } finally {
+      f1Ws.close(1000, "test complete");
+    }
+  });
+});
