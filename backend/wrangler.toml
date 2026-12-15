@@ -1,0 +1,49 @@
+name = "typica-backend"
+main = "src/index.ts"
+compatibility_date = "2026-08-15"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.05
+
+[[d1_databases]]
+binding = "DB"
+database_name = "typica-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BLOBS"
+bucket_name = "typica-blobs"
+
+[[durable_objects.bindings]]
+name = "SYNC_HUB"
+class_name = "SyncHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncHub"]
+
+[[queues.producers]]
+binding = "AI_QUEUE"
+queue = "typica-ai-queue"
+
+[[queues.consumers]]
+queue = "typica-ai-queue"
+max_batch_size = 10
+max_batch_timeout = 5
+
+[[vectorize]]
+binding = "VEC"
+index_name = "typica-vec"
+
+[ai]
+binding = "AI"
