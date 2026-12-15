@@ -1,7 +1,7 @@
 import { ulid } from "ulidx";
 import { z } from "zod";
 import { hasScope, isFolderAllowed, type AuthContext } from "../auth/index";
-import { buildFtsSyncStatements } from "../lib/fts";
+import { buildFtsSyncStatements, buildFtsSyncStatementsFromPlan, prepareFtsSyncPlan } from "../lib/fts";
 import {
   AI_INDEX_STATUSES,
   DEFAULT_MIME_BY_KIND,
@@ -11,12 +11,17 @@ import {
   isValidSha256,
   utf8ByteLength,
 } from "../lib/http";
-import { buildItemLinkStatements } from "../lib/links";
+import {
+  buildItemLinkStatements,
+  buildItemLinkStatementsFromPlan,
+  prepareItemLinkPlan,
+} from "../lib/links";
 import { isBlobAccessibleForAuth } from "../routes/blobs";
 import {
   AI_INDEX_POLICIES,
   buildItemInsertStatement,
   buildItemRevisionStatement,
+  buildTagCreateStatements,
   collectTagFtsStatements,
   fetchItemRow,
   fetchItemTags,
@@ -29,6 +34,7 @@ import {
   type ConfigRow,
   type FolderRow,
   type ItemRow,
+  type TagCreateOp,
   type TagRow,
   type TagSummary,
 } from "./entities";
@@ -957,7 +963,7 @@ async function updateItemMutation(
   const nextRevision = existing.revision + 1;
 
   let resolvedTags: TagSummary[];
-  let tagStatements: D1PreparedStatement[] = [];
+  let tagAssignment: { tagIds: string[]; tagCreates: TagCreateOp[] } | null = null;
   let mutatedTagIds: string[] = [];
   let tagNames: string[] | undefined;
 
@@ -969,29 +975,23 @@ async function updateItemMutation(
     resolvedTags = resolved.tags;
     tagNames = resolved.tagNames;
     mutatedTagIds = resolved.mutatedTagIds;
-    tagStatements = [
-      env.DB.prepare("DELETE FROM item_tags WHERE item_id = ?").bind(itemId),
-      ...resolved.createStatements,
-      ...resolved.tagIds.map((tagId) =>
-        env.DB.prepare("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)").bind(
-          itemId,
-          tagId,
-        ),
-      ),
-    ];
+    tagAssignment = {
+      tagIds: resolved.tagIds,
+      tagCreates: resolved.tagCreates,
+    };
   } else {
     resolvedTags = await fetchItemTags(env.DB, itemId);
   }
 
   const prevFolderId = existing.folder_id !== nextFolderId ? existing.folder_id : undefined;
 
-  const linkStatements = await buildItemLinkStatements(
+  const linkPlan = await prepareItemLinkPlan(
     env.DB,
     itemId,
     nextEncryptionMode,
     nextContentInline,
   );
-  const ftsStatements = await buildFtsSyncStatements(
+  const ftsPlan = await prepareFtsSyncPlan(
     env.DB,
     {
       id: itemId,
@@ -1025,11 +1025,6 @@ async function updateItemMutation(
     deleted_at: nextDeletedAt,
   };
 
-  const itemAppliedCondition = {
-    sql: "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)",
-    bindings: [itemId, nextRevision],
-  };
-
   try {
     const applied = await runWithSyncSeqs(env, 1 + mutatedTagIds.length, async (seqs) => {
       const tagSyncEntries = buildTagSyncEntries(mutatedTagIds, seqs, now);
@@ -1059,10 +1054,35 @@ async function updateItemMutation(
         revision: nextRevision,
         item: { ...serializeItemBase(updatedRow), tags: resolvedTags },
       };
+      const syncLogGuard = {
+        sql: "EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+        bindings: [itemSeq],
+      };
+      const tagStatements: D1PreparedStatement[] = tagAssignment
+        ? [
+            env.DB.prepare(
+              `DELETE FROM item_tags WHERE item_id = ? AND ${syncLogGuard.sql}`,
+            ).bind(itemId, ...syncLogGuard.bindings),
+            ...buildTagCreateStatements(env.DB, tagAssignment.tagCreates, now, syncLogGuard),
+            ...tagAssignment.tagIds.map((tagId) =>
+              env.DB.prepare(
+                `INSERT OR IGNORE INTO item_tags (item_id, tag_id) SELECT ?, ? WHERE ${syncLogGuard.sql}`,
+              ).bind(itemId, tagId, ...syncLogGuard.bindings),
+            ),
+          ]
+        : [];
+      const linkStatements = buildItemLinkStatementsFromPlan(env.DB, linkPlan, syncLogGuard);
+      const ftsStatements = buildFtsSyncStatementsFromPlan(env.DB, ftsPlan, syncLogGuard);
 
       const batchResults = await env.DB.batch([
+        buildConditionalSyncLogStatement(
+          env.DB,
+          itemSyncEntry,
+          "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ? AND deleted_at IS ?)",
+          [itemId, baseRevision, existing.deleted_at],
+        ),
         env.DB.prepare(
-          "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, extracted_text = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, pinned = ?, updated_at = ?, deleted_at = ? WHERE id = ? AND revision = ?",
+          "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, extracted_text = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, pinned = ?, updated_at = ?, deleted_at = ? WHERE id = ? AND revision = ? AND deleted_at IS ? AND EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
         ).bind(
           nextFolderId,
           nextKind,
@@ -1082,21 +1102,27 @@ async function updateItemMutation(
           nextDeletedAt,
           itemId,
           baseRevision,
+          existing.deleted_at,
+          itemSeq,
         ),
-        buildItemRevisionStatement(env.DB, {
-          itemId,
-          revision: nextRevision,
-          kind: nextKind,
-          mimeType: nextMimeType,
-          title: nextTitle,
-          contentInline: nextContentInline,
-          blobSha256: nextBlobSha,
-          metadataJson: nextMetadataJson,
-          encryptionMode: nextEncryptionMode,
-          encryptionMetaJson: nextEncryptionMetaJson,
-          actor: auth.actor,
-          createdAt: now,
-        }),
+        buildItemRevisionStatement(
+          env.DB,
+          {
+            itemId,
+            revision: nextRevision,
+            kind: nextKind,
+            mimeType: nextMimeType,
+            title: nextTitle,
+            contentInline: nextContentInline,
+            blobSha256: nextBlobSha,
+            metadataJson: nextMetadataJson,
+            encryptionMode: nextEncryptionMode,
+            encryptionMetaJson: nextEncryptionMetaJson,
+            actor: auth.actor,
+            createdAt: now,
+          },
+          syncLogGuard,
+        ),
         ...tagStatements,
         ...linkStatements,
         ...ftsStatements,
@@ -1104,15 +1130,9 @@ async function updateItemMutation(
           buildConditionalSyncLogStatement(
             env.DB,
             entry,
-            itemAppliedCondition.sql,
-            itemAppliedCondition.bindings,
+            syncLogGuard.sql,
+            syncLogGuard.bindings,
           ),
-        ),
-        buildConditionalSyncLogStatement(
-          env.DB,
-          itemSyncEntry,
-          itemAppliedCondition.sql,
-          itemAppliedCondition.bindings,
         ),
         buildMutationRecordStatement(
           env.DB,
@@ -1127,7 +1147,7 @@ async function updateItemMutation(
             result,
             createdAt: now,
           },
-          itemAppliedCondition,
+          syncLogGuard,
         ),
       ]);
 
@@ -1804,7 +1824,7 @@ async function applyConfigMutation(
     if (baseRevision !== undefined && baseRevision !== null && existing.revision !== baseRevision) {
       return recordConfigConflict("delete", existing.revision, serializeConfig(existing));
     }
-    return runWithSyncSeq(env, async (seq) => {
+    const applied = await runWithSyncSeq(env, async (seq) => {
       const syncEntry: SyncLogEntryInput = {
         seq,
         entityType: "config",
@@ -1822,23 +1842,53 @@ async function applyConfigMutation(
         seq,
         deleted_at: now,
       };
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM config_entries WHERE key = ?").bind(key),
-        buildSyncLogStatement(env.DB, syncEntry),
-        buildMutationRecordStatement(env.DB, {
-          clientMutationId: mutation.client_mutation_id,
-          entityType: "config",
-          entityId: key,
-          op: "delete",
-          seq,
-          status: "applied",
-          folderId: null,
-          result,
-          createdAt: now,
-        }),
+      const syncLogGuard = {
+        sql: "EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+        bindings: [seq],
+      };
+      const batchRes = await env.DB.batch([
+        buildConditionalSyncLogStatement(
+          env.DB,
+          syncEntry,
+          "EXISTS (SELECT 1 FROM config_entries WHERE key = ? AND revision = ?)",
+          [key, existing.revision],
+        ),
+        env.DB.prepare(
+          "DELETE FROM config_entries WHERE key = ? AND revision = ? AND EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+        ).bind(key, existing.revision, seq),
+        buildMutationRecordStatement(
+          env.DB,
+          {
+            clientMutationId: mutation.client_mutation_id,
+            entityType: "config",
+            entityId: key,
+            op: "delete",
+            seq,
+            status: "applied",
+            folderId: null,
+            result,
+            createdAt: now,
+          },
+          syncLogGuard,
+        ),
       ]);
+      if (batchRes[0].meta.changes !== 1) {
+        return { value: null, broadcasts: [] };
+      }
       return { value: result, broadcasts: [syncEntry] };
     });
+    if (!applied) {
+      const reloaded = await env.DB.prepare(
+        "SELECT key, value_json, revision, updated_at FROM config_entries WHERE key = ?",
+      )
+        .bind(key)
+        .first<ConfigRow>();
+      if (!reloaded) {
+        return recordConfigConflict("delete", 0, null);
+      }
+      return recordConfigConflict("delete", reloaded.revision, serializeConfig(reloaded));
+    }
+    return applied;
   }
 
   const parsed = pushConfigUpsertSchema.safeParse(data);

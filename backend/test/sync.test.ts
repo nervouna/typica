@@ -1090,6 +1090,31 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
     folderScope: null,
   };
 
+  const createRacingPushEnv = (onBeforeLeaseReturn: () => Promise<void>): Cloudflare.Env => {
+    const realStub = testEnv.SYNC_HUB.getByName("singleton");
+    let triggered = false;
+    const wrappedStub = {
+      leaseSeq: async (count?: number, ttlMs?: number) => {
+        const lease = await realStub.leaseSeq(count, ttlMs);
+        if (!triggered) {
+          triggered = true;
+          await onBeforeLeaseReturn();
+        }
+        return lease;
+      },
+      commitLease: (leaseId: string, events?: Parameters<typeof realStub.commitLease>[1]) =>
+        realStub.commitLease(leaseId, events),
+      releaseLease: (leaseId: string) => realStub.releaseLease(leaseId),
+      getCommittedSeq: () => realStub.getCommittedSeq(),
+      getLastSeq: () => realStub.getLastSeq(),
+      broadcast: (events: Parameters<typeof realStub.broadcast>[0]) => realStub.broadcast(events),
+    };
+    const wrappedNamespace = {
+      getByName: () => wrappedStub,
+    } as unknown as DurableObjectNamespace<SyncHub>;
+    return { ...testEnv, SYNC_HUB: wrappedNamespace };
+  };
+
   it("never advances delta latest_seq or delivers WS broadcasts past an uncommitted in-flight seq", async () => {
     const token = await setupOwnerAndToken();
     const baseItem = await apiJson<{ id: string }>("/v1/items", {
@@ -1416,31 +1441,6 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
     expect(softTarget.status).toBe(201);
     expect(permTarget.status).toBe(201);
 
-    const createRacingPushEnv = (onBeforeLeaseReturn: () => Promise<void>): Cloudflare.Env => {
-      const realStub = testEnv.SYNC_HUB.getByName("singleton");
-      let triggered = false;
-      const wrappedStub = {
-        leaseSeq: async (count?: number, ttlMs?: number) => {
-          const lease = await realStub.leaseSeq(count, ttlMs);
-          if (!triggered) {
-            triggered = true;
-            await onBeforeLeaseReturn();
-          }
-          return lease;
-        },
-        commitLease: (leaseId: string, events?: Parameters<typeof realStub.commitLease>[1]) =>
-          realStub.commitLease(leaseId, events),
-        releaseLease: (leaseId: string) => realStub.releaseLease(leaseId),
-        getCommittedSeq: () => realStub.getCommittedSeq(),
-        getLastSeq: () => realStub.getLastSeq(),
-        broadcast: (events: Parameters<typeof realStub.broadcast>[0]) => realStub.broadcast(events),
-      };
-      const wrappedNamespace = {
-        getByName: () => wrappedStub,
-      } as unknown as DurableObjectNamespace<SyncHub>;
-      return { ...testEnv, SYNC_HUB: wrappedNamespace };
-    };
-
     const softRaceEnv = createRacingPushEnv(async () => {
       const patchRes = await apiJson<{ revision: number }>(`/v1/items/${softTarget.data.id}`, {
         method: "PATCH",
@@ -1673,5 +1673,282 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
     } finally {
       ws.close(1000, "test complete");
     }
+  });
+
+  it("gates item update side effects on base_revision when a concurrent soft-delete wins", async () => {
+    const token = await setupOwnerAndToken();
+    const linkedTarget = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "Linked Target",
+        content_inline: "target body",
+      },
+    });
+    expect(linkedTarget.status).toBe(201);
+
+    const item = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "Race Item",
+        content_inline: `original content [[${linkedTarget.data.id}]]`,
+        tags: ["initial-tag"],
+      },
+    });
+    expect(item.status).toBe(201);
+    const itemId = item.data.id;
+
+    const raceEnv = createRacingPushEnv(async () => {
+      const delRes = await apiJson<{ ok: boolean }>(`/v1/items/${itemId}`, {
+        method: "DELETE",
+        token,
+      });
+      expect(delRes.status).toBe(200);
+    });
+
+    const pushRes = await processSyncPush(raceEnv, ownerAuth, [
+      {
+        client_mutation_id: "mut-race-update-vs-soft-delete",
+        entity_type: "item",
+        entity_id: itemId,
+        op: "upsert",
+        base_revision: 1,
+        data: {
+          title: "Stale Update Title",
+          content_inline: "stale update body without link",
+          tags: ["initial-tag", "raced-new-tag"],
+        },
+      },
+    ]);
+
+    expect(pushRes.conflicts).toHaveLength(1);
+    expect(pushRes.results[0]).toMatchObject({
+      client_mutation_id: "mut-race-update-vs-soft-delete",
+      status: "conflict",
+      entity_type: "item",
+      entity_id: itemId,
+      op: "upsert",
+      base_revision: 1,
+      current_revision: 2,
+    });
+    const conflictItemId = pushRes.results[0].conflict_item_id as string;
+    expect(typeof conflictItemId).toBe("string");
+
+    const originalRow = await testEnv.DB.prepare(
+      "SELECT title, content_inline, revision, deleted_at FROM items WHERE id = ?",
+    )
+      .bind(itemId)
+      .first<{
+        title: string;
+        content_inline: string;
+        revision: number;
+        deleted_at: number | null;
+      }>();
+    expect(originalRow).not.toBeNull();
+    expect(originalRow!.revision).toBe(2);
+    expect(originalRow!.deleted_at).not.toBeNull();
+    expect(originalRow!.title).toBe("Race Item");
+    expect(originalRow!.content_inline).toBe(`original content [[${linkedTarget.data.id}]]`);
+
+    const revisions = await testEnv.DB.prepare(
+      "SELECT revision, title FROM item_revisions WHERE item_id = ? ORDER BY revision ASC",
+    )
+      .bind(itemId)
+      .all<{ revision: number; title: string }>();
+    expect(revisions.results).toEqual([{ revision: 1, title: "Race Item" }]);
+
+    const itemTags = await testEnv.DB.prepare(
+      "SELECT t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = ? ORDER BY t.name ASC",
+    )
+      .bind(itemId)
+      .all<{ name: string }>();
+    expect(itemTags.results).toEqual([{ name: "initial-tag" }]);
+
+    const itemLinks = await testEnv.DB.prepare(
+      "SELECT target_item_id FROM item_links WHERE source_item_id = ?",
+    )
+      .bind(itemId)
+      .all<{ target_item_id: string }>();
+    expect(itemLinks.results).toEqual([{ target_item_id: linkedTarget.data.id }]);
+
+    const ftsRow = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+      .bind(itemId)
+      .first();
+    expect(ftsRow).toBeNull();
+
+    const mutationRows = await testEnv.DB.prepare(
+      "SELECT status, entity_id FROM sync_mutations WHERE client_mutation_id = ?",
+    )
+      .bind("mut-race-update-vs-soft-delete")
+      .all<{ status: string; entity_id: string }>();
+    expect(mutationRows.results).toEqual([{ status: "conflict", entity_id: itemId }]);
+
+    const replayRes = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-race-update-vs-soft-delete",
+            entity_type: "item",
+            entity_id: itemId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "Stale Update Title",
+              content_inline: "stale update body without link",
+              tags: ["initial-tag", "raced-new-tag"],
+            },
+          },
+        ],
+      },
+    });
+    expect(replayRes.status).toBe(200);
+    expect(replayRes.data.results[0]).toMatchObject({
+      status: "conflict",
+      replayed: true,
+      conflict_item_id: conflictItemId,
+      current_revision: 2,
+    });
+
+    const delta = await apiJson<DeltaResponse>("/v1/sync/delta?since_seq=0&limit=50", { token });
+    const racedTagEntity = delta.data.entities.tags.find((t) => t.name === "raced-new-tag");
+    expect(racedTagEntity).toBeDefined();
+    expect(
+      delta.data.entries.some((e) => e.entity_type === "tag" && e.entity_id === racedTagEntity!.id),
+    ).toBe(true);
+
+    const stub = testEnv.SYNC_HUB.getByName("singleton");
+    expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
+  });
+
+  it("enforces revision check inside config delete batches when concurrently updated or deleted", async () => {
+    const token = await setupOwnerAndToken();
+    const put1 = await apiJson<{ revision: number }>("/v1/config/theme.race", {
+      method: "PUT",
+      token,
+      body: { value: "light" },
+    });
+    expect(put1.status).toBe(200);
+    expect(put1.data.revision).toBe(1);
+
+    const updateRaceEnv = createRacingPushEnv(async () => {
+      const put2 = await apiJson<{ revision: number }>("/v1/config/theme.race", {
+        method: "PUT",
+        token,
+        body: { value: "dark", base_revision: 1 },
+      });
+      expect(put2.status).toBe(200);
+      expect(put2.data.revision).toBe(2);
+    });
+
+    const deleteRaceRes = await processSyncPush(updateRaceEnv, ownerAuth, [
+      {
+        client_mutation_id: "mut-race-config-delete-vs-update",
+        entity_type: "config",
+        entity_id: "theme.race",
+        op: "delete",
+        base_revision: 1,
+      },
+    ]);
+    expect(deleteRaceRes.conflicts).toHaveLength(1);
+    expect(deleteRaceRes.results[0]).toMatchObject({
+      client_mutation_id: "mut-race-config-delete-vs-update",
+      status: "conflict",
+      entity_type: "config",
+      entity_id: "theme.race",
+      op: "delete",
+      seq: null,
+      base_revision: 1,
+      current_revision: 2,
+      current_entry: {
+        key: "theme.race",
+        value: "dark",
+        revision: 2,
+      },
+    });
+
+    const preserved = await apiJson<{ key: string; value: unknown; revision: number }>(
+      "/v1/config/theme.race",
+      { token },
+    );
+    expect(preserved.status).toBe(200);
+    expect(preserved.data.value).toBe("dark");
+    expect(preserved.data.revision).toBe(2);
+
+    const deleteLogs = await testEnv.DB.prepare(
+      "SELECT seq FROM sync_log WHERE entity_type = 'config' AND entity_id = 'theme.race' AND op = 'delete'",
+    ).all();
+    expect(deleteLogs.results).toHaveLength(0);
+
+    const replayDeleteConflict = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-race-config-delete-vs-update",
+            entity_type: "config",
+            entity_id: "theme.race",
+            op: "delete",
+            base_revision: 1,
+          },
+        ],
+      },
+    });
+    expect(replayDeleteConflict.status).toBe(200);
+    expect(replayDeleteConflict.data.results[0]).toMatchObject({
+      status: "conflict",
+      replayed: true,
+      current_revision: 2,
+    });
+
+    const concurrentDeleteEnv = createRacingPushEnv(async () => {
+      const delRes = await apiJson<PushResponse>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-concurrent-config-winner-del",
+              entity_type: "config",
+              entity_id: "theme.race",
+              op: "delete",
+              base_revision: 2,
+            },
+          ],
+        },
+      });
+      expect(delRes.status).toBe(200);
+      expect(delRes.data.results[0]).toMatchObject({ status: "applied" });
+    });
+
+    const doubleDeleteRes = await processSyncPush(concurrentDeleteEnv, ownerAuth, [
+      {
+        client_mutation_id: "mut-race-config-delete-vs-delete",
+        entity_type: "config",
+        entity_id: "theme.race",
+        op: "delete",
+        base_revision: 2,
+      },
+    ]);
+    expect(doubleDeleteRes.conflicts).toHaveLength(1);
+    expect(doubleDeleteRes.results[0]).toMatchObject({
+      client_mutation_id: "mut-race-config-delete-vs-delete",
+      status: "conflict",
+      entity_type: "config",
+      entity_id: "theme.race",
+      op: "delete",
+      seq: null,
+      base_revision: 2,
+      current_revision: 0,
+      current_entry: null,
+    });
+
+    const stub = testEnv.SYNC_HUB.getByName("singleton");
+    expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
   });
 });

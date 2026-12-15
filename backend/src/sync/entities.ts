@@ -250,6 +250,38 @@ export async function buildFullItemResponse(db: D1Database, row: ItemRow, auth: 
   };
 }
 
+export type TagCreateOp =
+  | { kind: "restore"; id: string }
+  | { kind: "create"; id: string; name: string };
+
+export function buildTagCreateStatements(
+  db: D1Database,
+  ops: TagCreateOp[],
+  now: number,
+  existsCondition?: { sql: string; bindings: Array<string | number | null> },
+): D1PreparedStatement[] {
+  return ops.map((op) => {
+    if (op.kind === "restore") {
+      return existsCondition
+        ? db
+            .prepare(`UPDATE tags SET deleted_at = NULL WHERE id = ? AND ${existsCondition.sql}`)
+            .bind(op.id, ...existsCondition.bindings)
+        : db.prepare("UPDATE tags SET deleted_at = NULL WHERE id = ?").bind(op.id);
+    }
+    return existsCondition
+      ? db
+          .prepare(
+            `INSERT INTO tags (id, name, color, created_at, deleted_at) SELECT ?, ?, NULL, ?, NULL WHERE ${existsCondition.sql}`,
+          )
+          .bind(op.id, op.name, now, ...existsCondition.bindings)
+      : db
+          .prepare(
+            "INSERT INTO tags (id, name, color, created_at, deleted_at) VALUES (?, ?, NULL, ?, NULL)",
+          )
+          .bind(op.id, op.name, now);
+  });
+}
+
 export async function resolveTagAssignments(
   db: D1Database,
   tagsInput: string[] | undefined,
@@ -261,13 +293,14 @@ export async function resolveTagAssignments(
       tagIds: string[];
       tagNames: string[];
       tags: TagSummary[];
+      tagCreates: TagCreateOp[];
       createStatements: D1PreparedStatement[];
       mutatedTagIds: string[];
     }
   | { ok: false; status: 404; error: string }
 > {
   const resolvedById = new Map<string, TagSummary>();
-  const createStatements: D1PreparedStatement[] = [];
+  const tagCreates: TagCreateOp[] = [];
   const mutatedTagIds: string[] = [];
 
   if (tagIdsInput && tagIdsInput.length > 0) {
@@ -291,9 +324,7 @@ export async function resolveTagAssignments(
         .first<TagSummary & { deleted_at: number | null }>();
       if (existing) {
         if (existing.deleted_at !== null) {
-          createStatements.push(
-            db.prepare("UPDATE tags SET deleted_at = NULL WHERE id = ?").bind(existing.id),
-          );
+          tagCreates.push({ kind: "restore", id: existing.id });
           mutatedTagIds.push(existing.id);
         }
         resolvedById.set(existing.id, {
@@ -303,13 +334,7 @@ export async function resolveTagAssignments(
         });
       } else {
         const newId = ulid();
-        createStatements.push(
-          db
-            .prepare(
-              "INSERT INTO tags (id, name, color, created_at, deleted_at) VALUES (?, ?, NULL, ?, NULL)",
-            )
-            .bind(newId, entry, now),
-        );
+        tagCreates.push({ kind: "create", id: newId, name: entry });
         mutatedTagIds.push(newId);
         resolvedById.set(newId, { id: newId, name: entry, color: null });
       }
@@ -322,7 +347,8 @@ export async function resolveTagAssignments(
     tagIds: tags.map((t) => t.id),
     tagNames: tags.map((t) => t.name),
     tags,
-    createStatements,
+    tagCreates,
+    createStatements: buildTagCreateStatements(db, tagCreates, now),
     mutatedTagIds: Array.from(new Set(mutatedTagIds)),
   };
 }
@@ -370,7 +396,30 @@ export function buildItemRevisionStatement(
     actor: string;
     createdAt: number;
   },
+  existsCondition?: { sql: string; bindings: Array<string | number | null> },
 ): D1PreparedStatement {
+  if (existsCondition) {
+    return db
+      .prepare(
+        `INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${existsCondition.sql}`,
+      )
+      .bind(
+        ulid(),
+        params.itemId,
+        params.revision,
+        params.kind,
+        params.mimeType,
+        params.title,
+        params.contentInline,
+        params.blobSha256,
+        params.metadataJson,
+        params.encryptionMode,
+        params.encryptionMetaJson,
+        params.actor,
+        params.createdAt,
+        ...existsCondition.bindings,
+      );
+  }
   return db
     .prepare(
       "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
