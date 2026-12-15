@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import PDFKit
 import SwiftUI
 import WebKit
 import XCTest
@@ -305,5 +306,107 @@ final class TypicaViewersTests: XCTestCase {
             )
             _ = router.body
         }
+    }
+
+    func testMediaPlayerPreservesStreamingURLWhenCachedBlobActive() throws {
+        let blobsURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-media-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: blobsURL) }
+
+        let bridge = try TypicaWorkspaceBridge(inMemoryBlobsDirectoryURL: blobsURL)
+        let bytes = Data("ID3cachedaudio".utf8)
+        let sha = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        try bridge.putCachedBlob(expectedSha256: sha, bytes: bytes, pinned: false)
+
+        let audioItem = WorkspaceItem(
+            id: "audio-cached-1",
+            kind: .audio,
+            mimeType: "audio/mpeg",
+            title: "Cached Audio",
+            contentInline: "{\"url\":\"https://cdn.example.com/audio.mp3\",\"transcript\":\"[00:01] Start\",\"notes\":\"Initial\"}",
+            blobSha256: sha
+        )
+
+        let audioVm = MediaPlayerViewModel(kind: .audio)
+        audioVm.load(item: audioItem, bridge: bridge)
+        XCTAssertTrue(audioVm.isUsingLocalCache)
+        XCTAssertEqual(audioVm.playbackURL?.isFileURL, true)
+        XCTAssertEqual(audioVm.mediaURL, audioVm.playbackURL)
+        XCTAssertEqual(audioVm.sourceURL?.absoluteString, "https://cdn.example.com/audio.mp3")
+
+        audioVm.notesText = "Edited notes"
+        audioVm.transcriptText = "[00:01] Start\n[00:10] End"
+        let serializedAudioData = try XCTUnwrap(audioVm.serializedContentInline().data(using: .utf8))
+        let serializedAudioDict = try XCTUnwrap(JSONSerialization.jsonObject(with: serializedAudioData) as? [String: Any])
+        XCTAssertEqual(serializedAudioDict["url"] as? String, "https://cdn.example.com/audio.mp3")
+        XCTAssertEqual(serializedAudioDict["notes"] as? String, "Edited notes")
+        XCTAssertEqual(serializedAudioDict["transcript"] as? String, "[00:01] Start\n[00:10] End")
+
+        let videoItem = WorkspaceItem(
+            id: "video-cached-1",
+            kind: .video,
+            mimeType: "video/mp4",
+            title: "Cached Video",
+            contentInline: "{\"stream_url\":\"https://cdn.example.com/video.mp4\",\"notes\":\"Clip\"}",
+            blobSha256: sha
+        )
+
+        let videoVm = MediaPlayerViewModel(kind: .video)
+        videoVm.load(item: videoItem, bridge: bridge)
+        XCTAssertTrue(videoVm.isUsingLocalCache)
+        XCTAssertEqual(videoVm.playbackURL?.isFileURL, true)
+        XCTAssertEqual(videoVm.sourceURL?.absoluteString, "https://cdn.example.com/video.mp4")
+
+        videoVm.notesText = "Updated clip"
+        let serializedVideoData = try XCTUnwrap(videoVm.serializedContentInline().data(using: .utf8))
+        let serializedVideoDict = try XCTUnwrap(JSONSerialization.jsonObject(with: serializedVideoData) as? [String: Any])
+        XCTAssertEqual(serializedVideoDict["stream_url"] as? String, "https://cdn.example.com/video.mp4")
+        XCTAssertNil(serializedVideoDict["url"])
+        XCTAssertEqual(serializedVideoDict["notes"] as? String, "Updated clip")
+    }
+
+    func testJsonlInlineRecomputesColumnsWhenSourceChanges() {
+        let vm = JsonlViewerViewModel(pageSize: 10)
+        vm.loadInline("{\"a\":1}")
+        XCTAssertEqual(vm.columns.map(\.name), ["a"])
+        XCTAssertEqual(vm.displayedColumns, ["a"])
+        XCTAssertEqual(vm.rows.first?.cells["a"], "1")
+
+        vm.updateInlineText("{\"b\":2}")
+        XCTAssertEqual(vm.columns.map(\.name), ["b"])
+        XCTAssertEqual(vm.displayedColumns, ["b"])
+        XCTAssertEqual(vm.rows.first?.cells["b"], "2")
+
+        vm.loadInline("{\"c\":3,\"d\":4}")
+        XCTAssertEqual(vm.columns.map(\.name), ["c", "d"])
+        XCTAssertEqual(vm.displayedColumns, ["c", "d"])
+
+        vm.loadInline("")
+        XCTAssertTrue(vm.columns.isEmpty)
+        XCTAssertTrue(vm.rows.isEmpty)
+    }
+
+    func testPdfCoordinatorRefreshesDocumentWhenDataChanges() throws {
+        let doc1 = PDFDocument()
+        doc1.insert(PDFPage(), at: 0)
+        let data1 = try XCTUnwrap(doc1.dataRepresentation())
+
+        let doc2 = PDFDocument()
+        doc2.insert(PDFPage(), at: 0)
+        doc2.insert(PDFPage(), at: 1)
+        let data2 = try XCTUnwrap(doc2.dataRepresentation())
+
+        let coordinator = PdfDocumentCoordinator()
+        let pdfView = PDFView()
+
+        XCTAssertTrue(coordinator.shouldReload(for: data1))
+        coordinator.updateDocument(in: pdfView, data: data1)
+        XCTAssertEqual(pdfView.document?.pageCount, 1)
+        XCTAssertFalse(coordinator.shouldReload(for: data1))
+
+        XCTAssertTrue(coordinator.shouldReload(for: data2))
+        coordinator.updateDocument(in: pdfView, data: data2)
+        XCTAssertEqual(pdfView.document?.pageCount, 2)
+        XCTAssertFalse(coordinator.shouldReload(for: data2))
     }
 }

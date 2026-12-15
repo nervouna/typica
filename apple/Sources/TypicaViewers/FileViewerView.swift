@@ -88,6 +88,7 @@ public struct FileViewerView: View {
             case .pdf:
                 if let data = viewModel.fileData {
                     PdfDocumentRepresentable(data: data)
+                        .id(item.id)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     missingBlobView
@@ -211,23 +212,42 @@ public struct FileViewerView: View {
     }
 }
 
+@MainActor
+final class PdfDocumentCoordinator {
+    private(set) var loadedData: Data?
+
+    func shouldReload(for data: Data) -> Bool {
+        loadedData != data
+    }
+
+    func updateDocument(in pdfView: PDFView, data: Data) {
+        guard shouldReload(for: data) else {
+            return
+        }
+        pdfView.document = PDFDocument(data: data)
+        loadedData = data
+    }
+}
+
 #if canImport(AppKit)
 import AppKit
 
 private struct PdfDocumentRepresentable: NSViewRepresentable {
     let data: Data
 
+    func makeCoordinator() -> PdfDocumentCoordinator {
+        PdfDocumentCoordinator()
+    }
+
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        view.document = PDFDocument(data: data)
+        context.coordinator.updateDocument(in: view, data: data)
         return view
     }
 
     func updateNSView(_ nsView: PDFView, context: Context) {
-        if nsView.document == nil {
-            nsView.document = PDFDocument(data: data)
-        }
+        context.coordinator.updateDocument(in: nsView, data: data)
     }
 }
 
@@ -265,17 +285,19 @@ import UIKit
 private struct PdfDocumentRepresentable: UIViewRepresentable {
     let data: Data
 
+    func makeCoordinator() -> PdfDocumentCoordinator {
+        PdfDocumentCoordinator()
+    }
+
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
-        view.document = PDFDocument(data: data)
+        context.coordinator.updateDocument(in: view, data: data)
         return view
     }
 
     func updateUIView(_ uiView: PDFView, context: Context) {
-        if uiView.document == nil {
-            uiView.document = PDFDocument(data: data)
-        }
+        context.coordinator.updateDocument(in: uiView, data: data)
     }
 }
 

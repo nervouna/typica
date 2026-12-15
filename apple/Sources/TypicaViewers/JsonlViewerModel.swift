@@ -131,6 +131,7 @@ public final class JsonlViewerViewModel {
     public func loadInline(_ text: String) {
         inlineText = text
         activeFilePath = nil
+        columns = []
         offset = 0
         reloadViewport()
     }
@@ -138,6 +139,7 @@ public final class JsonlViewerViewModel {
     public func updateInlineText(_ text: String) {
         inlineText = text
         activeFilePath = nil
+        columns = []
         if offset >= matchedRows && offset > 0 {
             offset = 0
         }
@@ -273,11 +275,43 @@ public final class JsonlViewerViewModel {
                     cells: Self.decodeCells(from: rowJson)
                 )
             }
-            if columns.isEmpty && !rows.isEmpty {
+            if activeFilePath == nil {
+                if columns.isEmpty {
+                    if !hasFilter && cleanFields.isEmpty && offset == 0 && totalLines <= pageSize {
+                        if !rows.isEmpty {
+                            columns = Self.inferColumns(from: rows)
+                        }
+                    } else if let sampleViewport = try? TypicaFormatEngine.queryJsonlText(
+                        input: inlineText,
+                        filterField: nil,
+                        filterOp: nil,
+                        filterValue: nil,
+                        fields: [],
+                        offset: 0,
+                        limit: 200
+                    ) {
+                        let sampleRows = sampleViewport.rows.enumerated().map { idx, rowJson in
+                            JsonlViewportRow(
+                                id: idx + 1,
+                                rowIndex: idx + 1,
+                                rawJson: rowJson,
+                                cells: Self.decodeCells(from: rowJson)
+                            )
+                        }
+                        if !sampleRows.isEmpty {
+                            columns = Self.inferColumns(from: sampleRows)
+                        }
+                    } else if !rows.isEmpty {
+                        columns = Self.inferColumns(from: rows)
+                    }
+                }
+            } else if columns.isEmpty && !rows.isEmpty {
                 columns = Self.inferColumns(from: rows)
             }
             errorMessage = nil
         } catch {
+            totalLines = 0
+            matchedRows = 0
             rows = []
             errorMessage = error.localizedDescription
         }

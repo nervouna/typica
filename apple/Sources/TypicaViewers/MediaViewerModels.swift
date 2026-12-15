@@ -174,7 +174,12 @@ public struct MediaTranscriptSegment: Identifiable, Hashable, Sendable {
 @Observable
 public final class MediaPlayerViewModel {
     public let kind: ItemKind
-    public var mediaURL: URL?
+    public var sourceURL: URL?
+    public var playbackURL: URL?
+    public var mediaURL: URL? {
+        get { playbackURL }
+        set { playbackURL = newValue }
+    }
     public private(set) var isUsingLocalCache: Bool = false
     public private(set) var playbackError: String?
     public var currentTimeSeconds: Double = 0
@@ -190,6 +195,7 @@ public final class MediaPlayerViewModel {
     public private(set) var segments: [MediaTranscriptSegment] = []
 
     private var extraFields: [String: Any] = [:]
+    private var sourceURLFieldKey: String = "url"
 
     public init(kind: ItemKind) {
         self.kind = kind
@@ -198,7 +204,10 @@ public final class MediaPlayerViewModel {
     public func load(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, contentOverride: String? = nil) {
         playbackError = nil
         extraFields = [:]
-        mediaURL = nil
+        sourceURL = nil
+        playbackURL = nil
+        sourceURLFieldKey = "url"
+        durationSeconds = 0
         isUsingLocalCache = false
 
         let raw = contentOverride ?? item.contentInline ?? ""
@@ -208,17 +217,26 @@ public final class MediaPlayerViewModel {
             if let duration = dict["duration"] as? Double {
                 durationSeconds = duration
             }
-            if let urlStr = (dict["url"] as? String) ?? (dict["stream_url"] as? String) {
-                mediaURL = URL(string: urlStr)
+            if let urlStr = dict["url"] as? String, let parsed = URL(string: urlStr) {
+                sourceURL = parsed
+                sourceURLFieldKey = "url"
+            } else if let streamStr = dict["stream_url"] as? String, let parsed = URL(string: streamStr) {
+                sourceURL = parsed
+                sourceURLFieldKey = "stream_url"
             }
-            let known: Set<String> = ["transcript", "notes", "duration", "url", "stream_url"]
+            playbackURL = sourceURL
+            var known: Set<String> = ["transcript", "notes", "duration"]
+            if sourceURL != nil {
+                known.insert(sourceURLFieldKey)
+            }
             for (k, v) in dict where !known.contains(k) {
                 extraFields[k] = v
             }
         } else {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
-                mediaURL = URL(string: trimmed)
+                sourceURL = URL(string: trimmed)
+                playbackURL = sourceURL
                 transcriptText = ""
                 notesText = ""
             } else {
@@ -236,7 +254,7 @@ public final class MediaPlayerViewModel {
                 itemId: item.id,
                 preferredExtension: ext
             ) {
-                mediaURL = localURL
+                playbackURL = localURL
                 isUsingLocalCache = true
             }
         }
@@ -260,8 +278,8 @@ public final class MediaPlayerViewModel {
 
     public func serializedContentInline() -> String {
         var payload = extraFields
-        if let mediaURL, !mediaURL.isFileURL {
-            payload["url"] = mediaURL.absoluteString
+        if let sourceURL, !sourceURL.isFileURL {
+            payload[sourceURLFieldKey] = sourceURL.absoluteString
         }
         if !transcriptText.isEmpty {
             payload["transcript"] = transcriptText

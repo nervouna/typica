@@ -202,7 +202,7 @@ public struct AVMediaPlayerView: View {
     private func loadMedia() {
         detachPlayer()
         viewModel.load(item: item, bridge: bridge, contentOverride: sourceText)
-        guard let url = viewModel.mediaURL else {
+        guard let url = viewModel.playbackURL ?? viewModel.sourceURL else {
             return
         }
         let asset = AVURLAsset(url: url)
