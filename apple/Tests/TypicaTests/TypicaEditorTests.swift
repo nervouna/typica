@@ -1,0 +1,608 @@
+import CoreText
+import Foundation
+import XCTest
+import TypicaCore
+import TypicaFFI
+@testable import TypicaEditor
+
+#if canImport(AppKit)
+import AppKit
+#elseif canImport(UIKit)
+import UIKit
+#endif
+
+@MainActor
+private final class MockInputSourceController: InputSourceControlling {
+    var current: InputSourceDescriptor
+    var asciiID: String?
+    var selectCalls: [String] = []
+
+    init(
+        current: InputSourceDescriptor,
+        asciiID: String? = "com.apple.keylayout.ABC"
+    ) {
+        self.current = current
+        self.asciiID = asciiID
+    }
+
+    func currentInputSource() -> InputSourceDescriptor? {
+        current
+    }
+
+    func asciiInputSourceID() -> String? {
+        asciiID
+    }
+
+    @discardableResult
+    func selectInputSource(id: String) -> Bool {
+        selectCalls.append(id)
+        let isAscii = id == asciiID || id.hasPrefix("com.apple.keylayout.")
+        current = InputSourceDescriptor(
+            id: id,
+            isASCIICapable: isAscii,
+            isKeyboardLayout: isAscii
+        )
+        return true
+    }
+}
+
+@MainActor
+final class TypicaEditorTests: XCTestCase {
+    func testMarkdownSpanMappingPreservesPureMarkdownAndActiveLineSyntaxReveal() throws {
+        let source = "# Heading One\n\nBody **bold** and `code` with [link](https://example.com) and ~~strike~~.\n\n> Quoted line"
+        let doc = FfiMarkdownDocument.parse(source: source)
+        let theme = WorkspaceTheme.fallbackLight
+        let mapper = MarkdownAttributeMapper()
+
+        let line2Offset = (source as NSString).range(of: "Body").location
+        let attrInactive = mapper.attributedString(
+            for: source,
+            document: doc,
+            theme: theme,
+            activeSelection: NSRange(location: line2Offset, length: 0)
+        )
+
+        XCTAssertEqual(attrInactive.string, source)
+        XCTAssertEqual((attrInactive.string as NSString).length, Int(doc.utf16Len()))
+
+        let headingHashHidden = attrInactive.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil) as? Bool
+        XCTAssertEqual(headingHashHidden, true)
+
+        let headingWordRange = (source as NSString).range(of: "Heading")
+        let headingFont = attrInactive.attribute(.font, at: headingWordRange.location, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertNotNil(headingFont)
+        XCTAssertGreaterThan(headingFont?.pointSize ?? 0, CGFloat(theme.typography.fontSize))
+
+        let boldMarkerRange = (source as NSString).range(of: "**bold**")
+        let boldMarkerHidden = attrInactive.attribute(TypicaAttributedKeys.syntaxHidden, at: boldMarkerRange.location, effectiveRange: nil) as? Bool
+        XCTAssertEqual(boldMarkerHidden, false)
+
+        let boldWordRange = (source as NSString).range(of: "bold")
+        let boldFont = attrInactive.attribute(.font, at: boldWordRange.location, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertNotNil(boldFont)
+        #if canImport(AppKit)
+        XCTAssertTrue(boldFont?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        #elseif canImport(UIKit)
+        XCTAssertTrue(boldFont?.fontDescriptor.symbolicTraits.contains(.traitBold) == true)
+        #endif
+
+        let codeWordRange = (source as NSString).range(of: "code")
+        let codeBg = attrInactive.attribute(.backgroundColor, at: codeWordRange.location, effectiveRange: nil)
+        XCTAssertNotNil(codeBg)
+
+        let linkWordRange = (source as NSString).range(of: "link")
+        let linkAttr = attrInactive.attribute(.link, at: linkWordRange.location, effectiveRange: nil)
+        XCTAssertNotNil(linkAttr)
+
+        let strikeWordRange = (source as NSString).range(of: "strike")
+        let strikeStyle = attrInactive.attribute(.strikethroughStyle, at: strikeWordRange.location, effectiveRange: nil) as? Int
+        XCTAssertEqual(strikeStyle, NSUnderlineStyle.single.rawValue)
+
+        let attrHeadingActive = mapper.attributedString(
+            for: source,
+            document: doc,
+            theme: theme,
+            activeSelection: NSRange(location: 2, length: 0)
+        )
+        let headingHashRevealed = attrHeadingActive.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil) as? Bool
+        XCTAssertEqual(headingHashRevealed, false)
+        let boldMarkerNowHidden = attrHeadingActive.attribute(TypicaAttributedKeys.syntaxHidden, at: boldMarkerRange.location, effectiveRange: nil) as? Bool
+        XCTAssertEqual(boldMarkerNowHidden, true)
+    }
+
+    func testIncrementalUtf16EditWithEmojiAndHeadingPreservesUtf16Alignment() throws {
+        let initial = "# 🚀 Title\n\n**bold**"
+        let doc = FfiMarkdownDocument.parse(source: initial)
+        let targetRange = (initial as NSString).range(of: "Title")
+        let update = try doc.applyUtf16Edit(
+            utf16Start: UInt32(targetRange.location),
+            utf16End: UInt32(targetRange.location + targetRange.length),
+            replacement: "中文Note"
+        )
+        XCTAssertEqual(update.source, "# 🚀 中文Note\n\n**bold**")
+
+        let mapper = MarkdownAttributeMapper()
+        let attr = mapper.attributedString(
+            for: update.source,
+            document: doc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: 0, length: 0)
+        )
+        XCTAssertEqual(attr.string, update.source)
+        let noteRange = (update.source as NSString).range(of: "中文Note")
+        let noteFont = attr.attribute(.font, at: noteRange.location, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertGreaterThan(noteFont?.pointSize ?? 0, CGFloat(WorkspaceTheme.fallbackLight.typography.fontSize))
+    }
+
+    func testTypographyTokensParagraphStyleCjkFallbackAndAutoSpacing() throws {
+        let base = WorkspaceTheme.fallbackLight
+        let customTypography = WorkspaceThemeTypography(
+            proseFont: "Charter, Georgia, serif",
+            uiFont: "-apple-system, sans-serif",
+            monoFont: "Menlo, monospace",
+            cjkFallbackFont: "PingFang SC, Hiragino Sans, sans-serif",
+            fontSize: 18.0,
+            lineHeightMultiple: 1.75,
+            paragraphSpacing: 14.0,
+            letterSpacing: 0.4,
+            maxLineWidthChars: 68,
+            cjkLatinAutoSpacing: true
+        )
+        let spacedTheme = WorkspaceTheme(
+            version: base.version,
+            id: base.id,
+            name: base.name,
+            appearance: base.appearance,
+            tokens: base.tokens,
+            typography: customTypography,
+            syntax: base.syntax
+        )
+
+        let text = "这是Swift和123混合文本"
+        let doc = FfiMarkdownDocument.parse(source: text)
+        let mapper = MarkdownAttributeMapper()
+        let attr = mapper.attributedString(
+            for: text,
+            document: doc,
+            theme: spacedTheme,
+            activeSelection: NSRange(location: 0, length: 0)
+        )
+
+        XCTAssertEqual(attr.string, text)
+
+        let pStyle = attr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(Double(pStyle?.lineHeightMultiple ?? 0), 1.75, accuracy: 0.01)
+        XCTAssertEqual(Double(pStyle?.paragraphSpacing ?? 0), 14.0, accuracy: 0.01)
+
+        let resolvedFont = mapper.resolveBaseProseFont(typography: customTypography)
+        let cascade = CTFontDescriptorCopyAttribute(
+            resolvedFont.fontDescriptor as CTFontDescriptor,
+            kCTFontCascadeListAttribute
+        ) as? [CTFontDescriptor]
+        XCTAssertFalse((cascade ?? []).isEmpty)
+
+        let boundaries = MarkdownAttributeMapper.cjkLatinBoundaryLocations(in: text)
+        XCTAssertEqual(boundaries.count, 4)
+        for loc in boundaries {
+            let kern = attr.attribute(.kern, at: loc, effectiveRange: nil) as? CGFloat
+            XCTAssertGreaterThan(Double(kern ?? 0), 0.4)
+        }
+
+        let noAutoSpacingTypography = WorkspaceThemeTypography(
+            proseFont: customTypography.proseFont,
+            uiFont: customTypography.uiFont,
+            monoFont: customTypography.monoFont,
+            cjkFallbackFont: customTypography.cjkFallbackFont,
+            fontSize: customTypography.fontSize,
+            lineHeightMultiple: customTypography.lineHeightMultiple,
+            paragraphSpacing: customTypography.paragraphSpacing,
+            letterSpacing: customTypography.letterSpacing,
+            maxLineWidthChars: customTypography.maxLineWidthChars,
+            cjkLatinAutoSpacing: false
+        )
+        let noAutoTheme = WorkspaceTheme(
+            version: base.version,
+            id: base.id,
+            name: base.name,
+            appearance: base.appearance,
+            tokens: base.tokens,
+            typography: noAutoSpacingTypography,
+            syntax: base.syntax
+        )
+        let attrNoAuto = mapper.attributedString(
+            for: text,
+            document: doc,
+            theme: noAutoTheme,
+            activeSelection: NSRange(location: 0, length: 0)
+        )
+        let kernNoAuto = attrNoAuto.attribute(.kern, at: boundaries[0], effectiveRange: nil) as? CGFloat
+        XCTAssertEqual(Double(kernNoAuto ?? 0), 0.4, accuracy: 0.01)
+
+        let wideMeasure = mapper.readableMeasureWidth(for: customTypography)
+        XCTAssertGreaterThan(wideMeasure, 400)
+        let centeredInset = mapper.horizontalContainerInset(containerWidth: 1200, typography: customTypography)
+        XCTAssertGreaterThan(centeredInset, 24)
+        let narrowInset = mapper.horizontalContainerInset(containerWidth: 320, typography: customTypography)
+        XCTAssertEqual(narrowInset, 24)
+    }
+
+    func testHasMarkedTextBypassesKeymapInterceptionAndPreservesImeComposition() throws {
+        let mockController = MockInputSourceController(
+            current: InputSourceDescriptor(
+                id: "com.apple.inputmethod.SCIM.ITABC",
+                isASCIICapable: false,
+                isKeyboardLayout: false
+            )
+        )
+        let imeCoordinator = VimInputSourceCoordinator(controller: mockController)
+        let coordinator = TypicaKeymapCoordinator(
+            mode: .vim,
+            inputSourceCoordinator: imeCoordinator
+        )
+        let target = TestableTextBuffer(text: "hello world")
+        let executor = TypicaCommandExecutor()
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "i"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(coordinator.vimMode, .insert)
+
+        let escWhileMarked = try executor.handleKey(
+            HardwareKeyInput(key: "escape"),
+            hasMarkedText: true,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertFalse(escWhileMarked.consumed)
+        XCTAssertTrue(escWhileMarked.invocations.isEmpty)
+        XCTAssertNil(escWhileMarked.imeSignal)
+        XCTAssertEqual(coordinator.vimMode, .insert)
+        XCTAssertTrue(mockController.selectCalls.isEmpty)
+
+        let ctrlBracketWhileMarked = try executor.handleKey(
+            HardwareKeyInput(key: "[", ctrl: true),
+            hasMarkedText: true,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertFalse(ctrlBracketWhileMarked.consumed)
+        XCTAssertEqual(coordinator.vimMode, .insert)
+
+        coordinator.setMode(.emacs)
+        let emacsWhileMarked = try executor.handleKey(
+            HardwareKeyInput(key: "x", ctrl: true),
+            hasMarkedText: true,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertFalse(emacsWhileMarked.consumed)
+        XCTAssertNil(emacsWhileMarked.pendingHint)
+
+        #if canImport(AppKit)
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: "你好",
+            theme: .fallbackLight,
+            keymapMode: .vim
+        )
+        let textView = container.textView
+        XCTAssertNotNil(textView.textLayoutManager)
+        XCTAssertNotNil(textView.textContentStorage)
+        XCTAssertTrue(textView.textLayoutManager === container.textLayoutManager)
+        XCTAssertTrue(textView.textContentStorage === container.textContentStorage)
+        XCTAssertTrue(textView.textLayoutManager?.textContentManager === container.textContentStorage)
+
+        let docForMarked = FfiMarkdownDocument.parse(source: "你好世界")
+        if let storage = textView.textStorage {
+            storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: "你好世界")
+            let sentinelKey = NSAttributedString.Key("io.damao.typica.testMarked")
+            let markedRange = NSRange(location: 2, length: 2)
+            storage.addAttribute(sentinelKey, value: "active-ime", range: markedRange)
+            MarkdownAttributeMapper().applyAttributes(
+                to: storage,
+                document: docForMarked,
+                theme: .fallbackLight,
+                activeSelection: NSRange(location: 4, length: 0),
+                preservingMarkedRange: markedRange
+            )
+            XCTAssertEqual(storage.attribute(sentinelKey, at: 2, effectiveRange: nil) as? String, "active-ime")
+            XCTAssertNil(storage.attribute(sentinelKey, at: 0, effectiveRange: nil))
+            XCTAssertTrue(textView.textLayoutManager === container.textLayoutManager)
+        }
+
+        _ = try textView.keymapCoordinator.processKey(
+            HardwareKeyInput(key: "i"),
+            hasMarkedText: false
+        )
+        XCTAssertEqual(textView.keymapCoordinator.vimMode, .insert)
+
+        textView.setMarkedText(
+            "nihao",
+            selectedRange: NSRange(location: 5, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(textView.hasMarkedText())
+
+        if let escEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: 53
+        ) {
+            textView.keyDown(with: escEvent)
+        }
+        XCTAssertEqual(textView.keymapCoordinator.vimMode, .insert)
+        #endif
+    }
+
+    func testMacOSTisInputSourceCoordinatorSavesSwitchesAndRestoresOnVimTransitions() throws {
+        let pinyin = InputSourceDescriptor(
+            id: "com.apple.inputmethod.SCIM.ITABC",
+            isASCIICapable: false,
+            isKeyboardLayout: false
+        )
+        let mockController = MockInputSourceController(current: pinyin)
+        let imeCoordinator = VimInputSourceCoordinator(controller: mockController)
+        let coordinator = TypicaKeymapCoordinator(
+            mode: .vim,
+            inputSourceCoordinator: imeCoordinator
+        )
+        let target = TestableTextBuffer(text: "alpha beta")
+        let executor = TypicaCommandExecutor()
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "i"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(coordinator.vimMode, .insert)
+        XCTAssertNil(imeCoordinator.savedNonASCIIInputSourceID)
+
+        let leaveEsc = try executor.handleKey(
+            HardwareKeyInput(key: "escape"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(leaveEsc.imeSignal, .switchToAsciiAndSave)
+        XCTAssertEqual(coordinator.vimMode, .normal)
+        XCTAssertEqual(imeCoordinator.savedNonASCIIInputSourceID, "com.apple.inputmethod.SCIM.ITABC")
+        XCTAssertEqual(mockController.current.id, "com.apple.keylayout.ABC")
+        XCTAssertEqual(mockController.selectCalls, ["com.apple.keylayout.ABC"])
+
+        let enterInsert = try executor.handleKey(
+            HardwareKeyInput(key: "a"),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(enterInsert.imeSignal, .restoreSavedInputSource)
+        XCTAssertEqual(coordinator.vimMode, .insert)
+        XCTAssertNil(imeCoordinator.savedNonASCIIInputSourceID)
+        XCTAssertEqual(mockController.current.id, "com.apple.inputmethod.SCIM.ITABC")
+        XCTAssertEqual(
+            mockController.selectCalls,
+            ["com.apple.keylayout.ABC", "com.apple.inputmethod.SCIM.ITABC"]
+        )
+
+        let leaveCtrlBracket = try executor.handleKey(
+            HardwareKeyInput(key: "[", ctrl: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(leaveCtrlBracket.imeSignal, .switchToAsciiAndSave)
+        XCTAssertEqual(mockController.current.id, "com.apple.keylayout.ABC")
+
+        coordinator.setMode(.default)
+        XCTAssertEqual(mockController.current.id, "com.apple.inputmethod.SCIM.ITABC")
+
+        let asciiOnlyController = MockInputSourceController(
+            current: InputSourceDescriptor(
+                id: "com.apple.keylayout.ABC",
+                isASCIICapable: true,
+                isKeyboardLayout: true
+            )
+        )
+        let asciiIme = VimInputSourceCoordinator(controller: asciiOnlyController)
+        let asciiCoordinator = TypicaKeymapCoordinator(
+            mode: .vim,
+            inputSourceCoordinator: asciiIme
+        )
+        _ = try asciiCoordinator.processKey(HardwareKeyInput(key: "i"), hasMarkedText: false)
+        _ = try asciiCoordinator.processKey(HardwareKeyInput(key: "escape"), hasMarkedText: false)
+        XCTAssertNil(asciiIme.savedNonASCIIInputSourceID)
+        XCTAssertTrue(asciiOnlyController.selectCalls.isEmpty)
+        _ = try asciiCoordinator.processKey(HardwareKeyInput(key: "i"), hasMarkedText: false)
+        XCTAssertTrue(asciiOnlyController.selectCalls.isEmpty)
+    }
+
+    func testVimFfiCommandInvocationsCountsOperatorsMotionsTextObjectsAndRegisters() throws {
+        var workspaceCommands: [String] = []
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        let target = TestableTextBuffer(text: "one two three\nline2\nline3\nline4\nline5")
+        let executor = TypicaCommandExecutor(onWorkspaceCommand: { workspaceCommands.append($0) })
+
+        let r3 = try executor.handleKey(HardwareKeyInput(key: "3"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(r3.pendingHint, "3")
+        let r3j = try executor.handleKey(HardwareKeyInput(key: "j"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(r3j.invocations.first?.commandId, "vim.move_down")
+        XCTAssertEqual(r3j.invocations.first?.count, 3)
+        let line3Start = (target.text as NSString).range(of: "line4").location
+        XCTAssertEqual(target.selectedUTF16Range.location, line3Start)
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "g"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "g"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range.location, 0)
+
+        let dw1 = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(dw1.pendingHint, "d")
+        let dw2 = try executor.handleKey(HardwareKeyInput(key: "w"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(dw2.invocations.first?.operator, .delete)
+        XCTAssertEqual(dw2.invocations.first?.target, .motion(motion: .wordForward))
+        XCTAssertTrue(target.text.hasPrefix("two three"))
+        XCTAssertEqual(executor.registers["\""], "one ")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "p"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertTrue(target.text.contains("one "))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "u"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertTrue(target.text.hasPrefix("two three"))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "f"), hasMarkedText: false, coordinator: coordinator, target: target)
+        let fx = try executor.handleKey(HardwareKeyInput(key: "r"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(fx.invocations.first?.charArg, "r")
+        let expectedR = (target.text as NSString).range(of: "r").location
+        XCTAssertEqual(target.selectedUTF16Range.location, expectedR)
+
+        target.text = "say (hello world) ok"
+        target.selectedUTF16Range = NSRange(location: 6, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        let diParen = try executor.handleKey(HardwareKeyInput(key: "("), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(diParen.invocations.first?.target, .textObject(textObject: FfiVimTextObject(scope: .inner, kind: .parens)))
+        XCTAssertEqual(target.text, "say () ok")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: ":"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(coordinator.vimMode, .command)
+        _ = try executor.handleKey(HardwareKeyInput(key: "w"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(coordinator.commandBuffer, "w")
+        let exEnter = try executor.handleKey(HardwareKeyInput(key: "enter"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(exEnter.invocations.first?.commandId, "vim.ex_command")
+        XCTAssertEqual(exEnter.invocations.first?.textArg, "w")
+        XCTAssertEqual(workspaceCommands, ["item.save"])
+
+        target.text = "alpha\nbeta\ngamma"
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "\""), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "a"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "y"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "y"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(executor.registers["a"], "alpha\n")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "j"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "d"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "alpha\ngamma")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "\""), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "a"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "P"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "alpha\nalpha\ngamma")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "r"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "Z"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertTrue(target.text.contains("Zlpha"))
+    }
+
+    func testEmacsChordsAndCustomArgsJsonDispatch() throws {
+        var workspaceCommands: [String] = []
+        var capturedArgs: [String: Any]?
+        let coordinator = TypicaKeymapCoordinator(mode: .emacs)
+        let target = TestableTextBuffer(text: "hello emacs\nsecond line")
+        let executor = TypicaCommandExecutor(
+            onWorkspaceCommand: { workspaceCommands.append($0) },
+            onInvocation: { _, args in
+                if let args {
+                    capturedArgs = args
+                }
+            }
+        )
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "u", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        let moveForward = try executor.handleKey(HardwareKeyInput(key: "f", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(moveForward.invocations.first?.commandId, "emacs.move_forward_char")
+        XCTAssertEqual(moveForward.invocations.first?.count, 4)
+        XCTAssertEqual(target.selectedUTF16Range.location, 4)
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "k", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "hell\nsecond line")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "y", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "hello emacs\nsecond line")
+
+        let cx1 = try executor.handleKey(HardwareKeyInput(key: "x", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(cx1.pendingHint, "C-x")
+        let cx2 = try executor.handleKey(HardwareKeyInput(key: "s", ctrl: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(cx2.invocations.first?.commandId, "emacs.save_buffer")
+        XCTAssertTrue(workspaceCommands.contains("emacs.save_buffer"))
+
+        let mx = try executor.handleKey(HardwareKeyInput(key: "x", alt: true), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(mx.invocations.first?.commandId, "emacs.execute_extended_command")
+        XCTAssertTrue(workspaceCommands.contains("emacs.execute_extended_command"))
+
+        let overridesJson = "{\"version\":1,\"presets\":{\"emacs\":{\"bindings\":[{\"keys\":\"Ctrl+Alt+t\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Typica\",\"url\":\"https://example.com\"}}]}}}"
+        try coordinator.setOverridesJson(overridesJson)
+        target.text = ""
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        let customRes = try executor.handleKey(
+            HardwareKeyInput(key: "t", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(customRes.invocations.first?.commandId, "editor.insert_link")
+        XCTAssertNotNil(customRes.invocations.first?.argsJson)
+        XCTAssertEqual(capturedArgs?["text"] as? String, "Typica")
+        XCTAssertEqual(target.text, "[Typica](https://example.com)")
+
+        #if canImport(AppKit)
+        if let ctrlBracketEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.control],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "[",
+            isARepeat: false,
+            keyCode: 33
+        ) {
+            let mapped = HardwareKeyInput.from(event: ctrlBracketEvent)
+            XCTAssertEqual(mapped?.key, "[")
+            XCTAssertEqual(mapped?.modifiers.ctrl, true)
+        }
+        if let metaXEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.option],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "≈",
+            charactersIgnoringModifiers: "x",
+            isARepeat: false,
+            keyCode: 7
+        ) {
+            let mapped = HardwareKeyInput.from(event: metaXEvent)
+            XCTAssertEqual(mapped?.key, "x")
+            XCTAssertEqual(mapped?.modifiers.alt, true)
+        }
+        if let dollarEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.shift],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "$",
+            charactersIgnoringModifiers: "4",
+            isARepeat: false,
+            keyCode: 21
+        ) {
+            let mapped = HardwareKeyInput.from(event: dollarEvent)
+            XCTAssertEqual(mapped?.key, "$")
+        }
+        #endif
+    }
+}

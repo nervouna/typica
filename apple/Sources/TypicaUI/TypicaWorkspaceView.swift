@@ -1,5 +1,6 @@
 import SwiftUI
 import TypicaCore
+import TypicaEditor
 
 public struct TypicaWorkspaceView: View {
     @Bindable var store: TypicaWorkspaceStore
@@ -446,20 +447,38 @@ public struct TypicaWorkspaceView: View {
 
                             Divider()
 
-                            TextEditor(text: $layout.editorContentDraft)
-                                .font(.body)
-                                .focused($isDetailEditorFocused)
-                                .scrollContentBackground(.hidden)
+                            if detail.item.kind == .markdown {
+                                TypicaTextKit2View(
+                                    itemId: detail.item.id,
+                                    text: $layout.editorContentDraft,
+                                    selectionStart: $layout.editorSelectionStart,
+                                    selectionLength: $layout.editorSelectionLength,
+                                    scrollOffset: $layout.editorScrollOffset,
+                                    isFocused: $layout.isEditorFocused,
+                                    theme: store.activeTheme,
+                                    keymapMode: store.keymapMode,
+                                    onCommand: { commandId in
+                                        dispatcher.execute(commandId: commandId)
+                                    }
+                                )
                                 .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .onChange(of: isDetailEditorFocused) { _, focused in
-                                    layout.isEditorFocused = focused
-                                }
-                                .onChange(of: layout.mode) { _, _ in
-                                    if layout.isEditorFocused {
-                                        isDetailEditorFocused = true
+                            } else {
+                                TextEditor(text: $layout.editorContentDraft)
+                                    .font(.body)
+                                    .focused($isDetailEditorFocused)
+                                    .scrollContentBackground(.hidden)
+                                    .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .onChange(of: isDetailEditorFocused) { _, focused in
+                                        layout.isEditorFocused = focused
                                     }
-                                }
+                                    .onChange(of: layout.mode) { _, _ in
+                                        if layout.isEditorFocused {
+                                            isDetailEditorFocused = true
+                                        }
+                                    }
+                            }
                         }
                         .padding(16)
                         .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
