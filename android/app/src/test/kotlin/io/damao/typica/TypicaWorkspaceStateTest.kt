@@ -3,7 +3,9 @@ package io.damao.typica
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.state.TypicaWorkspaceState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -113,6 +115,133 @@ class TypicaWorkspaceStateTest {
             state.dispatchCommand("nav.toggle_inspector")
             assertTrue(state.uiState.value.isInspectorVisible)
             assertEquals("nav.toggle_inspector", state.uiState.value.lastDispatchedCommandId)
+        }
+    }
+
+    @Test
+    fun selectItemAndCreateNoteAbortAndPreserveDirtyDraftAndErrorWhenSaveFails() {
+        val blobsDir = tempFolder.newFolder("blobs-save-fail").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val first = state.createNote(title = "First Note", content = "Initial body")
+            val second = state.createNote(title = "Second Note", content = "Second body")
+            requireNotNull(first)
+            requireNotNull(second)
+
+            state.selectItem(first.item.id)
+            assertEquals(first.item.id, state.uiState.value.selectedItemId)
+
+            repo.patchItem(
+                id = first.item.id,
+                baseRevision = first.item.revision,
+                title = "Conflicting External Update",
+            )
+
+            state.updateEditorTitle("Dirty Unsaved Title")
+            state.updateEditorContent(
+                content = "Dirty Unsaved Content",
+                selectionStart = 5,
+                selectionEnd = 10,
+            )
+            assertTrue(state.uiState.value.editorDraft.isDirty)
+
+            state.selectItem(second.item.id)
+            val afterSelectFail = state.uiState.value
+            assertEquals(first.item.id, afterSelectFail.selectedItemId)
+            assertEquals(first.item.id, afterSelectFail.selectedItemDetail?.item?.id)
+            assertEquals("Dirty Unsaved Title", afterSelectFail.editorDraft.title)
+            assertEquals("Dirty Unsaved Content", afterSelectFail.editorDraft.content)
+            assertTrue(afterSelectFail.editorDraft.isDirty)
+            assertNotNull(afterSelectFail.lastError)
+
+            val savedErrorBeforeCreate = afterSelectFail.lastError
+            val created = state.createNote(title = "Should Not Be Created", content = "Noop")
+            assertNull(created)
+
+            val afterCreateFail = state.uiState.value
+            assertEquals(first.item.id, afterCreateFail.selectedItemId)
+            assertEquals("Dirty Unsaved Title", afterCreateFail.editorDraft.title)
+            assertEquals("Dirty Unsaved Content", afterCreateFail.editorDraft.content)
+            assertTrue(afterCreateFail.editorDraft.isDirty)
+            assertEquals(savedErrorBeforeCreate, afterCreateFail.lastError)
+            assertFalse(repo.listItems(limit = 50u).any { it.title == "Should Not Be Created" })
+        }
+    }
+
+    @Test
+    fun editorDraftPreservesImeCompositionAcrossEditsAndResetsOnSwitch() {
+        val blobsDir = tempFolder.newFolder("blobs-ime").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val first = state.createNote(title = "IME Note", content = "")
+            val second = state.createNote(title = "Other Note", content = "Existing")
+            requireNotNull(first)
+            requireNotNull(second)
+
+            state.selectItem(first.item.id)
+            assertNull(state.uiState.value.editorDraft.compositionStart)
+            assertNull(state.uiState.value.editorDraft.compositionEnd)
+
+            state.updateEditorContent(
+                content = "ni",
+                selectionStart = 2,
+                selectionEnd = 2,
+                compositionStart = 0,
+                compositionEnd = 2,
+            )
+            val composing = state.uiState.value.editorDraft
+            assertEquals(0, composing.compositionStart)
+            assertEquals(2, composing.compositionEnd)
+
+            assertTrue(state.saveCurrentDraft())
+            val afterSave = state.uiState.value.editorDraft
+            assertEquals(0, afterSave.compositionStart)
+            assertEquals(2, afterSave.compositionEnd)
+
+            state.selectItem(second.item.id)
+            val afterSwitch = state.uiState.value.editorDraft
+            assertEquals(second.item.id, afterSwitch.itemId)
+            assertNull(afterSwitch.compositionStart)
+            assertNull(afterSwitch.compositionEnd)
+        }
+    }
+
+    @Test
+    fun tagFilteringFindsTaggedItemsBeyondFirstHundredUnfilteredItems() {
+        val blobsDir = tempFolder.newFolder("blobs-tag-paging").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val expectedIds = mutableSetOf<String>()
+            for (idx in 1..3) {
+                val tagged = repo.createItem(
+                    title = "Tagged Beyond Page $idx",
+                    content = "Body $idx",
+                    tagNames = listOf("beyond-page"),
+                )
+                expectedIds.add(tagged.item.id)
+            }
+            for (idx in 1..110) {
+                repo.createItem(
+                    title = "Unfiltered Spacer $idx",
+                    content = "Spacer $idx",
+                    pinned = true,
+                )
+            }
+
+            val firstPage = repo.listItems(limit = 100u)
+            assertEquals(100, firstPage.size)
+            assertTrue(firstPage.none { it.id in expectedIds })
+
+            val repoTagged = repo.listItemsByTag("beyond-page")
+            assertEquals(expectedIds, repoTagged.map { it.id }.toSet())
+
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+            state.selectTag("beyond-page")
+            assertEquals(expectedIds, state.uiState.value.items.map { it.id }.toSet())
         }
     }
 }

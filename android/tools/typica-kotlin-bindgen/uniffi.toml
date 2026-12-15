@@ -1,0 +1,10 @@
+[crates.typica_ffi.bindings.kotlin.rename]
+"FfiError.Storage.message" = "detail"
+"FfiError.Crypto.message" = "detail"
+"FfiError.Format.message" = "detail"
+"FfiError.Sync.message" = "detail"
+"FfiError.Auth.message" = "detail"
+"FfiError.NotFound.message" = "detail"
+"FfiError.Conflict.message" = "detail"
+"FfiError.InvalidInput.message" = "detail"
+"FfiError.VaultLocked.message" = "detail"

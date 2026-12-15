@@ -420,7 +420,7 @@ private fun ItemRowCard(
 fun EditorPane(
     state: WorkspaceUiState,
     onTitleChange: (String) -> Unit,
-    onContentChange: (String, Int, Int) -> Unit,
+    onContentChange: (String, Int, Int, Int?, Int?) -> Unit,
     onScrollChanged: (Int) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
     onSave: () -> Unit,
@@ -538,18 +538,39 @@ fun EditorPane(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        val textFieldValue = TextFieldValue(
-            text = draft.content,
-            selection = TextRange(
-                draft.selectionStart.coerceIn(0, draft.content.length),
-                draft.selectionEnd.coerceIn(0, draft.content.length),
-            ),
-        )
+        val compositionRange = if (draft.compositionStart != null && draft.compositionEnd != null) {
+            TextRange(
+                draft.compositionStart.coerceIn(0, draft.content.length),
+                draft.compositionEnd.coerceIn(0, draft.content.length),
+            )
+        } else {
+            null
+        }
+
+        var textFieldValue by remember(draft.itemId, draft.detailSyncToken) {
+            mutableStateOf(
+                TextFieldValue(
+                    text = draft.content,
+                    selection = TextRange(
+                        draft.selectionStart.coerceIn(0, draft.content.length),
+                        draft.selectionEnd.coerceIn(0, draft.content.length),
+                    ),
+                    composition = compositionRange,
+                )
+            )
+        }
 
         OutlinedTextField(
             value = textFieldValue,
             onValueChange = { updated ->
-                onContentChange(updated.text, updated.selection.start, updated.selection.end)
+                textFieldValue = updated
+                onContentChange(
+                    updated.text,
+                    updated.selection.start,
+                    updated.selection.end,
+                    updated.composition?.start,
+                    updated.composition?.end,
+                )
             },
             label = { Text("Content") },
             modifier = Modifier

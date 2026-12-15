@@ -24,6 +24,9 @@ data class EditorDraftState(
     val baseRevision: ULong? = null,
     val selectionStart: Int = 0,
     val selectionEnd: Int = 0,
+    val compositionStart: Int? = null,
+    val compositionEnd: Int? = null,
+    val detailSyncToken: Long = 0L,
     val scrollOffsetPx: Int = 0,
     val isFocused: Boolean = false,
     val isLocked: Boolean = false,
@@ -74,6 +77,12 @@ class TypicaWorkspaceState(
 
     private val _uiState = MutableStateFlow(WorkspaceUiState())
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
+    private var detailSyncCounter: Long = 0L
+
+    private fun nextDetailSyncToken(): Long {
+        detailSyncCounter += 1L
+        return detailSyncCounter
+    }
 
     fun bootstrapColdStart(recentLimit: UInt = 50u) {
         val loaded = repository.loadColdStartSnapshot(recentLimit)
@@ -235,7 +244,9 @@ class TypicaWorkspaceState(
             }
             return
         }
-        saveCurrentDraft()
+        if (!saveCurrentDraft()) {
+            return
+        }
         try {
             repository.setLastOpenItemId(itemId)
             val detail = itemId?.let { repository.getItem(it) }
@@ -290,7 +301,9 @@ class TypicaWorkspaceState(
         tagNames: List<String> = emptyList(),
         pinned: Boolean = false,
     ): FfiItemDetail? {
-        saveCurrentDraft()
+        if (!saveCurrentDraft()) {
+            return null
+        }
         return try {
             val created = repository.createItem(
                 title = title,
@@ -344,17 +357,35 @@ class TypicaWorkspaceState(
         }
     }
 
-    fun updateEditorContent(content: String, selectionStart: Int, selectionEnd: Int) {
+    fun updateEditorContent(
+        content: String,
+        selectionStart: Int,
+        selectionEnd: Int,
+        compositionStart: Int? = null,
+        compositionEnd: Int? = null,
+    ) {
         _uiState.update { current ->
             if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
                 return@update current
             }
             val maxLen = content.length
+            val nextCompStart = if (compositionStart != null && compositionEnd != null) {
+                compositionStart.coerceIn(0, maxLen)
+            } else {
+                null
+            }
+            val nextCompEnd = if (compositionStart != null && compositionEnd != null) {
+                compositionEnd.coerceIn(0, maxLen)
+            } else {
+                null
+            }
             current.copy(
                 editorDraft = current.editorDraft.copy(
                     content = content,
                     selectionStart = selectionStart.coerceIn(0, maxLen),
                     selectionEnd = selectionEnd.coerceIn(0, maxLen),
+                    compositionStart = nextCompStart,
+                    compositionEnd = nextCompEnd,
                 )
             )
         }
@@ -422,9 +453,34 @@ class TypicaWorkspaceState(
             )
             val outbox = repository.outboxPendingCount()
             _uiState.update { state ->
+                val backendContent = updated.item.contentInline ?: ""
+                val contentMatchesDraft = backendContent == state.editorDraft.content
                 val preservedScroll = state.editorDraft.scrollOffsetPx
-                val preservedStart = state.editorDraft.selectionStart.coerceIn(0, draft.content.length)
-                val preservedEnd = state.editorDraft.selectionEnd.coerceIn(0, draft.content.length)
+                val preservedStart = if (contentMatchesDraft) {
+                    state.editorDraft.selectionStart.coerceIn(0, backendContent.length)
+                } else {
+                    backendContent.length
+                }
+                val preservedEnd = if (contentMatchesDraft) {
+                    state.editorDraft.selectionEnd.coerceIn(0, backendContent.length)
+                } else {
+                    backendContent.length
+                }
+                val preservedCompStart = if (contentMatchesDraft) {
+                    state.editorDraft.compositionStart?.coerceIn(0, backendContent.length)
+                } else {
+                    null
+                }
+                val preservedCompEnd = if (contentMatchesDraft && preservedCompStart != null) {
+                    state.editorDraft.compositionEnd?.coerceIn(0, backendContent.length)
+                } else {
+                    null
+                }
+                val nextSyncToken = if (contentMatchesDraft) {
+                    state.editorDraft.detailSyncToken
+                } else {
+                    nextDetailSyncToken()
+                }
                 val preservedFocus = state.editorDraft.isFocused
                 state.copy(
                     items = refreshedItems,
@@ -432,12 +488,15 @@ class TypicaWorkspaceState(
                     editorDraft = EditorDraftState(
                         itemId = updated.item.id,
                         title = updated.item.title,
-                        content = updated.item.contentInline ?: "",
+                        content = backendContent,
                         cleanTitle = updated.item.title,
-                        cleanContent = updated.item.contentInline ?: "",
+                        cleanContent = backendContent,
                         baseRevision = updated.item.revision,
                         selectionStart = preservedStart,
                         selectionEnd = preservedEnd,
+                        compositionStart = preservedCompStart,
+                        compositionEnd = preservedCompEnd,
+                        detailSyncToken = nextSyncToken,
                         scrollOffsetPx = preservedScroll,
                         isFocused = preservedFocus,
                         isLocked = updated.item.decryptionLocked,
@@ -455,7 +514,9 @@ class TypicaWorkspaceState(
 
     fun togglePinSelectedItem() {
         val detail = _uiState.value.selectedItemDetail ?: return
-        saveCurrentDraft()
+        if (!saveCurrentDraft()) {
+            return
+        }
         val latest = repository.getItem(detail.item.id) ?: detail
         try {
             val updated = repository.patchItem(
@@ -508,7 +569,7 @@ class TypicaWorkspaceState(
                     items = refreshedItems,
                     selectedItemId = null,
                     selectedItemDetail = null,
-                    editorDraft = EditorDraftState(),
+                    editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
                     outboxPending = outbox,
                     compactRoute = nextRoute,
                     lastError = null,
@@ -620,7 +681,7 @@ class TypicaWorkspaceState(
         kind: FfiItemKind?,
     ): List<FfiItem> {
         val base = if (tagName != null) {
-            repository.listItemsByTag(tagName)
+            repository.listItemsByTag(tagName, kind = kind)
         } else {
             repository.listItems(
                 folderId = folderId,
@@ -628,21 +689,19 @@ class TypicaWorkspaceState(
                 pinnedOnly = pinnedOnly,
             )
         }
-        return if (kind != null && tagName != null) {
-            base.filter { it.kind == kind }
-        } else {
-            base
-        }
+        return base
     }
 
     private fun draftFromDetail(detail: FfiItemDetail?): EditorDraftState {
+        val syncToken = nextDetailSyncToken()
         if (detail == null) {
-            return EditorDraftState()
+            return EditorDraftState(detailSyncToken = syncToken)
         }
         if (detail.item.decryptionLocked) {
             return EditorDraftState(
                 itemId = detail.item.id,
                 baseRevision = detail.item.revision,
+                detailSyncToken = syncToken,
                 isLocked = true,
             )
         }
@@ -655,6 +714,7 @@ class TypicaWorkspaceState(
             cleanTitle = title,
             cleanContent = content,
             baseRevision = detail.item.revision,
+            detailSyncToken = syncToken,
             isLocked = false,
         )
     }

@@ -101,13 +101,41 @@ class TypicaRepository(
 
     fun listItemsByTag(
         tagName: String,
+        kind: FfiItemKind? = null,
         limit: UInt = 100u,
+        pageSize: UInt = 100u,
     ): List<FfiItem> {
-        val all = listItems(limit = limit)
-        return all.filter { item ->
-            val detail = workspace.getItem(item.id) ?: return@filter false
-            detail.tags.any { tag -> tag.name == tagName }
+        val target = limit.toInt()
+        if (target <= 0) {
+            return emptyList()
         }
+        val batchSize = pageSize.coerceAtLeast(1u)
+        val matches = mutableListOf<FfiItem>()
+        var offset = 0u
+        while (matches.size < target) {
+            val page = listItems(
+                kind = kind,
+                limit = batchSize,
+                offset = offset,
+            )
+            if (page.isEmpty()) {
+                break
+            }
+            for (item in page) {
+                val detail = workspace.getItem(item.id) ?: continue
+                if (detail.tags.any { tag -> tag.name == tagName }) {
+                    matches.add(item)
+                    if (matches.size >= target) {
+                        break
+                    }
+                }
+            }
+            if (page.size < batchSize.toInt()) {
+                break
+            }
+            offset += batchSize
+        }
+        return matches
     }
 
     fun getItem(id: String): FfiItemDetail? {

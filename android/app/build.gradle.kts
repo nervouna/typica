@@ -64,3 +64,26 @@ dependencies {
     testImplementation(libs.jna)
     testImplementation(libs.kotlinx.coroutines.test)
 }
+
+val verifyAndroidJniLibs by tasks.registering {
+    val jniDir = project(":core-ffi").layout.projectDirectory.dir("src/main/jniLibs")
+    val requiredAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    doLast {
+        val missing = requiredAbis.filter { abi ->
+            val soFile = jniDir.file("$abi/libtypica_ffi.so").asFile
+            !soFile.isFile || soFile.length() == 0L
+        }
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "Missing Android native libraries (libtypica_ffi.so) for ABIs ${missing.joinToString()} in ${jniDir.asFile.path}. " +
+                    "Run android/scripts/build-rust-ffi.sh without host-only mode before assembling APKs."
+            )
+        }
+    }
+}
+
+tasks.matching {
+    it.name.startsWith("assemble") || it.name.startsWith("bundle")
+}.configureEach {
+    dependsOn(verifyAndroidJniLibs)
+}
