@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://typica.dev/schemas/theme-schema.json",
+  "title": "Typica Theme & Typography Schema",
+  "description": "Declarative color palette and typography token schema for built-in presets and custom synced themes.",
+  "type": "object",
+  "required": ["id", "name"],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+      "description": "Preset ID (light, dark, high-contrast) or custom theme slug."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "appearance": {
+      "$ref": "#/$defs/appearance"
+    },
+    "base": {
+      "$ref": "#/$defs/builtinPresetId",
+      "description": "Optional built-in preset to inherit omitted tokens from."
+    },
+    "colors": {
+      "$ref": "#/$defs/colorPalettePatch"
+    },
+    "typography": {
+      "$ref": "#/$defs/typographyPatch"
+    }
+  },
+  "if": {
+    "not": {
+      "required": ["base"]
+    }
+  },
+  "then": {
+    "required": ["id", "name", "appearance", "colors", "typography"],
+    "properties": {
+      "colors": {
+        "$ref": "#/$defs/colorPalette"
+      },
+      "typography": {
+        "$ref": "#/$defs/typographyTokens"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "builtinPresetId": {
+      "type": "string",
+      "enum": ["light", "dark", "high-contrast"]
+    },
+    "appearance": {
+      "type": "string",
+      "enum": ["light", "dark"]
+    },
+    "hexColor": {
+      "type": "string",
+      "pattern": "^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"
+    },
+    "semanticColors": {
+      "type": "object",
+      "required": [
+        "bgPrimary",
+        "bgSecondary",
+        "bgElevated",
+        "bgSelection",
+        "bgCursorLine",
+        "bgHover",
+        "fgPrimary",
+        "fgSecondary",
+        "fgMuted",
+        "accent",
+        "accentFg",
+        "border",
+        "borderFocus",
+        "success",
+        "warning",
+        "error",
+        "info"
+      ],
+      "properties": {
+        "bgPrimary": { "$ref": "#/$defs/hexColor" },
+        "bgSecondary": { "$ref": "#/$defs/hexColor" },
+        "bgElevated": { "$ref": "#/$defs/hexColor" },
+        "bgSelection": { "$ref": "#/$defs/hexColor" },
+        "bgCursorLine": { "$ref": "#/$defs/hexColor" },
+        "bgHover": { "$ref": "#/$defs/hexColor" },
+        "fgPrimary": { "$ref": "#/$defs/hexColor" },
+        "fgSecondary": { "$ref": "#/$defs/hexColor" },
+        "fgMuted": { "$ref": "#/$defs/hexColor" },
+        "accent": { "$ref": "#/$defs/hexColor" },
+        "accentFg": { "$ref": "#/$defs/hexColor" },
+        "border": { "$ref": "#/$defs/hexColor" },
+        "borderFocus": { "$ref": "#/$defs/hexColor" },
+        "success": { "$ref": "#/$defs/hexColor" },
+        "warning": { "$ref": "#/$defs/hexColor" },
+        "error": { "$ref": "#/$defs/hexColor" },
+        "info": { "$ref": "#/$defs/hexColor" }
+      },
+      "additionalProperties": false
+    },
+    "semanticColorsPatch": {
+      "type": "object",
+      "properties": {
+        "bgPrimary": { "$ref": "#/$defs/hexColor" },
+        "bgSecondary": { "$ref": "#/$defs/hexColor" },
+        "bgElevated": { "$ref": "#/$defs/hexColor" },
+        "bgSelection": { "$ref": "#/$defs/hexColor" },
+        "bgCursorLine": { "$ref": "#/$defs/hexColor" },
+        "bgHover": { "$ref": "#/$defs/hexColor" },
+        "fgPrimary": { "$ref": "#/$defs/hexColor" },
+        "fgSecondary": { "$ref": "#/$defs/hexColor" },
+        "fgMuted": { "$ref": "#/$defs/hexColor" },
+        "accent": { "$ref": "#/$defs/hexColor" },
+        "accentFg": { "$ref": "#/$defs/hexColor" },
+        "border": { "$ref": "#/$defs/hexColor" },
+        "borderFocus": { "$ref": "#/$defs/hexColor" },
+        "success": { "$ref": "#/$defs/hexColor" },
+        "warning": { "$ref": "#/$defs/hexColor" },
+        "error": { "$ref": "#/$defs/hexColor" },
+        "info": { "$ref": "#/$defs/hexColor" }
+      },
+      "additionalProperties": false
+    },
+    "syntaxColors": {
+      "type": "object",
+      "required": [
+        "heading",
+        "link",
+        "code",
+        "codeBg",
+        "blockquote",
+        "keyword",
+        "string",
+        "number",
+        "comment",
+        "typeName",
+        "function",
+        "operator",
+        "tag",
+        "attribute"
+      ],
+      "properties": {
+        "heading": { "$ref": "#/$defs/hexColor" },
+        "link": { "$ref": "#/$defs/hexColor" },
+        "code": { "$ref": "#/$defs/hexColor" },
+        "codeBg": { "$ref": "#/$defs/hexColor" },
+        "blockquote": { "$ref": "#/$defs/hexColor" },
+        "keyword": { "$ref": "#/$defs/hexColor" },
+        "string": { "$ref": "#/$defs/hexColor" },
+        "number": { "$ref": "#/$defs/hexColor" },
+        "comment": { "$ref": "#/$defs/hexColor" },
+        "typeName": { "$ref": "#/$defs/hexColor" },
+        "function": { "$ref": "#/$defs/hexColor" },
+        "operator": { "$ref": "#/$defs/hexColor" },
+        "tag": { "$ref": "#/$defs/hexColor" },
+        "attribute": { "$ref": "#/$defs/hexColor" }
+      },
+      "additionalProperties": false
+    },
+    "syntaxColorsPatch": {
+      "type": "object",
+      "properties": {
+        "heading": { "$ref": "#/$defs/hexColor" },
+        "link": { "$ref": "#/$defs/hexColor" },
+        "code": { "$ref": "#/$defs/hexColor" },
+        "codeBg": { "$ref": "#/$defs/hexColor" },
+        "blockquote": { "$ref": "#/$defs/hexColor" },
+        "keyword": { "$ref": "#/$defs/hexColor" },
+        "string": { "$ref": "#/$defs/hexColor" },
+        "number": { "$ref": "#/$defs/hexColor" },
+        "comment": { "$ref": "#/$defs/hexColor" },
+        "typeName": { "$ref": "#/$defs/hexColor" },
+        "function": { "$ref": "#/$defs/hexColor" },
+        "operator": { "$ref": "#/$defs/hexColor" },
+        "tag": { "$ref": "#/$defs/hexColor" },
+        "attribute": { "$ref": "#/$defs/hexColor" }
+      },
+      "additionalProperties": false
+    },
+    "colorPalette": {
+      "type": "object",
+      "required": ["semantic", "syntax"],
+      "properties": {
+        "semantic": { "$ref": "#/$defs/semanticColors" },
+        "syntax": { "$ref": "#/$defs/syntaxColors" }
+      },
+      "additionalProperties": false
+    },
+    "colorPalettePatch": {
+      "type": "object",
+      "properties": {
+        "semantic": { "$ref": "#/$defs/semanticColorsPatch" },
+        "syntax": { "$ref": "#/$defs/syntaxColorsPatch" }
+      },
+      "additionalProperties": false
+    },
+    "typographyTokens": {
+      "type": "object",
+      "required": [
+        "proseFont",
+        "uiFont",
+        "monoFont",
+        "cjkFallbackFont",
+        "fontSize",
+        "lineHeightMultiple",
+        "paragraphSpacing",
+        "letterSpacing",
+        "maxLineWidthChars",
+        "cjkLatinAutoSpacing"
+      ],
+      "properties": {
+        "proseFont": { "type": "string", "minLength": 1 },
+        "uiFont": { "type": "string", "minLength": 1 },
+        "monoFont": { "type": "string", "minLength": 1 },
+        "cjkFallbackFont": { "type": "string", "minLength": 1 },
+        "fontSize": { "type": "number", "minimum": 8, "maximum": 72 },
+        "lineHeightMultiple": { "type": "number", "minimum": 1, "maximum": 3.5 },
+        "paragraphSpacing": { "type": "number", "minimum": 0, "maximum": 64 },
+        "letterSpacing": { "type": "number", "minimum": -2, "maximum": 10 },
+        "maxLineWidthChars": { "type": "integer", "minimum": 20, "maximum": 240 },
+        "cjkLatinAutoSpacing": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "typographyPatch": {
+      "type": "object",
+      "properties": {
+        "proseFont": { "type": "string", "minLength": 1 },
+        "uiFont": { "type": "string", "minLength": 1 },
+        "monoFont": { "type": "string", "minLength": 1 },
+        "cjkFallbackFont": { "type": "string", "minLength": 1 },
+        "fontSize": { "type": "number", "minimum": 8, "maximum": 72 },
+        "lineHeightMultiple": { "type": "number", "minimum": 1, "maximum": 3.5 },
+        "paragraphSpacing": { "type": "number", "minimum": 0, "maximum": 64 },
+        "letterSpacing": { "type": "number", "minimum": -2, "maximum": 10 },
+        "maxLineWidthChars": { "type": "integer", "minimum": 20, "maximum": 240 },
+        "cjkLatinAutoSpacing": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

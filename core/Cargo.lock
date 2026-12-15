@@ -653,6 +653,11 @@ version = "0.1.0"
 [[package]]
 name = "typica-keymap"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "typica-model"
@@ -685,6 +690,11 @@ version = "0.1.0"
 [[package]]
 name = "typica-theme"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "unicode-ident"

@@ -1,0 +1,345 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://typica.dev/schemas/keymap-schema.json",
+  "title": "Typica Keymap Schema",
+  "description": "Canonical command IDs, keymap preset modes, and keymap.overrides layering schema for Typica.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "default": 1
+    },
+    "imeAutoSwitch": {
+      "type": "boolean",
+      "default": true,
+      "description": "When true, leaving Vim Insert mode via Esc or Ctrl-[ emits SwitchToAsciiAndSave and entering Insert mode emits RestoreSavedInputSource."
+    },
+    "disabled": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/disabledBinding"
+      },
+      "default": []
+    },
+    "global": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/bindingOverride"
+      },
+      "default": []
+    },
+    "presets": {
+      "type": "object",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/defaultPresetOverrides"
+        },
+        "vim": {
+          "$ref": "#/$defs/vimPresetOverrides"
+        },
+        "emacs": {
+          "$ref": "#/$defs/emacsPresetOverrides"
+        }
+      },
+      "additionalProperties": false,
+      "default": {}
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "keymapMode": {
+      "type": "string",
+      "enum": ["default", "vim", "emacs"],
+      "description": "Value stored in config_entries['keymap.mode']."
+    },
+    "vimMode": {
+      "type": "string",
+      "enum": ["normal", "insert", "visual", "visual_line", "command"]
+    },
+    "keyContext": {
+      "type": "string",
+      "enum": [
+        "global",
+        "editor",
+        "vim_normal",
+        "vim_insert",
+        "vim_visual",
+        "vim_visual_line",
+        "vim_command",
+        "emacs"
+      ]
+    },
+    "keySequence": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Space-separated chord sequence using desktop (Cmd+k, Ctrl+[, Esc) or Emacs (C-x C-s, M-x, C-Space) or Vim (g g) notation."
+    },
+    "commandId": {
+      "type": "string",
+      "enum": [
+        "nav.quick_open",
+        "nav.command_palette",
+        "nav.search",
+        "nav.focus_sidebar",
+        "nav.focus_list",
+        "nav.focus_editor",
+        "nav.focus_inspector",
+        "nav.toggle_sidebar",
+        "nav.toggle_inspector",
+        "nav.back",
+        "nav.forward",
+        "nav.next_tab",
+        "nav.prev_tab",
+        "nav.close_tab",
+        "item.new",
+        "item.save",
+        "item.delete",
+        "item.pin_toggle",
+        "item.share",
+        "item.export",
+        "item.revisions",
+        "sync.trigger",
+        "app.settings",
+        "app.lock_vault",
+        "editor.toggle_preview",
+        "editor.toggle_split",
+        "editor.undo",
+        "editor.redo",
+        "editor.cut",
+        "editor.copy",
+        "editor.paste",
+        "editor.select_all",
+        "editor.find",
+        "editor.find_next",
+        "editor.find_prev",
+        "editor.replace",
+        "editor.insert_newline",
+        "editor.delete_backward",
+        "editor.delete_forward",
+        "editor.indent",
+        "editor.outdent",
+        "editor.toggle_bold",
+        "editor.toggle_italic",
+        "editor.toggle_code",
+        "editor.insert_link",
+        "editor.move_left",
+        "editor.move_right",
+        "editor.move_up",
+        "editor.move_down",
+        "editor.move_line_start",
+        "editor.move_line_end",
+        "editor.move_doc_start",
+        "editor.move_doc_end",
+        "editor.move_word_forward",
+        "editor.move_word_backward",
+        "editor.page_up",
+        "editor.page_down",
+        "editor.cancel",
+        "vim.enter_normal",
+        "vim.enter_insert",
+        "vim.enter_insert_after",
+        "vim.enter_insert_line_start",
+        "vim.enter_insert_line_end",
+        "vim.open_line_below",
+        "vim.open_line_above",
+        "vim.enter_visual",
+        "vim.enter_visual_line",
+        "vim.enter_command",
+        "vim.move_left",
+        "vim.move_down",
+        "vim.move_up",
+        "vim.move_right",
+        "vim.move_word_forward",
+        "vim.move_word_backward",
+        "vim.move_word_end",
+        "vim.move_big_word_forward",
+        "vim.move_big_word_backward",
+        "vim.move_big_word_end",
+        "vim.move_line_start",
+        "vim.move_first_non_blank",
+        "vim.move_line_end",
+        "vim.move_doc_start",
+        "vim.move_doc_end",
+        "vim.move_line_number",
+        "vim.move_paragraph_forward",
+        "vim.move_paragraph_backward",
+        "vim.move_matching_bracket",
+        "vim.find_char_forward",
+        "vim.find_char_backward",
+        "vim.till_char_forward",
+        "vim.till_char_backward",
+        "vim.repeat_find",
+        "vim.repeat_find_reverse",
+        "vim.delete_char",
+        "vim.delete_char_backward",
+        "vim.delete_motion",
+        "vim.delete_line",
+        "vim.delete_to_line_end",
+        "vim.change_motion",
+        "vim.change_line",
+        "vim.change_to_line_end",
+        "vim.yank_motion",
+        "vim.yank_line",
+        "vim.indent_motion",
+        "vim.indent_line",
+        "vim.outdent_motion",
+        "vim.outdent_line",
+        "vim.put_after",
+        "vim.put_before",
+        "vim.undo",
+        "vim.redo",
+        "vim.repeat_last",
+        "vim.join_lines",
+        "vim.replace_char",
+        "vim.search_forward",
+        "vim.search_backward",
+        "vim.search_next",
+        "vim.search_prev",
+        "vim.ex_command",
+        "emacs.move_next_line",
+        "emacs.move_prev_line",
+        "emacs.move_forward_char",
+        "emacs.move_backward_char",
+        "emacs.move_line_start",
+        "emacs.move_line_end",
+        "emacs.move_forward_word",
+        "emacs.move_backward_word",
+        "emacs.move_doc_start",
+        "emacs.move_doc_end",
+        "emacs.scroll_up",
+        "emacs.scroll_down",
+        "emacs.recenter",
+        "emacs.delete_forward_char",
+        "emacs.kill_line",
+        "emacs.kill_region",
+        "emacs.copy_region",
+        "emacs.yank",
+        "emacs.yank_pop",
+        "emacs.set_mark",
+        "emacs.exchange_point_and_mark",
+        "emacs.pop_mark",
+        "emacs.keyboard_quit",
+        "emacs.undo",
+        "emacs.isearch_forward",
+        "emacs.isearch_backward",
+        "emacs.execute_extended_command",
+        "emacs.save_buffer",
+        "emacs.find_file",
+        "emacs.switch_buffer",
+        "emacs.kill_buffer",
+        "emacs.split_window_below",
+        "emacs.split_window_right",
+        "emacs.delete_other_windows",
+        "emacs.other_window",
+        "emacs.toggle_preview"
+      ]
+    },
+    "bindingOverride": {
+      "type": "object",
+      "required": ["keys", "command"],
+      "properties": {
+        "keys": {
+          "$ref": "#/$defs/keySequence"
+        },
+        "command": {
+          "$ref": "#/$defs/commandId"
+        },
+        "when": {
+          "$ref": "#/$defs/keyContext"
+        },
+        "args": {
+          "type": "object"
+        }
+      },
+      "additionalProperties": false
+    },
+    "disabledBinding": {
+      "type": "object",
+      "required": ["keys"],
+      "properties": {
+        "keys": {
+          "$ref": "#/$defs/keySequence"
+        },
+        "when": {
+          "$ref": "#/$defs/keyContext"
+        }
+      },
+      "additionalProperties": false
+    },
+    "defaultPresetOverrides": {
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "vimPresetOverrides": {
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        },
+        "normal": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        },
+        "insert": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        },
+        "visual": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        },
+        "visual_line": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
+    "emacsPresetOverrides": {
+      "type": "object",
+      "properties": {
+        "bindings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/bindingOverride"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
