@@ -12,7 +12,7 @@ use typica_storage::{DateFilterField, ItemFilter, LocalSearchQuery, Storage, Vau
 use crate::config::{
     CliError, decrypt_item_fields, encrypt_item_fields, enqueue_item_delete, enqueue_item_upsert,
     into_decrypted_data, is_vault_folder, list_all_items, new_uuid, now_ms, parse_item_kind,
-    resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context,
+    resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context_in_scope,
 };
 use crate::query::{
     ContentEditSpec, DEFAULT_GET_MAX_CHARS, MAX_GET_MAX_CHARS, SliceRequest, apply_content_edit,
@@ -38,8 +38,49 @@ struct McpState {
     folder_scope: Option<String>,
 }
 
+fn resolve_allowed_folder_ids(
+    storage: &Storage,
+    folder_scope: Option<&str>,
+) -> Result<Option<HashSet<String>>, CliError> {
+    let Some(root_scope) = folder_scope else {
+        return Ok(None);
+    };
+    let folders = storage.list_folders(None, false)?;
+    let mut allowed = HashSet::new();
+    allowed.insert(root_scope.to_string());
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for f in &folders {
+            if !allowed.contains(&f.id)
+                && let Some(pid) = &f.parent_id
+                && allowed.contains(pid)
+            {
+                allowed.insert(f.id.clone());
+                changed = true;
+            }
+        }
+    }
+    Ok(Some(allowed))
+}
+
+fn decrypt_item_title_or_placeholder(
+    state: &McpState,
+    item: &Item,
+    allowed: Option<&HashSet<String>>,
+) -> String {
+    match decrypt_item_fields(&state.storage, state.vmk.as_ref(), item, allowed) {
+        Ok(d) => d.title,
+        Err(_) if item.encryption_mode == EncryptionMode::E2eeV1 => {
+            ENCRYPTED_TITLE_PLACEHOLDER.to_string()
+        }
+        Err(_) => item.title.clone(),
+    }
+}
+
 impl McpState {
     fn new(storage: Storage, cfg: McpServerConfig) -> Result<Self, CliError> {
+        let allowed = resolve_allowed_folder_ids(&storage, cfg.folder_scope.as_deref())?;
         let (vmk, vault_index) = if cfg.unlock_vault {
             let pass = cfg.vault_passphrase.as_deref().ok_or_else(|| {
                 CliError::Auth(
@@ -47,7 +88,7 @@ impl McpState {
                         .to_string(),
                 )
             })?;
-            let (k, idx) = unlock_vault_context(&storage, pass)?;
+            let (k, idx) = unlock_vault_context_in_scope(&storage, pass, allowed.as_ref())?;
             (Some(k), Some(idx))
         } else {
             (None, None)
@@ -61,26 +102,7 @@ impl McpState {
     }
 
     fn allowed_folder_ids(&self) -> Result<Option<HashSet<String>>, CliError> {
-        let Some(root_scope) = &self.folder_scope else {
-            return Ok(None);
-        };
-        let folders = self.storage.list_folders(None, false)?;
-        let mut allowed = HashSet::new();
-        allowed.insert(root_scope.clone());
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for f in &folders {
-                if !allowed.contains(&f.id)
-                    && let Some(pid) = &f.parent_id
-                    && allowed.contains(pid)
-                {
-                    allowed.insert(f.id.clone());
-                    changed = true;
-                }
-            }
-        }
-        Ok(Some(allowed))
+        resolve_allowed_folder_ids(&self.storage, self.folder_scope.as_deref())
     }
 
     fn check_folder_scope(&self, folder_id: Option<&str>) -> Result<(), CliError> {
@@ -437,7 +459,13 @@ fn tool_get_item(state: &McpState, args: &Value) -> Result<Value, ToolDispatchEr
         .ok_or_else(|| CliError::NotFound(format!("item not found: {item_id}")))?;
     state.ensure_item_accessible(&detail.item)?;
 
-    let dec = decrypt_item_fields(state.vmk.as_ref(), &detail.item)?;
+    let allowed = state.allowed_folder_ids()?;
+    let dec = decrypt_item_fields(
+        &state.storage,
+        state.vmk.as_ref(),
+        &detail.item,
+        allowed.as_ref(),
+    )?;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let max_chars = args
         .get("max_chars")
@@ -485,7 +513,8 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
         .get_item(item_id)?
         .ok_or_else(|| CliError::NotFound(format!("item not found: {item_id}")))?;
     state.ensure_item_accessible(&item)?;
-    let dec = decrypt_item_fields(state.vmk.as_ref(), &item)?;
+    let allowed = state.allowed_folder_ids()?;
+    let dec = decrypt_item_fields(&state.storage, state.vmk.as_ref(), &item, allowed.as_ref())?;
 
     let req = SliceRequest {
         jsonpath: args
@@ -570,10 +599,7 @@ fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatch
         {
             continue;
         }
-        let title = match decrypt_item_fields(state.vmk.as_ref(), &item) {
-            Ok(d) => d.title,
-            Err(_) => item.title.clone(),
-        };
+        let title = decrypt_item_title_or_placeholder(state, &item, allowed.as_ref());
         let tags = detail.map(|d| d.tags).unwrap_or_default();
         visible.push(json!({
             "id": item.id,
@@ -756,7 +782,13 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         .into());
     }
 
-    let current_view = decrypt_item_fields(state.vmk.as_ref(), &existing.item)?;
+    let allowed = state.allowed_folder_ids()?;
+    let current_view = decrypt_item_fields(
+        &state.storage,
+        state.vmk.as_ref(),
+        &existing.item,
+        allowed.as_ref(),
+    )?;
     let next_title = args
         .get("title")
         .and_then(Value::as_str)
@@ -1081,11 +1113,31 @@ fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, To
         }));
     }
 
+    let allowed = state.allowed_folder_ids()?;
+    if target_rev.encryption_mode == EncryptionMode::E2eeV1 {
+        let mut candidate = existing.clone();
+        candidate.title = target_rev.title.clone();
+        candidate.content_inline = target_rev.content_inline.clone();
+        candidate.encryption_mode = target_rev.encryption_mode;
+        candidate.encryption_meta = target_rev.encryption_meta.clone();
+        let _ = decrypt_item_fields(
+            &state.storage,
+            state.vmk.as_ref(),
+            &candidate,
+            allowed.as_ref(),
+        )?;
+    }
+
     let restored = state
         .storage
         .restore_item_revision(item_id, revision, MCP_ACTOR, ts)?;
     sync_links_for_item(&state.storage, &restored.item, None)?;
-    let dec = decrypt_item_fields(state.vmk.as_ref(), &restored.item)?;
+    let dec = decrypt_item_fields(
+        &state.storage,
+        state.vmk.as_ref(),
+        &restored.item,
+        allowed.as_ref(),
+    )?;
     if restored.item.encryption_mode == EncryptionMode::E2eeV1
         && let Some(idx) = state.vault_index.as_mut()
     {
@@ -1139,9 +1191,7 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
                         Ok(false) => continue,
                         Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
                     }
-                    let title = decrypt_item_fields(state.vmk.as_ref(), &item)
-                        .map(|d| d.title)
-                        .unwrap_or(item.title);
+                    let title = decrypt_item_title_or_placeholder(state, &item, allowed.as_ref());
                     recent.push(json!({
                         "id": item.id,
                         "title": title,
@@ -1176,7 +1226,16 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
         if let Err(e) = state.ensure_item_accessible(&item) {
             return jsonrpc_err(req_id, -32602, &e.to_string());
         }
-        let dec = match decrypt_item_fields(state.vmk.as_ref(), &item) {
+        let allowed = match state.allowed_folder_ids() {
+            Ok(a) => a,
+            Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
+        };
+        let dec = match decrypt_item_fields(
+            &state.storage,
+            state.vmk.as_ref(),
+            &item,
+            allowed.as_ref(),
+        ) {
             Ok(d) => d,
             Err(e) => return jsonrpc_err(req_id, -32602, &e.to_string()),
         };
@@ -1233,9 +1292,7 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
                 Ok(false) => continue,
                 Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
             }
-            let title = decrypt_item_fields(state.vmk.as_ref(), &item)
-                .map(|d| d.title)
-                .unwrap_or(item.title);
+            let title = decrypt_item_title_or_placeholder(state, &item, allowed.as_ref());
             payload.push(json!({
                 "id": item.id,
                 "title": title,

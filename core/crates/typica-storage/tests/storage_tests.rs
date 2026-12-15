@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::collections::HashSet;
 use std::time::Instant;
 use tempfile::tempdir;
 use typica_crypto::{
@@ -1803,5 +1804,432 @@ fn search_with_vault_preserves_exact_totals_and_pagination_above_10000_matches()
             "01JBIGVLT00000000000000001",
             "01JBIGVLT00000000000000000",
         ]
+    );
+}
+
+#[test]
+fn vault_search_index_rejects_cross_folder_and_unauthenticated_conflict_aliases() {
+    let storage = Storage::open_in_memory().unwrap();
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("cross-folder-vault-pass", &salt).unwrap();
+
+    let folder_a = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-a".to_owned()),
+                parent_id: None,
+                name: "Folder A".to_owned(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let folder_a_sub = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-a-sub".to_owned()),
+                parent_id: Some(Some(folder_a.id.clone())),
+                name: "Folder A Sub".to_owned(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let folder_b = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-b".to_owned()),
+                parent_id: None,
+                name: "Folder B".to_owned(),
+                icon: None,
+                sort_order: Some(2),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let secret_b_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "item-b-secret",
+        "Secret Title B",
+        Some("ExfilSecretTokenB991"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-b-secret".to_owned()),
+                folder_id: Some(folder_b.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: secret_b_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&secret_b_enc.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+
+    let orig_a_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "item-a-orig",
+        "Orig Title A",
+        Some("LegitOrigTokenA111"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-orig".to_owned()),
+                folder_id: Some(folder_a.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: orig_a_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&orig_a_enc.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            101,
+        )
+        .unwrap();
+
+    let same_folder_conflict_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "item-a-orig",
+        "Legit Conflict A",
+        Some("LegitConflictTokenA222"),
+    )
+    .unwrap();
+    let mut same_folder_meta = same_folder_conflict_enc.encryption_meta.clone();
+    same_folder_meta.source_item_id = Some("item-a-orig".to_owned());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-conflict".to_owned()),
+                folder_id: Some(folder_a.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: same_folder_conflict_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: Some(json!({ "conflict_of": "item-a-orig" })),
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&same_folder_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            102,
+        )
+        .unwrap();
+
+    let mut spoof_cross_meta = secret_b_enc.encryption_meta.clone();
+    spoof_cross_meta.source_item_id = Some("item-b-secret".to_owned());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-spoof-cross".to_owned()),
+                folder_id: Some(folder_a.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: secret_b_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: Some(json!({ "conflict_of": "item-b-secret" })),
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&spoof_cross_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            103,
+        )
+        .unwrap();
+
+    let mut spoof_parent_meta = orig_a_enc.encryption_meta.clone();
+    spoof_parent_meta.source_item_id = Some("item-a-orig".to_owned());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-sub-spoof-parent".to_owned()),
+                folder_id: Some(folder_a_sub.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: orig_a_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&spoof_parent_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            104,
+        )
+        .unwrap();
+
+    let missing_src_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "nonexistent-src-b",
+        "Missing Src Title",
+        Some("MissingSrcSecretToken333"),
+    )
+    .unwrap();
+    let mut missing_src_meta = missing_src_enc.encryption_meta.clone();
+    missing_src_meta.source_item_id = Some("nonexistent-src-b".to_owned());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-spoof-missing".to_owned()),
+                folder_id: Some(folder_a.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: missing_src_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&missing_src_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            105,
+        )
+        .unwrap();
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-plain".to_owned()),
+                folder_id: Some(folder_a.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Plain A".to_owned()),
+                content_inline: Some("plain body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            106,
+        )
+        .unwrap();
+    let plain_spoof_enc = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "item-a-plain",
+        "Plain Spoof Title",
+        Some("PlainSrcSpoofToken444"),
+    )
+    .unwrap();
+    let mut plain_spoof_meta = plain_spoof_enc.encryption_meta.clone();
+    plain_spoof_meta.source_item_id = Some("item-a-plain".to_owned());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-spoof-plain-src".to_owned()),
+                folder_id: Some(folder_a.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: plain_spoof_enc.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&plain_spoof_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            107,
+        )
+        .unwrap();
+
+    let vault_idx = VaultSearchIndex::unlock_from_storage(&storage, &vmk).unwrap();
+
+    let mut q_folder_a = LocalSearchQuery::new("ExfilSecretTokenB991");
+    q_folder_a.folder_id = Some(folder_a.id.clone());
+    assert_eq!(
+        storage
+            .search_with_vault(&q_folder_a, Some(&vault_idx))
+            .unwrap()
+            .total,
+        0
+    );
+
+    let mut q_sub = LocalSearchQuery::new("LegitOrigTokenA111");
+    q_sub.folder_id = Some(folder_a_sub.id.clone());
+    assert_eq!(
+        storage
+            .search_with_vault(&q_sub, Some(&vault_idx))
+            .unwrap()
+            .total,
+        0
+    );
+
+    assert_eq!(
+        storage
+            .search_with_vault(
+                &LocalSearchQuery::new("MissingSrcSecretToken333"),
+                Some(&vault_idx)
+            )
+            .unwrap()
+            .total,
+        0
+    );
+    assert_eq!(
+        storage
+            .search_with_vault(
+                &LocalSearchQuery::new("PlainSrcSpoofToken444"),
+                Some(&vault_idx)
+            )
+            .unwrap()
+            .total,
+        0
+    );
+
+    let legit_conflict_hits = storage
+        .search_with_vault(
+            &LocalSearchQuery::new("LegitConflictTokenA222"),
+            Some(&vault_idx),
+        )
+        .unwrap();
+    assert_eq!(legit_conflict_hits.total, 1);
+    assert_eq!(legit_conflict_hits.results[0].item_id, "item-a-conflict");
+
+    let mut allowed_a = HashSet::new();
+    allowed_a.insert(folder_a.id.clone());
+    let scoped_idx =
+        VaultSearchIndex::unlock_from_storage_in_scope(&storage, &vmk, Some(&allowed_a)).unwrap();
+    assert_eq!(
+        storage
+            .search_with_vault(&q_folder_a, Some(&scoped_idx))
+            .unwrap()
+            .total,
+        0
+    );
+    assert_eq!(
+        storage
+            .search_with_vault(
+                &LocalSearchQuery::new("LegitConflictTokenA222"),
+                Some(&scoped_idx),
+            )
+            .unwrap()
+            .total,
+        1
+    );
+
+    let spoof_cross_item = storage.get_item("item-a-spoof-cross").unwrap().unwrap();
+    assert!(matches!(
+        storage.decrypt_e2ee_inline_item(&vmk, &spoof_cross_item, None),
+        Err(StorageError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        storage.decrypt_e2ee_inline_item(&vmk, &spoof_cross_item, Some(&allowed_a)),
+        Err(StorageError::Unauthorized(_))
+    ));
+    let spoof_missing_item = storage.get_item("item-a-spoof-missing").unwrap().unwrap();
+    assert!(matches!(
+        storage.decrypt_e2ee_inline_item(&vmk, &spoof_missing_item, None),
+        Err(StorageError::Unauthorized(_))
+    ));
+    let legit_conflict_item = storage.get_item("item-a-conflict").unwrap().unwrap();
+    assert_eq!(
+        storage
+            .decrypt_e2ee_inline_item(&vmk, &legit_conflict_item, Some(&allowed_a))
+            .unwrap()
+            .title,
+        "Legit Conflict A"
+    );
+
+    assert!(
+        !storage
+            .rekey_verified_conflict_copy(&vmk, "item-a-spoof-cross")
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .rekey_verified_conflict_copy(&vmk, "item-a-spoof-missing")
+            .unwrap()
+    );
+    assert!(
+        storage
+            .rekey_verified_conflict_copy(&vmk, "item-a-conflict")
+            .unwrap()
+    );
+    let rekeyed_item = storage.get_item("item-a-conflict").unwrap().unwrap();
+    assert_eq!(
+        rekeyed_item
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id")),
+        None
+    );
+    storage
+        .delete_item("item-a-orig", true, "owner", 108)
+        .unwrap();
+    let idx_after_delete =
+        VaultSearchIndex::unlock_from_storage_in_scope(&storage, &vmk, Some(&allowed_a)).unwrap();
+    assert_eq!(
+        storage
+            .search_with_vault(
+                &LocalSearchQuery::new("LegitConflictTokenA222"),
+                Some(&idx_after_delete),
+            )
+            .unwrap()
+            .total,
+        1
     );
 }

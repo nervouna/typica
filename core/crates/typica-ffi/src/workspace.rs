@@ -7,9 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use typica_crypto::{
-    DecryptedItemData, EncryptionMeta, KdfParams, VaultMasterKey,
-    decrypt_conflict_copy_inline_item, decrypt_inline_item, derive_vault_master_key,
-    encrypt_inline_item, hash_pin, setup_vault_credentials, verify_pin, verify_vault_key_check,
+    DecryptedItemData, KdfParams, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
+    hash_pin, setup_vault_credentials, verify_pin, verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
@@ -317,31 +316,18 @@ impl TypicaWorkspace {
                 locked: false,
             });
         }
-        let guard = self.vault_vmk.lock().expect("vmk lock");
-        let Some(vmk) = guard.as_ref() else {
+        let vmk = {
+            let guard = self.vault_vmk.lock().expect("vmk lock");
+            guard.clone()
+        };
+        let Some(vmk) = vmk else {
             return Ok(DecryptedFfiFields {
                 title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
                 content: Some(None),
                 locked: true,
             });
         };
-        let meta_val = item
-            .encryption_meta
-            .as_ref()
-            .ok_or_else(|| FfiError::InvalidInput {
-                message: "missing encryption_meta".to_string(),
-            })?;
-        let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-        let dec = match meta.source_item_id.as_deref() {
-            Some(src) if src != item.id => decrypt_conflict_copy_inline_item(
-                vmk,
-                &item.id,
-                src,
-                item.content_inline.as_deref(),
-                &meta,
-            )?,
-            _ => decrypt_inline_item(vmk, &item.id, item.content_inline.as_deref(), &meta)?,
-        };
+        let dec = self.storage.decrypt_e2ee_inline_item(&vmk, item, None)?;
         Ok(DecryptedFfiFields {
             title: Some(dec.title),
             content: Some(dec.content_inline),
@@ -349,8 +335,20 @@ impl TypicaWorkspace {
         })
     }
 
+    fn decrypt_for_ffi_snapshot(&self, item: &Item) -> Result<DecryptedFfiFields, FfiError> {
+        match self.decrypt_for_ffi(item) {
+            Ok(dec) => Ok(dec),
+            Err(FfiError::Auth { .. }) => Ok(DecryptedFfiFields {
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content: Some(None),
+                locked: true,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
     fn to_ffi_item(&self, item: Item) -> Result<FfiItem, FfiError> {
-        let dec = self.decrypt_for_ffi(&item)?;
+        let dec = self.decrypt_for_ffi_snapshot(&item)?;
         Ok(FfiItem::from_model(
             item,
             dec.title,
@@ -361,6 +359,16 @@ impl TypicaWorkspace {
 
     fn to_ffi_detail(&self, detail: ItemDetail) -> Result<FfiItemDetail, FfiError> {
         let dec = self.decrypt_for_ffi(&detail.item)?;
+        Ok(FfiItemDetail::from_model(
+            detail,
+            dec.title,
+            dec.content,
+            dec.locked,
+        ))
+    }
+
+    fn to_ffi_detail_snapshot(&self, detail: ItemDetail) -> Result<FfiItemDetail, FfiError> {
+        let dec = self.decrypt_for_ffi_snapshot(&detail.item)?;
         Ok(FfiItemDetail::from_model(
             detail,
             dec.title,
@@ -405,11 +413,10 @@ impl TypicaWorkspace {
         let mut cfg = SyncClientConfig::new(cfg_in.base_url.clone());
         cfg.bearer_token = cfg_in.bearer_token.clone();
         let client = SyncHttpClient::new(cfg)?;
-        Ok(SyncEngine::new(
-            client,
-            self.storage.clone(),
-            SyncEngineConfig::default(),
-        )?)
+        let engine = SyncEngine::new(client, self.storage.clone(), SyncEngineConfig::default())?;
+        let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        engine.set_vault_master_key(vmk);
+        Ok(engine)
     }
 
     fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
@@ -434,6 +441,9 @@ impl TypicaWorkspace {
                 let _idx_guard = self.vault_index.lock().expect("vault idx lock");
                 (vmk, self.vault_index_generation.load(Ordering::SeqCst))
             };
+            if target_vmk.is_some() {
+                let _ = self.storage.rekey_all_verified_conflict_copies(&vmk)?;
+            }
             let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
             let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
             if target_vmk.is_none() && vmk_guard.is_none() {
@@ -459,6 +469,9 @@ impl TypicaWorkspace {
             },
         };
         let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+        if target_vmk.is_some() {
+            let _ = self.storage.rekey_all_verified_conflict_copies(&vmk)?;
+        }
         let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
         if target_vmk.is_some() {
             *vmk_guard = Some(vmk);
@@ -503,7 +516,7 @@ impl TypicaWorkspace {
             Some(id) => self
                 .storage
                 .get_item_detail(id)?
-                .map(|d| self.to_ffi_detail(d))
+                .map(|d| self.to_ffi_detail_snapshot(d))
                 .transpose()?,
             None => None,
         };
@@ -1057,6 +1070,15 @@ impl TypicaWorkspace {
             )?;
             self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
             return self.to_ffi_detail(restored);
+        }
+
+        if target_rev.encryption_mode == EncryptionMode::E2eeV1 {
+            let mut candidate = existing.clone();
+            candidate.title = target_rev.title.clone();
+            candidate.content_inline = target_rev.content_inline.clone();
+            candidate.encryption_mode = target_rev.encryption_mode;
+            candidate.encryption_meta = target_rev.encryption_meta.clone();
+            let _ = self.decrypt_for_ffi(&candidate)?;
         }
 
         let restored = self

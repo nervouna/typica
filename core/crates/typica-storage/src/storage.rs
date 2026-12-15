@@ -15,6 +15,10 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+use typica_crypto::{
+    DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_conflict_copy_inline_item,
+    decrypt_inline_item, rekey_conflict_copy_inline_item,
+};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, EncryptionMode, Folder, FolderCreate,
     FolderPatch, Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, ItemPatch,
@@ -1626,6 +1630,190 @@ impl Storage {
             results: page,
         })
     }
+
+    pub fn authorize_e2ee_source_item(
+        &self,
+        item: &Item,
+        source_item_id: &str,
+        allowed_folders: Option<&HashSet<String>>,
+    ) -> Result<Item, StorageError> {
+        let source_item = self.get_item(source_item_id)?;
+        authorize_conflict_source_item(source_item, item, source_item_id, allowed_folders)
+    }
+
+    pub fn decrypt_e2ee_inline_item(
+        &self,
+        vmk: &VaultMasterKey,
+        item: &Item,
+        allowed_folders: Option<&HashSet<String>>,
+    ) -> Result<DecryptedItemData, StorageError> {
+        if item.encryption_mode != EncryptionMode::E2eeV1 {
+            return Err(StorageError::Validation(
+                "item is not encrypted with e2ee_v1".to_owned(),
+            ));
+        }
+        if let Some(allowed) = allowed_folders
+            && !item
+                .folder_id
+                .as_deref()
+                .is_some_and(|fid| allowed.contains(fid))
+        {
+            return Err(StorageError::Unauthorized(
+                "item is outside configured folder scope".to_owned(),
+            ));
+        }
+        let meta_val = item
+            .encryption_meta
+            .as_ref()
+            .ok_or_else(|| StorageError::Validation("missing encryption_meta".to_owned()))?;
+        let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
+        let encrypted_inline = item.content_inline.as_deref();
+        match meta.source_item_id.as_deref() {
+            Some(src) if src != item.id => {
+                self.authorize_e2ee_source_item(item, src, allowed_folders)?;
+                Ok(decrypt_conflict_copy_inline_item(
+                    vmk,
+                    &item.id,
+                    src,
+                    encrypted_inline,
+                    &meta,
+                )?)
+            }
+            _ => Ok(decrypt_inline_item(vmk, &item.id, encrypted_inline, &meta)?),
+        }
+    }
+
+    pub fn rekey_verified_conflict_copy(
+        &self,
+        vmk: &VaultMasterKey,
+        item_id: &str,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let Some(item) = fetch_item_conn(&tx, item_id)? else {
+            return Ok(false);
+        };
+        if item.encryption_mode != EncryptionMode::E2eeV1
+            || item.deleted_at.is_some()
+            || item.blob_sha256.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(meta_val) = item.encryption_meta.as_ref() else {
+            return Ok(false);
+        };
+        let Ok(meta) = serde_json::from_value::<EncryptionMeta>(meta_val.clone()) else {
+            return Ok(false);
+        };
+        let Some(src) = meta.source_item_id.as_deref() else {
+            return Ok(false);
+        };
+        if src == item.id {
+            return Ok(false);
+        }
+        let source_item = fetch_item_conn(&tx, src)?;
+        match authorize_conflict_source_item(source_item, &item, src, None) {
+            Ok(_) => {}
+            Err(StorageError::Unauthorized(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        let Ok((_, reencrypted)) = rekey_conflict_copy_inline_item(
+            vmk,
+            &item.id,
+            src,
+            item.content_inline.as_deref(),
+            &meta,
+        ) else {
+            return Ok(false);
+        };
+        let next_meta_json = serde_json::to_string(&reencrypted.encryption_meta)?;
+        let next_byte_size = reencrypted
+            .content_inline
+            .as_deref()
+            .map_or(0u64, |s| s.len() as u64);
+        let updated = tx.execute(
+            "UPDATE items
+             SET content_inline = ?1, byte_size = ?2, encryption_meta_json = ?3
+             WHERE id = ?4
+               AND revision = ?5
+               AND encryption_mode = 'e2ee_v1'
+               AND deleted_at IS NULL
+               AND blob_sha256 IS NULL",
+            params![
+                reencrypted.content_inline,
+                next_byte_size as i64,
+                next_meta_json,
+                item.id,
+                item.revision as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(updated == 1)
+    }
+
+    pub fn rekey_all_verified_conflict_copies(
+        &self,
+        vmk: &VaultMasterKey,
+    ) -> Result<usize, StorageError> {
+        let items = self.list_encrypted_items_with_tags_for_vault()?;
+        let mut rekeyed = 0usize;
+        for (item, _) in items {
+            let has_alias = item
+                .encryption_meta
+                .as_ref()
+                .and_then(|v| v.get("source_item_id"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|src| src != item.id);
+            if has_alias && self.rekey_verified_conflict_copy(vmk, &item.id)? {
+                rekeyed += 1;
+            }
+        }
+        Ok(rekeyed)
+    }
+}
+
+fn authorize_conflict_source_item(
+    source_item: Option<Item>,
+    item: &Item,
+    source_item_id: &str,
+    allowed_folders: Option<&HashSet<String>>,
+) -> Result<Item, StorageError> {
+    if let Some(allowed) = allowed_folders
+        && !item
+            .folder_id
+            .as_deref()
+            .is_some_and(|fid| allowed.contains(fid))
+    {
+        return Err(StorageError::Unauthorized(
+            "item is outside configured folder scope".to_owned(),
+        ));
+    }
+    let Some(source) = source_item else {
+        return Err(StorageError::Unauthorized(format!(
+            "unauthenticated conflict source_item_id: {source_item_id}"
+        )));
+    };
+    if source.encryption_mode != EncryptionMode::E2eeV1 {
+        return Err(StorageError::Unauthorized(
+            "conflict source item is not E2EE".to_owned(),
+        ));
+    }
+    if source.folder_id != item.folder_id {
+        return Err(StorageError::Unauthorized(
+            "cross-folder conflict source_item_id alias rejected".to_owned(),
+        ));
+    }
+    if let Some(allowed) = allowed_folders
+        && !source
+            .folder_id
+            .as_deref()
+            .is_some_and(|fid| allowed.contains(fid))
+    {
+        return Err(StorageError::Unauthorized(
+            "conflict source item is outside configured folder scope".to_owned(),
+        ));
+    }
+    Ok(source)
 }
 
 pub(crate) fn normalize_bm25_score(bm25_raw: f64) -> f64 {

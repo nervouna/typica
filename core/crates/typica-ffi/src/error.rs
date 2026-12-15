@@ -34,6 +34,12 @@ impl From<typica_storage::StorageError> for FfiError {
             typica_storage::StorageError::Validation(_) => Self::InvalidInput {
                 message: err.to_string(),
             },
+            typica_storage::StorageError::Unauthorized(_) => Self::Auth {
+                message: err.to_string(),
+            },
+            typica_storage::StorageError::Crypto(_) => Self::Crypto {
+                message: err.to_string(),
+            },
             _ => Self::Storage {
                 message: err.to_string(),
             },

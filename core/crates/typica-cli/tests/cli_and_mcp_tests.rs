@@ -2123,6 +2123,32 @@ fn cli_and_mcp_decrypt_encrypted_conflict_copies() {
     storage
         .create_item(
             ItemCreate {
+                id: Some("orig-cli-item-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc.encryption_meta).expect("meta")),
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            90,
+        )
+        .expect("create orig item");
+    storage
+        .delete_item("orig-cli-item-1", false, "sync", 95)
+        .expect("soft delete orig item");
+    storage
+        .create_item(
+            ItemCreate {
                 id: Some("cli-conflict-1".to_string()),
                 kind: ItemKind::Markdown,
                 title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
@@ -2212,4 +2238,432 @@ fn cli_and_mcp_decrypt_encrypted_conflict_copies() {
         edited["content_inline"],
         "CliConflictSecretPhrase77\nAppendedLine"
     );
+}
+
+#[test]
+fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() {
+    let env = TestEnv::new();
+    let passphrase = "mcp-scope-conflict-pass";
+    let bundle =
+        setup_vault_credentials(passphrase, KdfParams::interactive()).expect("vault setup");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle.vault_kdf_salt, 100)
+        .expect("salt");
+    storage
+        .set_sync_state("vault_key_check", &bundle.vault_key_check, 100)
+        .expect("check");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-a".to_string()),
+                parent_id: None,
+                name: "Folder A".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("folder a");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-a-sub".to_string()),
+                parent_id: Some(Some("folder-a".to_string())),
+                name: "Folder A Sub".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("folder a sub");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-b".to_string()),
+                parent_id: None,
+                name: "Folder B".to_string(),
+                icon: None,
+                sort_order: Some(2),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("folder b");
+
+    let enc_b = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "item-b-secret",
+        "SecretTitleFromB",
+        Some("ExfilTargetToken991"),
+    )
+    .expect("encrypt b");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-b-secret".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_b.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some("folder-b".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc_b.encryption_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("create b");
+
+    let enc_a_orig = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "item-a-orig",
+        "ScopedTitleA",
+        Some("LegitOrigToken112"),
+    )
+    .expect("encrypt a orig");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-orig".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_a_orig.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(
+                    serde_json::to_value(&enc_a_orig.encryption_meta).expect("meta"),
+                ),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            101,
+        )
+        .expect("create a orig");
+
+    let enc_a_conflict = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "item-a-orig",
+        "LegitConflictTitle",
+        Some("LegitConflictToken334"),
+    )
+    .expect("encrypt a conflict");
+    let mut a_conflict_meta = enc_a_conflict.encryption_meta.clone();
+    a_conflict_meta.source_item_id = Some("item-a-orig".to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-conflict".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_a_conflict.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": "item-a-orig" })),
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&a_conflict_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            102,
+        )
+        .expect("create a conflict");
+
+    let mut spoof_meta = enc_b.encryption_meta.clone();
+    spoof_meta.source_item_id = Some("item-b-secret".to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-spoof".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_b.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": "item-b-secret" })),
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&spoof_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            103,
+        )
+        .expect("create spoof");
+
+    let missing_enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "deleted-or-unpulled-b",
+        "MissingSrcTitle",
+        Some("MissingSrcToken556"),
+    )
+    .expect("encrypt missing");
+    let mut missing_meta = missing_enc.encryption_meta.clone();
+    missing_meta.source_item_id = Some("deleted-or-unpulled-b".to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-a-missing".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: missing_enc.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&missing_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            104,
+        )
+        .expect("create missing src spoof");
+
+    let mut sub_spoof_meta = enc_a_orig.encryption_meta.clone();
+    sub_spoof_meta.source_item_id = Some("item-a-orig".to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-sub-spoof".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_a_orig.content_inline.clone(),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some("folder-a-sub".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&sub_spoof_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            105,
+        )
+        .expect("create sub spoof");
+    drop(storage);
+
+    let mut mcp = McpSession::spawn(
+        &env,
+        &[
+            "--unlock-vault",
+            "--vault-passphrase",
+            passphrase,
+            "--folder-scope",
+            "folder-a",
+        ],
+        &[],
+    );
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, search_exfil) =
+        mcp.call_tool(2, "search_items", json!({ "query": "ExfilTargetToken991" }));
+    assert!(!is_err, "search failed: {search_exfil}");
+    assert_eq!(search_exfil["total"], 0);
+
+    let (is_err, search_title) =
+        mcp.call_tool(3, "search_items", json!({ "query": "SecretTitleFromB" }));
+    assert!(!is_err, "search title failed: {search_title}");
+    assert_eq!(search_title["total"], 0);
+
+    let (is_err, search_missing) =
+        mcp.call_tool(4, "search_items", json!({ "query": "MissingSrcToken556" }));
+    assert!(!is_err, "search missing failed: {search_missing}");
+    assert_eq!(search_missing["total"], 0);
+
+    let (is_err, search_legit) = mcp.call_tool(
+        5,
+        "search_items",
+        json!({ "query": "LegitConflictToken334" }),
+    );
+    assert!(!is_err, "search legit failed: {search_legit}");
+    assert_eq!(search_legit["total"], 1);
+    assert_eq!(search_legit["results"][0]["item_id"], "item-a-conflict");
+
+    let (is_err, legit_get) = mcp.call_tool(6, "get_item", json!({ "item_id": "item-a-conflict" }));
+    assert!(!is_err, "get legit conflict failed: {legit_get}");
+    assert_eq!(legit_get["title"], "LegitConflictTitle");
+    assert_eq!(legit_get["content"], "LegitConflictToken334");
+
+    let (is_err, spoof_get) = mcp.call_tool(7, "get_item", json!({ "item_id": "item-a-spoof" }));
+    assert!(is_err, "cross-folder spoof must be rejected: {spoof_get}");
+
+    let (is_err, missing_get) =
+        mcp.call_tool(8, "get_item", json!({ "item_id": "item-a-missing" }));
+    assert!(
+        is_err,
+        "missing-source spoof must be rejected: {missing_get}"
+    );
+
+    let (is_err, spoof_slice) = mcp.call_tool(
+        9,
+        "read_item_slice",
+        json!({ "item_id": "item-a-spoof", "lines": "1:1" }),
+    );
+    assert!(
+        is_err,
+        "read_item_slice must reject cross-folder spoof: {spoof_slice}"
+    );
+
+    let (is_err, spoof_update) = mcp.call_tool(
+        10,
+        "update_item",
+        json!({ "item_id": "item-a-spoof", "append": "\nhack" }),
+    );
+    assert!(
+        is_err,
+        "update_item must reject cross-folder spoof: {spoof_update}"
+    );
+
+    let (is_err, listed) = mcp.call_tool(11, "list_items", json!({}));
+    assert!(!is_err, "list_items failed: {listed}");
+    let listed_raw = serde_json::to_string(&listed).expect("json");
+    assert!(!listed_raw.contains("SecretTitleFromB"));
+    assert!(!listed_raw.contains("MissingSrcTitle"));
+    assert!(listed_raw.contains("LegitConflictTitle"));
+
+    let res_spoof = mcp.request(
+        12,
+        "resources/read",
+        Some(json!({ "uri": "typica://items/item-a-spoof" })),
+    );
+    assert!(
+        res_spoof.get("error").is_some(),
+        "resource read must reject spoofed item: {res_spoof}"
+    );
+
+    let res_folder = mcp.request(
+        13,
+        "resources/read",
+        Some(json!({ "uri": "typica://folders/folder-a" })),
+    );
+    let res_folder_text = res_folder["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!res_folder_text.contains("SecretTitleFromB"));
+    assert!(res_folder_text.contains("LegitConflictTitle"));
+
+    let res_recent = mcp.request(
+        14,
+        "resources/read",
+        Some(json!({ "uri": "typica://recent" })),
+    );
+    let res_recent_text = res_recent["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(!res_recent_text.contains("SecretTitleFromB"));
+    assert!(res_recent_text.contains("LegitConflictTitle"));
+
+    mcp.close();
+
+    let mut mcp_sub = McpSession::spawn(
+        &env,
+        &[
+            "--unlock-vault",
+            "--vault-passphrase",
+            passphrase,
+            "--folder-scope",
+            "folder-a-sub",
+        ],
+        &[],
+    );
+    let _ = mcp_sub.request(1, "initialize", Some(json!({})));
+    let (is_err, sub_spoof_get) =
+        mcp_sub.call_tool(2, "get_item", json!({ "item_id": "item-sub-spoof" }));
+    assert!(
+        is_err,
+        "parent-folder alias into child scope must be rejected: {sub_spoof_get}"
+    );
+    let (is_err, sub_search) =
+        mcp_sub.call_tool(3, "search_items", json!({ "query": "LegitOrigToken112" }));
+    assert!(!is_err);
+    assert_eq!(sub_search["total"], 0);
+    mcp_sub.close();
+
+    let (ok, _, _) = env.run_cli(&[
+        "get",
+        "item-a-spoof",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(!ok, "cli get must reject cross-folder spoof");
+
+    let (ok, _, _) = env.run_cli(&[
+        "edit",
+        "item-a-spoof",
+        "--append",
+        "\nappend",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(!ok, "cli edit must reject cross-folder spoof");
+
+    let (ok, search_cli_a, err) = env.run_cli(&[
+        "search",
+        "ExfilTargetToken991",
+        "--folder",
+        "folder-a",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli search failed: {err}");
+    assert_eq!(search_cli_a["total"], 0);
+
+    let (ok, export_raw, _) = env.run_cli_raw(&[
+        "export",
+        "-",
+        "--format",
+        "json",
+        "--folder",
+        "folder-a",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(!ok, "cli export must reject cross-folder spoof");
+    assert!(!export_raw.contains("ExfilTargetToken991"));
+    assert!(!export_raw.contains("SecretTitleFromB"));
 }

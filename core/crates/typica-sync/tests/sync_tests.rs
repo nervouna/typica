@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use typica_crypto::{KdfParams, decrypt_inline_item, encrypt_inline_item, setup_vault_credentials};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder,
     Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, LinkType,
@@ -3989,5 +3990,266 @@ async fn background_engine_handles_notify_pull_while_ws_is_disconnected_without_
     assert_eq!(server.state.lock().unwrap().ws_connections, 0);
 
     handle.shutdown().await;
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_aliases() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let bundle = setup_vault_credentials("sync-rekey-pass", KdfParams::interactive()).unwrap();
+    let folder_a = Folder {
+        id: "folder-a".to_owned(),
+        parent_id: None,
+        name: "Folder A".to_owned(),
+        icon: None,
+        sort_order: 0,
+        is_vault: true,
+        ai_index_policy: AiIndexPolicy::Disabled,
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: None,
+    };
+    let folder_b = Folder {
+        id: "folder-b".to_owned(),
+        parent_id: None,
+        name: "Folder B".to_owned(),
+        icon: None,
+        sort_order: 1,
+        is_vault: true,
+        ai_index_policy: AiIndexPolicy::Disabled,
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: None,
+    };
+
+    let orig_a_enc =
+        encrypt_inline_item(&bundle.vmk, "vk_1", "orig-a", "Orig A", Some("OrigBodyA")).unwrap();
+    let mut orig_a_detail = make_item(
+        "orig-a",
+        Some("folder-a"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        orig_a_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    orig_a_detail.item.encryption_mode = EncryptionMode::E2eeV1;
+    orig_a_detail.item.encryption_meta =
+        Some(serde_json::to_value(&orig_a_enc.encryption_meta).unwrap());
+    orig_a_detail.item.ai_index_status = AiIndexStatus::Disabled;
+
+    let orig_b_enc =
+        encrypt_inline_item(&bundle.vmk, "vk_1", "orig-b", "Orig B", Some("SecretB")).unwrap();
+    let mut orig_b_detail = make_item(
+        "orig-b",
+        Some("folder-b"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        orig_b_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    orig_b_detail.item.encryption_mode = EncryptionMode::E2eeV1;
+    orig_b_detail.item.encryption_meta =
+        Some(serde_json::to_value(&orig_b_enc.encryption_meta).unwrap());
+    orig_b_detail.item.ai_index_status = AiIndexStatus::Disabled;
+
+    let same_conf_enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "orig-a",
+        "Same Conflict",
+        Some("SameConflictBody"),
+    )
+    .unwrap();
+    let mut same_conf_meta = same_conf_enc.encryption_meta.clone();
+    same_conf_meta.source_item_id = Some("orig-a".to_owned());
+    let mut same_conf_detail = make_item(
+        "conf-same",
+        Some("folder-a"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        same_conf_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    same_conf_detail.item.encryption_mode = EncryptionMode::E2eeV1;
+    same_conf_detail.item.encryption_meta = Some(serde_json::to_value(&same_conf_meta).unwrap());
+    same_conf_detail.item.ai_index_status = AiIndexStatus::Disabled;
+
+    let mut spoof_meta = orig_b_enc.encryption_meta.clone();
+    spoof_meta.source_item_id = Some("orig-b".to_owned());
+    let mut spoof_detail = make_item(
+        "spoof-cross",
+        Some("folder-a"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        orig_b_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    spoof_detail.item.encryption_mode = EncryptionMode::E2eeV1;
+    spoof_detail.item.encryption_meta = Some(serde_json::to_value(&spoof_meta).unwrap());
+    spoof_detail.item.ai_index_status = AiIndexStatus::Disabled;
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.folders.insert(folder_a.id.clone(), folder_a.clone());
+        s.folders.insert(folder_b.id.clone(), folder_b.clone());
+        s.items.insert("orig-a".to_owned(), orig_a_detail.clone());
+        s.items.insert("orig-b".to_owned(), orig_b_detail.clone());
+        s.items
+            .insert("conf-same".to_owned(), same_conf_detail.clone());
+        s.items
+            .insert("spoof-cross".to_owned(), spoof_detail.clone());
+        for (entity_type, entity_id) in [
+            (SyncEntityType::Folder, "folder-a"),
+            (SyncEntityType::Folder, "folder-b"),
+            (SyncEntityType::Item, "orig-a"),
+            (SyncEntityType::Item, "orig-b"),
+            (SyncEntityType::Item, "conf-same"),
+            (SyncEntityType::Item, "spoof-cross"),
+        ] {
+            let seq = s.next_seq();
+            s.sync_log.push(SyncLogEntry {
+                seq,
+                entity_type,
+                entity_id: entity_id.to_owned(),
+                op: SyncOp::Upsert,
+                payload: None,
+                created_at: 1_000,
+            });
+        }
+    }
+
+    let engine =
+        SyncEngine::new(client, Arc::clone(&storage), SyncEngineConfig::default()).unwrap();
+    engine.set_vault_master_key(Some(bundle.vmk.clone()));
+    engine.pull_now().await.unwrap();
+
+    let rekeyed = storage.get_item("conf-same").unwrap().unwrap();
+    let rekeyed_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_value(rekeyed.encryption_meta.unwrap()).unwrap();
+    assert_eq!(rekeyed_meta.source_item_id, None);
+    let plain = decrypt_inline_item(
+        &bundle.vmk,
+        "conf-same",
+        rekeyed.content_inline.as_deref(),
+        &rekeyed_meta,
+    )
+    .unwrap();
+    assert_eq!(plain.title, "Same Conflict");
+    assert_eq!(plain.content_inline.as_deref(), Some("SameConflictBody"));
+
+    let untouched_spoof = storage.get_item("spoof-cross").unwrap().unwrap();
+    let untouched_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_value(untouched_spoof.encryption_meta.unwrap()).unwrap();
+    assert_eq!(untouched_meta.source_item_id.as_deref(), Some("orig-b"));
+    assert!(matches!(
+        storage.decrypt_e2ee_inline_item(
+            &bundle.vmk,
+            &storage.get_item("spoof-cross").unwrap().unwrap(),
+            None
+        ),
+        Err(typica_storage::StorageError::Unauthorized(_))
+    ));
+
+    storage.delete_item("orig-a", true, "owner", 2_000).unwrap();
+    let after_delete = storage.get_item("conf-same").unwrap().unwrap();
+    assert_eq!(
+        storage
+            .decrypt_e2ee_inline_item(&bundle.vmk, &after_delete, None)
+            .unwrap()
+            .content_inline
+            .as_deref(),
+        Some("SameConflictBody")
+    );
+
+    let local_edit_enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "orig-b",
+        "Orig B Offline",
+        Some("OfflineBodyB"),
+    )
+    .unwrap();
+    let mut local_edit_meta = local_edit_enc.encryption_meta.clone();
+    local_edit_meta.source_item_id = Some("orig-b".to_owned());
+    let mut push_conflict = make_item(
+        "push-conf-b",
+        Some("folder-b"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        local_edit_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    push_conflict.item.encryption_mode = EncryptionMode::E2eeV1;
+    push_conflict.item.encryption_meta = Some(serde_json::to_value(&local_edit_meta).unwrap());
+    push_conflict.item.ai_index_status = AiIndexStatus::Disabled;
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-rekey-push".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("orig-b".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({ "title": ENCRYPTED_TITLE_PLACEHOLDER })),
+                payload: None,
+            },
+            3_000,
+        )
+        .unwrap();
+
+    server
+        .state
+        .lock()
+        .unwrap()
+        .queued_push_failures
+        .push_back(MockHttpResponse::json(
+            409,
+            &json!({
+                "results": [{
+                    "client_mutation_id": "mut-rekey-push",
+                    "status": "conflict",
+                    "replayed": false,
+                    "entity_type": "item",
+                    "entity_id": "orig-b",
+                    "op": "upsert",
+                    "seq": 99,
+                    "base_revision": 1,
+                    "current_revision": 2,
+                    "conflict_item_id": "push-conf-b",
+                    "current_item": orig_b_detail,
+                    "conflict_item": push_conflict
+                }],
+                "conflicts": [],
+                "latest_seq": 99
+            }),
+        ));
+
+    let push_rep = engine.push_now().await.unwrap();
+    assert_eq!(push_rep.conflict_count, 1);
+    let push_rekeyed = storage.get_item("push-conf-b").unwrap().unwrap();
+    let push_rekeyed_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_value(push_rekeyed.encryption_meta.unwrap()).unwrap();
+    assert_eq!(push_rekeyed_meta.source_item_id, None);
+    assert_eq!(
+        decrypt_inline_item(
+            &bundle.vmk,
+            "push-conf-b",
+            push_rekeyed.content_inline.as_deref(),
+            &push_rekeyed_meta
+        )
+        .unwrap()
+        .content_inline
+        .as_deref(),
+        Some("OfflineBodyB")
+    );
+
     server.shutdown();
 }

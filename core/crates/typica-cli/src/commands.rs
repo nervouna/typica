@@ -655,7 +655,7 @@ async fn cmd_get(
         None
     };
 
-    let dec = decrypt_item_fields(vmk.as_ref(), &detail.item)?;
+    let dec = decrypt_item_fields(storage, vmk.as_ref(), &detail.item, None)?;
 
     if args.jsonpath.is_some()
         || args.xpath.is_some()
@@ -731,7 +731,7 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
         None
     };
 
-    let current = decrypt_item_fields(vmk.as_ref(), &existing.item)?;
+    let current = decrypt_item_fields(storage, vmk.as_ref(), &existing.item, None)?;
     let replace_content = read_text_source(args.content, args.file, args.stdin)?;
     let replace_range = match (args.replace_old, args.replace_new) {
         (Some(old_t), Some(new_t)) => Some((old_t, new_t)),
@@ -1367,7 +1367,7 @@ async fn cmd_export(
         {
             continue;
         }
-        let dec = decrypt_item_fields(vmk.as_ref(), &item)?;
+        let dec = decrypt_item_fields(&storage, vmk.as_ref(), &item, None)?;
         let detail = storage.get_item_detail(&item.id)?;
         let tags: Vec<String> = detail
             .map(|d| d.tags.into_iter().map(|t| t.name).collect())

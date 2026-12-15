@@ -22,6 +22,8 @@ pub enum StorageError {
     RevisionConflict { expected: u64, actual: u64 },
     #[error("validation error: {0}")]
     Validation(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error("duplicate client_mutation_id: {0}")]
     DuplicateMutationId(String),
     #[error("sha256 mismatch: expected {expected}, actual {actual}")]

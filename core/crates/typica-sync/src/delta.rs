@@ -9,12 +9,22 @@ use crate::reconcile::{
 use crate::types::{DeltaPageStats, DeltaPullReport};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
+use typica_crypto::VaultMasterKey;
 use typica_model::{BlobMeta, SyncDeltaResponse, SyncEntityType, SyncLogEntry, SyncOp};
 use typica_storage::Storage;
 
 pub fn apply_delta_page(
     storage: &Storage,
     delta: &SyncDeltaResponse,
+    now_ms: i64,
+) -> Result<DeltaPageStats, SyncError> {
+    apply_delta_page_with_vmk(storage, delta, None, now_ms)
+}
+
+pub fn apply_delta_page_with_vmk(
+    storage: &Storage,
+    delta: &SyncDeltaResponse,
+    vmk: Option<&VaultMasterKey>,
     now_ms: i64,
 ) -> Result<DeltaPageStats, SyncError> {
     for detail in &delta.entities.items {
@@ -61,6 +71,11 @@ pub fn apply_delta_page(
         upsert_item_detail_safely(storage, detail, now_ms)?;
     }
     sync_valid_outgoing_links(storage, &delta.entities.items)?;
+    if let Some(master_key) = vmk {
+        for detail in &delta.entities.items {
+            let _ = storage.rekey_verified_conflict_copy(master_key, &detail.item.id)?;
+        }
+    }
 
     let mut stats = DeltaPageStats {
         since_seq: delta.since_seq,
@@ -119,12 +134,22 @@ pub async fn pull_delta_once(
     config: &DeltaPullConfig,
     now_ms: i64,
 ) -> Result<(DeltaPageStats, bool), SyncError> {
+    pull_delta_once_with_vmk(client, storage, config, None, now_ms).await
+}
+
+pub async fn pull_delta_once_with_vmk(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &DeltaPullConfig,
+    vmk: Option<&VaultMasterKey>,
+    now_ms: i64,
+) -> Result<(DeltaPageStats, bool), SyncError> {
     let since_seq = storage.last_synced_seq()?;
     let delta = client
         .fetch_delta(since_seq, config.page_limit, config.folder_id.as_deref())
         .await?;
     let has_more = delta.has_more;
-    let stats = apply_delta_page(storage, &delta, now_ms)?;
+    let stats = apply_delta_page_with_vmk(storage, &delta, vmk, now_ms)?;
     Ok((stats, has_more))
 }
 
@@ -132,6 +157,15 @@ pub async fn pull_delta_all(
     client: &SyncHttpClient,
     storage: &Storage,
     config: &DeltaPullConfig,
+) -> Result<DeltaPullReport, SyncError> {
+    pull_delta_all_with_vmk(client, storage, config, None).await
+}
+
+pub async fn pull_delta_all_with_vmk(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &DeltaPullConfig,
+    vmk: Option<&VaultMasterKey>,
 ) -> Result<DeltaPullReport, SyncError> {
     let starting_seq = storage.last_synced_seq()?;
     let mut report = DeltaPullReport {
@@ -143,7 +177,8 @@ pub async fn pull_delta_all(
     loop {
         let before_seq = storage.last_synced_seq()?;
         let now_ms = current_epoch_ms();
-        let (page, has_more) = pull_delta_once(client, storage, config, now_ms).await?;
+        let (page, has_more) =
+            pull_delta_once_with_vmk(client, storage, config, vmk, now_ms).await?;
 
         report.pages_fetched += 1;
         report.latest_seq = page.latest_seq;
