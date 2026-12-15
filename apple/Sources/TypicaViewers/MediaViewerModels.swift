@@ -1,0 +1,510 @@
+import Foundation
+import Observation
+import TypicaCore
+
+public enum BlobTempFileStore {
+    public static func fileExtension(forMimeType mimeType: String, filename: String? = nil) -> String {
+        if let filename, !filename.isEmpty {
+            let ext = URL(fileURLWithPath: filename).pathExtension
+            if !ext.isEmpty {
+                return ext
+            }
+        }
+        let lowered = mimeType.lowercased()
+        switch lowered {
+        case "image/png": return "png"
+        case "image/jpeg": return "jpg"
+        case "image/webp": return "webp"
+        case "image/heic": return "heic"
+        case "image/gif": return "gif"
+        case "image/svg+xml": return "svg"
+        case "audio/m4a", "audio/mp4": return "m4a"
+        case "audio/mpeg": return "mp3"
+        case "audio/wav": return "wav"
+        case "audio/ogg": return "ogg"
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "video/webm": return "webm"
+        case "application/pdf": return "pdf"
+        case "text/csv": return "csv"
+        case "text/tab-separated-values": return "tsv"
+        case "application/x-ndjson", "application/jsonl": return "jsonl"
+        case "application/json": return "json"
+        case "application/xml", "text/xml": return "xml"
+        case "text/html": return "html"
+        default: return "bin"
+        }
+    }
+
+    public static func writeCachedFile(
+        data: Data,
+        itemId: String,
+        preferredExtension: String
+    ) -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-blob-preview", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safeId = itemId.replacingOccurrences(of: "/", with: "_")
+            let ext = preferredExtension.isEmpty ? "bin" : preferredExtension
+            let target = dir.appendingPathComponent("\(safeId).\(ext)", isDirectory: false)
+            try data.write(to: target, options: .atomic)
+            return target
+        } catch {
+            return nil
+        }
+    }
+}
+
+private enum SidecarPayloadCodec {
+    static func decodeObject(from text: String) -> [String: Any]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{"),
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    static func encodeObject(_ dict: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys, .prettyPrinted]),
+              let str = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return str
+    }
+}
+
+@MainActor
+@Observable
+public final class ImageViewerViewModel {
+    public var zoomScale: Double = 1.0
+    public var caption: String = ""
+    public var altText: String = ""
+    public var ocrText: String = ""
+    public var sourceURL: URL?
+    public private(set) var imageData: Data?
+    public private(set) var mimeType: String = "image/png"
+    public private(set) var blobSha256: String?
+
+    private var extraFields: [String: Any] = [:]
+
+    public init() {}
+
+    public func load(item: WorkspaceItem, cachedBlobData: Data?, contentOverride: String? = nil) {
+        mimeType = item.mimeType
+        blobSha256 = item.blobSha256
+        imageData = cachedBlobData
+        extraFields = [:]
+
+        let raw = contentOverride ?? item.contentInline ?? ""
+        if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
+            caption = (dict["caption"] as? String) ?? ""
+            altText = (dict["alt"] as? String) ?? (dict["alt_text"] as? String) ?? ""
+            ocrText = (dict["ocr_text"] as? String) ?? (dict["ocr"] as? String) ?? ""
+            if let urlStr = (dict["url"] as? String) ?? (dict["blob_url"] as? String) {
+                sourceURL = URL(string: urlStr)
+            } else {
+                sourceURL = nil
+            }
+            let known: Set<String> = ["caption", "alt", "alt_text", "ocr_text", "ocr", "url", "blob_url"]
+            for (k, v) in dict where !known.contains(k) {
+                extraFields[k] = v
+            }
+        } else {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+                sourceURL = URL(string: trimmed)
+                caption = ""
+            } else {
+                sourceURL = nil
+                caption = raw
+            }
+            altText = ""
+            ocrText = ""
+        }
+    }
+
+    public func zoomIn() {
+        zoomScale = min(8.0, zoomScale * 1.25)
+    }
+
+    public func zoomOut() {
+        zoomScale = max(0.25, zoomScale / 1.25)
+    }
+
+    public func resetZoom() {
+        zoomScale = 1.0
+    }
+
+    public func serializedContentInline() -> String {
+        var payload = extraFields
+        if !caption.isEmpty {
+            payload["caption"] = caption
+        }
+        if !altText.isEmpty {
+            payload["alt"] = altText
+        }
+        if !ocrText.isEmpty {
+            payload["ocr_text"] = ocrText
+        }
+        if let sourceURL {
+            payload["url"] = sourceURL.absoluteString
+        }
+        return SidecarPayloadCodec.encodeObject(payload)
+    }
+}
+
+public struct MediaTranscriptSegment: Identifiable, Hashable, Sendable {
+    public let id: Int
+    public let timestampSeconds: Double
+    public let formattedTimestamp: String
+    public let text: String
+
+    public init(id: Int, timestampSeconds: Double, formattedTimestamp: String, text: String) {
+        self.id = id
+        self.timestampSeconds = timestampSeconds
+        self.formattedTimestamp = formattedTimestamp
+        self.text = text
+    }
+}
+
+@MainActor
+@Observable
+public final class MediaPlayerViewModel {
+    public let kind: ItemKind
+    public var sourceURL: URL?
+    public var playbackURL: URL?
+    public var mediaURL: URL? {
+        get { playbackURL }
+        set { playbackURL = newValue }
+    }
+    public private(set) var isUsingLocalCache: Bool = false
+    public private(set) var playbackError: String?
+    public var currentTimeSeconds: Double = 0
+    public var durationSeconds: Double = 0
+    public var isPlaying: Bool = false
+    public var playbackRate: Float = 1.0
+    public var transcriptText: String = "" {
+        didSet {
+            segments = Self.parseTranscriptSegments(transcriptText)
+        }
+    }
+    public var notesText: String = ""
+    public private(set) var segments: [MediaTranscriptSegment] = []
+
+    private var extraFields: [String: Any] = [:]
+    private var sourceURLFieldKey: String = "url"
+
+    public init(kind: ItemKind) {
+        self.kind = kind
+    }
+
+    public func load(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, contentOverride: String? = nil) {
+        playbackError = nil
+        extraFields = [:]
+        sourceURL = nil
+        playbackURL = nil
+        sourceURLFieldKey = "url"
+        durationSeconds = 0
+        isUsingLocalCache = false
+
+        let raw = contentOverride ?? item.contentInline ?? ""
+        if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
+            transcriptText = (dict["transcript"] as? String) ?? ""
+            notesText = (dict["notes"] as? String) ?? ""
+            if let duration = dict["duration"] as? Double {
+                durationSeconds = duration
+            }
+            if let urlStr = dict["url"] as? String, let parsed = URL(string: urlStr) {
+                sourceURL = parsed
+                sourceURLFieldKey = "url"
+            } else if let streamStr = dict["stream_url"] as? String, let parsed = URL(string: streamStr) {
+                sourceURL = parsed
+                sourceURLFieldKey = "stream_url"
+            }
+            playbackURL = sourceURL
+            var known: Set<String> = ["transcript", "notes", "duration"]
+            if sourceURL != nil {
+                known.insert(sourceURLFieldKey)
+            }
+            for (k, v) in dict where !known.contains(k) {
+                extraFields[k] = v
+            }
+        } else {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
+                sourceURL = URL(string: trimmed)
+                playbackURL = sourceURL
+                transcriptText = ""
+                notesText = ""
+            } else {
+                transcriptText = raw
+                notesText = ""
+            }
+        }
+
+        if let sha256 = item.blobSha256,
+           let bridge,
+           let blobData = try? bridge.getCachedBlob(sha256: sha256) {
+            let ext = BlobTempFileStore.fileExtension(forMimeType: item.mimeType)
+            if let localURL = BlobTempFileStore.writeCachedFile(
+                data: blobData,
+                itemId: item.id,
+                preferredExtension: ext
+            ) {
+                playbackURL = localURL
+                isUsingLocalCache = true
+            }
+        }
+
+        segments = Self.parseTranscriptSegments(transcriptText)
+    }
+
+    public func seek(toSeconds seconds: Double) {
+        currentTimeSeconds = max(0, seconds)
+    }
+
+    public func insertTimestampAtCurrentTime() {
+        let stamp = Self.formatTimestamp(currentTimeSeconds)
+        if transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            transcriptText = "[\(stamp)] "
+        } else {
+            let suffix = transcriptText.hasSuffix("\n") ? "" : "\n"
+            transcriptText += "\(suffix)[\(stamp)] "
+        }
+    }
+
+    public func serializedContentInline() -> String {
+        var payload = extraFields
+        if let sourceURL, !sourceURL.isFileURL {
+            payload[sourceURLFieldKey] = sourceURL.absoluteString
+        }
+        if !transcriptText.isEmpty {
+            payload["transcript"] = transcriptText
+        }
+        if !notesText.isEmpty {
+            payload["notes"] = notesText
+        }
+        if durationSeconds > 0 {
+            payload["duration"] = durationSeconds
+        }
+        return SidecarPayloadCodec.encodeObject(payload)
+    }
+
+    public static func formatTimestamp(_ seconds: Double) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        let hrs = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hrs > 0 {
+            return String(format: "%02d:%02d:%02d", hrs, mins, secs)
+        }
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    public static func parseTranscriptSegments(_ text: String) -> [MediaTranscriptSegment] {
+        var parsed: [MediaTranscriptSegment] = []
+        let lines = text.components(separatedBy: .newlines)
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("["),
+                  let closeBracket = trimmed.firstIndex(of: "]") else {
+                continue
+            }
+            let stampStr = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closeBracket])
+            guard let seconds = parseTimestampSeconds(stampStr) else {
+                continue
+            }
+            let bodyStart = trimmed.index(after: closeBracket)
+            let body = trimmed[bodyStart...].trimmingCharacters(in: .whitespaces)
+            parsed.append(
+                MediaTranscriptSegment(
+                    id: idx,
+                    timestampSeconds: seconds,
+                    formattedTimestamp: stampStr,
+                    text: body
+                )
+            )
+        }
+        return parsed
+    }
+
+    private static func parseTimestampSeconds(_ raw: String) -> Double? {
+        let parts = raw.split(separator: ":").compactMap { Double($0) }
+        switch parts.count {
+        case 2:
+            return parts[0] * 60.0 + parts[1]
+        case 3:
+            return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+        default:
+            return nil
+        }
+    }
+}
+
+public struct CsvTableData: Equatable, Sendable {
+    public let headers: [String]
+    public let rows: [[String]]
+
+    public init(headers: [String], rows: [[String]]) {
+        self.headers = headers
+        self.rows = rows
+    }
+}
+
+public enum CsvTableParser {
+    public static func parse(_ text: String, delimiter: Character = ",") -> CsvTableData {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        var allRows: [[String]] = []
+        var currentRow: [String] = []
+        var currentField = ""
+        var inQuotes = false
+
+        let chars = Array(normalized)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuotes {
+                if ch == "\"" {
+                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                        currentField.append("\"")
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    currentField.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inQuotes = true
+                } else if ch == delimiter {
+                    currentRow.append(currentField)
+                    currentField = ""
+                } else if ch == "\n" {
+                    currentRow.append(currentField)
+                    if !(currentRow.count == 1 && currentRow[0].isEmpty) {
+                        allRows.append(currentRow)
+                    }
+                    currentRow = []
+                    currentField = ""
+                } else {
+                    currentField.append(ch)
+                }
+            }
+            i += 1
+        }
+
+        if !currentField.isEmpty || !currentRow.isEmpty {
+            currentRow.append(currentField)
+            allRows.append(currentRow)
+        }
+
+        guard let first = allRows.first else {
+            return CsvTableData(headers: [], rows: [])
+        }
+        return CsvTableData(headers: first, rows: Array(allRows.dropFirst()))
+    }
+}
+
+public enum FilePreviewKind: String, Equatable, Sendable {
+    case pdf
+    case csv
+    case text
+    case binary
+}
+
+@MainActor
+@Observable
+public final class FileViewerViewModel {
+    public private(set) var previewKind: FilePreviewKind = .binary
+    public var filename: String = ""
+    public private(set) var mimeType: String = "application/octet-stream"
+    public private(set) var byteSize: Int = 0
+    public var notesText: String = ""
+    public private(set) var csvData: CsvTableData?
+    public private(set) var textPreview: String?
+    public private(set) var fileData: Data?
+    public private(set) var localFileURL: URL?
+
+    private var extraFields: [String: Any] = [:]
+
+    public init() {}
+
+    public func load(
+        item: WorkspaceItem,
+        cachedBlobData: Data?,
+        mimeTypeOverride: String? = nil,
+        contentOverride: String? = nil
+    ) {
+        let effectiveMime = (mimeTypeOverride ?? item.mimeType).lowercased()
+        mimeType = effectiveMime
+        extraFields = [:]
+        csvData = nil
+        textPreview = nil
+        localFileURL = nil
+        fileData = cachedBlobData
+
+        let raw = contentOverride ?? item.contentInline ?? ""
+        if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
+            filename = (dict["filename"] as? String) ?? item.title
+            notesText = (dict["notes"] as? String) ?? ""
+            let known: Set<String> = ["filename", "notes"]
+            for (k, v) in dict where !known.contains(k) {
+                extraFields[k] = v
+            }
+        } else {
+            filename = item.title
+            notesText = raw
+        }
+
+        let effectiveData: Data? = cachedBlobData ?? (raw.isEmpty || SidecarPayloadCodec.decodeObject(from: raw) != nil ? nil : raw.data(using: .utf8))
+        byteSize = effectiveData?.count ?? 0
+        fileData = effectiveData
+
+        if let effectiveData {
+            let ext = BlobTempFileStore.fileExtension(forMimeType: effectiveMime, filename: filename)
+            localFileURL = BlobTempFileStore.writeCachedFile(
+                data: effectiveData,
+                itemId: item.id,
+                preferredExtension: ext
+            )
+        }
+
+        let loweredName = filename.lowercased()
+        if effectiveMime == "application/pdf" || loweredName.hasSuffix(".pdf") {
+            previewKind = .pdf
+        } else if effectiveMime.contains("csv") || effectiveMime.contains("tab-separated") || loweredName.hasSuffix(".csv") || loweredName.hasSuffix(".tsv") {
+            previewKind = .csv
+            if let data = effectiveData, let text = String(data: data, encoding: .utf8) {
+                let delimiter: Character = (effectiveMime.contains("tab-separated") || loweredName.hasSuffix(".tsv")) ? "\t" : ","
+                csvData = CsvTableParser.parse(text, delimiter: delimiter)
+            }
+        } else if effectiveMime.hasPrefix("text/") || effectiveMime.contains("json") || effectiveMime.contains("xml") {
+            previewKind = .text
+            if let data = effectiveData {
+                textPreview = String(data: data, encoding: .utf8)
+            }
+        } else if let data = effectiveData, let utf8 = String(data: data, encoding: .utf8), !utf8.contains("\0") {
+            previewKind = .text
+            textPreview = utf8
+        } else {
+            previewKind = .binary
+        }
+    }
+
+    public func serializedContentInline() -> String {
+        var payload = extraFields
+        if !filename.isEmpty {
+            payload["filename"] = filename
+        }
+        if !notesText.isEmpty {
+            payload["notes"] = notesText
+        }
+        return SidecarPayloadCodec.encodeObject(payload)
+    }
+}

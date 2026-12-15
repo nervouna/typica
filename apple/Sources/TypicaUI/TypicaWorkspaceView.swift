@@ -1,6 +1,7 @@
 import SwiftUI
 import TypicaCore
 import TypicaEditor
+import TypicaViewers
 
 public struct TypicaWorkspaceView: View {
     @Bindable var store: TypicaWorkspaceStore
@@ -463,7 +464,7 @@ public struct TypicaWorkspaceView: View {
                                 )
                                 .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else {
+                            } else if detail.item.kind == .plaintext {
                                 TextEditor(text: $layout.editorContentDraft)
                                     .font(.body)
                                     .focused($isDetailEditorFocused)
@@ -478,6 +479,28 @@ public struct TypicaWorkspaceView: View {
                                             isDetailEditorFocused = true
                                         }
                                     }
+                            } else {
+                                TypicaViewerRouterView(
+                                    detail: detail,
+                                    contentDraft: $layout.editorContentDraft,
+                                    bridge: store.bridge,
+                                    theme: store.activeTheme,
+                                    onUpdateTags: { updatedTags in
+                                        let isDirty = layout.isEditorDraftDirty
+                                        if let updated = try? store.updateSelectedItem(
+                                            title: isDirty ? layout.editorTitleDraft : nil,
+                                            content: isDirty ? layout.editorContentDraft : nil,
+                                            tagNames: updatedTags,
+                                            baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+                                        ) {
+                                            layout.applyItemDetail(updated)
+                                        }
+                                    },
+                                    onOpenLinkedItem: { targetItemId in
+                                        selectItem(targetItemId)
+                                    }
+                                )
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
                         }
                         .padding(16)

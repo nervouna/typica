@@ -308,6 +308,26 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public func getCachedBlob(sha256: String) throws -> Data? {
+        try Self.mapFfiCall {
+            try workspace.getCachedBlob(sha256: sha256)
+        }
+    }
+
+    public func putCachedBlob(
+        expectedSha256: String,
+        bytes: Data,
+        pinned: Bool = false
+    ) throws {
+        try Self.mapFfiCall {
+            try workspace.putCachedBlob(
+                expectedSha256: expectedSha256,
+                bytes: bytes,
+                pinned: pinned
+            )
+        }
+    }
+
     public func backgroundSnapshot(recentLimit: UInt32 = 50) async throws -> WorkspaceColdStartSnapshot {
         try await Task.detached(priority: .userInitiated) {
             try self.loadColdStartSnapshot(recentLimit: recentLimit).snapshot
