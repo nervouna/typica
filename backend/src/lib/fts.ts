@@ -7,6 +7,69 @@ export type FtsItemInput = {
   deleted_at: number | null;
 };
 
+const CJK_CHAR_REGEX = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const WORD_OR_NUMBER_REGEX = /[\p{L}\p{N}]/u;
+
+type TextSegment = {
+  text: string;
+  isCjk: boolean;
+};
+
+function segmentCjkRuns(input: string): TextSegment[] {
+  const segments: TextSegment[] = [];
+  let currentText = "";
+  let currentIsCjk: boolean | null = null;
+
+  for (const ch of input) {
+    const isCjk = CJK_CHAR_REGEX.test(ch);
+    if (currentIsCjk === null || currentIsCjk === isCjk) {
+      currentText += ch;
+      currentIsCjk = isCjk;
+    } else {
+      segments.push({ text: currentText, isCjk: currentIsCjk });
+      currentText = ch;
+      currentIsCjk = isCjk;
+    }
+  }
+
+  if (currentText.length > 0 && currentIsCjk !== null) {
+    segments.push({ text: currentText, isCjk: currentIsCjk });
+  }
+
+  return segments;
+}
+
+export function extractCjkBigrams(input: string): string[] {
+  if (!input) {
+    return [];
+  }
+  const bigrams: string[] = [];
+  for (const seg of segmentCjkRuns(input)) {
+    if (!seg.isCjk) {
+      continue;
+    }
+    const chars = Array.from(seg.text);
+    if (chars.length < 2) {
+      continue;
+    }
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      bigrams.push(chars[i] + chars[i + 1]);
+    }
+  }
+  return bigrams;
+}
+
+export function augmentTextWithCjkBigrams(input: string): string {
+  if (!input) {
+    return "";
+  }
+  const bigrams = extractCjkBigrams(input);
+  if (bigrams.length === 0) {
+    return input;
+  }
+  return `${input} ${bigrams.join(" ")}`;
+}
+
 export async function loadItemTagNames(db: D1Database, itemId: string): Promise<string[]> {
   const rows = await db
     .prepare(
@@ -53,6 +116,11 @@ export function buildFtsSyncStatementsFromPlan(
     return statements;
   }
 
+  const title = augmentTextWithCjkBigrams(item.title);
+  const content = augmentTextWithCjkBigrams(item.content_inline ?? "");
+  const extractedText = augmentTextWithCjkBigrams(item.extracted_text ?? "");
+  const tagsText = augmentTextWithCjkBigrams(tagNames.join(" "));
+
   statements.push(
     existsCondition
       ? db
@@ -61,10 +129,10 @@ export function buildFtsSyncStatementsFromPlan(
           )
           .bind(
             item.id,
-            item.title,
-            item.content_inline ?? "",
-            item.extracted_text ?? "",
-            tagNames.join(" "),
+            title,
+            content,
+            extractedText,
+            tagsText,
             ...existsCondition.bindings,
           )
       : db
@@ -73,10 +141,10 @@ export function buildFtsSyncStatementsFromPlan(
           )
           .bind(
             item.id,
-            item.title,
-            item.content_inline ?? "",
-            item.extracted_text ?? "",
-            tagNames.join(" "),
+            title,
+            content,
+            extractedText,
+            tagsText,
           ),
   );
 
@@ -93,13 +161,39 @@ export async function buildFtsSyncStatements(
 }
 
 export function buildFtsMatchQuery(raw: string): string | null {
-  const tokens = raw
+  const rawTokens = raw
     .trim()
     .split(/\s+/)
-    .map((token) => token.replace(/"/g, "").trim())
+    .map((token) => token.replace(/["*]/g, "").trim())
     .filter((token) => token.length > 0);
-  if (tokens.length === 0) {
+
+  if (rawTokens.length === 0) {
     return null;
   }
-  return tokens.map((token) => `"${token}"`).join(" ");
+
+  const ftsTerms: string[] = [];
+  for (const token of rawTokens) {
+    for (const seg of segmentCjkRuns(token)) {
+      if (seg.isCjk) {
+        const chars = Array.from(seg.text);
+        if (chars.length === 1) {
+          ftsTerms.push(`"${chars[0]}"*`);
+        } else {
+          const bigrams: string[] = [];
+          for (let i = 0; i < chars.length - 1; i += 1) {
+            bigrams.push(`"${chars[i]}${chars[i + 1]}"`);
+          }
+          ftsTerms.push(`((${bigrams.join(" AND ")}) OR "${seg.text}"*)`);
+        }
+      } else if (WORD_OR_NUMBER_REGEX.test(seg.text)) {
+        ftsTerms.push(`"${seg.text}"`);
+      }
+    }
+  }
+
+  if (ftsTerms.length === 0) {
+    return null;
+  }
+
+  return ftsTerms.join(" AND ");
 }

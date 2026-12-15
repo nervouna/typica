@@ -1,5 +1,6 @@
 import { ulid } from "ulidx";
 import { z } from "zod";
+import { enqueueAiReindex } from "../ai/pipeline";
 import { hasScope, isFolderAllowed, type AuthContext } from "../auth/index";
 import { buildFtsSyncStatements, buildFtsSyncStatementsFromPlan, prepareFtsSyncPlan } from "../lib/fts";
 import {
@@ -492,7 +493,7 @@ async function createConflictCopyItem(
   const currentItemPayload = existing ? { ...serializeItemBase(existing), tags: currentTags } : null;
   const currentRevision = existing?.revision ?? 0;
 
-  return runWithSyncSeqs(env, 1 + mutatedTagIds.length, async (seqs) => {
+  const conflictResult = await runWithSyncSeqs(env, 1 + mutatedTagIds.length, async (seqs) => {
     const tagSyncEntries = buildTagSyncEntries(mutatedTagIds, seqs, now);
     const conflictSeq = seqs[seqs.length - 1];
     const conflictSyncEntry: SyncLogEntryInput = {
@@ -570,6 +571,8 @@ async function createConflictCopyItem(
 
     return { value: result, broadcasts: [...tagSyncEntries, conflictSyncEntry] };
   });
+  await enqueueAiReindex(env, conflictRow, "sync_push");
+  return conflictResult;
 }
 
 async function recordItemDeleteConflict(
@@ -825,7 +828,7 @@ async function createItemMutation(
   };
 
   try {
-    return await runWithSyncSeqs(env, 1 + tagResolution.mutatedTagIds.length, async (seqs) => {
+    const createdResult = await runWithSyncSeqs(env, 1 + tagResolution.mutatedTagIds.length, async (seqs) => {
       const tagSyncEntries = buildTagSyncEntries(tagResolution.mutatedTagIds, seqs, now);
       const itemSeq = seqs[seqs.length - 1];
       const itemSyncEntry: SyncLogEntryInput = {
@@ -890,6 +893,8 @@ async function createItemMutation(
       ]);
       return { value: result, broadcasts: [...tagSyncEntries, itemSyncEntry] };
     });
+    await enqueueAiReindex(env, createdRow, "sync_push");
+    return createdResult;
   } catch (error) {
     const replay = await lookupStoredMutation(env.DB, auth, mutation.client_mutation_id);
     if (replay) {
@@ -1168,6 +1173,7 @@ async function updateItemMutation(
         now,
       });
     }
+    await enqueueAiReindex(env, updatedRow, "sync_push");
     return applied;
   } catch (error) {
     const replay = await lookupStoredMutation(env.DB, auth, mutation.client_mutation_id);

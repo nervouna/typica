@@ -1,11 +1,15 @@
 import { Hono } from "hono";
+import { processAiQueueBatch } from "./ai/pipeline";
 import type { AppEnv } from "./auth/index";
+import { aiRoutes } from "./routes/ai";
 import { authRoutes } from "./routes/auth";
 import { blobRoutes } from "./routes/blobs";
 import { configRoutes } from "./routes/config";
 import { folderRoutes } from "./routes/folders";
 import { graphRoutes } from "./routes/graph";
 import { itemRoutes } from "./routes/items";
+import { mcpRoutes } from "./routes/mcp";
+import { searchRoutes } from "./routes/search";
 import { publicShareRoutes, shareApiRoutes } from "./routes/shares";
 import { syncRoutes } from "./routes/sync";
 import { tagRoutes } from "./routes/tags";
@@ -49,22 +53,23 @@ app.route("/v1/auth", authRoutes);
 app.route("/v1/folders", folderRoutes);
 app.route("/v1/tags", tagRoutes);
 app.route("/v1/items", itemRoutes);
+app.route("/v1/search", searchRoutes);
+app.route("/v1/ai", aiRoutes);
 app.route("/v1/graph", graphRoutes);
 app.route("/v1/blobs", blobRoutes);
 app.route("/v1/config", configRoutes);
 app.route("/v1/shares", shareApiRoutes);
 app.route("/s", publicShareRoutes);
+app.route("/mcp", mcpRoutes);
 app.route("/v1/sync", syncRoutes);
 
 export default {
   fetch: app.fetch,
   async queue(
     batch: MessageBatch<unknown>,
-    _env: Cloudflare.Env,
+    env: Cloudflare.Env,
     _ctx: ExecutionContext,
   ): Promise<void> {
-    for (const message of batch.messages) {
-      message.ack();
-    }
+    await processAiQueueBatch(batch, env);
   },
 } satisfies ExportedHandler<Cloudflare.Env>;

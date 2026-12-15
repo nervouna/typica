@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { ulid } from "ulidx";
 import { z } from "zod";
+import { enqueueAiReindex } from "../ai/pipeline";
 import {
   hasScope,
   isFolderAllowed,
@@ -363,6 +364,9 @@ itemRoutes.post(
     });
 
     const created = await fetchItemRow(c.env.DB, itemId);
+    if (created) {
+      await enqueueAiReindex(c.env, created, "create");
+    }
     return c.json(await buildFullItemResponse(c.env.DB, created!, auth), 201);
   },
 );
@@ -658,6 +662,9 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   }
 
   const updated = await fetchItemRow(c.env.DB, itemId);
+  if (updated) {
+    await enqueueAiReindex(c.env, updated, "update");
+  }
   return c.json(await buildFullItemResponse(c.env.DB, updated!, auth));
 });
 
@@ -941,6 +948,9 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   }
 
   const restored = await fetchItemRow(c.env.DB, itemId);
+  if (restored) {
+    await enqueueAiReindex(c.env, restored, "restore");
+  }
   return c.json(await buildFullItemResponse(c.env.DB, restored!, auth));
 });
 
