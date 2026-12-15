@@ -1,0 +1,324 @@
+{
+  "schemaVersion": "1.0.0",
+  "protocolVersion": "2025-03-26",
+  "serverInfo": {
+    "name": "typica",
+    "version": "0.1.0"
+  },
+  "tools": [
+    {
+      "name": "search_items",
+      "description": "Hybrid search across non-E2EE items using D1 FTS5 (with CJK bigrams) and Vectorize cosine similarity fused via Reciprocal Rank Fusion (RRF). Returns compact snippets, relevance scores, and item IDs.",
+      "requiredScopes": ["search"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "description": "Search query text (English, CJK, or mixed)." },
+          "mode": { "type": "string", "enum": ["hybrid", "keyword", "semantic"], "default": "hybrid" },
+          "kind": {
+            "oneOf": [
+              { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml", "image", "audio", "video", "file"] },
+              { "type": "array", "items": { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml", "image", "audio", "video", "file"] } }
+            ]
+          },
+          "folder_id": { "type": "string" },
+          "folder": { "type": "string", "description": "Alias for folder_id." },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "date_range": {
+            "type": "object",
+            "properties": {
+              "from": { "type": ["number", "string"] },
+              "to": { "type": ["number", "string"] },
+              "field": { "type": "string", "enum": ["created_at", "updated_at"], "default": "updated_at" }
+            }
+          },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
+          "offset": { "type": "integer", "minimum": 0, "default": 0 }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_item",
+      "description": "Fetches item metadata and content for a non-E2EE item. Large content is automatically truncated with explicit offset/limit pagination hints.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "offset": { "type": "integer", "minimum": 0, "default": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 16384 }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read_item_slice",
+      "description": "Context-safe reader for large text, Markdown, JSON, JSONL, and XML items supporting line ranges, JSONPath queries, JSONL filters/projections, and XPath-like XML node queries.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "mode": { "type": "string", "enum": ["lines", "jsonpath", "jsonl", "xml"] },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 },
+          "max_lines": { "type": "integer", "minimum": 1, "maximum": 10000 },
+          "jsonpath": { "type": "string", "minLength": 1 },
+          "xpath": { "type": "string", "minLength": 1 },
+          "fields": { "type": "array", "items": { "type": "string" } },
+          "filters": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "field": { "type": "string" },
+                "op": { "type": "string", "enum": ["eq", "neq", "contains", "gt", "gte", "lt", "lte", "in", "exists"] },
+                "value": {}
+              },
+              "required": ["field", "op"]
+            }
+          },
+          "where": { "type": "object" },
+          "offset": { "type": "integer", "minimum": 0, "default": 0 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_items",
+      "description": "Lists non-E2EE items in the workspace with optional folder, kind, tag, and pinned filters.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "folder_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml", "image", "audio", "video", "file"] },
+          "tag": { "type": "string" },
+          "pinned": { "type": "boolean" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
+          "offset": { "type": "integer", "minimum": 0, "default": 0 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_folders",
+      "description": "Lists workspace folders accessible to the token.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "parent_id": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_tags",
+      "description": "Lists active tags in the workspace.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "q": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_item",
+      "description": "Creates a new non-E2EE item (markdown, plaintext, link, html, json, jsonl, xml, or media reference) and records revision 1 tagged mcp:<token_name>.",
+      "requiredScopes": ["items:write"],
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "folder_id": { "type": ["string", "null"] },
+          "kind": { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml", "image", "audio", "video", "file"] },
+          "mime_type": { "type": "string" },
+          "title": { "type": "string", "default": "" },
+          "content_inline": { "type": ["string", "null"] },
+          "blob_sha256": { "type": ["string", "null"] },
+          "metadata": { "type": "object" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "pinned": { "type": "boolean", "default": false }
+        },
+        "required": ["kind"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "update_item",
+      "description": "Updates a non-E2EE item via full replace or targeted patch (append, prepend, replace_range, json_patch) and records a revision tagged mcp:<token_name>.",
+      "requiredScopes": ["items:write"],
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "base_revision": { "type": "integer", "minimum": 1 },
+          "mode": { "type": "string", "enum": ["replace", "append", "prepend", "replace_range", "json_patch"], "default": "replace" },
+          "folder_id": { "type": ["string", "null"] },
+          "kind": { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml", "image", "audio", "video", "file"] },
+          "mime_type": { "type": "string" },
+          "title": { "type": "string" },
+          "content_inline": { "type": ["string", "null"] },
+          "content": { "type": "string" },
+          "start_line": { "type": "integer", "minimum": 1 },
+          "end_line": { "type": "integer", "minimum": 1 },
+          "patch": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": { "type": "string", "enum": ["add", "remove", "replace", "move", "copy", "test"] },
+                "path": { "type": "string" },
+                "from": { "type": "string" },
+                "value": {}
+              },
+              "required": ["op", "path"]
+            }
+          },
+          "metadata": { "type": "object" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "pinned": { "type": "boolean" }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "delete_item",
+      "description": "Soft-deletes a non-E2EE item (recoverable via UI/API; permanent deletion is disallowed via MCP).",
+      "requiredScopes": ["items:write"],
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_backlinks",
+      "description": "Traverses incoming backlinks and outgoing references/embeds for a non-E2EE item.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_revisions",
+      "description": "Lists revision history entries for a non-E2EE item.",
+      "requiredScopes": ["items:read"],
+      "annotations": {
+        "readOnlyHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+        },
+        "required": ["id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "restore_revision",
+      "description": "Restores a non-E2EE item to a prior non-E2EE revision, creating a new revision tagged mcp:<token_name>.",
+      "requiredScopes": ["items:write"],
+      "annotations": {
+        "readOnlyHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "revision": { "type": "integer", "minimum": 1 },
+          "base_revision": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["id", "revision"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "resources": [
+    {
+      "uri": "typica://items/{id}",
+      "name": "Item Document",
+      "description": "Direct URI reading of any non-E2EE item.",
+      "mimeType": "application/json",
+      "requiredScopes": ["items:read"]
+    },
+    {
+      "uri": "typica://folders/{id}",
+      "name": "Folder Listing",
+      "description": "Folder metadata and non-E2EE items inside the folder.",
+      "mimeType": "application/json",
+      "requiredScopes": ["items:read"]
+    },
+    {
+      "uri": "typica://recent",
+      "name": "Recent Items Digest",
+      "description": "Recently modified non-E2EE items digest.",
+      "mimeType": "application/json",
+      "requiredScopes": ["items:read"]
+    }
+  ],
+  "resourceTemplates": [
+    {
+      "uriTemplate": "typica://items/{id}",
+      "name": "Item Document",
+      "description": "Direct URI reading of any non-E2EE item.",
+      "mimeType": "application/json"
+    },
+    {
+      "uriTemplate": "typica://folders/{id}",
+      "name": "Folder Listing",
+      "description": "Folder metadata and non-E2EE items inside the folder.",
+      "mimeType": "application/json"
+    }
+  ]
+}
