@@ -14,6 +14,33 @@ public enum TypicaAttributedKeys {
     public static let cjkLatinSpacing = NSAttributedString.Key("io.damao.typica.cjkLatinSpacing")
 }
 
+struct MarkdownStyledSpanWindow: Equatable, Sendable {
+    static let minSelectionRefreshDistance = 1_024
+
+    let coveredRange: ClosedRange<Int>
+    let anchorSelection: ClosedRange<Int>
+    let hasDroppedOverlappingSpans: Bool
+
+    func needsRefresh(for selection: NSRange, utf16Length: Int) -> Bool {
+        let selStart = max(0, min(selection.location, utf16Length))
+        let selEnd = selection.length > 0
+            ? max(selStart, min(selection.location + selection.length - 1, utf16Length))
+            : selStart
+        if !hasDroppedOverlappingSpans && (selStart < coveredRange.lowerBound || selEnd > coveredRange.upperBound) {
+            return true
+        }
+        let movedDistance = max(
+            abs(selStart - anchorSelection.lowerBound),
+            abs(selEnd - anchorSelection.upperBound)
+        )
+        let threshold = max(
+            Self.minSelectionRefreshDistance,
+            (coveredRange.upperBound - coveredRange.lowerBound) / 4
+        )
+        return movedDistance >= threshold
+    }
+}
+
 @MainActor
 public final class MarkdownAttributeMapper {
     public static let maxLivePreviewUTF16Length = 262_144
@@ -21,6 +48,7 @@ public final class MarkdownAttributeMapper {
     public static let maxLinkBracketDepth = 32
     public static let maxLinkSyntaxScanUTF16 = 16_384
     public static let maxCjkAutoSpacingBoundaries = 4_096
+    static let spanWindowRadius = 16_384
 
     public init() {}
 
@@ -73,17 +101,32 @@ public final class MarkdownAttributeMapper {
         theme: WorkspaceTheme,
         activeSelection: NSRange
     ) -> NSAttributedString {
+        attributedStringWithWindow(
+            for: source,
+            document: document,
+            theme: theme,
+            activeSelection: activeSelection
+        ).attributed
+    }
+
+    func attributedStringWithWindow(
+        for source: String,
+        document: FfiMarkdownDocument? = nil,
+        theme: WorkspaceTheme,
+        activeSelection: NSRange
+    ) -> (attributed: NSAttributedString, window: MarkdownStyledSpanWindow?) {
         let result = NSMutableAttributedString(string: source)
         let totalLen = (source as NSString).length
+        var spanWindow: MarkdownStyledSpanWindow?
         result.beginEditing()
         applyBaseAttributes(to: result, source: source, theme: theme)
         if totalLen > 0, totalLen <= Self.maxLivePreviewUTF16Length {
             let doc = document ?? FfiMarkdownDocument.parse(source: source)
-            applyMarkdownSpans(to: result, source: source, document: doc, theme: theme, activeSelection: activeSelection)
+            spanWindow = applyMarkdownSpans(to: result, source: source, document: doc, theme: theme, activeSelection: activeSelection)
             applyCjkLatinKerningIfNeeded(to: result, source: source, typography: theme.typography)
         }
         result.endEditing()
-        return result
+        return (result, spanWindow)
     }
 
     public func applyAttributes(
@@ -93,26 +136,46 @@ public final class MarkdownAttributeMapper {
         activeSelection: NSRange,
         preservingMarkedRange markedRange: NSRange? = nil
     ) {
+        _ = applyAttributesWithWindow(
+            to: textStorage,
+            document: document,
+            theme: theme,
+            activeSelection: activeSelection,
+            preservingMarkedRange: markedRange
+        )
+    }
+
+    func applyAttributesWithWindow(
+        to textStorage: NSTextStorage,
+        document: FfiMarkdownDocument?,
+        theme: WorkspaceTheme,
+        activeSelection: NSRange,
+        preservingMarkedRange markedRange: NSRange? = nil
+    ) -> MarkdownStyledSpanWindow? {
         let source = textStorage.string
         let length = (source as NSString).length
         guard length > 0 else {
-            return
+            return nil
         }
 
         let targetAttr: NSAttributedString
+        let spanWindow: MarkdownStyledSpanWindow?
         if length <= Self.maxLivePreviewUTF16Length {
-            targetAttr = attributedString(
+            let mapped = attributedStringWithWindow(
                 for: source,
                 document: document,
                 theme: theme,
                 activeSelection: activeSelection
             )
+            targetAttr = mapped.attributed
+            spanWindow = mapped.window
         } else {
             let baseOnly = NSMutableAttributedString(string: source)
             baseOnly.beginEditing()
             applyBaseAttributes(to: baseOnly, source: source, theme: theme)
             baseOnly.endEditing()
             targetAttr = baseOnly
+            spanWindow = nil
         }
 
         textStorage.beginEditing()
@@ -149,6 +212,7 @@ public final class MarkdownAttributeMapper {
                 textStorage.setAttributes(attrs, range: suffix)
             }
         }
+        return spanWindow
     }
 
     public static func cjkLatinBoundaryLocations(in text: String) -> [Int] {
@@ -263,17 +327,18 @@ public final class MarkdownAttributeMapper {
         }
     }
 
+    @discardableResult
     private func applyMarkdownSpans(
         to attr: NSMutableAttributedString,
         source: String,
         document: FfiMarkdownDocument,
         theme: WorkspaceTheme,
         activeSelection: NSRange
-    ) {
+    ) -> MarkdownStyledSpanWindow? {
         let ns = source as NSString
         let totalLen = ns.length
         guard totalLen > 0 else {
-            return
+            return nil
         }
 
         let lineStarts = computeLineStarts(ns)
@@ -304,19 +369,42 @@ public final class MarkdownAttributeMapper {
 
         let allSpans = document.spans()
         let spansToApply: [FfiMarkdownSpan]
+        let spanWindow: MarkdownStyledSpanWindow?
         if allSpans.count > Self.maxStyledSpans {
-            let windowRadius = 16_384
-            let windowStart = max(0, clampedLoc - windowRadius)
-            let windowEnd = min(totalLen, activeEndLoc + windowRadius)
+            let windowStart = max(0, clampedLoc - Self.spanWindowRadius)
+            let windowEnd = min(totalLen, activeEndLoc + Self.spanWindowRadius)
             let visibleSpans = document.spansInUtf16Range(start: UInt32(windowStart), end: UInt32(windowEnd))
-            spansToApply = Self.prioritizedSpans(
+            let prioritized = Self.prioritizedSpans(
                 from: visibleSpans,
                 selectionStart: clampedLoc,
                 selectionEnd: activeEndLoc,
                 limit: Self.maxStyledSpans
             )
+            spansToApply = prioritized.spans
+            let coveredRange: ClosedRange<Int>
+            let hasDroppedOverlappingSpans: Bool
+            if let firstDroppedDistance = prioritized.firstDroppedDistance {
+                if firstDroppedDistance == 0 {
+                    coveredRange = clampedLoc...activeEndLoc
+                    hasDroppedOverlappingSpans = true
+                } else {
+                    let coveredStart = max(windowStart, clampedLoc - firstDroppedDistance)
+                    let coveredEnd = min(windowEnd, activeEndLoc + firstDroppedDistance)
+                    coveredRange = coveredStart...coveredEnd
+                    hasDroppedOverlappingSpans = false
+                }
+            } else {
+                coveredRange = windowStart...windowEnd
+                hasDroppedOverlappingSpans = false
+            }
+            spanWindow = MarkdownStyledSpanWindow(
+                coveredRange: coveredRange,
+                anchorSelection: clampedLoc...activeEndLoc,
+                hasDroppedOverlappingSpans: hasDroppedOverlappingSpans
+            )
         } else {
             spansToApply = allSpans
+            spanWindow = nil
         }
 
         for ffiSpan in spansToApply {
@@ -679,6 +767,7 @@ public final class MarkdownAttributeMapper {
                 break
             }
         }
+        return spanWindow
     }
 
     private func applyFontTrait(
@@ -1012,11 +1101,11 @@ public final class MarkdownAttributeMapper {
         selectionStart: Int,
         selectionEnd: Int,
         limit: Int
-    ) -> [FfiMarkdownSpan] {
+    ) -> (spans: [FfiMarkdownSpan], firstDroppedDistance: Int?) {
         guard visibleSpans.count > limit else {
-            return visibleSpans
+            return (visibleSpans, nil)
         }
-        let selected = visibleSpans
+        let sorted = visibleSpans
             .enumerated()
             .sorted { lhs, rhs in
                 let distL = spanDistance(lhs.element, selectionStart: selectionStart, selectionEnd: selectionEnd)
@@ -1032,9 +1121,15 @@ public final class MarkdownAttributeMapper {
                 }
                 return lhs.offset < rhs.offset
             }
+        let firstDroppedDistance = spanDistance(
+            sorted[limit].element,
+            selectionStart: selectionStart,
+            selectionEnd: selectionEnd
+        )
+        let selected = sorted
             .prefix(limit)
             .sorted { $0.offset < $1.offset }
-        return selected.map(\.element)
+        return (selected.map(\.element), firstDroppedDistance)
     }
 
     private static func spanDistance(

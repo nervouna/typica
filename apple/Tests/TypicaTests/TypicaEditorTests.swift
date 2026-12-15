@@ -1333,4 +1333,216 @@ final class TypicaEditorTests: XCTestCase {
         ) as? String
         XCTAssertEqual(trailingEmphasisRole, MarkdownSpanRole.emphasis.rawIdentifier)
     }
+
+    func testWithinLineSelectionMovementRefreshesWindowedMarkdownSpans() throws {
+        let source = String(repeating: "*a* ", count: 5_000)
+        XCTAssertFalse(source.contains("\n"))
+        let doc = FfiMarkdownDocument.parse(source: source)
+        XCTAssertGreaterThan(doc.spans().count, MarkdownAttributeMapper.maxStyledSpans)
+
+        let ns = source as NSString
+        let lastEmphasisRange = ns.range(of: "*a*", options: .backwards)
+        XCTAssertNotEqual(lastEmphasisRange.location, NSNotFound)
+        let trailingCaret = lastEmphasisRange.location + 1
+
+        #if canImport(AppKit)
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: source,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        container.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        let coordinator = MacTextViewRepresentable.Coordinator(
+            itemId: "within-line-windowed",
+            initialText: source,
+            theme: .fallbackLight,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        coordinator.attach(container: container)
+        coordinator.update(
+            itemId: "within-line-windowed",
+            text: source,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+
+        let storage = try XCTUnwrap(container.textView.textStorage)
+        XCTAssertNil(storage.attribute(TypicaAttributedKeys.markdownRole, at: trailingCaret, effectiveRange: nil))
+
+        let restylesBeforeSmallMove = coordinator.restyleCount
+        container.textView.setSelectedRange(NSRange(location: 1, length: 0))
+        coordinator.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: container.textView)
+        )
+        XCTAssertEqual(coordinator.restyleCount, restylesBeforeSmallMove)
+
+        container.textView.setSelectedRange(NSRange(location: ns.length, length: 0))
+        coordinator.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: container.textView)
+        )
+        XCTAssertEqual(coordinator.restyleCount, restylesBeforeSmallMove + 1)
+
+        let trailingRole = storage.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: trailingCaret,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(trailingRole, MarkdownSpanRole.emphasis.rawIdentifier)
+        let trailingFont = storage.attribute(.font, at: trailingCaret, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertTrue(trailingFont?.fontDescriptor.symbolicTraits.contains(.italic) == true)
+
+        container.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        coordinator.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: container.textView)
+        )
+        let leadingRole = storage.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: 1,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(leadingRole, MarkdownSpanRole.emphasis.rawIdentifier)
+
+        let normalSource = "*a* *b* *c*"
+        coordinator.update(
+            itemId: "within-line-normal",
+            text: normalSource,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        let normalRestyles = coordinator.restyleCount
+        container.textView.setSelectedRange(NSRange(location: (normalSource as NSString).length, length: 0))
+        coordinator.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: container.textView)
+        )
+        XCTAssertEqual(coordinator.restyleCount, normalRestyles)
+
+        let denseSource = String(repeating: "*a* ", count: 25_000)
+        coordinator.update(
+            itemId: "within-line-dense",
+            text: denseSource,
+            selectionStart: 50_000,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertNil(storage.attribute(TypicaAttributedKeys.markdownRole, at: 60_001, effectiveRange: nil))
+        container.textView.setSelectedRange(NSRange(location: 60_001, length: 0))
+        coordinator.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: container.textView)
+        )
+        XCTAssertEqual(
+            storage.attribute(TypicaAttributedKeys.markdownRole, at: 60_001, effectiveRange: nil) as? String,
+            MarkdownSpanRole.emphasis.rawIdentifier
+        )
+        #elseif canImport(UIKit)
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: source,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        container.textView.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
+        let coordinator = IOSTextViewRepresentable.Coordinator(
+            itemId: "within-line-windowed",
+            initialText: source,
+            theme: .fallbackLight,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        coordinator.attach(container: container)
+        coordinator.update(
+            itemId: "within-line-windowed",
+            text: source,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+
+        let storage = container.textView.textStorage
+        XCTAssertNil(storage.attribute(TypicaAttributedKeys.markdownRole, at: trailingCaret, effectiveRange: nil))
+
+        let restylesBeforeSmallMove = coordinator.restyleCount
+        container.textView.selectedRange = NSRange(location: 1, length: 0)
+        coordinator.textViewDidChangeSelection(container.textView)
+        XCTAssertEqual(coordinator.restyleCount, restylesBeforeSmallMove)
+
+        container.textView.selectedRange = NSRange(location: ns.length, length: 0)
+        coordinator.textViewDidChangeSelection(container.textView)
+        XCTAssertEqual(coordinator.restyleCount, restylesBeforeSmallMove + 1)
+
+        let trailingRole = storage.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: trailingCaret,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(trailingRole, MarkdownSpanRole.emphasis.rawIdentifier)
+        let trailingFont = storage.attribute(.font, at: trailingCaret, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertTrue(trailingFont?.fontDescriptor.symbolicTraits.contains(.traitItalic) == true)
+
+        container.textView.selectedRange = NSRange(location: 0, length: 0)
+        coordinator.textViewDidChangeSelection(container.textView)
+        let leadingRole = storage.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: 1,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(leadingRole, MarkdownSpanRole.emphasis.rawIdentifier)
+
+        let normalSource = "*a* *b* *c*"
+        coordinator.update(
+            itemId: "within-line-normal",
+            text: normalSource,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        let normalRestyles = coordinator.restyleCount
+        container.textView.selectedRange = NSRange(location: (normalSource as NSString).length, length: 0)
+        coordinator.textViewDidChangeSelection(container.textView)
+        XCTAssertEqual(coordinator.restyleCount, normalRestyles)
+
+        let denseSource = String(repeating: "*a* ", count: 25_000)
+        coordinator.update(
+            itemId: "within-line-dense",
+            text: denseSource,
+            selectionStart: 50_000,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertNil(storage.attribute(TypicaAttributedKeys.markdownRole, at: 60_001, effectiveRange: nil))
+        container.textView.selectedRange = NSRange(location: 60_001, length: 0)
+        coordinator.textViewDidChangeSelection(container.textView)
+        XCTAssertEqual(
+            storage.attribute(TypicaAttributedKeys.markdownRole, at: 60_001, effectiveRange: nil) as? String,
+            MarkdownSpanRole.emphasis.rawIdentifier
+        )
+        #endif
+    }
 }
