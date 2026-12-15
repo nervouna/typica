@@ -4,3 +4,30 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+name = "typica_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+typica-crypto = { path = "../typica-crypto" }
+typica-formats = { path = "../typica-formats" }
+typica-keymap = { path = "../typica-keymap" }
+typica-model = { path = "../typica-model" }
+typica-storage = { path = "../typica-storage" }
+typica-sync = { path = "../typica-sync" }
+typica-theme = { path = "../typica-theme" }
+uniffi.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+camino = "1.2.6"
+tempfile = "3.27.0"
+uniffi_bindgen = "0.33.0"

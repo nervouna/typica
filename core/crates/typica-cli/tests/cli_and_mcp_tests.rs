@@ -1,0 +1,2097 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
+use typica_model::{
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, ItemCreate, ItemKind,
+    SyncOp,
+};
+use typica_storage::{LocalSearchQuery, Storage};
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_typica")
+}
+
+struct TestEnv {
+    dir: TempDir,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        Self {
+            dir: TempDir::new().expect("tempdir"),
+        }
+    }
+
+    fn config_dir(&self) -> String {
+        self.dir.path().join("config").to_string_lossy().to_string()
+    }
+
+    fn db_path(&self) -> String {
+        self.dir
+            .path()
+            .join("typica.db")
+            .to_string_lossy()
+            .to_string()
+    }
+
+    fn blobs_dir(&self) -> String {
+        self.dir.path().join("blobs").to_string_lossy().to_string()
+    }
+
+    fn run_cli(&self, args: &[&str]) -> (bool, Value, String) {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--config-dir")
+            .arg(self.config_dir())
+            .arg("--db")
+            .arg(self.db_path())
+            .arg("--blobs-dir")
+            .arg(self.blobs_dir())
+            .arg("--json");
+        for arg in args {
+            cmd.arg(arg);
+        }
+        let out = cmd.output().expect("run cli");
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let parsed = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+        (out.status.success(), parsed, stderr)
+    }
+
+    fn run_cli_raw(&self, args: &[&str]) -> (bool, String, String) {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--config-dir")
+            .arg(self.config_dir())
+            .arg("--db")
+            .arg(self.db_path())
+            .arg("--blobs-dir")
+            .arg(self.blobs_dir());
+        for arg in args {
+            cmd.arg(arg);
+        }
+        let out = cmd.output().expect("run cli raw");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        (out.status.success(), stdout, stderr)
+    }
+}
+
+struct McpSession {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl McpSession {
+    fn spawn(env: &TestEnv, extra_args: &[&str], env_vars: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--config-dir")
+            .arg(env.config_dir())
+            .arg("--db")
+            .arg(env.db_path())
+            .arg("--blobs-dir")
+            .arg(env.blobs_dir())
+            .arg("mcp")
+            .arg("--stdio");
+        for arg in extra_args {
+            cmd.arg(arg);
+        }
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn send_notification(&mut self, method: &str, params: Option<Value>) {
+        let msg = match params {
+            Some(p) => json!({ "jsonrpc": "2.0", "method": method, "params": p }),
+            None => json!({ "jsonrpc": "2.0", "method": method }),
+        };
+        let line = serde_json::to_string(&msg).expect("serialize");
+        writeln!(self.stdin, "{line}").expect("write stdin");
+        self.stdin.flush().expect("flush stdin");
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Option<Value>) -> Value {
+        let msg = match params {
+            Some(p) => json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": p }),
+            None => json!({ "jsonrpc": "2.0", "id": id, "method": method }),
+        };
+        let line = serde_json::to_string(&msg).expect("serialize");
+        writeln!(self.stdin, "{line}").expect("write stdin");
+        self.stdin.flush().expect("flush stdin");
+        let mut resp_line = String::new();
+        let n = self.stdout.read_line(&mut resp_line).expect("read stdout");
+        assert!(n > 0, "unexpected EOF waiting for JSON-RPC id={id}");
+        serde_json::from_str(&resp_line).expect("parse response json")
+    }
+
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> (bool, Value) {
+        let resp = self.request(
+            id,
+            "tools/call",
+            Some(json!({ "name": name, "arguments": arguments })),
+        );
+        if resp.get("error").is_some() {
+            return (true, resp);
+        }
+        let result = resp.get("result").expect("tool result");
+        let is_err = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("tool content text");
+        let parsed = serde_json::from_str(text).unwrap_or_else(|_| json!({ "message": text }));
+        (is_err, parsed)
+    }
+
+    fn close(mut self) {
+        drop(self.stdin);
+        let status = self.child.wait().expect("wait mcp");
+        assert!(status.success(), "mcp process failed: {status:?}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct MockServerState {
+    requests: Vec<(String, String, String)>,
+    items: HashMap<String, Value>,
+    blobs: HashMap<String, Vec<u8>>,
+    shares: HashMap<String, Value>,
+    tokens: Vec<Value>,
+    vault_params: Option<Value>,
+    last_seq: i64,
+}
+
+fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let state_clone = state.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tx.send(format!("http://{addr}")).expect("send addr");
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let st = state_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    let content_len: usize = lines
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body_bytes = &buf[header_end..buf.len().min(header_end + content_len)];
+                    let body_str = String::from_utf8_lossy(body_bytes).to_string();
+
+                    let route = path.split('?').next().unwrap_or(&path);
+                    if method == "PUT" && route.starts_with("/v1/blobs/upload/") {
+                        let sha = route.trim_start_matches("/v1/blobs/upload/").to_string();
+                        st.lock()
+                            .expect("lock")
+                            .blobs
+                            .insert(sha, body_bytes.to_vec());
+                    }
+                    if method == "GET" && route.starts_with("/v1/blobs/") {
+                        let sha = route.trim_start_matches("/v1/blobs/").to_string();
+                        let found_blob = {
+                            let mut guard = st.lock().expect("lock");
+                            guard
+                                .requests
+                                .push((method.to_string(), path.to_string(), String::new()));
+                            guard.blobs.get(&sha).cloned()
+                        };
+                        if let Some(raw_blob) = found_blob {
+                            let head_raw = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                raw_blob.len()
+                            );
+                            let _ = stream.write_all(head_raw.as_bytes()).await;
+                            let _ = stream.write_all(&raw_blob).await;
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+
+                    let (status_code, resp_json) =
+                        handle_mock_request(&st, &method, &path, &body_str);
+                    let resp_body = serde_json::to_string(&resp_json).expect("resp json");
+                    let status_text = match status_code {
+                        200 => "OK",
+                        201 => "Created",
+                        404 => "Not Found",
+                        409 => "Conflict",
+                        _ => "Bad Request",
+                    };
+                    let raw = format!(
+                        "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+    });
+    let url = rx.recv().expect("url");
+    (url, state, handle)
+}
+
+fn handle_mock_request(
+    state: &Arc<Mutex<MockServerState>>,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, Value) {
+    let mut guard = state.lock().expect("lock");
+    guard
+        .requests
+        .push((method.to_string(), path.to_string(), body.to_string()));
+    let route = path.split('?').next().unwrap_or(path);
+    match (method, route) {
+        ("POST", "/v1/auth/login/password") => (
+            200,
+            json!({
+                "owner": { "username": "owner" },
+                "token": "pat_mock_token_123",
+                "token_id": "tok_login_1",
+                "token_type": "pat",
+                "scopes": ["read", "write", "admin"],
+                "expires_at": null
+            }),
+        ),
+        ("POST", "/v1/auth/logout") => (
+            200,
+            json!({
+                "ok": true,
+                "revoked": true,
+                "token_id": "tok_login_1",
+                "revoked_at": 1700000100000_i64
+            }),
+        ),
+        ("GET", "/v1/auth/tokens") => (200, json!({ "tokens": guard.tokens })),
+        ("POST", "/v1/auth/tokens") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let id = format!("tok_{}", guard.tokens.len() + 1);
+            let created = json!({
+                "id": id,
+                "name": v["name"],
+                "token": "mcp_mock_token_xyz",
+                "token_type": v["token_type"],
+                "scopes": v["scopes"],
+                "folder_scope": v["folder_scope"],
+                "expires_at": null,
+                "created_at": 1700000000000_i64
+            });
+            guard.tokens.push(created.clone());
+            (201, created)
+        }
+        ("DELETE", p) if p.starts_with("/v1/auth/tokens/") => {
+            let id = p.trim_start_matches("/v1/auth/tokens/").to_string();
+            guard
+                .tokens
+                .retain(|t| t["id"].as_str() != Some(id.as_str()));
+            (
+                200,
+                json!({ "ok": true, "id": id, "revoked_at": 1700000200000_i64 }),
+            )
+        }
+        ("PUT", "/v1/auth/vault/setup") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let overwrite = v["overwrite"].as_bool() == Some(true);
+            if guard.vault_params.is_some() && !overwrite {
+                (409, json!({ "error": "Vault is already configured" }))
+            } else {
+                let stored = json!({
+                    "configured": true,
+                    "vault_kdf_salt": v["vault_kdf_salt"],
+                    "vault_key_check": v["vault_key_check"],
+                    "updated_at": 1700000000000_i64
+                });
+                guard.vault_params = Some(stored.clone());
+                (200, stored)
+            }
+        }
+        ("GET", "/v1/auth/vault/params") => match &guard.vault_params {
+            Some(v) => (200, v.clone()),
+            None => (
+                200,
+                json!({
+                    "configured": false,
+                    "vault_kdf_salt": null,
+                    "vault_key_check": null,
+                    "updated_at": null
+                }),
+            ),
+        },
+        ("POST", "/v1/sync/push") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let mutations = v["mutations"].as_array().cloned().unwrap_or_default();
+            let mut results = Vec::new();
+            for m in mutations {
+                guard.last_seq += 1;
+                let seq = guard.last_seq;
+                let cid = m["client_mutation_id"].as_str().unwrap_or("");
+                let eid = m["entity_id"].as_str().unwrap_or("").to_string();
+                let rev = m["base_revision"].as_u64().unwrap_or(0) + 1;
+                let etype = m["entity_type"].as_str().unwrap_or("item");
+                let op = m["op"].as_str().unwrap_or("upsert");
+                if etype == "item" {
+                    guard.items.insert(eid.clone(), m["data"].clone());
+                }
+                results.push(json!({
+                    "client_mutation_id": cid,
+                    "status": "applied",
+                    "replayed": false,
+                    "entity_type": etype,
+                    "entity_id": eid,
+                    "op": op,
+                    "revision": rev,
+                    "seq": seq
+                }));
+            }
+            (
+                200,
+                json!({
+                    "results": results,
+                    "conflicts": [],
+                    "latest_seq": guard.last_seq
+                }),
+            )
+        }
+        ("GET", "/v1/sync/delta") => {
+            let (entries, items) =
+                if path.contains("since_seq=0") && !guard.items.contains_key("remote-item-1") {
+                    guard.last_seq = guard.last_seq.max(1);
+                    let item_id = "remote-item-1".to_string();
+                    let item = json!({
+                        "id": item_id,
+                        "kind": "markdown",
+                        "mime_type": "text/markdown",
+                        "title": "Remote Pulled Note",
+                        "content_inline": "Synced from remote worker",
+                        "folder_id": null,
+                        "encryption_mode": "none",
+                        "ai_index_status": "disabled",
+                        "pinned": false,
+                        "revision": 1,
+                        "created_at": 1700000000000_i64,
+                        "updated_at": 1700000000000_i64,
+                        "deleted_at": null,
+                        "tags": [],
+                        "backlinks": [],
+                        "outgoing_links": []
+                    });
+                    guard
+                        .items
+                        .insert("remote-item-1".to_string(), item.clone());
+                    (
+                        vec![json!({
+                            "seq": 1,
+                            "entity_type": "item",
+                            "entity_id": "remote-item-1",
+                            "op": "upsert",
+                            "payload": null,
+                            "created_at": 1700000000000_i64
+                        })],
+                        vec![item],
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+            let seq = guard.last_seq.max(1);
+            (
+                200,
+                json!({
+                    "since_seq": 0,
+                    "latest_seq": seq,
+                    "has_more": false,
+                    "entries": entries,
+                    "entities": {
+                        "items": items,
+                        "folders": [],
+                        "tags": [],
+                        "config": []
+                    }
+                }),
+            )
+        }
+        ("POST", "/v1/blobs/presign") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let sha = v["sha256"].as_str().unwrap_or("00").to_string();
+            let prefix1: String = sha.chars().take(2).collect();
+            let prefix2: String = sha.chars().skip(2).take(2).collect();
+            let r2_key = format!("blobs/{prefix1}/{prefix2}/{sha}");
+            (
+                200,
+                json!({
+                    "exists": false,
+                    "deduplicated": false,
+                    "sha256": sha,
+                    "r2_key": r2_key,
+                    "upload_method": "PUT",
+                    "upload_url": format!("/v1/blobs/upload/{sha}"),
+                    "commit_url": "/v1/blobs/commit"
+                }),
+            )
+        }
+        ("PUT", p) if p.starts_with("/v1/blobs/upload/") => {
+            let sha = p.trim_start_matches("/v1/blobs/upload/");
+            let prefix1: String = sha.chars().take(2).collect();
+            let prefix2: String = sha.chars().skip(2).take(2).collect();
+            let r2_key = format!("blobs/{prefix1}/{prefix2}/{sha}");
+            (
+                200,
+                json!({
+                    "sha256": sha,
+                    "r2_key": r2_key,
+                    "byte_size": body.len(),
+                    "mime_type": "image/png",
+                    "deduplicated": false
+                }),
+            )
+        }
+        ("POST", "/v1/blobs/commit") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let sha = v["sha256"].as_str().unwrap_or("00").to_string();
+            let prefix1: String = sha.chars().take(2).collect();
+            let prefix2: String = sha.chars().skip(2).take(2).collect();
+            let r2_key = format!("blobs/{prefix1}/{prefix2}/{sha}");
+            (
+                200,
+                json!({
+                    "sha256": sha,
+                    "r2_key": r2_key,
+                    "mime_type": v["mime_type"].as_str().unwrap_or("application/octet-stream"),
+                    "byte_size": v["byte_size"].as_u64().unwrap_or(0),
+                    "is_encrypted": v["is_encrypted"].as_bool().unwrap_or(false),
+                    "thumb_r2_key": null,
+                    "created_at": 1700000000000_i64,
+                    "deduplicated": false
+                }),
+            )
+        }
+        ("POST", "/v1/search") => (
+            200,
+            json!({
+                "query": "remote",
+                "mode": "hybrid",
+                "total": 1,
+                "results": [{
+                    "item_id": "remote-item-1",
+                    "title": "Remote Pulled Note",
+                    "kind": "markdown",
+                    "snippet": "Synced from remote worker",
+                    "score": 0.99,
+                    "sources": ["fts", "vector"]
+                }]
+            }),
+        ),
+        ("POST", "/v1/shares") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let slug = v["slug"].as_str().unwrap_or("demo-slug").to_string();
+            let share = json!({
+                "slug": slug,
+                "item_id": v["item_id"],
+                "has_password": v["password"].is_string(),
+                "expires_at": null,
+                "allow_download": v["allow_download"].as_bool().unwrap_or(true),
+                "created_at": 1700000000000_i64,
+                "revoked_at": null,
+                "share_url": format!("/s/{}", v["slug"].as_str().unwrap_or("demo-slug"))
+            });
+            guard.shares.insert(
+                v["slug"].as_str().unwrap_or("demo-slug").to_string(),
+                share.clone(),
+            );
+            (201, share)
+        }
+        ("GET", "/v1/shares") => {
+            let shares: Vec<Value> = guard.shares.values().cloned().collect();
+            (200, json!({ "shares": shares }))
+        }
+        ("DELETE", p) if p.starts_with("/v1/shares/") => {
+            let slug = p.trim_start_matches("/v1/shares/").to_string();
+            guard.shares.remove(&slug);
+            (
+                200,
+                json!({ "ok": true, "slug": slug, "revoked_at": 1700000000000_i64 }),
+            )
+        }
+        ("GET", p) if p.starts_with("/s/") => {
+            let slug = p.trim_start_matches("/s/");
+            if let Some(s) = guard.shares.get(slug) {
+                (
+                    200,
+                    json!({
+                        "slug": slug,
+                        "allow_download": s["allow_download"],
+                        "expires_at": s["expires_at"],
+                        "item": {
+                            "id": s["item_id"],
+                            "title": "Shared Note",
+                            "kind": "markdown",
+                            "content_inline": "Public shared content"
+                        }
+                    }),
+                )
+            } else {
+                (404, json!({ "error": "share not found" }))
+            }
+        }
+        _ => (404, json!({ "error": "not found", "route": route })),
+    }
+}
+
+#[test]
+fn cli_crud_search_ls_export_and_format_slices() {
+    let env = TestEnv::new();
+
+    let (ok, md_res, err) = env.run_cli(&[
+        "new",
+        "Tokyo Trip",
+        "--kind",
+        "markdown",
+        "--content",
+        "Line 1: Tokyo Tower\nLine 2: 東京筆記\nLine 3: [[Shibuya]]",
+        "--tag",
+        "travel",
+    ]);
+    assert!(ok, "cli new md failed: {err}");
+    let md_id = md_res["id"].as_str().expect("md id").to_string();
+
+    let (ok, json_res, err) = env.run_cli(&[
+        "new",
+        "Books",
+        "--kind",
+        "json",
+        "--content",
+        r#"{"items":[{"name":"Dune","rating":5},{"name":"Solaris","rating":4}]}"#,
+    ]);
+    assert!(ok, "cli new json failed: {err}");
+    let json_id = json_res["id"].as_str().expect("json id").to_string();
+
+    let (ok, xml_res, err) = env.run_cli(&[
+        "new",
+        "Catalog",
+        "--kind",
+        "xml",
+        "--content",
+        r#"<catalog><book id="b1">Rust</book><book id="b2">Swift</book></catalog>"#,
+    ]);
+    assert!(ok, "cli new xml failed: {err}");
+    let xml_id = xml_res["id"].as_str().expect("xml id").to_string();
+
+    let (ok, slice_md, err) = env.run_cli(&["get", &md_id, "--lines", "1-2"]);
+    assert!(ok, "get lines failed: {err}");
+    assert!(
+        slice_md["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Tokyo Tower")
+            && !slice_md["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Shibuya")
+    );
+
+    let (ok, slice_json, err) = env.run_cli(&["get", &json_id, "--jsonpath", "$.items[*].name"]);
+    assert!(ok, "get jsonpath failed: {err}");
+    assert_eq!(slice_json["matches"], json!(["Dune", "Solaris"]));
+
+    let (ok, slice_xml, err) = env.run_cli(&["get", &xml_id, "--xpath", "//book/@id"]);
+    assert!(ok, "get xpath failed: {err}");
+    assert_eq!(slice_xml["matches"].as_array().map(Vec::len), Some(2));
+
+    let (ok, edit_res, err) = env.run_cli(&[
+        "edit",
+        &md_id,
+        "--append",
+        "\nLine 4: Ramen",
+        "--add-tag",
+        "food",
+        "--pin",
+    ]);
+    assert!(ok, "edit failed: {err}");
+    assert_eq!(edit_res["revision"], 2);
+    assert_eq!(edit_res["pinned"], true);
+
+    let (ok, fts_res, err) = env.run_cli(&["search", "Ramen"]);
+    assert!(ok, "search failed: {err}");
+    assert!(!fts_res["results"].as_array().expect("results").is_empty());
+
+    let (ok, cjk_res, err) = env.run_cli(&["search", "東京"]);
+    assert!(ok, "cjk search failed: {err}");
+    assert!(!cjk_res["results"].as_array().expect("results").is_empty());
+
+    let (ok, ls_items, err) = env.run_cli(&["ls"]);
+    assert!(ok, "ls failed: {err}");
+    assert_eq!(ls_items["items"].as_array().map(Vec::len), Some(3));
+
+    let (ok, ls_tags, err) = env.run_cli(&["ls", "tags"]);
+    assert!(ok, "ls tags failed: {err}");
+    assert!(ls_tags["tags"].as_array().map(Vec::len).unwrap_or(0) >= 2);
+
+    let (ok, ls_outbox, err) = env.run_cli(&["ls", "outbox"]);
+    assert!(ok, "ls outbox failed: {err}");
+    assert!(ls_outbox["count"].as_u64().unwrap_or(0) >= 4);
+
+    let export_dir = env.dir.path().join("exported");
+    let export_str = export_dir.to_string_lossy().to_string();
+    let (ok, export_res, err) = env.run_cli(&["export", &export_str, "--format", "files"]);
+    assert!(ok, "export files failed: {err}");
+    assert_eq!(export_res["exported_count"], 3);
+    assert!(std::fs::read_dir(&export_dir).expect("read_dir").count() >= 3);
+
+    let (ok, raw_json, err) = env.run_cli_raw(&["export", "-", "--format", "json"]);
+    assert!(ok, "export json failed: {err}");
+    let bundle: Value = serde_json::from_str(&raw_json).expect("json bundle");
+    assert_eq!(bundle["items"].as_array().map(Vec::len), Some(3));
+}
+
+#[test]
+fn cli_sync_push_share_and_auth_with_mock_server() {
+    let env = TestEnv::new();
+    let (url, state, _handle) = spawn_mock_server();
+
+    let (ok, login_res, err) = env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--username",
+        "owner",
+        "--password",
+        "secret123",
+        "--device-name",
+        "cli-test",
+    ]);
+    assert!(ok, "auth login failed: {err}");
+    assert_eq!(login_res["token_id"], "tok_login_1");
+
+    let (ok, status_res, err) = env.run_cli(&["auth", "status"]);
+    assert!(ok, "auth status failed: {err}");
+    assert_eq!(status_res["authenticated"], true);
+
+    let (ok, tok_res, err) = env.run_cli(&[
+        "auth",
+        "tokens",
+        "create",
+        "--name",
+        "local-mcp",
+        "--type",
+        "mcp",
+        "--scope",
+        "read",
+    ]);
+    assert!(ok, "tokens create failed: {err}");
+    let created_id = tok_res["id"].as_str().expect("token id").to_string();
+
+    let (ok, list_tok, err) = env.run_cli(&["auth", "tokens", "list"]);
+    assert!(ok, "tokens list failed: {err}");
+    assert_eq!(list_tok["tokens"].as_array().map(Vec::len), Some(1));
+
+    let (ok, _, err) = env.run_cli(&["auth", "tokens", "revoke", &created_id]);
+    assert!(ok, "tokens revoke failed: {err}");
+
+    let (ok, vault_res, err) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "correct-horse-battery",
+        "--interactive-kdf",
+        "--sync-remote",
+    ]);
+    assert!(ok, "vault setup failed: {err}");
+    assert!(vault_res["recovery_key_mnemonic"].as_str().is_some());
+
+    let (ok, _, err) = env.run_cli(&["auth", "set-pin", "--pin", "2468"]);
+    assert!(ok, "set pin failed: {err}");
+    let (ok, pin_res, err) = env.run_cli(&["auth", "verify-pin", "--pin", "2468"]);
+    assert!(ok, "verify pin failed: {err}");
+    assert_eq!(pin_res["valid"], true);
+
+    let sample_file = env.dir.path().join("photo.png");
+    std::fs::write(&sample_file, b"PNG_FAKE_BINARY_PAYLOAD").expect("write png");
+    let sample_str = sample_file.to_string_lossy().to_string();
+    let (ok, push_res, err) = env.run_cli(&["push", &sample_str, "--title", "Sample Image"]);
+    assert!(ok, "cli push file failed: {err}");
+    let pushed_item_id = push_res["id"].as_str().expect("item id").to_string();
+    assert_eq!(push_res["kind"], "image");
+    assert!(push_res["blob_sha256"].as_str().is_some());
+
+    let (ok, sync_res, err) = env.run_cli(&["sync"]);
+    assert!(ok, "cli sync failed: {err}");
+    assert!(sync_res["pushed_acked"].as_u64().unwrap_or(0) >= 1);
+    assert!(sync_res["pulled_changes"].as_u64().unwrap_or(0) >= 1);
+
+    let (ok, remote_search, err) = env.run_cli(&["search", "remote", "--remote"]);
+    assert!(ok, "remote search failed: {err}");
+    assert_eq!(remote_search["total"], 1);
+
+    let (ok, share_res, err) = env.run_cli(&[
+        "share",
+        "create",
+        &pushed_item_id,
+        "--slug",
+        "demo-share",
+        "--allow-download",
+    ]);
+    assert!(ok, "share create failed: {err}");
+    assert_eq!(share_res["slug"], "demo-share");
+
+    let (ok, share_ls, err) = env.run_cli(&["share", "ls"]);
+    assert!(ok, "share ls failed: {err}");
+    assert_eq!(share_ls["shares"].as_array().map(Vec::len), Some(1));
+
+    let (ok, share_view, err) = env.run_cli(&["share", "get", "demo-share"]);
+    assert!(ok, "share get failed: {err}");
+    assert_eq!(share_view["slug"], "demo-share");
+
+    let (ok, _, err) = env.run_cli(&["share", "revoke", "demo-share"]);
+    assert!(ok, "share revoke failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&["auth", "logout"]);
+    assert!(ok, "auth logout failed: {err}");
+
+    let reqs = &state.lock().expect("lock").requests;
+    assert!(
+        reqs.iter()
+            .any(|(m, p, _)| m == "PUT" && p.starts_with("/v1/blobs/"))
+    );
+}
+
+#[test]
+fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
+    let env = TestEnv::new();
+    let mut mcp = McpSession::spawn(&env, &[], &[]);
+
+    let init = mcp.request(
+        1,
+        "initialize",
+        Some(json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "1.0" }
+        })),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "typica");
+
+    mcp.send_notification("notifications/initialized", None);
+
+    let ping = mcp.request(2, "ping", None);
+    assert_eq!(ping["id"], 2);
+    assert!(ping["result"].is_object());
+
+    let tools_list = mcp.request(3, "tools/list", None);
+    let tools = tools_list["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let delete_tool = tools
+        .iter()
+        .find(|t| t["name"] == "delete_item")
+        .expect("delete_item tool definition");
+    assert!(
+        delete_tool["inputSchema"]["properties"]
+            .get("permanent")
+            .is_none(),
+        "delete_item must not expose permanent property"
+    );
+    assert_eq!(delete_tool["annotations"]["destructiveHint"], false);
+    let mut names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "create_item",
+            "delete_item",
+            "get_backlinks",
+            "get_item",
+            "list_folders",
+            "list_items",
+            "list_revisions",
+            "list_tags",
+            "read_item_slice",
+            "restore_revision",
+            "search_items",
+            "update_item",
+        ]
+    );
+
+    let res_list = mcp.request(4, "resources/list", None);
+    assert_eq!(res_list["result"]["resources"][0]["uri"], "typica://recent");
+    let tpl_list = mcp.request(5, "resources/templates/list", None);
+    let tpl_uris: Vec<&str> = tpl_list["result"]["resourceTemplates"]
+        .as_array()
+        .expect("templates")
+        .iter()
+        .filter_map(|t| t["uriTemplate"].as_str())
+        .collect();
+    assert!(tpl_uris.contains(&"typica://items/{id}"));
+    assert!(tpl_uris.contains(&"typica://folders/{id}"));
+
+    let (is_err, created_target) = mcp.call_tool(
+        6,
+        "create_item",
+        json!({
+            "title": "Architecture Spec",
+            "kind": "markdown",
+            "content": "Alpha\nBeta\nGamma\nDelta",
+            "tags": ["arch"]
+        }),
+    );
+    assert!(!is_err, "create_item failed: {created_target}");
+    let target_id = created_target["id"].as_str().expect("id").to_string();
+
+    let source_body = format!("Refers to [[{target_id}]]");
+    let (is_err, created_source) = mcp.call_tool(
+        7,
+        "create_item",
+        json!({
+            "title": "Implementation Notes",
+            "kind": "markdown",
+            "content": source_body
+        }),
+    );
+    assert!(!is_err);
+    let source_id = created_source["id"]
+        .as_str()
+        .expect("source id")
+        .to_string();
+
+    let (is_err, backlinks) = mcp.call_tool(8, "get_backlinks", json!({ "item_id": target_id }));
+    assert!(!is_err);
+    assert_eq!(backlinks["backlinks"][0]["item"]["id"], source_id);
+
+    let (is_err, updated) = mcp.call_tool(
+        9,
+        "update_item",
+        json!({
+            "item_id": target_id,
+            "replace_range": { "old_text": "Beta", "new_text": "BetaUpdated" },
+            "append": "\nEpsilon",
+            "tags": ["arch", "core"]
+        }),
+    );
+    assert!(!is_err, "update failed: {updated}");
+    assert_eq!(updated["revision"], 2);
+
+    let (is_err, paged) = mcp.call_tool(
+        10,
+        "get_item",
+        json!({ "item_id": target_id, "offset": 0, "max_chars": 10 }),
+    );
+    assert!(!is_err);
+    assert_eq!(paged["truncated"], true);
+    assert_eq!(paged["next_offset"], 10);
+
+    let (is_err, jsonl_created) = mcp.call_tool(
+        11,
+        "create_item",
+        json!({
+            "title": "Logs",
+            "kind": "jsonl",
+            "content": "{\"lvl\":\"info\",\"msg\":\"boot\",\"n\":1}\n{\"lvl\":\"error\",\"msg\":\"oom\",\"n\":2}\n{\"lvl\":\"error\",\"msg\":\"timeout\",\"n\":3}"
+        }),
+    );
+    assert!(!is_err);
+    let jsonl_id = jsonl_created["id"].as_str().expect("jsonl id").to_string();
+
+    let (is_err, jsonl_slice) = mcp.call_tool(
+        12,
+        "read_item_slice",
+        json!({
+            "item_id": jsonl_id,
+            "filter": "lvl=error",
+            "fields": ["msg", "n"],
+            "lines": "1-1"
+        }),
+    );
+    assert!(!is_err, "jsonl slice failed: {jsonl_slice}");
+    assert_eq!(jsonl_slice["records"].as_array().map(Vec::len), Some(1));
+    assert_eq!(jsonl_slice["records"][0]["msg"], "oom");
+
+    let (is_err, json_created) = mcp.call_tool(
+        13,
+        "create_item",
+        json!({
+            "title": "Settings",
+            "kind": "json",
+            "content": r#"{"theme":"nord","tab_size":2}"#
+        }),
+    );
+    assert!(!is_err);
+    let json_id = json_created["id"].as_str().expect("json id").to_string();
+    let (is_err, patched_json) = mcp.call_tool(
+        14,
+        "update_item",
+        json!({
+            "item_id": json_id,
+            "json_patch": [{ "op": "replace", "path": "/tab_size", "value": 4 }]
+        }),
+    );
+    assert!(!is_err, "json_patch failed: {patched_json}");
+    let (is_err, jsonpath_slice) = mcp.call_tool(
+        15,
+        "read_item_slice",
+        json!({ "item_id": json_id, "jsonpath": "$.tab_size" }),
+    );
+    assert!(!is_err);
+    assert_eq!(jsonpath_slice["matches"], json!([4]));
+
+    let (is_err, revs) = mcp.call_tool(16, "list_revisions", json!({ "item_id": target_id }));
+    assert!(!is_err);
+    assert_eq!(revs["revisions"][0]["actor"], "mcp:stdio");
+
+    let (is_err, restored) = mcp.call_tool(
+        17,
+        "restore_revision",
+        json!({ "item_id": target_id, "revision": 1 }),
+    );
+    assert!(!is_err);
+    assert_eq!(restored["revision"], 3);
+
+    let (is_err, tags_list) = mcp.call_tool(18, "list_tags", json!({}));
+    assert!(!is_err);
+    assert!(!tags_list["tags"].as_array().expect("tags").is_empty());
+
+    let read_recent = mcp.request(
+        19,
+        "resources/read",
+        Some(json!({ "uri": "typica://recent" })),
+    );
+    assert!(
+        read_recent["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Architecture Spec")
+    );
+
+    let item_uri = format!("typica://items/{target_id}");
+    let read_item = mcp.request(20, "resources/read", Some(json!({ "uri": item_uri })));
+    assert!(
+        read_item["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Alpha")
+    );
+
+    let read_folder = mcp.request(
+        21,
+        "resources/read",
+        Some(json!({ "uri": "typica://folders/root" })),
+    );
+    assert!(
+        read_folder["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&target_id)
+    );
+
+    let (perm_err, perm_resp) = mcp.call_tool(
+        22,
+        "delete_item",
+        json!({ "item_id": source_id, "permanent": true }),
+    );
+    assert!(
+        perm_err,
+        "permanent deletion must be rejected via MCP: {perm_resp}"
+    );
+
+    let (still_exists_err, still_exists) =
+        mcp.call_tool(23, "get_item", json!({ "item_id": source_id }));
+    assert!(
+        !still_exists_err,
+        "rejected permanent delete must leave item untouched: {still_exists}"
+    );
+    assert_eq!(still_exists["id"], source_id);
+
+    let (is_err, deleted) = mcp.call_tool(24, "delete_item", json!({ "item_id": source_id }));
+    assert!(!is_err, "soft delete failed: {deleted}");
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["permanent"], false);
+
+    mcp.close();
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let deleted_item = storage
+        .get_item(&source_id)
+        .expect("get soft-deleted item")
+        .expect("soft-deleted item must remain in storage");
+    assert!(
+        deleted_item.deleted_at.is_some(),
+        "delete_item must set deleted_at instead of purging"
+    );
+    let revisions = storage
+        .list_item_revisions(&source_id)
+        .expect("list revisions for soft-deleted item");
+    assert!(
+        revisions.len() >= 2,
+        "revision history must remain recoverable after soft delete"
+    );
+    let pending = storage.count_outbox_pending().expect("outbox");
+    assert!(
+        pending >= 6,
+        "expected MCP edits to enqueue outbox mutations"
+    );
+}
+
+#[test]
+fn mcp_stdio_e2ee_vault_isolation_and_explicit_unlock() {
+    let env = TestEnv::new();
+    let passphrase = "vault-secret-passphrase";
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let bundle =
+        setup_vault_credentials(passphrase, KdfParams::interactive()).expect("vault setup");
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle.vault_kdf_salt, 100)
+        .expect("salt");
+    storage
+        .set_sync_state("vault_key_check", &bundle.vault_key_check, 100)
+        .expect("check");
+
+    let vault_folder = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("vault-folder-1".to_string()),
+                parent_id: None,
+                name: "Private Vault".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault folder");
+
+    let encrypted = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "vault-item-1",
+        "Secret Title",
+        Some("TopSecretVaultPhrase99"),
+    )
+    .expect("encrypt item");
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("vault-item-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: encrypted.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(vault_folder.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(
+                    serde_json::to_value(&encrypted.encryption_meta).expect("enc meta json"),
+                ),
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("create vault item");
+    drop(storage);
+
+    let mut locked_mcp = McpSession::spawn(&env, &[], &[("TYPICA_VAULT_PASSPHRASE", passphrase)]);
+    let _ = locked_mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, search_locked) = locked_mcp.call_tool(
+        2,
+        "search_items",
+        json!({ "query": "TopSecretVaultPhrase99" }),
+    );
+    assert!(!is_err);
+    assert_eq!(search_locked["results"].as_array().map(Vec::len), Some(0));
+
+    let (is_err, list_locked) = locked_mcp.call_tool(3, "list_items", json!({}));
+    assert!(!is_err);
+    assert_eq!(list_locked["items"].as_array().map(Vec::len), Some(0));
+
+    let (is_err, folders_locked) = locked_mcp.call_tool(4, "list_folders", json!({}));
+    assert!(!is_err);
+    assert_eq!(folders_locked["folders"].as_array().map(Vec::len), Some(0));
+
+    let (is_err, get_locked) =
+        locked_mcp.call_tool(5, "get_item", json!({ "item_id": "vault-item-1" }));
+    assert!(is_err, "locked MCP must reject E2EE get_item: {get_locked}");
+
+    let (is_err, create_in_vault) = locked_mcp.call_tool(
+        6,
+        "create_item",
+        json!({
+            "title": "Blocked",
+            "content": "nope",
+            "folder_id": "vault-folder-1"
+        }),
+    );
+    assert!(
+        is_err,
+        "locked MCP must block creating item in vault folder: {create_in_vault}"
+    );
+
+    let res_vault_item = locked_mcp.request(
+        7,
+        "resources/read",
+        Some(json!({ "uri": "typica://items/vault-item-1" })),
+    );
+    assert!(res_vault_item.get("error").is_some());
+
+    let res_recent = locked_mcp.request(
+        8,
+        "resources/read",
+        Some(json!({ "uri": "typica://recent" })),
+    );
+    assert!(
+        !res_recent["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("vault-item-1")
+    );
+
+    locked_mcp.close();
+
+    let wrong_status = Command::new(bin_path())
+        .arg("--config-dir")
+        .arg(env.config_dir())
+        .arg("--db")
+        .arg(env.db_path())
+        .arg("--blobs-dir")
+        .arg(env.blobs_dir())
+        .arg("mcp")
+        .arg("--stdio")
+        .arg("--unlock-vault")
+        .arg("--vault-passphrase")
+        .arg("wrong-passphrase")
+        .stdin(Stdio::null())
+        .status()
+        .expect("run wrong passphrase");
+    assert!(!wrong_status.success());
+
+    let mut unlocked_mcp = McpSession::spawn(
+        &env,
+        &["--unlock-vault", "--vault-passphrase", passphrase],
+        &[],
+    );
+    let _ = unlocked_mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, search_unlocked) = unlocked_mcp.call_tool(
+        2,
+        "search_items",
+        json!({ "query": "TopSecretVaultPhrase99" }),
+    );
+    assert!(!is_err, "unlocked search failed: {search_unlocked}");
+    assert_eq!(search_unlocked["results"][0]["item_id"], "vault-item-1");
+
+    let (is_err, get_unlocked) =
+        unlocked_mcp.call_tool(3, "get_item", json!({ "item_id": "vault-item-1" }));
+    assert!(!is_err, "unlocked get_item failed: {get_unlocked}");
+    assert_eq!(get_unlocked["title"], "Secret Title");
+    assert_eq!(get_unlocked["content"], "TopSecretVaultPhrase99");
+
+    let (is_err, updated_vault) = unlocked_mcp.call_tool(
+        4,
+        "update_item",
+        json!({
+            "item_id": "vault-item-1",
+            "append": "\nAddedVaultToken88"
+        }),
+    );
+    assert!(!is_err, "unlocked update failed: {updated_vault}");
+
+    let (is_err, search_updated) =
+        unlocked_mcp.call_tool(5, "search_items", json!({ "query": "AddedVaultToken88" }));
+    assert!(!is_err);
+    assert_eq!(search_updated["results"][0]["item_id"], "vault-item-1");
+
+    unlocked_mcp.close();
+
+    let storage = Storage::open(env.db_path()).expect("reopen db");
+    let raw_item = storage
+        .get_item("vault-item-1")
+        .expect("vault item")
+        .expect("exists");
+    assert_eq!(raw_item.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_item.title, "[Encrypted]");
+    let fts_hits = storage
+        .search_fts(&typica_storage::LocalSearchQuery {
+            query: "AddedVaultToken88".to_string(),
+            kinds: Vec::new(),
+            folder_id: None,
+            tags: Vec::new(),
+            date_field: Default::default(),
+            date_from: None,
+            date_to: None,
+            limit: 10,
+            offset: 0,
+        })
+        .expect("fts");
+    assert!(
+        fts_hits.results.is_empty(),
+        "plaintext of E2EE item must never leak into SQLite FTS5"
+    );
+    assert_ne!(SyncOp::Delete, SyncOp::Upsert);
+}
+
+#[test]
+fn mcp_stdio_folder_scope_and_xml_slice_isolation() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let scoped = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-allowed".to_string()),
+                parent_id: None,
+                name: "Allowed".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("allowed folder");
+    let other = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-other".to_string()),
+                parent_id: None,
+                name: "Other".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("other folder");
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-allowed-xml".to_string()),
+                kind: ItemKind::Xml,
+                title: Some("Scoped XML".to_string()),
+                content_inline: Some("<doc><entry id=\"1\">OK</entry></doc>".to_string()),
+                blob_sha256: None,
+                mime_type: Some("application/xml".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(scoped.id),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("allowed item");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-outside".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some("Outside".to_string()),
+                content_inline: Some("Hidden outside scope".to_string()),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(other.id),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("outside item");
+    drop(storage);
+
+    let mut mcp = McpSession::spawn(&env, &["--folder-scope", "folder-allowed"], &[]);
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, xml_slice) = mcp.call_tool(
+        2,
+        "read_item_slice",
+        json!({ "item_id": "item-allowed-xml", "xpath": "//entry/@id" }),
+    );
+    assert!(!is_err, "xml slice failed: {xml_slice}");
+    assert_eq!(xml_slice["matches"], json!(["1"]));
+
+    let (is_err, outside_get) = mcp.call_tool(3, "get_item", json!({ "item_id": "item-outside" }));
+    assert!(is_err, "outside folder item must be denied: {outside_get}");
+
+    let (is_err, list_res) = mcp.call_tool(4, "list_items", json!({}));
+    assert!(!is_err);
+    assert_eq!(list_res["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(list_res["items"][0]["id"], "item-allowed-xml");
+
+    mcp.close();
+}
+
+#[test]
+fn cli_vault_setup_preserves_credentials_on_repeat_or_remote_rejection() {
+    let env = TestEnv::new();
+    let (url, state, _handle) = spawn_mock_server();
+
+    let (ok, _, err) = env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "pat_vault_test",
+    ]);
+    assert!(ok, "login failed: {err}");
+
+    let (ok, first_setup, err) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "initial-cli-pass",
+        "--interactive-kdf",
+        "--sync-remote",
+    ]);
+    assert!(ok, "first vault-setup failed: {err}");
+    let orig_salt = first_setup["vault_kdf_salt"]
+        .as_str()
+        .expect("salt")
+        .to_string();
+    let orig_check = first_setup["vault_key_check"]
+        .as_str()
+        .expect("check")
+        .to_string();
+
+    let (ok, _, _) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "second-cli-pass",
+        "--interactive-kdf",
+    ]);
+    assert!(
+        !ok,
+        "repeated vault-setup without --overwrite must be rejected"
+    );
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    assert_eq!(
+        storage
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(orig_salt.as_str())
+    );
+    assert_eq!(
+        storage
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(orig_check.as_str())
+    );
+    drop(storage);
+
+    let env_remote_conflict = TestEnv::new();
+    let (ok, _, err) = env_remote_conflict.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "pat_vault_test_2",
+    ]);
+    assert!(ok, "login 2 failed: {err}");
+
+    let (ok, _, _) = env_remote_conflict.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "conflict-pass",
+        "--interactive-kdf",
+        "--sync-remote",
+    ]);
+    assert!(
+        !ok,
+        "remote 409 conflict without overwrite must fail local setup"
+    );
+    let conflict_storage = Storage::open(env_remote_conflict.db_path()).expect("open conflict db");
+    assert!(
+        conflict_storage
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .is_none()
+    );
+    assert!(
+        conflict_storage
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .is_none()
+    );
+    drop(conflict_storage);
+
+    let (ok, _, err) = env.run_cli(&["auth", "logout", "--local-only"]);
+    assert!(ok, "logout failed: {err}");
+    let (ok, _, _) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "overwrite-failed-remote",
+        "--interactive-kdf",
+        "--sync-remote",
+        "--overwrite",
+    ]);
+    assert!(!ok, "remote auth failure during overwrite must fail");
+    let after_remote_fail = Storage::open(env.db_path()).expect("reopen db");
+    assert_eq!(
+        after_remote_fail
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(orig_salt.as_str())
+    );
+    assert_eq!(
+        after_remote_fail
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(orig_check.as_str())
+    );
+
+    after_remote_fail
+        .create_folder(
+            FolderCreate {
+                id: Some("cli-vault-folder".to_string()),
+                parent_id: None,
+                name: "CliVault".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault folder");
+    drop(after_remote_fail);
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Encrypted Note",
+        "--folder",
+        "cli-vault-folder",
+        "--content",
+        "SecretBody",
+        "--vault-passphrase",
+        "initial-cli-pass",
+    ]);
+    assert!(ok, "new vault note failed: {err}");
+
+    let (ok, _, _) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "overwrite-with-items",
+        "--interactive-kdf",
+        "--overwrite",
+    ]);
+    assert!(
+        !ok,
+        "vault-setup --overwrite must fail when encrypted items exist"
+    );
+    let verify_preserved = Storage::open(env.db_path()).expect("verify preserved");
+    assert_eq!(
+        verify_preserved
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(orig_salt.as_str())
+    );
+    assert_eq!(
+        verify_preserved
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(orig_check.as_str())
+    );
+    let _ = state.lock().expect("lock").requests.len();
+}
+
+#[test]
+fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
+    let env = TestEnv::new();
+    let passphrase = "move-vault-passphrase";
+    let (ok, _, err) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        passphrase,
+        "--interactive-kdf",
+    ]);
+    assert!(ok, "vault setup failed: {err}");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("fld-plain".to_string()),
+                parent_id: None,
+                name: "Inbox".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("plain folder");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("fld-vault".to_string()),
+                parent_id: None,
+                name: "Vault".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault folder");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("fld-vault-sub".to_string()),
+                parent_id: Some(Some("fld-vault".to_string())),
+                name: "VaultSub".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault subfolder");
+    drop(storage);
+
+    let (ok, cli_plain, err) = env.run_cli(&[
+        "new",
+        "CLI Plain Note",
+        "--id",
+        "cli-move-1",
+        "--folder",
+        "fld-plain",
+        "--content",
+        "CliMoveSecretPhrase33",
+    ]);
+    assert!(ok, "cli new failed: {err}");
+    assert_eq!(cli_plain["encryption_mode"], "none");
+
+    let sample_file = env.dir.path().join("unencrypted.txt");
+    std::fs::write(&sample_file, b"plain upload").expect("write sample");
+    let sample_str = sample_file.to_string_lossy().to_string();
+    let (ok, _, _) = env.run_cli(&["push", &sample_str, "--folder", "fld-vault", "--local-only"]);
+    assert!(!ok, "push into vault folder must be rejected");
+
+    let (ok, _, _) = env.run_cli(&["edit", "cli-move-1", "--folder", "fld-vault"]);
+    assert!(
+        !ok,
+        "cli edit moving plaintext into vault without passphrase must fail"
+    );
+
+    let (ok, cli_moved, err) = env.run_cli(&[
+        "edit",
+        "cli-move-1",
+        "--folder",
+        "fld-vault-sub",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli edit moving plaintext into vault failed: {err}");
+    assert_eq!(cli_moved["encryption_mode"], "e2ee_v1");
+    assert_eq!(cli_moved["title"], "CLI Plain Note");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let raw_cli = storage
+        .get_item("cli-move-1")
+        .expect("get cli")
+        .expect("exists");
+    assert_eq!(raw_cli.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_cli.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(raw_cli.ai_index_status, AiIndexStatus::Disabled);
+    assert_eq!(
+        storage.raw_fts_count_for_item("cli-move-1").expect("fts"),
+        0
+    );
+    drop(storage);
+
+    let (ok, _, _) = env.run_cli(&["edit", "cli-move-1", "--clear-folder"]);
+    assert!(
+        !ok,
+        "cli edit moving E2EE item out of vault without passphrase must fail"
+    );
+
+    let (ok, cli_out, err) = env.run_cli(&[
+        "edit",
+        "cli-move-1",
+        "--clear-folder",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli edit moving out of vault failed: {err}");
+    assert_eq!(cli_out["encryption_mode"], "e2ee_v1");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "MCP Plain Note",
+        "--id",
+        "mcp-move-1",
+        "--folder",
+        "fld-plain",
+        "--content",
+        "McpMoveSecretPhrase44",
+    ]);
+    assert!(ok, "create mcp-move-1 failed: {err}");
+
+    let mut locked_mcp = McpSession::spawn(&env, &[], &[]);
+    let _ = locked_mcp.request(1, "initialize", Some(json!({})));
+    let (is_err, locked_move_res) = locked_mcp.call_tool(
+        2,
+        "update_item",
+        json!({ "item_id": "mcp-move-1", "folder_id": "fld-vault" }),
+    );
+    assert!(
+        is_err,
+        "locked MCP must reject moving plaintext into vault: {locked_move_res}"
+    );
+    locked_mcp.close();
+
+    let mut unlocked_mcp = McpSession::spawn(
+        &env,
+        &["--unlock-vault", "--vault-passphrase", passphrase],
+        &[],
+    );
+    let _ = unlocked_mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, moved_res) = unlocked_mcp.call_tool(
+        2,
+        "update_item",
+        json!({ "item_id": "mcp-move-1", "folder_id": "fld-vault" }),
+    );
+    assert!(!is_err, "unlocked MCP move into vault failed: {moved_res}");
+    assert_eq!(moved_res["title"], "MCP Plain Note");
+
+    let (is_err, search_res) = unlocked_mcp.call_tool(
+        3,
+        "search_items",
+        json!({ "query": "McpMoveSecretPhrase44" }),
+    );
+    assert!(!is_err);
+    assert_eq!(search_res["results"].as_array().map(Vec::len), Some(1));
+    assert_eq!(search_res["results"][0]["from_vault"], true);
+
+    let (is_err, restored_res) = unlocked_mcp.call_tool(
+        4,
+        "restore_revision",
+        json!({ "item_id": "mcp-move-1", "revision": 1 }),
+    );
+    assert!(!is_err, "restore revision in vault failed: {restored_res}");
+    assert_eq!(restored_res["title"], "MCP Plain Note");
+
+    let (is_err, moved_out_res) = unlocked_mcp.call_tool(
+        5,
+        "update_item",
+        json!({ "item_id": "mcp-move-1", "folder_id": null }),
+    );
+    assert!(!is_err, "move out failed: {moved_out_res}");
+    unlocked_mcp.close();
+
+    let verify_storage = Storage::open(env.db_path()).expect("reopen");
+    let raw_mcp = verify_storage
+        .get_item("mcp-move-1")
+        .expect("get mcp")
+        .expect("exists");
+    assert_eq!(raw_mcp.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_mcp.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(
+        verify_storage
+            .raw_fts_count_for_item("mcp-move-1")
+            .expect("fts"),
+        0
+    );
+    assert!(
+        verify_storage
+            .search_fts(&LocalSearchQuery::new("McpMoveSecretPhrase44"))
+            .expect("fts search")
+            .results
+            .is_empty()
+    );
+}
+
+#[test]
+fn mcp_stdio_filters_link_neighbors_by_folder_scope() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("scope-root".to_string()),
+                parent_id: None,
+                name: "ScopeRoot".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("scope root");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("scope-sub".to_string()),
+                parent_id: Some(Some("scope-root".to_string())),
+                name: "ScopeSub".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("scope sub");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("outside-folder".to_string()),
+                parent_id: None,
+                name: "Outside".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("outside");
+    drop(storage);
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "In Scope Sub",
+        "--id",
+        "item-in-sub",
+        "--folder",
+        "scope-sub",
+        "--content",
+        "Sub links to [[item-center]]",
+    ]);
+    assert!(ok, "create sub item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Secret Outside",
+        "--id",
+        "item-out-1",
+        "--folder",
+        "outside-folder",
+        "--content",
+        "Outside secret snippet linking [[item-center]]",
+    ]);
+    assert!(ok, "create outside item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Root Unscoped",
+        "--id",
+        "item-root-1",
+        "--content",
+        "Root secret snippet linking [[item-center]]",
+    ]);
+    assert!(ok, "create root item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&[
+        "new",
+        "Center Scoped",
+        "--id",
+        "item-center",
+        "--folder",
+        "scope-root",
+        "--content",
+        "Links out to [[item-in-sub]] and [[item-out-1]] and [[item-root-1]]",
+    ]);
+    assert!(ok, "create center item failed: {err}");
+
+    let (ok, _, err) = env.run_cli(&["edit", "item-in-sub", "--append", "\nPing [[item-center]]"]);
+    assert!(ok, "refresh sub links failed: {err}");
+    let (ok, _, err) = env.run_cli(&["edit", "item-out-1", "--append", "\nPing [[item-center]]"]);
+    assert!(ok, "refresh out links failed: {err}");
+    let (ok, _, err) = env.run_cli(&["edit", "item-root-1", "--append", "\nPing [[item-center]]"]);
+    assert!(ok, "refresh root links failed: {err}");
+
+    let mut mcp = McpSession::spawn(&env, &["--folder-scope", "scope-root"], &[]);
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, backlinks_res) =
+        mcp.call_tool(2, "get_backlinks", json!({ "item_id": "item-center" }));
+    assert!(!is_err, "get_backlinks failed: {backlinks_res}");
+    let bl_ids: Vec<&str> = backlinks_res["backlinks"]
+        .as_array()
+        .expect("backlinks")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    let out_ids: Vec<&str> = backlinks_res["outgoing_links"]
+        .as_array()
+        .expect("outgoing")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    assert_eq!(bl_ids, vec!["item-in-sub"]);
+    assert_eq!(out_ids, vec!["item-in-sub"]);
+
+    let (is_err, detail_res) = mcp.call_tool(3, "get_item", json!({ "item_id": "item-center" }));
+    assert!(!is_err, "get_item failed: {detail_res}");
+    let detail_bl_ids: Vec<&str> = detail_res["backlinks"]
+        .as_array()
+        .expect("detail backlinks")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    let detail_out_ids: Vec<&str> = detail_res["outgoing_links"]
+        .as_array()
+        .expect("detail outgoing")
+        .iter()
+        .filter_map(|l| l["item"]["id"].as_str())
+        .collect();
+    assert_eq!(detail_bl_ids, vec!["item-in-sub"]);
+    assert_eq!(detail_out_ids, vec!["item-in-sub"]);
+
+    mcp.close();
+}
+
+#[test]
+fn cli_export_paginates_all_pages_and_resolves_blob_content() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+    for i in 0..65 {
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(format!("paged-{i:03}")),
+                    kind: ItemKind::Markdown,
+                    title: Some(format!("Note {i:03}")),
+                    content_inline: Some(format!("Body for note {i:03}")),
+                    blob_sha256: None,
+                    mime_type: Some("text/markdown".to_string()),
+                    metadata: None,
+                    extracted_text: None,
+                    folder_id: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(false),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "cli",
+                1000 + i as i64,
+            )
+            .expect("seed item");
+    }
+    drop(storage);
+
+    let files_out = env.dir.path().join("export-files-65");
+    let files_str = files_out.to_string_lossy().to_string();
+    let (ok, res_files, err) = env.run_cli(&["export", &files_str, "--format", "files"]);
+    assert!(ok, "export files 65 failed: {err}");
+    assert_eq!(res_files["exported_count"], 65);
+    assert_eq!(res_files["unavailable_count"], 0);
+    assert_eq!(std::fs::read_dir(&files_out).expect("read_dir").count(), 65);
+
+    let md_out = env.dir.path().join("export-md-65");
+    let md_str = md_out.to_string_lossy().to_string();
+    let (ok, res_md, err) = env.run_cli(&["export", &md_str, "--format", "markdown"]);
+    assert!(ok, "export md 65 failed: {err}");
+    assert_eq!(res_md["exported_count"], 65);
+    assert_eq!(std::fs::read_dir(&md_out).expect("read_dir").count(), 65);
+
+    let (ok, raw_json, err) = env.run_cli_raw(&["export", "-", "--format", "json"]);
+    assert!(ok, "export json 65 failed: {err}");
+    let bundle: Value = serde_json::from_str(&raw_json).expect("bundle");
+    assert_eq!(bundle["count"], 65);
+    assert_eq!(bundle["items"].as_array().map(Vec::len), Some(65));
+
+    let (ok, ls_res, err) = env.run_cli(&["ls", "--limit", "100"]);
+    assert!(ok, "ls 100 failed: {err}");
+    assert_eq!(ls_res["total"], 65);
+    assert_eq!(ls_res["items"].as_array().map(Vec::len), Some(65));
+
+    let blob_env = TestEnv::new();
+    let (url, _state, _handle) = spawn_mock_server();
+    let (ok, _, err) = blob_env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "pat_blob_export",
+    ]);
+    assert!(ok, "login failed: {err}");
+
+    let img_path = blob_env.dir.path().join("picture.png");
+    let img_bytes = b"\x89PNG\r\n\x1a\nMOCK_IMAGE_BYTES";
+    std::fs::write(&img_path, img_bytes).expect("write img");
+    let img_str = img_path.to_string_lossy().to_string();
+    let (ok, pushed_img, err) = blob_env.run_cli(&["push", &img_str, "--title", "Picture"]);
+    assert!(ok, "push img failed: {err}");
+    let img_id = pushed_img["id"].as_str().expect("img id").to_string();
+
+    let big_text_path = blob_env.dir.path().join("huge.md");
+    let big_text = format!("HEADER\n{}\nTAIL", "A".repeat(270 * 1024));
+    std::fs::write(&big_text_path, big_text.as_bytes()).expect("write big md");
+    let big_str = big_text_path.to_string_lossy().to_string();
+    let (ok, pushed_big, err) = blob_env.run_cli(&["push", &big_str, "--title", "Huge Note"]);
+    assert!(ok, "push big md failed: {err}");
+    let big_id = pushed_big["id"].as_str().expect("big id").to_string();
+    assert!(pushed_big["content_inline"].is_null());
+    assert!(pushed_big["blob_sha256"].is_string());
+
+    let cached_export = blob_env.dir.path().join("blob-export-cached");
+    let cached_str = cached_export.to_string_lossy().to_string();
+    let (ok, cached_res, err) = blob_env.run_cli(&["export", &cached_str, "--format", "files"]);
+    assert!(ok, "blob export cached failed: {err}");
+    assert_eq!(cached_res["exported_count"], 2);
+    assert_eq!(cached_res["unavailable_count"], 0);
+    let img_short: String = img_id.chars().take(8).collect();
+    let big_short: String = big_id.chars().take(8).collect();
+    let exported_img =
+        std::fs::read(cached_export.join(format!("{img_short}-Picture.png"))).expect("read png");
+    assert_eq!(exported_img, img_bytes);
+    let exported_big =
+        std::fs::read_to_string(cached_export.join(format!("{big_short}-Huge-Note.md")))
+            .expect("read big md");
+    assert_eq!(exported_big, big_text);
+
+    let (ok, json_res, err) = blob_env.run_cli_raw(&["export", "-", "--format", "json"]);
+    assert!(ok, "blob json export failed: {err}");
+    let json_bundle: Value = serde_json::from_str(&json_res).expect("json bundle");
+    let big_entry = json_bundle["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|v| v["id"] == big_id)
+        .expect("big entry");
+    assert_eq!(big_entry["content_inline"], big_text);
+
+    std::fs::remove_dir_all(blob_env.blobs_dir()).expect("clear blobs dir");
+    std::fs::create_dir_all(blob_env.blobs_dir()).expect("recreate blobs dir");
+
+    let remote_export = blob_env.dir.path().join("blob-export-remote");
+    let remote_str = remote_export.to_string_lossy().to_string();
+    let (ok, remote_res, err) = blob_env.run_cli(&["export", &remote_str, "--format", "files"]);
+    assert!(ok, "blob export remote failed: {err}");
+    assert_eq!(remote_res["exported_count"], 2);
+    assert_eq!(remote_res["unavailable_count"], 0);
+    assert_eq!(
+        std::fs::read(remote_export.join(format!("{img_short}-Picture.png"))).expect("read png"),
+        img_bytes
+    );
+
+    std::fs::remove_dir_all(blob_env.blobs_dir()).expect("clear blobs dir 2");
+    std::fs::create_dir_all(blob_env.blobs_dir()).expect("recreate blobs dir 2");
+    std::fs::remove_file(blob_env.dir.path().join("config").join("config.json"))
+        .expect("remove config");
+
+    let missing_export = blob_env.dir.path().join("blob-export-missing");
+    let missing_str = missing_export.to_string_lossy().to_string();
+    let (ok, missing_res, err) = blob_env.run_cli(&["export", &missing_str, "--format", "files"]);
+    assert!(ok, "blob export missing failed: {err}");
+    assert_eq!(missing_res["exported_count"], 0);
+    assert_eq!(missing_res["unavailable_count"], 2);
+    assert_eq!(missing_res["unavailable"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        std::fs::read_dir(&missing_export)
+            .expect("read_dir")
+            .count(),
+        0
+    );
+}

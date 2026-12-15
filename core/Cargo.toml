@@ -14,6 +14,7 @@ base64 = "0.23.1"
 bip39 = { version = "3.0.0", features = ["zeroize"] }
 bytes = "1.12.2"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 data-encoding = "2.11.1"
 futures-util = "0.3.34"
 getrandom = "0.4.4"
@@ -26,5 +27,6 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.28.0", features = ["rustls-tls-webpki-roots"] }
+uniffi = "0.33.0"
 url = "2.5.9"
 zeroize = { version = "1.9.2", features = ["derive"] }
