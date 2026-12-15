@@ -1,0 +1,977 @@
+import { applyD1Migrations, type D1Migration } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { sha256Hex } from "../src/auth/index";
+
+interface TestEnv extends Cloudflare.Env {
+  TEST_MIGRATIONS: D1Migration[];
+}
+
+const testEnv = env as TestEnv;
+const TEST_BOOTSTRAP_SECRET = testEnv.BOOTSTRAP_SECRET ?? "test-bootstrap-secret-1234";
+
+async function resetTables() {
+  await testEnv.DB.batch([
+    testEnv.DB.prepare("DELETE FROM public_shares"),
+    testEnv.DB.prepare("DELETE FROM item_links"),
+    testEnv.DB.prepare("DELETE FROM item_tags"),
+    testEnv.DB.prepare("DELETE FROM item_revisions"),
+    testEnv.DB.prepare("DELETE FROM items_fts"),
+    testEnv.DB.prepare("DELETE FROM items"),
+    testEnv.DB.prepare("DELETE FROM blob_grants"),
+    testEnv.DB.prepare("DELETE FROM blobs"),
+    testEnv.DB.prepare("DELETE FROM tags"),
+    testEnv.DB.prepare("DELETE FROM folders"),
+    testEnv.DB.prepare("DELETE FROM auth_tokens"),
+    testEnv.DB.prepare("DELETE FROM auth_owner"),
+  ]);
+}
+
+async function setupOwnerAndToken(): Promise<string> {
+  const response = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+    },
+    body: JSON.stringify({
+      username: "owner",
+      password: "correct-horse-battery-staple",
+    }),
+  });
+  expect(response.status).toBe(201);
+  const body = await response.json<{ token: string }>();
+  return body.token;
+}
+
+async function createFolderAndToken(
+  ownerToken: string,
+  folderName: string,
+  scopes: string[],
+): Promise<{ folderId: string; token: string }> {
+  const folderRes = await exports.default.fetch("http://localhost:8787/v1/folders", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({ name: folderName }),
+  });
+  expect(folderRes.status).toBe(201);
+  const folderBody = await folderRes.json<{ id: string }>();
+
+  const tokenRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      name: `${folderName} token`,
+      token_type: "mcp",
+      scopes,
+      folder_scope: [folderBody.id],
+    }),
+  });
+  expect(tokenRes.status).toBe(201);
+  const tokenBody = await tokenRes.json<{ token: string }>();
+  return { folderId: folderBody.id, token: tokenBody.token };
+}
+
+async function uploadAndCommitBlob(ownerToken: string, text: string): Promise<string> {
+  const sha = await sha256Hex(text);
+  const uploadRes = await exports.default.fetch(`http://localhost:8787/v1/blobs/upload/${sha}`, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: text,
+  });
+  expect([200, 201]).toContain(uploadRes.status);
+  const commitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${ownerToken}`,
+    },
+    body: JSON.stringify({
+      sha256: sha,
+      mime_type: "application/octet-stream",
+      byte_size: new TextEncoder().encode(text).byteLength,
+    }),
+  });
+  expect([200, 201]).toContain(commitRes.status);
+  return sha;
+}
+
+beforeAll(async () => {
+  await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
+});
+
+beforeEach(async () => {
+  await resetTables();
+});
+
+describe("R2 Content-Addressed Blobs & Range 206 Streaming", () => {
+  it("validates SHA-256, rejects mismatches, deduplicates blobs, and streams Range requests", async () => {
+    const token = await setupOwnerAndToken();
+    const payloadText = "0123456789ABCDEF";
+    const payloadBytes = new TextEncoder().encode(payloadText);
+    const validSha = await sha256Hex(payloadText);
+    const expectedKey = `blobs/${validSha.slice(0, 2)}/${validSha.slice(2, 4)}/${validSha}`;
+
+    const badShaRes = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: "INVALID",
+        mime_type: "text/plain",
+        byte_size: 16,
+      }),
+    });
+    expect(badShaRes.status).toBe(400);
+
+    const presign1 = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: validSha,
+        mime_type: "application/octet-stream",
+        byte_size: payloadBytes.byteLength,
+      }),
+    });
+    expect(presign1.status).toBe(200);
+    const presign1Body = await presign1.json<{
+      exists: boolean;
+      r2_key: string;
+      upload_url: string | null;
+    }>();
+    expect(presign1Body.exists).toBe(false);
+    expect(presign1Body.r2_key).toBe(expectedKey);
+    expect(presign1Body.upload_url).toBe(`/v1/blobs/upload/${validSha}`);
+
+    const mismatchRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/upload/${validSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${token}`,
+        },
+        body: "tampered-bytes",
+      },
+    );
+    expect(mismatchRes.status).toBe(422);
+    expect(await testEnv.BLOBS.head(expectedKey)).toBeNull();
+
+    const upload1 = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/upload/${validSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${token}`,
+        },
+        body: payloadText,
+      },
+    );
+    expect(upload1.status).toBe(201);
+
+    const commit1 = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: validSha,
+        mime_type: "application/octet-stream",
+        byte_size: payloadBytes.byteLength,
+      }),
+    });
+    expect(commit1.status).toBe(201);
+    const commit1Body = await commit1.json<{ deduplicated: boolean; r2_key: string }>();
+    expect(commit1Body.deduplicated).toBe(false);
+    expect(commit1Body.r2_key).toBe(expectedKey);
+
+    const presignDedup = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: validSha,
+        mime_type: "application/octet-stream",
+        byte_size: payloadBytes.byteLength,
+      }),
+    });
+    expect(presignDedup.status).toBe(200);
+    const presignDedupBody = await presignDedup.json<{ exists: boolean; deduplicated: boolean }>();
+    expect(presignDedupBody.exists).toBe(true);
+    expect(presignDedupBody.deduplicated).toBe(true);
+
+    const commitDedup = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: validSha,
+        mime_type: "application/octet-stream",
+        byte_size: payloadBytes.byteLength,
+      }),
+    });
+    expect(commitDedup.status).toBe(200);
+    const commitDedupBody = await commitDedup.json<{ deduplicated: boolean }>();
+    expect(commitDedupBody.deduplicated).toBe(true);
+
+    const fullGet = await exports.default.fetch(`http://localhost:8787/v1/blobs/${validSha}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(fullGet.status).toBe(200);
+    expect(fullGet.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(await fullGet.text()).toBe(payloadText);
+
+    const rangeStartEnd = await exports.default.fetch(`http://localhost:8787/v1/blobs/${validSha}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Range: "bytes=2-6",
+      },
+    });
+    expect(rangeStartEnd.status).toBe(206);
+    expect(rangeStartEnd.headers.get("Content-Range")).toBe("bytes 2-6/16");
+    expect(rangeStartEnd.headers.get("Content-Length")).toBe("5");
+    expect(await rangeStartEnd.text()).toBe("23456");
+
+    const rangeOpenEnd = await exports.default.fetch(`http://localhost:8787/v1/blobs/${validSha}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Range: "bytes=10-",
+      },
+    });
+    expect(rangeOpenEnd.status).toBe(206);
+    expect(rangeOpenEnd.headers.get("Content-Range")).toBe("bytes 10-15/16");
+    expect(await rangeOpenEnd.text()).toBe("ABCDEF");
+
+    const rangeSuffix = await exports.default.fetch(`http://localhost:8787/v1/blobs/${validSha}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Range: "bytes=-4",
+      },
+    });
+    expect(rangeSuffix.status).toBe(206);
+    expect(rangeSuffix.headers.get("Content-Range")).toBe("bytes 12-15/16");
+    expect(await rangeSuffix.text()).toBe("CDEF");
+
+    const rangeOob = await exports.default.fetch(`http://localhost:8787/v1/blobs/${validSha}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Range: "bytes=999-1005",
+      },
+    });
+    expect(rangeOob.status).toBe(416);
+    expect(rangeOob.headers.get("Content-Range")).toBe("bytes */16");
+
+    const rangeBad = await exports.default.fetch(`http://localhost:8787/v1/blobs/${validSha}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Range: "bytes=8-3",
+      },
+    });
+    expect(rangeBad.status).toBe(416);
+  });
+
+  it("denies folder-scoped blob reads unless referenced in an allowed folder", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const { folderId: allowedFolderId, token: allowedReaderToken } = await createFolderAndToken(
+      ownerToken,
+      "Allowed",
+      ["items:read"],
+    );
+    const { folderId: restrictedFolderId } = await createFolderAndToken(
+      ownerToken,
+      "Restricted",
+      ["items:read"],
+    );
+
+    const unreferencedSha = await uploadAndCommitBlob(ownerToken, "unreferenced-secret-blob");
+    const restrictedSoftDeletedSha = await uploadAndCommitBlob(
+      ownerToken,
+      "soft-deleted-restricted-blob",
+    );
+    const restrictedHistorySha = await uploadAndCommitBlob(
+      ownerToken,
+      "historical-restricted-blob",
+    );
+    const restrictedReplacementSha = await uploadAndCommitBlob(
+      ownerToken,
+      "replacement-restricted-blob",
+    );
+    const allowedHistorySha = await uploadAndCommitBlob(ownerToken, "historical-allowed-blob");
+    const allowedReplacementSha = await uploadAndCommitBlob(
+      ownerToken,
+      "replacement-allowed-blob",
+    );
+
+    const unreferencedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${unreferencedSha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(unreferencedGet.status).toBe(403);
+
+    const softDeletedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "file",
+        title: "Soft Deleted Blob Item",
+        blob_sha256: restrictedSoftDeletedSha,
+      }),
+    });
+    expect(softDeletedItemRes.status).toBe(201);
+    const softDeletedItem = await softDeletedItemRes.json<{ id: string }>();
+
+    const softDelRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${softDeletedItem.id}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      },
+    );
+    expect(softDelRes.status).toBe(200);
+
+    const deniedSoftDeletedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedSoftDeletedSha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(deniedSoftDeletedGet.status).toBe(403);
+
+    const restrictedHistItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "file",
+        title: "Restricted Historical Item",
+        blob_sha256: restrictedHistorySha,
+      }),
+    });
+    expect(restrictedHistItemRes.status).toBe(201);
+    const restrictedHistItem = await restrictedHistItemRes.json<{ id: string }>();
+
+    const patchRestrictedRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${restrictedHistItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: restrictedReplacementSha,
+        }),
+      },
+    );
+    expect(patchRestrictedRes.status).toBe(200);
+
+    const deniedHistGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedHistorySha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(deniedHistGet.status).toBe(403);
+
+    const allowedHistItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "file",
+        title: "Allowed Historical Item",
+        blob_sha256: allowedHistorySha,
+      }),
+    });
+    expect(allowedHistItemRes.status).toBe(201);
+    const allowedHistItem = await allowedHistItemRes.json<{ id: string }>();
+
+    const patchAllowedRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${allowedHistItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: allowedReplacementSha,
+        }),
+      },
+    );
+    expect(patchAllowedRes.status).toBe(200);
+
+    const allowedActiveGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${allowedReplacementSha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(allowedActiveGet.status).toBe(200);
+    expect(await allowedActiveGet.text()).toBe("replacement-allowed-blob");
+
+    const allowedHistGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${allowedHistorySha}`,
+      { headers: { Authorization: `Bearer ${allowedReaderToken}` } },
+    );
+    expect(allowedHistGet.status).toBe(200);
+    expect(await allowedHistGet.text()).toBe("historical-allowed-blob");
+
+    const ownerUnreferencedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${unreferencedSha}`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(ownerUnreferencedGet.status).toBe(200);
+  });
+
+  it("enforces blob provenance across presign, commit, and item attachment for scoped tokens", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const { folderId: allowedFolderId, token: scopedToken } = await createFolderAndToken(
+      ownerToken,
+      "Allowed",
+      ["items:read", "items:write"],
+    );
+    const { folderId: restrictedFolderId } = await createFolderAndToken(
+      ownerToken,
+      "Restricted",
+      ["items:read", "items:write"],
+    );
+
+    const outOfScopeText = "secret-restricted-blob-payload";
+    const outOfScopeBytes = new TextEncoder().encode(outOfScopeText);
+    const outOfScopeSha = await uploadAndCommitBlob(ownerToken, outOfScopeText);
+
+    const restrictedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "file",
+        title: "Restricted Blob Item",
+        blob_sha256: outOfScopeSha,
+      }),
+    });
+    expect(restrictedItemRes.status).toBe(201);
+
+    const presignProbe = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: outOfScopeSha,
+        mime_type: "application/octet-stream",
+        byte_size: outOfScopeBytes.byteLength,
+      }),
+    });
+    expect(presignProbe.status).toBe(200);
+    const presignProbeBody = await presignProbe.json<{
+      exists: boolean;
+      deduplicated: boolean;
+      upload_url: string | null;
+    }>();
+    expect(presignProbeBody.exists).toBe(false);
+    expect(presignProbeBody.deduplicated).toBe(false);
+    expect(presignProbeBody.upload_url).toBe(`/v1/blobs/upload/${outOfScopeSha}`);
+
+    const commitWithoutUpload = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/commit",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: outOfScopeSha,
+          mime_type: "application/octet-stream",
+          byte_size: outOfScopeBytes.byteLength,
+        }),
+      },
+    );
+    expect(commitWithoutUpload.status).toBe(403);
+
+    const createAttachDenied = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "file",
+        title: "Attempted Attach",
+        blob_sha256: outOfScopeSha,
+      }),
+    });
+    expect(createAttachDenied.status).toBe(403);
+
+    const allowedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "markdown",
+        title: "Allowed Note",
+        content_inline: "initial text",
+      }),
+    });
+    expect(allowedItemRes.status).toBe(201);
+    const allowedItem = await allowedItemRes.json<{ id: string }>();
+
+    const patchAttachDenied = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${allowedItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: outOfScopeSha,
+        }),
+      },
+    );
+    expect(patchAttachDenied.status).toBe(403);
+
+    const scopedText = "scoped-token-genuine-upload-bytes";
+    const scopedBytes = new TextEncoder().encode(scopedText);
+    const scopedSha = await sha256Hex(scopedText);
+
+    const scopedUploadRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/upload/${scopedSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: scopedText,
+      },
+    );
+    expect(scopedUploadRes.status).toBe(201);
+
+    const scopedCommitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: scopedSha,
+        mime_type: "application/octet-stream",
+        byte_size: scopedBytes.byteLength,
+      }),
+    });
+    expect(scopedCommitRes.status).toBe(201);
+
+    const scopedAttachRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "file",
+        title: "Scoped Uploaded File",
+        blob_sha256: scopedSha,
+      }),
+    });
+    expect(scopedAttachRes.status).toBe(201);
+
+    const scopedReadRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${scopedSha}`,
+      { headers: { Authorization: `Bearer ${scopedToken}` } },
+    );
+    expect(scopedReadRes.status).toBe(200);
+    expect(await scopedReadRes.text()).toBe(scopedText);
+
+    const dedupUploadRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/upload/${outOfScopeSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: outOfScopeText,
+      },
+    );
+    expect(dedupUploadRes.status).toBe(200);
+
+    const dedupCommitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: outOfScopeSha,
+        mime_type: "application/octet-stream",
+        byte_size: outOfScopeBytes.byteLength,
+      }),
+    });
+    expect(dedupCommitRes.status).toBe(200);
+
+    const dedupPatchRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${allowedItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          base_revision: 1,
+          blob_sha256: outOfScopeSha,
+        }),
+      },
+    );
+    expect(dedupPatchRes.status).toBe(200);
+  });
+});
+
+describe("Structured Item Query (line-range, JSONPath, JSONL)", () => {
+  it("supports line-range slicing, JSONPath extraction, and JSONL filter/projection/pagination", async () => {
+    const token = await setupOwnerAndToken();
+
+    const mdItem = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind: "markdown",
+        mime_type: "text/markdown",
+        title: "Lines Doc",
+        content_inline: "line1\nline2\nline3\nline4\nline5",
+      }),
+    });
+    expect(mdItem.status).toBe(201);
+    const mdBody = await mdItem.json<{ id: string }>();
+
+    const lineQuery = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${mdBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ start_line: 2, end_line: 4 }),
+      },
+    );
+    expect(lineQuery.status).toBe(200);
+    const lineResult = await lineQuery.json<{
+      mode: string;
+      total_lines: number;
+      lines: string[];
+      text: string;
+    }>();
+    expect(lineResult.mode).toBe("lines");
+    expect(lineResult.total_lines).toBe(5);
+    expect(lineResult.lines).toEqual(["line2", "line3", "line4"]);
+    expect(lineResult.text).toBe("line2\nline3\nline4");
+
+    const jsonPayload = JSON.stringify({
+      workspace: "typica",
+      users: [
+        { id: 1, name: "Alice", role: "admin" },
+        { id: 2, name: "Bob", role: "reader" },
+        { id: 3, name: "Cara", role: "admin" },
+      ],
+    });
+    const jsonItem = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind: "json",
+        mime_type: "application/json",
+        title: "Users JSON",
+        content_inline: jsonPayload,
+      }),
+    });
+    const jsonBody = await jsonItem.json<{ id: string }>();
+
+    const jsonPathRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${jsonBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ jsonpath: "$.users[?(@.role == 'admin')].name" }),
+      },
+    );
+    expect(jsonPathRes.status).toBe(200);
+    const jpBody = await jsonPathRes.json<{ mode: string; matches: unknown[]; count: number }>();
+    expect(jpBody.mode).toBe("jsonpath");
+    expect(jpBody.matches).toEqual(["Alice", "Cara"]);
+    expect(jpBody.count).toBe(2);
+
+    const jsonlText = [
+      JSON.stringify({ id: 1, status: "ok", tag: "alpha-test", meta: { score: 90 } }),
+      JSON.stringify({ id: 2, status: "fail", tag: "beta-prod", meta: { score: 40 } }),
+      JSON.stringify({ id: 3, status: "ok", tag: "alpha-prod", meta: { score: 95 } }),
+      JSON.stringify({ id: 4, status: "ok", tag: "alpha-stage", meta: { score: 85 } }),
+    ].join("\n");
+    const jsonlSha = await sha256Hex(jsonlText);
+
+    await exports.default.fetch(`http://localhost:8787/v1/blobs/upload/${jsonlSha}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/x-ndjson",
+        Authorization: `Bearer ${token}`,
+      },
+      body: jsonlText,
+    });
+    await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: jsonlSha,
+        mime_type: "application/x-ndjson",
+        byte_size: new TextEncoder().encode(jsonlText).byteLength,
+      }),
+    });
+
+    const jsonlItem = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind: "jsonl",
+        mime_type: "application/x-ndjson",
+        title: "Eval Results",
+        blob_sha256: jsonlSha,
+      }),
+    });
+    expect(jsonlItem.status).toBe(201);
+    const jsonlItemBody = await jsonlItem.json<{ id: string }>();
+
+    const jsonlQuery = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${jsonlItemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          filters: [
+            { field: "status", op: "eq", value: "ok" },
+            { field: "tag", op: "contains", value: "alpha" },
+          ],
+          fields: ["id", "meta.score"],
+          offset: 1,
+          limit: 1,
+        }),
+      },
+    );
+    expect(jsonlQuery.status).toBe(200);
+    const jsonlResult = await jsonlQuery.json<{
+      mode: string;
+      total_rows: number;
+      matched_rows: number;
+      rows: unknown[];
+    }>();
+    expect(jsonlResult.mode).toBe("jsonl");
+    expect(jsonlResult.total_rows).toBe(4);
+    expect(jsonlResult.matched_rows).toBe(3);
+    expect(jsonlResult.rows).toEqual([{ id: 3, meta: { score: 95 } }]);
+
+    const badJsonPath = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${jsonBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ jsonpath: "users.name" }),
+      },
+    );
+    expect(badJsonPath.status).toBe(400);
+
+    const badLineRange = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${mdBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ start_line: 4, end_line: 2 }),
+      },
+    );
+    expect(badLineRange.status).toBe(400);
+
+    const htmlBlobText = "<html>\n<body>\n<h1>Hello</h1>\n</body>\n</html>";
+    const htmlSha = await sha256Hex(htmlBlobText);
+    await exports.default.fetch(`http://localhost:8787/v1/blobs/upload/${htmlSha}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "text/html",
+        Authorization: `Bearer ${token}`,
+      },
+      body: htmlBlobText,
+    });
+    await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        sha256: htmlSha,
+        mime_type: "text/html",
+        byte_size: new TextEncoder().encode(htmlBlobText).byteLength,
+      }),
+    });
+    const htmlItem = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind: "html",
+        mime_type: "text/html",
+        title: "Large HTML",
+        blob_sha256: htmlSha,
+      }),
+    });
+    const htmlBody = await htmlItem.json<{ id: string }>();
+
+    const htmlSlice = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${htmlBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ start_line: 2, end_line: 3 }),
+      },
+    );
+    expect(htmlSlice.status).toBe(200);
+    const htmlSliceBody = await htmlSlice.json<{ lines: string[] }>();
+    expect(htmlSliceBody.lines).toEqual(["<body>", "<h1>Hello</h1>"]);
+  });
+
+  it("rejects prototype-sensitive JSONL projection and filter paths without polluting Object.prototype", async () => {
+    const token = await setupOwnerAndToken();
+    const jsonlPayload = '{"__proto__":{"polluted":true},"name":"ok"}';
+
+    const itemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        kind: "jsonl",
+        mime_type: "application/x-ndjson",
+        title: "Proto Test JSONL",
+        content_inline: jsonlPayload,
+      }),
+    });
+    expect(itemRes.status).toBe(201);
+    const itemBody = await itemRes.json<{ id: string }>();
+
+    const protoFieldRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${itemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fields: ["__proto__.polluted", "name"],
+        }),
+      },
+    );
+    expect(protoFieldRes.status).toBe(400);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    const constructorFilterRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${itemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          where: { "constructor.prototype.polluted": true },
+        }),
+      },
+    );
+    expect(constructorFilterRes.status).toBe(400);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    const safeFieldsRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${itemBody.id}/query`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fields: ["name"],
+        }),
+      },
+    );
+    expect(safeFieldsRes.status).toBe(200);
+    const safeFieldsBody = await safeFieldsRes.json<{ rows: unknown[] }>();
+    expect(safeFieldsBody.rows).toEqual([{ name: "ok" }]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});

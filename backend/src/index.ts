@@ -2,6 +2,13 @@ import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
 import type { AppEnv } from "./auth/index";
 import { authRoutes } from "./routes/auth";
+import { blobRoutes } from "./routes/blobs";
+import { configRoutes } from "./routes/config";
+import { folderRoutes } from "./routes/folders";
+import { graphRoutes } from "./routes/graph";
+import { itemRoutes } from "./routes/items";
+import { publicShareRoutes, shareApiRoutes } from "./routes/shares";
+import { tagRoutes } from "./routes/tags";
 
 export type { AppEnv };
 
@@ -37,6 +44,14 @@ app.get("/health", async (c) => {
 });
 
 app.route("/v1/auth", authRoutes);
+app.route("/v1/folders", folderRoutes);
+app.route("/v1/tags", tagRoutes);
+app.route("/v1/items", itemRoutes);
+app.route("/v1/graph", graphRoutes);
+app.route("/v1/blobs", blobRoutes);
+app.route("/v1/config", configRoutes);
+app.route("/v1/shares", shareApiRoutes);
+app.route("/s", publicShareRoutes);
 
 export class SyncHub extends DurableObject<Cloudflare.Env> {
   async fetch(_request: Request): Promise<Response> {
