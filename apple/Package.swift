@@ -18,6 +18,10 @@ let package = Package(
             targets: ["TypicaEditor"]
         ),
         .library(
+            name: "TypicaViewers",
+            targets: ["TypicaViewers"]
+        ),
+        .library(
             name: "TypicaUI",
             targets: ["TypicaUI"]
         ),
@@ -53,8 +57,12 @@ let package = Package(
             dependencies: ["TypicaCore", "TypicaFFI"]
         ),
         .target(
+            name: "TypicaViewers",
+            dependencies: ["TypicaCore", "TypicaFFI"]
+        ),
+        .target(
             name: "TypicaUI",
-            dependencies: ["TypicaCore", "TypicaEditor"]
+            dependencies: ["TypicaCore", "TypicaEditor", "TypicaViewers"]
         ),
         .executableTarget(
             name: "TypicaApp",
@@ -62,7 +70,7 @@ let package = Package(
         ),
         .testTarget(
             name: "TypicaTests",
-            dependencies: ["TypicaCore", "TypicaEditor", "TypicaUI"]
+            dependencies: ["TypicaCore", "TypicaEditor", "TypicaUI", "TypicaViewers"]
         ),
     ]
 )

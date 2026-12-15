@@ -244,6 +244,7 @@ public final class TypicaWorkspaceStore {
         title: String?,
         content: String?,
         pinned: Bool? = nil,
+        tagNames: [String]? = nil,
         baseRevision: UInt64? = nil
     ) throws -> WorkspaceItemDetail? {
         guard let current = selectedItemDetail else {
@@ -256,14 +257,18 @@ public final class TypicaWorkspaceStore {
                     title: title,
                     contentInline: content,
                     pinned: pinned,
+                    tagNames: tagNames,
                     baseRevision: baseRevision ?? current.item.revision
                 )
             )
             selectedItemDetail = updated
             try reloadFilteredItems()
+            if tagNames != nil {
+                tags = try bridge.listTags()
+            }
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
-            if title != nil || content != nil {
+            if title != nil || content != nil || tagNames != nil {
                 notifyCommittedItem(updated)
             } else {
                 notifySelectionUpdated()
