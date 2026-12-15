@@ -13,6 +13,7 @@ export default defineConfig({
         miniflare: {
           bindings: {
             TEST_MIGRATIONS: migrations,
+            BOOTSTRAP_SECRET: "test-bootstrap-secret-1234",
             WEBAUTHN_RP_ID: "localhost",
             WEBAUTHN_ORIGIN: "http://localhost:8787",
           },

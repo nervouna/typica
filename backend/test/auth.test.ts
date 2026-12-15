@@ -4,11 +4,17 @@ import { Hono } from "hono";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import worker, { app } from "../src/index";
 import {
+  DEFAULT_PASSWORD_LOGIN_RATE_LIMIT,
+  GLOBAL_PASSWORD_LOGIN_BUCKET,
+  checkRateLimit,
   constantTimeEqualBytes,
   constantTimeEqualStrings,
+  extractClientIp,
+  getPasswordLoginRateLimitKeys,
   hashPassword,
   hasScope,
   isFolderAllowed,
+  recordRateLimitFailure,
   requireAuth,
   requireFolderAccess,
   requireScopes,
@@ -22,6 +28,7 @@ interface TestEnv extends Cloudflare.Env {
 }
 
 const testEnv = env as TestEnv;
+const TEST_BOOTSTRAP_SECRET = testEnv.BOOTSTRAP_SECRET ?? "test-bootstrap-secret-1234";
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -229,6 +236,7 @@ async function createVirtualPasskey() {
 
 async function resetAuthTables() {
   await testEnv.DB.batch([
+    testEnv.DB.prepare("DELETE FROM auth_rate_limits"),
     testEnv.DB.prepare("DELETE FROM auth_challenges"),
     testEnv.DB.prepare("DELETE FROM auth_passkeys"),
     testEnv.DB.prepare("DELETE FROM auth_tokens"),
@@ -239,7 +247,10 @@ async function resetAuthTables() {
 async function setupOwnerAndGetToken(): Promise<string> {
   const response = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+    },
     body: JSON.stringify({
       username: "nervouna",
       password: "correct-horse-battery-staple",
@@ -259,15 +270,16 @@ beforeEach(async () => {
 });
 
 describe("Auth D1 migrations", () => {
-  it("creates auth_challenges table and expiry index", async () => {
+  it("creates auth_challenges table, expiry index, and auth_rate_limits table", async () => {
     const schemaRows = await testEnv.DB.prepare(
-      "SELECT name, type FROM sqlite_master WHERE name IN ('auth_challenges', 'idx_auth_challenges_expires')",
+      "SELECT name, type FROM sqlite_master WHERE name IN ('auth_challenges', 'idx_auth_challenges_expires', 'auth_rate_limits')",
     ).all<{ name: string; type: string }>();
 
     expect(schemaRows.results).toEqual(
       expect.arrayContaining([
         { name: "auth_challenges", type: "table" },
         { name: "idx_auth_challenges_expires", type: "index" },
+        { name: "auth_rate_limits", type: "table" },
       ]),
     );
   });
@@ -303,10 +315,108 @@ describe("Auth crypto primitives", () => {
 });
 
 describe("Owner bootstrap, password login, and logout", () => {
+  it("fails closed with 503 when BOOTSTRAP_SECRET is missing or too short", async () => {
+    for (const badSecret of [undefined, "", "   ", "too-short"]) {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(
+        new Request("http://localhost:8787/v1/auth/setup", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Bootstrap-Secret": "any-caller-secret-1234",
+          },
+          body: JSON.stringify({
+            username: "nervouna",
+            password: "correct-horse-battery-staple",
+          }),
+        }),
+        { ...testEnv, BOOTSTRAP_SECRET: badSecret },
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(503);
+      expect(await res.json()).toEqual({
+        error: "Setup disabled: BOOTSTRAP_SECRET not configured",
+      });
+    }
+
+    const owners = await testEnv.DB.prepare("SELECT COUNT(*) AS cnt FROM auth_owner").first<{
+      cnt: number;
+    }>();
+    expect(owners?.cnt).toBe(0);
+  });
+
+  it("rejects missing or invalid bootstrap secret with 403 before owner check", async () => {
+    const missingSecret = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+      }),
+    });
+    expect(missingSecret.status).toBe(403);
+    expect(await missingSecret.json()).toEqual({ error: "Invalid bootstrap secret" });
+
+    const wrongHeaderSecret = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bootstrap-Secret": "wrong-bootstrap-secret-9999",
+      },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+      }),
+    });
+    expect(wrongHeaderSecret.status).toBe(403);
+
+    const wrongBodySecret = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+        bootstrap_secret: "wrong-bootstrap-secret-9999",
+      }),
+    });
+    expect(wrongBodySecret.status).toBe(403);
+
+    const bodySecretSetup = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+        bootstrap_secret: TEST_BOOTSTRAP_SECRET,
+      }),
+    });
+    expect(bodySecretSetup.status).toBe(201);
+
+    const wrongSecretAfterSetup = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/setup",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Secret": "wrong-bootstrap-secret-9999",
+        },
+        body: JSON.stringify({
+          username: "attacker",
+          password: "another-password-123",
+        }),
+      },
+    );
+    expect(wrongSecretAfterSetup.status).toBe(403);
+  });
+
   it("allows single-owner setup once and locks subsequent attempts", async () => {
     const first = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+      },
       body: JSON.stringify({
         username: "nervouna",
         password: "correct-horse-battery-staple",
@@ -333,7 +443,10 @@ describe("Owner bootstrap, password login, and logout", () => {
 
     const second = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+      },
       body: JSON.stringify({
         username: "attacker",
         password: "another-password-123",
@@ -346,7 +459,10 @@ describe("Owner bootstrap, password login, and logout", () => {
     const [resA, resB] = await Promise.all([
       exports.default.fetch("http://localhost:8787/v1/auth/setup", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+        },
         body: JSON.stringify({
           username: "owner-a",
           password: "password-one-1234",
@@ -354,7 +470,10 @@ describe("Owner bootstrap, password login, and logout", () => {
       }),
       exports.default.fetch("http://localhost:8787/v1/auth/setup", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+        },
         body: JSON.stringify({
           username: "owner-b",
           password: "password-two-1234",
@@ -378,7 +497,10 @@ describe("Owner bootstrap, password login, and logout", () => {
   it("authenticates owner password login and revokes session on logout", async () => {
     const setupRes = await exports.default.fetch("http://localhost:8787/v1/auth/setup", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Bootstrap-Secret": TEST_BOOTSTRAP_SECRET,
+      },
       body: JSON.stringify({
         username: "nervouna",
         password: "correct-horse-battery-staple",
@@ -436,6 +558,182 @@ describe("Owner bootstrap, password login, and logout", () => {
       headers: { Authorization: `Bearer ${loginBody.token}` },
     });
     expect(listAfterLogout.status).toBe(401);
+  });
+
+  it("enforces durable D1 password login rate limiting, reset on success, cooldown, and window expiry", async () => {
+    await setupOwnerAndGetToken();
+
+    const ipHeaders = {
+      "Content-Type": "application/json",
+      "CF-Connecting-IP": "203.0.113.10",
+    };
+
+    for (let attempt = 1; attempt <= DEFAULT_PASSWORD_LOGIN_RATE_LIMIT.maxFailures; attempt += 1) {
+      const res = await exports.default.fetch("http://localhost:8787/v1/auth/login/password", {
+        method: "POST",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          username: "nervouna",
+          password: `wrong-password-${attempt}`,
+        }),
+      });
+      expect(res.status).toBe(401);
+    }
+
+    const lockedValidRes = await exports.default.fetch("http://localhost:8787/v1/auth/login/password", {
+      method: "POST",
+      headers: ipHeaders,
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+      }),
+    });
+    expect(lockedValidRes.status).toBe(429);
+    const retryAfter = Number(lockedValidRes.headers.get("Retry-After"));
+    expect(Number.isInteger(retryAfter)).toBe(true);
+    expect(retryAfter).toBeGreaterThanOrEqual(1);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+    const lockedBody = await lockedValidRes.json<{ error: string; retry_after_seconds: number }>();
+    expect(lockedBody.error).toBe("Too many login attempts");
+    expect(lockedBody.retry_after_seconds).toBe(retryAfter);
+
+    const otherIpLockedRes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/login/password",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Forwarded-For": "198.51.100.42, 10.0.0.1",
+        },
+        body: JSON.stringify({
+          username: "nervouna",
+          password: "correct-horse-battery-staple",
+        }),
+      },
+    );
+    expect(otherIpLockedRes.status).toBe(429);
+
+    const pastCooldown = Date.now() - 1000;
+    await testEnv.DB.prepare("UPDATE auth_rate_limits SET locked_until = ?").bind(pastCooldown).run();
+
+    const failAfterCooldown = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/login/password",
+      {
+        method: "POST",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          username: "nervouna",
+          password: "still-wrong-password",
+        }),
+      },
+    );
+    expect(failAfterCooldown.status).toBe(401);
+
+    const backoffRow = await testEnv.DB.prepare(
+      "SELECT failures, locked_until, updated_at FROM auth_rate_limits WHERE key = ?",
+    )
+      .bind("ip:203.0.113.10")
+      .first<{ failures: number; locked_until: number | null; updated_at: number }>();
+    expect(backoffRow?.failures).toBe(DEFAULT_PASSWORD_LOGIN_RATE_LIMIT.maxFailures + 1);
+    expect(backoffRow?.locked_until).not.toBeNull();
+    expect((backoffRow?.locked_until ?? 0) - (backoffRow?.updated_at ?? 0)).toBe(120_000);
+
+    const relockedRes = await exports.default.fetch("http://localhost:8787/v1/auth/login/password", {
+      method: "POST",
+      headers: ipHeaders,
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+      }),
+    });
+    expect(relockedRes.status).toBe(429);
+    const doubledRetryAfter = Number(relockedRes.headers.get("Retry-After"));
+    expect(doubledRetryAfter).toBeGreaterThan(60);
+    expect(doubledRetryAfter).toBeLessThanOrEqual(120);
+
+    const expiredWindowStart = Date.now() - DEFAULT_PASSWORD_LOGIN_RATE_LIMIT.windowMs - 5000;
+    await testEnv.DB.prepare(
+      "UPDATE auth_rate_limits SET window_started_at = ?, locked_until = ?",
+    )
+      .bind(expiredWindowStart, Date.now() - 1000)
+      .run();
+
+    const failAfterWindowExpiry = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/login/password",
+      {
+        method: "POST",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          username: "nervouna",
+          password: "wrong-after-window",
+        }),
+      },
+    );
+    expect(failAfterWindowExpiry.status).toBe(401);
+
+    const resetRow = await testEnv.DB.prepare(
+      "SELECT failures, locked_until FROM auth_rate_limits WHERE key = ?",
+    )
+      .bind("ip:203.0.113.10")
+      .first<{ failures: number; locked_until: number | null }>();
+    expect(resetRow).toEqual({ failures: 1, locked_until: null });
+
+    const successAfterFailures = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/login/password",
+      {
+        method: "POST",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          username: "nervouna",
+          password: "correct-horse-battery-staple",
+        }),
+      },
+    );
+    expect(successAfterFailures.status).toBe(200);
+
+    const clearedRows = await testEnv.DB.prepare(
+      "SELECT key FROM auth_rate_limits WHERE key IN (?, ?)",
+    )
+      .bind("ip:203.0.113.10", GLOBAL_PASSWORD_LOGIN_BUCKET)
+      .all<{ key: string }>();
+    expect(clearedRows.results).toEqual([]);
+
+    const postResetFail = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/login/password",
+      {
+        method: "POST",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          username: "nervouna",
+          password: "wrong-again",
+        }),
+      },
+    );
+    expect(postResetFail.status).toBe(401);
+  });
+
+  it("extracts client IPs and enforces configurable rate-limit windows", async () => {
+    expect(extractClientIp(new Headers({ "CF-Connecting-IP": "192.0.2.5", "X-Forwarded-For": "198.51.100.9" }))).toBe("192.0.2.5");
+    expect(extractClientIp(new Headers({ "X-Forwarded-For": "198.51.100.9, 10.0.0.2" }))).toBe("198.51.100.9");
+    expect(extractClientIp(new Headers())).toBe("unknown");
+
+    const keys = getPasswordLoginRateLimitKeys(new Headers({ "X-Forwarded-For": "198.51.100.9" }));
+    expect(keys).toEqual(["ip:198.51.100.9", GLOBAL_PASSWORD_LOGIN_BUCKET]);
+
+    const config = { maxFailures: 2, windowMs: 10_000, baseBackoffMs: 5_000, maxBackoffMs: 20_000 };
+    const t0 = 1_000_000;
+    await recordRateLimitFailure(testEnv.DB, keys, config, t0);
+    expect(await checkRateLimit(testEnv.DB, keys, t0 + 100)).toEqual({ allowed: true });
+
+    await recordRateLimitFailure(testEnv.DB, keys, config, t0 + 500);
+    expect(await checkRateLimit(testEnv.DB, keys, t0 + 1000)).toEqual({
+      allowed: false,
+      retryAfterSeconds: 5,
+      lockedUntil: t0 + 5500,
+    });
+
+    await recordRateLimitFailure(testEnv.DB, keys, config, t0 + 10_500);
+    expect(await checkRateLimit(testEnv.DB, keys, t0 + 10_600)).toEqual({ allowed: true });
   });
 });
 

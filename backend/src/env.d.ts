@@ -7,6 +7,7 @@ declare namespace Cloudflare {
     VEC: Vectorize;
     AI: Ai;
     SESSION_SECRET?: string;
+    BOOTSTRAP_SECRET?: string;
     WEBAUTHN_RP_ID?: string;
     WEBAUTHN_ORIGIN?: string;
     WEBAUTHN_RP_NAME?: string;

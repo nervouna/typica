@@ -15,15 +15,19 @@ import {
   TOKEN_SCOPES,
   TOKEN_TYPES,
   WebAuthnConfigError,
+  checkRateLimit,
+  clearRateLimits,
   constantTimeEqualStrings,
   consumePasskeyChallenge,
   createPasskeyChallenge,
   createToken,
   extractChallengeFromClientData,
+  getPasswordLoginRateLimitKeys,
   hashPassword,
   issueSessionToken,
   listTokens,
   parseStoredOriginList,
+  recordRateLimitFailure,
   requireAuth,
   requireScopes,
   resolveWebAuthnConfig,
@@ -37,6 +41,7 @@ const setupSchema = z.object({
   username: z.string().trim().min(1).max(128),
   password: z.string().min(8).max(1024),
   device_name: z.string().trim().min(1).max(128).optional(),
+  bootstrap_secret: z.string().min(1).max(1024).optional(),
 });
 
 const loginPasswordSchema = z.object({
@@ -190,11 +195,57 @@ type PasskeyRow = {
 export const authRoutes = new Hono<AppEnv>();
 
 authRoutes.post("/setup", async (c) => {
-  const bodyResult = await parseJsonBody(c, setupSchema);
-  if (!bodyResult.ok) {
-    return bodyResult.response;
+  const configuredBootstrapSecret = c.env.BOOTSTRAP_SECRET?.trim() ?? "";
+  if (configuredBootstrapSecret.length < 16) {
+    return c.json({ error: "Setup disabled: BOOTSTRAP_SECRET not configured" }, 503);
   }
-  const { username, password, device_name } = bodyResult.data;
+
+  const headerSecret = c.req.header("X-Bootstrap-Secret")?.trim();
+  const hasHeaderSecret = headerSecret !== undefined && headerSecret.length > 0;
+  if (hasHeaderSecret && !(await constantTimeEqualStrings(headerSecret, configuredBootstrapSecret))) {
+    return c.json({ error: "Invalid bootstrap secret" }, 403);
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await c.req.json();
+  } catch {
+    if (!hasHeaderSecret) {
+      return c.json({ error: "Invalid bootstrap secret" }, 403);
+    }
+    return c.json({ error: "Invalid JSON body" }, 400);
+  }
+
+  const rawBodySecret =
+    rawBody !== null &&
+    typeof rawBody === "object" &&
+    !Array.isArray(rawBody) &&
+    typeof (rawBody as Record<string, unknown>).bootstrap_secret === "string"
+      ? ((rawBody as Record<string, unknown>).bootstrap_secret as string).trim()
+      : undefined;
+  const hasBodySecret = rawBodySecret !== undefined && rawBodySecret.length > 0;
+
+  if (!hasHeaderSecret && (!hasBodySecret || !(await constantTimeEqualStrings(rawBodySecret, configuredBootstrapSecret)))) {
+    return c.json({ error: "Invalid bootstrap secret" }, 403);
+  }
+  if (hasHeaderSecret && hasBodySecret && !(await constantTimeEqualStrings(rawBodySecret, configuredBootstrapSecret))) {
+    return c.json({ error: "Invalid bootstrap secret" }, 403);
+  }
+
+  const parsed = setupSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json(
+      {
+        error: "Validation failed",
+        issues: parsed.error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      },
+      400,
+    );
+  }
+  const { username, password, device_name } = parsed.data;
 
   const existing = await c.env.DB.prepare("SELECT id FROM auth_owner WHERE id = 1").first<{
     id: number;
@@ -230,6 +281,19 @@ authRoutes.post("/setup", async (c) => {
 });
 
 authRoutes.post("/login/password", async (c) => {
+  const rateLimitKeys = getPasswordLoginRateLimitKeys(c.req.raw.headers);
+  const rateLimit = await checkRateLimit(c.env.DB, rateLimitKeys);
+  if (!rateLimit.allowed) {
+    c.header("Retry-After", String(rateLimit.retryAfterSeconds));
+    return c.json(
+      {
+        error: "Too many login attempts",
+        retry_after_seconds: rateLimit.retryAfterSeconds,
+      },
+      429,
+    );
+  }
+
   const bodyResult = await parseJsonBody(c, loginPasswordSchema);
   if (!bodyResult.ok) {
     return bodyResult.response;
@@ -246,8 +310,11 @@ authRoutes.post("/login/password", async (c) => {
   ]);
 
   if (!owner || !usernameOk || !passwordOk) {
+    await recordRateLimitFailure(c.env.DB, rateLimitKeys);
     return c.json({ error: "Invalid credentials" }, 401);
   }
+
+  await clearRateLimits(c.env.DB, rateLimitKeys);
 
   const session = await issueSessionToken(c.env.DB, device_name ?? "Password Session");
   return c.json({

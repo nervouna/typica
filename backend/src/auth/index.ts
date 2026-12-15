@@ -64,3 +64,14 @@ export {
   type ChallengeRecord,
   type ResolvedWebAuthnConfig,
 } from "./webauthn";
+export {
+  DEFAULT_PASSWORD_LOGIN_RATE_LIMIT,
+  GLOBAL_PASSWORD_LOGIN_BUCKET,
+  checkRateLimit,
+  clearRateLimits,
+  extractClientIp,
+  getPasswordLoginRateLimitKeys,
+  recordRateLimitFailure,
+  type RateLimitCheckResult,
+  type RateLimitConfig,
+} from "./rate-limit";
