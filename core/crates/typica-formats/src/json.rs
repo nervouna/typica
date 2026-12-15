@@ -1,6 +1,7 @@
 use crate::error::FormatError;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 pub fn validate_json(input: &str) -> Result<Value, FormatError> {
@@ -16,24 +17,80 @@ pub fn format_json(input: &str, pretty: bool) -> Result<String, FormatError> {
     }
 }
 
+enum ExactNumber {
+    Int(i128),
+    Float(f64),
+}
+
+fn to_exact_number(n: &Number) -> Option<ExactNumber> {
+    if let Some(i) = n.as_i64() {
+        Some(ExactNumber::Int(i128::from(i)))
+    } else if let Some(u) = n.as_u64() {
+        Some(ExactNumber::Int(i128::from(u)))
+    } else {
+        n.as_f64().map(ExactNumber::Float)
+    }
+}
+
+fn compare_int_and_float(i: i128, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f == f64::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if f == f64::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    const MIN_I128_F64: f64 = i128::MIN as f64;
+    const I128_UPPER_F64: f64 = (1u128 << 127) as f64;
+    if f < MIN_I128_F64 {
+        return Some(Ordering::Greater);
+    }
+    if f >= I128_UPPER_F64 {
+        return Some(Ordering::Less);
+    }
+    let trunc = f.trunc() as i128;
+    match i.cmp(&trunc) {
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Greater => Some(Ordering::Greater),
+        Ordering::Equal => {
+            let fract = f.fract();
+            if fract > 0.0 {
+                Some(Ordering::Less)
+            } else if fract < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+    }
+}
+
+pub(crate) fn compare_json_numbers(a: &Number, b: &Number) -> Option<Ordering> {
+    match (to_exact_number(a)?, to_exact_number(b)?) {
+        (ExactNumber::Int(ia), ExactNumber::Int(ib)) => Some(ia.cmp(&ib)),
+        (ExactNumber::Float(fa), ExactNumber::Float(fb)) => fa.partial_cmp(&fb),
+        (ExactNumber::Int(ia), ExactNumber::Float(fb)) => compare_int_and_float(ia, fb),
+        (ExactNumber::Float(fa), ExactNumber::Int(ib)) => {
+            compare_int_and_float(ib, fa).map(Ordering::reverse)
+        }
+    }
+}
+
+pub(crate) fn compare_json_value_numbers(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => compare_json_numbers(na, nb),
+        _ => None,
+    }
+}
+
 pub fn json_values_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
         (Value::Number(na), Value::Number(nb)) => {
-            if na == nb {
-                return true;
-            }
-            if let (Some(ia), Some(ib)) = (na.as_i64(), nb.as_i64()) {
-                return ia == ib;
-            }
-            if let (Some(ua), Some(ub)) = (na.as_u64(), nb.as_u64()) {
-                return ua == ub;
-            }
-            match (na.as_f64(), nb.as_f64()) {
-                (Some(fa), Some(fb)) => fa == fb,
-                _ => false,
-            }
+            compare_json_numbers(na, nb) == Some(Ordering::Equal)
         }
         (Value::String(sa), Value::String(sb)) => sa == sb,
         (Value::Array(aa), Value::Array(ab)) => {
@@ -106,6 +163,9 @@ fn parse_filter_literal(raw: &str) -> Result<Value, FormatError> {
     if !trimmed.is_empty() {
         if let Ok(int_val) = trimmed.parse::<i64>() {
             return Ok(Value::Number(int_val.into()));
+        }
+        if let Ok(uint_val) = trimmed.parse::<u64>() {
+            return Ok(Value::Number(uint_val.into()));
         }
         if let Ok(float_val) = trimmed.parse::<f64>()
             && let Some(num) = serde_json::Number::from_f64(float_val)
@@ -391,22 +451,20 @@ fn matches_predicate(node: &Value, predicate: &FilterPredicate) -> bool {
             match op {
                 FilterOperator::Eq => json_values_equal(left, value),
                 FilterOperator::Neq => !json_values_equal(left, value),
-                FilterOperator::Gt => match (left.as_f64(), value.as_f64()) {
-                    (Some(l), Some(r)) => l > r,
-                    _ => false,
-                },
-                FilterOperator::Gte => match (left.as_f64(), value.as_f64()) {
-                    (Some(l), Some(r)) => l >= r,
-                    _ => false,
-                },
-                FilterOperator::Lt => match (left.as_f64(), value.as_f64()) {
-                    (Some(l), Some(r)) => l < r,
-                    _ => false,
-                },
-                FilterOperator::Lte => match (left.as_f64(), value.as_f64()) {
-                    (Some(l), Some(r)) => l <= r,
-                    _ => false,
-                },
+                FilterOperator::Gt => {
+                    compare_json_value_numbers(left, value) == Some(Ordering::Greater)
+                }
+                FilterOperator::Gte => matches!(
+                    compare_json_value_numbers(left, value),
+                    Some(Ordering::Greater | Ordering::Equal)
+                ),
+                FilterOperator::Lt => {
+                    compare_json_value_numbers(left, value) == Some(Ordering::Less)
+                }
+                FilterOperator::Lte => matches!(
+                    compare_json_value_numbers(left, value),
+                    Some(Ordering::Less | Ordering::Equal)
+                ),
             }
         }
     }

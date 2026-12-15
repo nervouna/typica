@@ -1,7 +1,10 @@
 use crate::error::FormatError;
-use crate::json::{json_values_equal, parse_safe_dot_path, read_dot_path, set_dot_path};
+use crate::json::{
+    compare_json_value_numbers, json_values_equal, parse_safe_dot_path, read_dot_path, set_dot_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Seek, SeekFrom};
 
@@ -326,34 +329,18 @@ fn matches_filter(row: &Value, filter: &CompiledFilter) -> bool {
                 Some(Value::Array(choices)) if choices.iter().any(|c| json_values_equal(c, actual))
             )
         }
-        JsonlFilterOp::Gt => match (
-            resolved.and_then(Value::as_f64),
-            filter.value.as_ref().and_then(Value::as_f64),
-        ) {
-            (Some(l), Some(r)) => l > r,
-            _ => false,
-        },
-        JsonlFilterOp::Gte => match (
-            resolved.and_then(Value::as_f64),
-            filter.value.as_ref().and_then(Value::as_f64),
-        ) {
-            (Some(l), Some(r)) => l >= r,
-            _ => false,
-        },
-        JsonlFilterOp::Lt => match (
-            resolved.and_then(Value::as_f64),
-            filter.value.as_ref().and_then(Value::as_f64),
-        ) {
-            (Some(l), Some(r)) => l < r,
-            _ => false,
-        },
-        JsonlFilterOp::Lte => match (
-            resolved.and_then(Value::as_f64),
-            filter.value.as_ref().and_then(Value::as_f64),
-        ) {
-            (Some(l), Some(r)) => l <= r,
-            _ => false,
-        },
+        JsonlFilterOp::Gt | JsonlFilterOp::Gte | JsonlFilterOp::Lt | JsonlFilterOp::Lte => {
+            let ord = resolved
+                .zip(filter.value.as_ref())
+                .and_then(|(l, r)| compare_json_value_numbers(l, r));
+            match filter.op {
+                JsonlFilterOp::Gt => ord == Some(Ordering::Greater),
+                JsonlFilterOp::Gte => matches!(ord, Some(Ordering::Greater | Ordering::Equal)),
+                JsonlFilterOp::Lt => ord == Some(Ordering::Less),
+                JsonlFilterOp::Lte => matches!(ord, Some(Ordering::Less | Ordering::Equal)),
+                _ => unreachable!(),
+            }
+        }
     }
 }
 

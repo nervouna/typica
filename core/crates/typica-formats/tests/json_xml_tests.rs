@@ -1,7 +1,8 @@
 use serde_json::json;
 use typica_formats::{
     FormatError, JsonPatchOp, JsonPatchOpKind, XmlQueryMatch, apply_json_patch, evaluate_jsonpath,
-    format_json, parse_xml_document, query_xml_nodes, tokenize_xml, validate_json,
+    format_json, json_values_equal, parse_xml_document, query_xml_nodes, tokenize_xml,
+    validate_json,
 };
 
 #[test]
@@ -168,5 +169,118 @@ fn xml_tokenizer_dom_and_xpath_queries_match_backend() {
     assert!(matches!(
         query_xml_nodes(xml, "//book[0]"),
         Err(FormatError::InvalidXPath(_))
+    ));
+}
+
+#[test]
+fn exact_mixed_int_float_equality_and_jsonpath_comparisons() {
+    assert!(!json_values_equal(
+        &json!(9_007_199_254_740_993_i64),
+        &json!(9_007_199_254_740_992.0_f64)
+    ));
+    assert!(!json_values_equal(
+        &json!(9_007_199_254_740_992.0_f64),
+        &json!(9_007_199_254_740_993_i64)
+    ));
+    assert!(json_values_equal(
+        &json!(9_007_199_254_740_992_i64),
+        &json!(9_007_199_254_740_992.0_f64)
+    ));
+    assert!(!json_values_equal(
+        &json!(-9_007_199_254_740_993_i64),
+        &json!(-9_007_199_254_740_992.0_f64)
+    ));
+    assert!(json_values_equal(
+        &json!(-9_007_199_254_740_992_i64),
+        &json!(-9_007_199_254_740_992.0_f64)
+    ));
+    assert!(!json_values_equal(
+        &json!(u64::MAX),
+        &json!(u64::MAX as f64)
+    ));
+    assert!(!json_values_equal(
+        &json!(u64::MAX),
+        &json!(18_446_744_073_709_549_568.0_f64)
+    ));
+    assert!(!json_values_equal(
+        &json!(i64::MAX),
+        &json!(i64::MAX as f64)
+    ));
+    assert!(json_values_equal(&json!(i64::MIN), &json!(i64::MIN as f64)));
+    assert!(!json_values_equal(&json!(1_i64), &json!(1.5_f64)));
+    assert!(!json_values_equal(&json!(-1_i64), &json!(-1.5_f64)));
+    assert!(!json_values_equal(&json!(0_i64), &json!(-0.5_f64)));
+    assert!(json_values_equal(&json!(0_i64), &json!(-0.0_f64)));
+    assert!(!json_values_equal(&json!(-1_i64), &json!(u64::MAX)));
+    assert!(!json_values_equal(&json!(1_i64), &json!(1e20_f64)));
+    assert!(!json_values_equal(&json!(1_i64), &json!(-1e20_f64)));
+    assert!(!json_values_equal(&json!(1_i64), &json!(1e40_f64)));
+    assert!(!json_values_equal(&json!(1_i64), &json!(-1e40_f64)));
+
+    let doc = json!({
+        "items": [
+            { "id": "a", "v": 9_007_199_254_740_992_i64 },
+            { "id": "b", "v": 9_007_199_254_740_993_i64 },
+            { "id": "c", "v": -9_007_199_254_740_993_i64 },
+            { "id": "d", "v": u64::MAX },
+            { "id": "e", "v": 1_i64 }
+        ]
+    });
+
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v == 9007199254740992.0)].id").unwrap(),
+        vec![json!("a")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v != 9007199254740992.0)].id").unwrap(),
+        vec![json!("b"), json!("c"), json!("d"), json!("e")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v > 9007199254740992.0)].id").unwrap(),
+        vec![json!("b"), json!("d")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v >= 9007199254740993)].id").unwrap(),
+        vec![json!("b"), json!("d")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v <= 9007199254740992.0)].id").unwrap(),
+        vec![json!("a"), json!("c"), json!("e")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v < -9007199254740992.0)].id").unwrap(),
+        vec![json!("c")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v == -9007199254740992.0)].id").unwrap(),
+        Vec::<serde_json::Value>::new()
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v == 18446744073709551615)].id").unwrap(),
+        vec![json!("d")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v < 18446744073709551616.0)].id").unwrap(),
+        vec![json!("a"), json!("b"), json!("c"), json!("d"), json!("e")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v > 0.5)].id").unwrap(),
+        vec![json!("a"), json!("b"), json!("d"), json!("e")]
+    );
+    assert_eq!(
+        evaluate_jsonpath(&doc, "$.items[?(@.v < 1.5)].id").unwrap(),
+        vec![json!("c"), json!("e")]
+    );
+
+    let patch_doc = json!({ "n": 9_007_199_254_740_993_i64 });
+    let patch_fail = vec![JsonPatchOp {
+        op: JsonPatchOpKind::Test,
+        path: "/n".to_owned(),
+        from: None,
+        value: Some(json!(9_007_199_254_740_992.0_f64)),
+    }];
+    assert!(matches!(
+        apply_json_patch(&patch_doc, &patch_fail),
+        Err(FormatError::JsonPatch(_))
     ));
 }

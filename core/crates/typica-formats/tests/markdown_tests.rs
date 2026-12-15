@@ -353,3 +353,118 @@ fn incremental_realign_does_not_duplicate_blank_blocks_or_shift_lines() {
     assert_eq!(doc.blocks(), full.blocks());
     assert!(update.shifted_blocks > 0);
 }
+
+#[test]
+fn parses_link_and_image_destinations_with_apostrophes_and_titles() {
+    let text = [
+        "See [post](https://example.com/it's) and ![photo](https://example.com/it's.png).",
+        "Titled: [titled](https://example.com/it's \"title\") and ![titled-img](https://example.com/it's.png \"title (1)\").",
+        "Single: [single](https://example.com/a 'title') and ![single-img](https://example.com/a.png 'title (2)').",
+        "Mixed: [nested](https://example.com/it's_(ok)) and [angle](<https://example.com/it's> \"title (3)\").",
+        "Quotes: [inner](https://example.com/it's \"it's a (title)\") and [esc](https://example.com/it's 'it\\'s (ok)').",
+        "Multiple: [first](https://example.com/it's) and [second](https://example.com/o'reilly 'book (v1)').",
+        "Invalid: [dup](https://example.com/a \"one\" \"two\") and [unclosed](https://example.com/a \"bad\\\").",
+    ]
+    .join("\n");
+
+    let doc = MarkdownDocument::parse(&text);
+    let spans = doc.spans();
+
+    let links: Vec<_> = spans
+        .iter()
+        .filter_map(|s| match &s.kind {
+            MarkdownSpanKind::Link { url, title } => {
+                Some((url.as_str(), title.as_deref(), slice_utf8(&text, s)))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        links,
+        vec![
+            (
+                "https://example.com/it's",
+                None,
+                "[post](https://example.com/it's)".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                Some("title"),
+                "[titled](https://example.com/it's \"title\")".to_owned()
+            ),
+            (
+                "https://example.com/a",
+                Some("title"),
+                "[single](https://example.com/a 'title')".to_owned()
+            ),
+            (
+                "https://example.com/it's_(ok)",
+                None,
+                "[nested](https://example.com/it's_(ok))".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                Some("title (3)"),
+                "[angle](<https://example.com/it's> \"title (3)\")".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                Some("it's a (title)"),
+                "[inner](https://example.com/it's \"it's a (title)\")".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                Some("it\\'s (ok)"),
+                "[esc](https://example.com/it's 'it\\'s (ok)')".to_owned()
+            ),
+            (
+                "https://example.com/it's",
+                None,
+                "[first](https://example.com/it's)".to_owned()
+            ),
+            (
+                "https://example.com/o'reilly",
+                Some("book (v1)"),
+                "[second](https://example.com/o'reilly 'book (v1)')".to_owned()
+            ),
+        ]
+    );
+
+    let images: Vec<_> = spans
+        .iter()
+        .filter_map(|s| match &s.kind {
+            MarkdownSpanKind::Image { url, alt, title } => Some((
+                url.as_str(),
+                alt.as_str(),
+                title.as_deref(),
+                slice_utf8(&text, s),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        images,
+        vec![
+            (
+                "https://example.com/it's.png",
+                "photo",
+                None,
+                "![photo](https://example.com/it's.png)".to_owned()
+            ),
+            (
+                "https://example.com/it's.png",
+                "titled-img",
+                Some("title (1)"),
+                "![titled-img](https://example.com/it's.png \"title (1)\")".to_owned()
+            ),
+            (
+                "https://example.com/a.png",
+                "single-img",
+                Some("title (2)"),
+                "![single-img](https://example.com/a.png 'title (2)')".to_owned()
+            ),
+        ]
+    );
+}

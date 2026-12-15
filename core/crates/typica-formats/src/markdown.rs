@@ -1536,8 +1536,16 @@ fn parse_link_destination(raw_inside_parens: &str) -> Option<(String, Option<Str
     if trimmed.starts_with('<') {
         let close = trimmed.find('>')?;
         let url = trimmed[1..close].trim().to_owned();
-        let rest = trimmed[close + 1..].trim();
-        let title = parse_optional_title(rest);
+        let after_gt = &trimmed[close + 1..];
+        if !after_gt.is_empty() && !after_gt.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = after_gt.trim();
+        let title = if rest.is_empty() {
+            None
+        } else {
+            Some(parse_optional_title(rest)?)
+        };
         return Some((url, title));
     }
     let mut split_at = trimmed.len();
@@ -1558,50 +1566,161 @@ fn parse_link_destination(raw_inside_parens: &str) -> Option<(String, Option<Str
 }
 
 fn parse_optional_title(rest: &str) -> Option<String> {
-    if rest.is_empty() {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 2 {
         return None;
     }
-    if ((rest.starts_with('"') && rest.ends_with('"'))
-        || (rest.starts_with('\'') && rest.ends_with('\'')))
-        && rest.len() >= 2
-    {
-        return Some(rest[1..rest.len() - 1].to_owned());
+    let quote = bytes[0];
+    if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
+        return None;
     }
-    None
+    let mut i = 1usize;
+    while i < bytes.len() - 1 {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return None;
+        }
+        i += 1;
+    }
+    if i != bytes.len() - 1 {
+        return None;
+    }
+    Some(rest[1..rest.len() - 1].to_owned())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkDestScanState {
+    LeadingWs,
+    AngleDest,
+    AfterAngleDest,
+    BareDest,
+    TitleReady,
+    InTitle(u8),
+    Trailing,
 }
 
 fn find_link_paren_close(line: &str, open_paren: usize, end: usize) -> Option<usize> {
     let bytes = line.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut i = open_paren;
+    if open_paren >= end || bytes[open_paren] != b'(' {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut state = LinkDestScanState::LeadingWs;
+    let mut i = open_paren + 1;
     while i < end {
         let b = bytes[i];
         if b == b'\\' && i + 1 < end {
+            if state == LinkDestScanState::LeadingWs {
+                state = LinkDestScanState::BareDest;
+            }
             i += 2;
             continue;
         }
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
+        match state {
+            LinkDestScanState::InTitle(q) => {
+                if b == q {
+                    state = LinkDestScanState::Trailing;
+                }
+                i += 1;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
+            LinkDestScanState::AngleDest => {
+                if b == b'>' {
+                    state = LinkDestScanState::AfterAngleDest;
+                }
+                i += 1;
+            }
+            LinkDestScanState::LeadingWs => {
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if b == b'<' {
+                    state = LinkDestScanState::AngleDest;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                } else {
+                    if b == b'(' {
+                        depth += 1;
+                    }
+                    state = LinkDestScanState::BareDest;
+                }
+                i += 1;
+            }
+            LinkDestScanState::AfterAngleDest => {
+                if b.is_ascii_whitespace() {
+                    state = LinkDestScanState::TitleReady;
+                    i += 1;
+                    continue;
+                }
+                if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                } else {
+                    if b == b'(' {
+                        depth += 1;
+                    }
+                    state = LinkDestScanState::Trailing;
+                }
+                i += 1;
+            }
+            LinkDestScanState::BareDest => {
+                if b.is_ascii_whitespace() {
+                    if depth == 1 {
+                        state = LinkDestScanState::TitleReady;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                i += 1;
+            }
+            LinkDestScanState::TitleReady => {
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    state = LinkDestScanState::InTitle(b);
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                } else {
+                    if b == b'(' {
+                        depth += 1;
+                    }
+                    state = LinkDestScanState::Trailing;
+                }
+                i += 1;
+            }
+            LinkDestScanState::Trailing => {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                i += 1;
             }
         }
-        i += 1;
     }
     None
 }
