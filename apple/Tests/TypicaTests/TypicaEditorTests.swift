@@ -979,4 +979,241 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertEqual(target.text, "one \nthree four")
         XCTAssertEqual(executor.registers["\""], "two")
     }
+
+    func testAdversarial10000LevelNestedMarkdownLinkParsesAndEditsSafelyInTypicaEditor() throws {
+        let depth = 10_000
+        let payload = String(repeating: "[", count: depth) + "x" + String(repeating: "](https://x)", count: depth)
+        XCTAssertEqual(payload.utf8.count, 130_001)
+
+        let ffiStart = ContinuousClock.now
+        let doc = FfiMarkdownDocument.parse(source: payload)
+        let ffiElapsed = ContinuousClock.now - ffiStart
+        XCTAssertLessThan(ffiElapsed, .seconds(1))
+        XCTAssertEqual(doc.source(), payload)
+
+        let linkSpans = doc.spans().filter { $0.kindTag == "link" }
+        XCTAssertLessThanOrEqual(linkSpans.count, 64)
+
+        let mapper = MarkdownAttributeMapper()
+        let mapStart = ContinuousClock.now
+        let attr = mapper.attributedString(
+            for: payload,
+            document: doc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: 0, length: 0)
+        )
+        let mapElapsed = ContinuousClock.now - mapStart
+        XCTAssertLessThan(mapElapsed, .seconds(1))
+        XCTAssertEqual(attr.string, payload)
+
+        #if canImport(AppKit)
+        let expectedEdited = String(repeating: "[", count: depth) + "y" + String(repeating: "](https://x)", count: depth)
+        var boundText = payload
+        var didFulfillEdit = false
+        let textChangedExpectation = expectation(description: "boundText updated after adversarial edit")
+        let editorStart = ContinuousClock.now
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: payload,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        container.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        let coordinator = MacTextViewRepresentable.Coordinator(
+            itemId: "adversarial-note",
+            initialText: payload,
+            theme: .fallbackLight,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { updated in
+                boundText = updated
+                if !didFulfillEdit && updated == expectedEdited {
+                    didFulfillEdit = true
+                    textChangedExpectation.fulfill()
+                }
+            },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        coordinator.attach(container: container)
+        coordinator.update(
+            itemId: "adversarial-note",
+            text: payload,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        let openElapsed = ContinuousClock.now - editorStart
+        XCTAssertLessThan(openElapsed, .seconds(1))
+        XCTAssertEqual(container.textView.string, payload)
+
+        let editStart = ContinuousClock.now
+        container.textView.replaceUTF16Range(NSRange(location: depth, length: 1), with: "y")
+        let editElapsed = ContinuousClock.now - editStart
+        XCTAssertLessThan(editElapsed, .seconds(1))
+        wait(for: [textChangedExpectation], timeout: 2.0)
+        XCTAssertEqual(container.textView.string, expectedEdited)
+        XCTAssertEqual(boundText, expectedEdited)
+
+        var hostedText = payload
+        let hostStart = ContinuousClock.now
+        let hostedView = TypicaTextKit2View(
+            itemId: "adversarial-hosted",
+            text: .init(get: { hostedText }, set: { hostedText = $0 }),
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        let hosting = NSHostingView(rootView: hostedView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertLessThan(ContinuousClock.now - hostStart, .seconds(2))
+
+        let hugePayload = String(repeating: "[", count: 22_000) + "z" + String(repeating: "](https://x)", count: 22_000)
+        XCTAssertGreaterThan((hugePayload as NSString).length, MarkdownAttributeMapper.maxLivePreviewUTF16Length)
+        let hugeStart = ContinuousClock.now
+        coordinator.update(
+            itemId: "oversized-note",
+            text: hugePayload,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertLessThan(ContinuousClock.now - hugeStart, .seconds(1))
+        XCTAssertEqual(container.textView.string, hugePayload)
+        container.textView.replaceUTF16Range(NSRange(location: 22_000, length: 1), with: "w")
+        XCTAssertEqual((container.textView.string as NSString).substring(with: NSRange(location: 22_000, length: 1)), "w")
+
+        let manyFlatLinks = String(repeating: "[a](https://x) ", count: 5_000)
+        let flatDoc = FfiMarkdownDocument.parse(source: manyFlatLinks)
+        let flatAttrStart = ContinuousClock.now
+        let flatAttr = mapper.attributedString(
+            for: manyFlatLinks,
+            document: flatDoc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: 0, length: 0)
+        )
+        XCTAssertLessThan(ContinuousClock.now - flatAttrStart, .seconds(1))
+        XCTAssertEqual(flatAttr.string, manyFlatLinks)
+        #elseif canImport(UIKit)
+        let expectedEdited = String(repeating: "[", count: depth) + "y" + String(repeating: "](https://x)", count: depth)
+        var boundText = payload
+        var didFulfillEdit = false
+        let textChangedExpectation = expectation(description: "boundText updated after adversarial edit")
+        let editorStart = ContinuousClock.now
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: payload,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        container.textView.frame = CGRect(x: 0, y: 0, width: 390, height: 320)
+        let coordinator = IOSTextViewRepresentable.Coordinator(
+            itemId: "adversarial-note",
+            initialText: payload,
+            theme: .fallbackLight,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { updated in
+                boundText = updated
+                if !didFulfillEdit && updated == expectedEdited {
+                    didFulfillEdit = true
+                    textChangedExpectation.fulfill()
+                }
+            },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        coordinator.attach(container: container)
+        coordinator.update(
+            itemId: "adversarial-note",
+            text: payload,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        let openElapsed = ContinuousClock.now - editorStart
+        XCTAssertLessThan(openElapsed, .seconds(1))
+        XCTAssertEqual(container.textView.bufferText, payload)
+
+        let editStart = ContinuousClock.now
+        container.textView.replaceUTF16Range(NSRange(location: depth, length: 1), with: "y")
+        let editElapsed = ContinuousClock.now - editStart
+        XCTAssertLessThan(editElapsed, .seconds(1))
+        wait(for: [textChangedExpectation], timeout: 2.0)
+        XCTAssertEqual(container.textView.bufferText, expectedEdited)
+        XCTAssertEqual(boundText, expectedEdited)
+        #endif
+    }
+
+    func testWindowedSpanCapPrioritizesSpansNearActiveSelectionAtEndOfDocument() throws {
+        let source = String(repeating: "- *a*\n", count: 3_000)
+        let doc = FfiMarkdownDocument.parse(source: source)
+        XCTAssertGreaterThan(doc.spans().count, MarkdownAttributeMapper.maxStyledSpans)
+
+        let ns = source as NSString
+        let lastEmphasisRange = ns.range(of: "*a*", options: .backwards)
+        XCTAssertNotEqual(lastEmphasisRange.location, NSNotFound)
+        let caretLocation = lastEmphasisRange.location + 1
+
+        let mapper = MarkdownAttributeMapper()
+        let attr = mapper.attributedString(
+            for: source,
+            document: doc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: caretLocation, length: 0)
+        )
+        XCTAssertEqual(attr.string, source)
+
+        let activeEmphasisRole = attr.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: caretLocation,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(activeEmphasisRole, MarkdownSpanRole.emphasis.rawIdentifier)
+
+        let activeListRole = attr.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: lastEmphasisRange.location - 2,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(activeListRole, MarkdownSpanRole.listItem.rawIdentifier)
+
+        let activeFont = attr.attribute(.font, at: caretLocation, effectiveRange: nil) as? TypicaPlatformFont
+        XCTAssertNotNil(activeFont)
+        #if canImport(AppKit)
+        XCTAssertTrue(activeFont?.fontDescriptor.symbolicTraits.contains(.italic) == true)
+        #elseif canImport(UIKit)
+        XCTAssertTrue(activeFont?.fontDescriptor.symbolicTraits.contains(.traitItalic) == true)
+        #endif
+
+        let activeDelimiterHidden = attr.attribute(
+            TypicaAttributedKeys.syntaxHidden,
+            at: lastEmphasisRange.location,
+            effectiveRange: nil
+        ) as? Bool
+        XCTAssertEqual(activeDelimiterHidden, false)
+
+        let attrAtEnd = mapper.attributedString(
+            for: source,
+            document: doc,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: ns.length, length: 0)
+        )
+        let trailingEmphasisRole = attrAtEnd.attribute(
+            TypicaAttributedKeys.markdownRole,
+            at: caretLocation,
+            effectiveRange: nil
+        ) as? String
+        XCTAssertEqual(trailingEmphasisRole, MarkdownSpanRole.emphasis.rawIdentifier)
+    }
 }

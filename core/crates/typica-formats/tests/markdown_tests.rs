@@ -536,3 +536,115 @@ fn parses_link_and_image_titles_after_unicode_whitespace() {
         )]
     );
 }
+
+#[test]
+fn bounds_10000_level_nested_markdown_links_and_adversarial_delimiters() {
+    let depth = 10_000usize;
+    let payload = format!("{}x{}", "[".repeat(depth), "](https://x)".repeat(depth));
+    assert_eq!(payload.len(), 130_001);
+
+    let parse_start = std::time::Instant::now();
+    let mut doc = MarkdownDocument::parse(&payload);
+    let parse_elapsed = parse_start.elapsed();
+
+    assert_eq!(doc.text(), payload);
+    assert!(
+        parse_elapsed < std::time::Duration::from_millis(500),
+        "10,000-level nested link parse took too long: {parse_elapsed:?}"
+    );
+
+    let spans = doc.spans();
+    let link_count = spans
+        .iter()
+        .filter(|s| matches!(s.kind, MarkdownSpanKind::Link { .. }))
+        .count();
+    assert!(
+        link_count <= 64,
+        "link nesting must be bounded, got {link_count}"
+    );
+    for span in &spans {
+        assert!(span.range.utf8.start <= span.range.utf8.end);
+        assert!(span.range.utf8.end <= payload.len());
+    }
+
+    let edit_start = std::time::Instant::now();
+    doc.apply_utf16_edit(depth, depth + 1, "y").unwrap();
+    let edit_elapsed = edit_start.elapsed();
+    assert!(
+        edit_elapsed < std::time::Duration::from_millis(500),
+        "10,000-level nested link edit took too long: {edit_elapsed:?}"
+    );
+    assert_eq!(
+        doc.text(),
+        format!("{}y{}", "[".repeat(depth), "](https://x)".repeat(depth))
+    );
+
+    let tail_edit_pos = doc.text().encode_utf16().count();
+    doc.apply_utf16_edit(tail_edit_pos, tail_edit_pos, " **after**")
+        .unwrap();
+    assert!(
+        doc.spans()
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::Strong && slice_utf8(doc.text(), s) == "**after**")
+    );
+
+    let adversarial_inputs = [
+        "[".repeat(130_000),
+        format!("{}{}", "[a".repeat(20_000), "](https://x)".repeat(20_000)),
+        "[a](x ".repeat(20_000),
+        format!("[a]{}", "(".repeat(20_000)),
+        "*a ".repeat(40_000),
+        "_a ".repeat(40_000),
+        "~~a ".repeat(30_000),
+        "$a ".repeat(40_000),
+        "<a ".repeat(40_000),
+        "![".repeat(40_000),
+    ];
+    for adv in &adversarial_inputs {
+        let t0 = std::time::Instant::now();
+        let adv_doc = MarkdownDocument::parse(adv);
+        let dt = t0.elapsed();
+        assert_eq!(adv_doc.text().len(), adv.len());
+        assert!(
+            dt < std::time::Duration::from_millis(500),
+            "adversarial input ({} bytes) took {dt:?}",
+            adv.len()
+        );
+    }
+
+    let normal_nested = "See [**bold** *em* `code` [inner](https://inner.test)](https://outer.test) and [![pic](https://img.test/a.png)](https://target.test).";
+    let normal_doc = MarkdownDocument::parse(normal_nested);
+    let normal_spans = normal_doc.spans();
+    assert!(normal_spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Link {
+                url: "https://outer.test".to_owned(),
+                title: None,
+            }
+    }));
+    assert!(normal_spans.iter().any(|s| {
+        s.kind
+            == MarkdownSpanKind::Link {
+                url: "https://inner.test".to_owned(),
+                title: None,
+            }
+    }));
+    assert!(
+        normal_spans
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::Strong)
+    );
+    assert!(
+        normal_spans
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::Emphasis)
+    );
+    assert!(
+        normal_spans
+            .iter()
+            .any(|s| s.kind == MarkdownSpanKind::InlineCode)
+    );
+    assert!(normal_spans.iter().any(|s| {
+        matches!(s.kind, MarkdownSpanKind::Image { ref url, .. } if url == "https://img.test/a.png")
+    }));
+}
