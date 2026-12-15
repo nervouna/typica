@@ -89,6 +89,7 @@ pub enum EmacsPrefix {
 #[derive(Debug, Clone, Default)]
 pub struct EmacsEngine {
     prefix: EmacsPrefix,
+    pending_count: Option<u32>,
     mark_ring: MarkRing,
 }
 
@@ -111,6 +112,7 @@ impl EmacsEngine {
 
     pub fn reset(&mut self) {
         self.prefix = EmacsPrefix::Idle;
+        self.pending_count = None;
     }
 
     pub fn handle_key(&mut self, event: KeyEvent) -> KeyDispatchResult {
@@ -119,6 +121,7 @@ impl EmacsEngine {
 
         if m.ctrl && !m.alt && !m.meta && !m.shift && ev.code == KeyCode::Char('g') {
             self.prefix = EmacsPrefix::Idle;
+            self.pending_count = None;
             self.mark_ring.deactivate();
             return KeyDispatchResult::command(CommandInvocation::simple(
                 CommandId::EmacsKeyboardQuit,
@@ -138,6 +141,7 @@ impl EmacsEngine {
 
     fn handle_ctrl_x(&mut self, ev: KeyEvent) -> KeyDispatchResult {
         self.prefix = EmacsPrefix::Idle;
+        let count = self.pending_count.take().unwrap_or(1);
         let m = ev.modifiers;
 
         if m.ctrl && !m.alt && !m.meta && !m.shift {
@@ -149,7 +153,7 @@ impl EmacsEngine {
                 _ => None,
             };
             if let Some(id) = cmd {
-                return KeyDispatchResult::command(CommandInvocation::simple(id));
+                return KeyDispatchResult::command(CommandInvocation::with_count(id, count));
             }
         }
 
@@ -167,7 +171,7 @@ impl EmacsEngine {
                 _ => None,
             };
             if let Some(id) = cmd {
-                return KeyDispatchResult::command(CommandInvocation::simple(id));
+                return KeyDispatchResult::command(CommandInvocation::with_count(id, count));
             }
         }
 
@@ -176,6 +180,7 @@ impl EmacsEngine {
 
     fn handle_ctrl_c(&mut self, ev: KeyEvent) -> KeyDispatchResult {
         self.prefix = EmacsPrefix::Idle;
+        let count = self.pending_count.take().unwrap_or(1);
         let m = ev.modifiers;
 
         if !m.alt && !m.meta && (!m.ctrl || !m.shift) {
@@ -186,7 +191,7 @@ impl EmacsEngine {
                 _ => None,
             };
             if let Some(id) = cmd {
-                return KeyDispatchResult::command(CommandInvocation::simple(id));
+                return KeyDispatchResult::command(CommandInvocation::with_count(id, count));
             }
         }
 
@@ -232,19 +237,33 @@ impl EmacsEngine {
             && (ev.code == KeyCode::Space || ev.code == KeyCode::Char('@'))
         {
             self.prefix = EmacsPrefix::Idle;
+            self.pending_count = None;
             return KeyDispatchResult::command(CommandInvocation::simple(CommandId::EmacsPopMark));
         }
 
         self.prefix = EmacsPrefix::Idle;
         let count = value.unsigned_abs().max(1);
         let mut res = self.handle_idle(ev);
-        if let crate::types::KeyResolution::Command(ref mut inv) = res.resolution {
-            inv.count = count;
+        match res.resolution {
+            crate::types::KeyResolution::Command(ref mut inv) => {
+                inv.count = count;
+                self.pending_count = None;
+            }
+            crate::types::KeyResolution::Pending { ref mut hint }
+                if matches!(self.prefix, EmacsPrefix::CtrlX | EmacsPrefix::CtrlC) =>
+            {
+                self.pending_count = Some(count);
+                *hint = format!("C-u {count} {hint}");
+            }
+            _ => {
+                self.pending_count = None;
+            }
         }
         res
     }
 
     fn handle_idle(&mut self, ev: KeyEvent) -> KeyDispatchResult {
+        self.pending_count = None;
         let m = ev.modifiers;
 
         if m.ctrl && !m.alt && !m.meta && !m.shift {
