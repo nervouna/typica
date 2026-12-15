@@ -1,11 +1,12 @@
 use typica_crypto::{
     CryptoError, EncryptedPayload, ItemDek, KEY_LEN, KdfParams, RecoveryKey, VaultMasterKey,
-    XNONCE_LEN, create_vault_key_check, decrypt_inline_item, decrypt_item_blob, decrypt_item_bytes,
-    decrypt_item_text, derive_vault_master_key, encrypt_inline_item, encrypt_item_blob,
-    encrypt_item_bytes, encrypt_item_text, generate_vault_salt, generate_vault_salt_with_params,
-    hash_pin, hash_pin_with_params, parse_vault_salt, setup_vault_credentials, unwrap_dek,
-    unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check, wrap_dek,
-    wrap_vmk_with_recovery_key,
+    XNONCE_LEN, create_vault_key_check, decrypt_conflict_copy_inline_item, decrypt_inline_item,
+    decrypt_item_blob, decrypt_item_bytes, decrypt_item_text, derive_vault_master_key,
+    encrypt_inline_item, encrypt_item_blob, encrypt_item_bytes, encrypt_item_text,
+    generate_vault_salt, generate_vault_salt_with_params, hash_pin, hash_pin_with_params,
+    parse_vault_salt, rekey_conflict_copy_inline_item, setup_vault_credentials,
+    unwrap_conflict_copy_dek, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
+    verify_vault_key_check, wrap_dek, wrap_vmk_with_recovery_key,
 };
 
 fn fast_params() -> KdfParams {
@@ -286,8 +287,10 @@ fn inline_item_envelope_encrypt_decrypt_round_trip_and_tamper() {
     assert!(encrypted.content_inline.is_some());
     assert!(encrypted.encryption_meta.nonce.is_some());
     assert!(encrypted.encryption_meta.encrypted_title.is_some());
+    assert_eq!(encrypted.encryption_meta.source_item_id, None);
 
     let meta_json = serde_json::to_value(&encrypted.encryption_meta).unwrap();
+    assert!(meta_json.get("source_item_id").is_none());
     let meta_back: typica_crypto::EncryptionMeta = serde_json::from_value(meta_json).unwrap();
 
     let decrypted = decrypt_inline_item(
@@ -377,4 +380,198 @@ fn enc_payload_roundtrip_helper() -> String {
     let b64 = p.to_base64();
     assert_eq!(EncryptedPayload::from_base64(&b64).unwrap(), p);
     b64
+}
+
+#[test]
+fn conflict_copy_inline_item_decrypt_and_rekey() {
+    let bundle = setup_vault_credentials("vault-conflict-pw", fast_params()).unwrap();
+    let orig_id = "01JVAULTITEM00000000000010";
+    let conflict_id = "01JVAULTCONFLICT0000000020";
+    let title = "Conflicted Secret 秘密";
+    let content = "Offline secret edit body";
+
+    let encrypted =
+        encrypt_inline_item(&bundle.vmk, "vmk_v1", orig_id, title, Some(content)).unwrap();
+    assert_eq!(encrypted.encryption_meta.source_item_id, None);
+
+    let mut conflict_meta = encrypted.encryption_meta.clone();
+    conflict_meta.source_item_id = Some(orig_id.to_owned());
+
+    let conflict_meta_json = serde_json::to_value(&conflict_meta).unwrap();
+    assert_eq!(
+        conflict_meta_json
+            .get("source_item_id")
+            .and_then(|v| v.as_str()),
+        Some(orig_id)
+    );
+    let conflict_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_value(conflict_meta_json).unwrap();
+
+    assert_eq!(
+        decrypt_inline_item(
+            &bundle.vmk,
+            conflict_id,
+            encrypted.content_inline.as_deref(),
+            &conflict_meta,
+        ),
+        Err(CryptoError::InvalidCiphertext)
+    );
+
+    let orig_dek =
+        unwrap_dek(&bundle.vmk, &encrypted.encryption_meta.wrapped_dek, orig_id).unwrap();
+    assert_eq!(
+        unwrap_conflict_copy_dek(&bundle.vmk, conflict_id, orig_id, &conflict_meta).unwrap(),
+        orig_dek
+    );
+    assert_eq!(
+        unwrap_conflict_copy_dek(&bundle.vmk, orig_id, orig_id, &conflict_meta),
+        Err(CryptoError::InvalidItemId)
+    );
+    assert_eq!(
+        unwrap_conflict_copy_dek(
+            &bundle.vmk,
+            conflict_id,
+            orig_id,
+            &encrypted.encryption_meta
+        ),
+        Err(CryptoError::InvalidCiphertext)
+    );
+
+    let decrypted = decrypt_conflict_copy_inline_item(
+        &bundle.vmk,
+        conflict_id,
+        orig_id,
+        encrypted.content_inline.as_deref(),
+        &conflict_meta,
+    )
+    .unwrap();
+    assert_eq!(decrypted.title, title);
+    assert_eq!(decrypted.content_inline.as_deref(), Some(content));
+
+    assert_eq!(
+        decrypt_conflict_copy_inline_item(
+            &bundle.vmk,
+            conflict_id,
+            "01JVAULTOTHER0000000000099",
+            encrypted.content_inline.as_deref(),
+            &conflict_meta,
+        ),
+        Err(CryptoError::InvalidCiphertext)
+    );
+    assert_eq!(
+        decrypt_conflict_copy_inline_item(
+            &bundle.vmk,
+            conflict_id,
+            orig_id,
+            encrypted.content_inline.as_deref(),
+            &encrypted.encryption_meta,
+        ),
+        Err(CryptoError::InvalidCiphertext)
+    );
+    assert_eq!(
+        decrypt_conflict_copy_inline_item(
+            &bundle.vmk,
+            orig_id,
+            orig_id,
+            encrypted.content_inline.as_deref(),
+            &conflict_meta,
+        ),
+        Err(CryptoError::InvalidItemId)
+    );
+    assert_eq!(
+        decrypt_conflict_copy_inline_item(
+            &bundle.vmk,
+            "",
+            orig_id,
+            encrypted.content_inline.as_deref(),
+            &conflict_meta,
+        ),
+        Err(CryptoError::InvalidItemId)
+    );
+
+    let mut tampered_content = encrypted.content_inline.clone().unwrap();
+    let replacement = if tampered_content.starts_with('A') {
+        "B"
+    } else {
+        "A"
+    };
+    tampered_content.replace_range(0..1, replacement);
+    assert_eq!(
+        decrypt_conflict_copy_inline_item(
+            &bundle.vmk,
+            conflict_id,
+            orig_id,
+            Some(&tampered_content),
+            &conflict_meta,
+        ),
+        Err(CryptoError::DecryptionFailed)
+    );
+
+    let (rekeyed_plain, rekeyed_enc) = rekey_conflict_copy_inline_item(
+        &bundle.vmk,
+        conflict_id,
+        orig_id,
+        encrypted.content_inline.as_deref(),
+        &conflict_meta,
+    )
+    .unwrap();
+    assert_eq!(rekeyed_plain, decrypted);
+    assert_eq!(rekeyed_enc.encryption_meta.version, "e2ee_v1");
+    assert_eq!(rekeyed_enc.encryption_meta.key_id, "vmk_v1");
+    assert_eq!(rekeyed_enc.encryption_meta.source_item_id, None);
+    assert_ne!(
+        rekeyed_enc.encryption_meta.wrapped_dek,
+        conflict_meta.wrapped_dek
+    );
+    let rekeyed_dek = unwrap_dek(
+        &bundle.vmk,
+        &rekeyed_enc.encryption_meta.wrapped_dek,
+        conflict_id,
+    )
+    .unwrap();
+    assert_ne!(rekeyed_dek, orig_dek);
+
+    let normal_decrypted = decrypt_inline_item(
+        &bundle.vmk,
+        conflict_id,
+        rekeyed_enc.content_inline.as_deref(),
+        &rekeyed_enc.encryption_meta,
+    )
+    .unwrap();
+    assert_eq!(normal_decrypted.title, title);
+    assert_eq!(normal_decrypted.content_inline.as_deref(), Some(content));
+    assert_eq!(
+        decrypt_inline_item(
+            &bundle.vmk,
+            orig_id,
+            rekeyed_enc.content_inline.as_deref(),
+            &rekeyed_enc.encryption_meta,
+        ),
+        Err(CryptoError::DecryptionFailed)
+    );
+
+    let empty_enc = encrypt_inline_item(&bundle.vmk, "vmk_v1", orig_id, title, None).unwrap();
+    let mut empty_conflict_meta = empty_enc.encryption_meta.clone();
+    empty_conflict_meta.source_item_id = Some(orig_id.to_owned());
+    let (empty_plain, empty_rekeyed) = rekey_conflict_copy_inline_item(
+        &bundle.vmk,
+        conflict_id,
+        orig_id,
+        None,
+        &empty_conflict_meta,
+    )
+    .unwrap();
+    assert_eq!(empty_plain.title, title);
+    assert_eq!(empty_plain.content_inline, None);
+    assert_eq!(empty_rekeyed.content_inline, None);
+    assert_eq!(empty_rekeyed.encryption_meta.source_item_id, None);
+    let empty_normal = decrypt_inline_item(
+        &bundle.vmk,
+        conflict_id,
+        None,
+        &empty_rekeyed.encryption_meta,
+    )
+    .unwrap();
+    assert_eq!(empty_normal.title, title);
+    assert_eq!(empty_normal.content_inline, None);
 }

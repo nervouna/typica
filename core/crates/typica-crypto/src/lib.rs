@@ -349,6 +349,8 @@ pub struct EncryptionMeta {
     pub nonce: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_item_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -772,29 +774,23 @@ pub fn encrypt_inline_item(
             wrapped_dek,
             nonce: encoded_nonce,
             encrypted_title: Some(encrypted_title),
+            source_item_id: None,
         },
     })
 }
 
-pub fn decrypt_inline_item(
-    vmk: &VaultMasterKey,
-    item_id: &str,
+fn decrypt_inline_item_with_dek(
+    dek: &ItemDek,
+    aad_item_id: &str,
     encrypted_content_inline: Option<&str>,
     encryption_meta: &EncryptionMeta,
 ) -> Result<DecryptedItemData, CryptoError> {
-    validate_item_id(item_id)?;
-    if encryption_meta.version != E2EE_VERSION {
-        return Err(CryptoError::InvalidCiphertext);
-    }
-
-    let dek = unwrap_dek(vmk, &encryption_meta.wrapped_dek, item_id)?;
-
     let title = match &encryption_meta.encrypted_title {
         Some(title_token) => {
             let raw_title = open_versioned_token(
                 dek.as_bytes(),
                 title_token,
-                &title_wrap_aad(item_id),
+                &title_wrap_aad(aad_item_id),
                 CryptoError::InvalidCiphertext,
             )?;
             bytes_to_utf8_zeroizing(raw_title)?
@@ -816,7 +812,7 @@ pub fn decrypt_inline_item(
                 .decode(content_b64.as_bytes())
                 .map_err(|e| CryptoError::EncodingFailed(e.to_string()))?;
             let payload = EncryptedPayload { nonce, ciphertext };
-            Some(decrypt_item_text(&dek, item_id, &payload)?)
+            Some(decrypt_item_text(dek, aad_item_id, &payload)?)
         }
         (None, None) => None,
         _ => return Err(CryptoError::InvalidCiphertext),
@@ -826,4 +822,88 @@ pub fn decrypt_inline_item(
         title,
         content_inline,
     })
+}
+
+pub fn decrypt_inline_item(
+    vmk: &VaultMasterKey,
+    item_id: &str,
+    encrypted_content_inline: Option<&str>,
+    encryption_meta: &EncryptionMeta,
+) -> Result<DecryptedItemData, CryptoError> {
+    validate_item_id(item_id)?;
+    if encryption_meta.version != E2EE_VERSION {
+        return Err(CryptoError::InvalidCiphertext);
+    }
+    if matches!(encryption_meta.source_item_id.as_deref(), Some(src) if src != item_id) {
+        return Err(CryptoError::InvalidCiphertext);
+    }
+
+    let dek = unwrap_dek(vmk, &encryption_meta.wrapped_dek, item_id)?;
+    decrypt_inline_item_with_dek(&dek, item_id, encrypted_content_inline, encryption_meta)
+}
+
+pub fn unwrap_conflict_copy_dek(
+    vmk: &VaultMasterKey,
+    conflict_item_id: &str,
+    expected_source_item_id: &str,
+    encryption_meta: &EncryptionMeta,
+) -> Result<ItemDek, CryptoError> {
+    validate_item_id(conflict_item_id)?;
+    validate_item_id(expected_source_item_id)?;
+    if conflict_item_id == expected_source_item_id {
+        return Err(CryptoError::InvalidItemId);
+    }
+    if encryption_meta.version != E2EE_VERSION {
+        return Err(CryptoError::InvalidCiphertext);
+    }
+    if encryption_meta.source_item_id.as_deref() != Some(expected_source_item_id) {
+        return Err(CryptoError::InvalidCiphertext);
+    }
+
+    unwrap_dek(vmk, &encryption_meta.wrapped_dek, expected_source_item_id)
+}
+
+pub fn decrypt_conflict_copy_inline_item(
+    vmk: &VaultMasterKey,
+    conflict_item_id: &str,
+    expected_source_item_id: &str,
+    encrypted_content_inline: Option<&str>,
+    encryption_meta: &EncryptionMeta,
+) -> Result<DecryptedItemData, CryptoError> {
+    let dek = unwrap_conflict_copy_dek(
+        vmk,
+        conflict_item_id,
+        expected_source_item_id,
+        encryption_meta,
+    )?;
+    decrypt_inline_item_with_dek(
+        &dek,
+        expected_source_item_id,
+        encrypted_content_inline,
+        encryption_meta,
+    )
+}
+
+pub fn rekey_conflict_copy_inline_item(
+    vmk: &VaultMasterKey,
+    conflict_item_id: &str,
+    expected_source_item_id: &str,
+    encrypted_content_inline: Option<&str>,
+    encryption_meta: &EncryptionMeta,
+) -> Result<(DecryptedItemData, EncryptedItemData), CryptoError> {
+    let decrypted = decrypt_conflict_copy_inline_item(
+        vmk,
+        conflict_item_id,
+        expected_source_item_id,
+        encrypted_content_inline,
+        encryption_meta,
+    )?;
+    let reencrypted = encrypt_inline_item(
+        vmk,
+        &encryption_meta.key_id,
+        conflict_item_id,
+        &decrypted.title,
+        decrypted.content_inline.as_deref(),
+    )?;
+    Ok((decrypted, reencrypted))
 }

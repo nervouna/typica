@@ -210,7 +210,9 @@ type PushResponse = {
       title: string;
       content_inline: string | null;
       revision: number;
+      metadata?: Record<string, unknown>;
       encryption_mode: string;
+      encryption_meta?: Record<string, unknown> | null;
       ai_index_status: string;
       tags?: Array<{ id: string; name: string }>;
     };
@@ -789,9 +791,21 @@ describe("POST /v1/sync/push idempotency and conflict copies", () => {
     expect(vaultConflict.status).toBe(200);
     const conflictItemId = vaultConflict.data.results[0].conflict_item_id!;
     expect(vaultConflict.data.results[0].conflict_item).toMatchObject({
+      title: "[Encrypted]",
+      content_inline: "cipher-offline-secret-marker",
       encryption_mode: "e2ee_v1",
       ai_index_status: "disabled",
+      metadata: {
+        conflict_of: vaultItem.data.id,
+      },
+      encryption_meta: {
+        nonce: "n3",
+        wrapped_dek: "d3",
+        key_id: "k1",
+        source_item_id: vaultItem.data.id,
+      },
     });
+    expect(typeof vaultConflict.data.results[0].conflict_item?.metadata?.conflict_at).toBe("number");
 
     const ftsHit = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
       .bind(conflictItemId)
@@ -895,6 +909,205 @@ describe("POST /v1/sync/push idempotency and conflict copies", () => {
       },
     });
     expect(permDeleteDenied.status).toBe(403);
+  });
+
+  it("retains encrypted conflict copy title, metadata.conflict_of, and encryption_meta.source_item_id across push conflicts", async () => {
+    const token = await setupOwnerAndToken();
+    const folder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token,
+      body: { name: "Privacy Vault", is_vault: true },
+    });
+    expect(folder.status).toBe(201);
+
+    const originalItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        folder_id: folder.data.id,
+        kind: "markdown",
+        title: "[Encrypted]",
+        content_inline: "cipher-rev-1",
+        metadata: { client_hint: "vault-doc" },
+        encryption_mode: "e2ee_v1",
+        encryption_meta: {
+          version: "e2ee_v1",
+          key_id: "vmk_v1",
+          wrapped_dek: "v1.wrapped-dek-1",
+          nonce: "nonce-1",
+          encrypted_title: "v1.title-1",
+        },
+      },
+    });
+    expect(originalItem.status).toBe(201);
+    const originalItemId = originalItem.data.id;
+
+    const serverPatch = await apiJson<{ revision: number }>(`/v1/items/${originalItemId}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        content_inline: "cipher-rev-2",
+        encryption_meta: {
+          version: "e2ee_v1",
+          key_id: "vmk_v1",
+          wrapped_dek: "v1.wrapped-dek-2",
+          nonce: "nonce-2",
+          encrypted_title: "v1.title-2",
+        },
+      },
+    });
+    expect(serverPatch.status).toBe(200);
+    expect(serverPatch.data.revision).toBe(2);
+
+    const offlineConflictPush = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-e2ee-conflict-1",
+            entity_type: "item",
+            entity_id: originalItemId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "[Encrypted]",
+              content_inline: "cipher-offline-edit",
+              metadata: { client_hint: "offline-branch" },
+              encryption_mode: "e2ee_v1",
+              encryption_meta: {
+                version: "e2ee_v1",
+                key_id: "vmk_v1",
+                wrapped_dek: "v1.wrapped-dek-offline",
+                nonce: "nonce-offline",
+                encrypted_title: "v1.title-offline",
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(offlineConflictPush.status).toBe(200);
+    expect(offlineConflictPush.data.conflicts).toHaveLength(1);
+
+    const firstConflict = offlineConflictPush.data.results[0];
+    expect(firstConflict.status).toBe("conflict");
+    const firstConflictId = firstConflict.conflict_item_id!;
+    expect(firstConflictId).toBeTruthy();
+    expect(firstConflictId).not.toBe(originalItemId);
+    expect(firstConflict.conflict_item).toMatchObject({
+      id: firstConflictId,
+      title: "[Encrypted]",
+      content_inline: "cipher-offline-edit",
+      encryption_mode: "e2ee_v1",
+      ai_index_status: "disabled",
+      metadata: {
+        client_hint: "offline-branch",
+        conflict_of: originalItemId,
+      },
+      encryption_meta: {
+        version: "e2ee_v1",
+        key_id: "vmk_v1",
+        wrapped_dek: "v1.wrapped-dek-offline",
+        nonce: "nonce-offline",
+        encrypted_title: "v1.title-offline",
+        source_item_id: originalItemId,
+      },
+    });
+    expect(typeof firstConflict.conflict_item?.metadata?.conflict_at).toBe("number");
+
+    const fetchedFirstConflict = await apiJson<{
+      id: string;
+      title: string;
+      content_inline: string | null;
+      metadata: Record<string, unknown>;
+      encryption_mode: string;
+      encryption_meta: Record<string, unknown> | null;
+      ai_index_status: string;
+    }>(`/v1/items/${firstConflictId}`, { token });
+    expect(fetchedFirstConflict.status).toBe(200);
+    expect(fetchedFirstConflict.data).toMatchObject({
+      id: firstConflictId,
+      title: "[Encrypted]",
+      content_inline: "cipher-offline-edit",
+      encryption_mode: "e2ee_v1",
+      ai_index_status: "disabled",
+      metadata: {
+        client_hint: "offline-branch",
+        conflict_of: originalItemId,
+      },
+      encryption_meta: {
+        version: "e2ee_v1",
+        key_id: "vmk_v1",
+        wrapped_dek: "v1.wrapped-dek-offline",
+        nonce: "nonce-offline",
+        encrypted_title: "v1.title-offline",
+        source_item_id: originalItemId,
+      },
+    });
+
+    const patchConflictCopy = await apiJson<{ revision: number }>(`/v1/items/${firstConflictId}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        pinned: true,
+      },
+    });
+    expect(patchConflictCopy.status).toBe(200);
+    expect(patchConflictCopy.data.revision).toBe(2);
+
+    const chainedConflictPush = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-e2ee-conflict-2",
+            entity_type: "item",
+            entity_id: firstConflictId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              title: "[Encrypted]",
+              content_inline: "cipher-chained-offline-edit",
+              encryption_mode: "e2ee_v1",
+              encryption_meta: {
+                version: "e2ee_v1",
+                key_id: "vmk_v1",
+                wrapped_dek: "v1.wrapped-dek-chained",
+                nonce: "nonce-chained",
+                encrypted_title: "v1.title-chained",
+                source_item_id: originalItemId,
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(chainedConflictPush.status).toBe(200);
+    const secondConflict = chainedConflictPush.data.results[0];
+    expect(secondConflict.status).toBe("conflict");
+    expect(secondConflict.conflict_item_id).not.toBe(firstConflictId);
+    expect(secondConflict.conflict_item_id).not.toBe(originalItemId);
+    expect(secondConflict.conflict_item).toMatchObject({
+      title: "[Encrypted]",
+      content_inline: "cipher-chained-offline-edit",
+      encryption_mode: "e2ee_v1",
+      ai_index_status: "disabled",
+      metadata: {
+        conflict_of: firstConflictId,
+      },
+      encryption_meta: {
+        version: "e2ee_v1",
+        key_id: "vmk_v1",
+        wrapped_dek: "v1.wrapped-dek-chained",
+        nonce: "nonce-chained",
+        encrypted_title: "v1.title-chained",
+        source_item_id: originalItemId,
+      },
+    });
   });
 
   it("protects against stale deletes, soft-deleted item edits, config conflicts, and cross-folder moves", async () => {
