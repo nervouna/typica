@@ -2,6 +2,46 @@ import Foundation
 import Observation
 import TypicaCore
 
+@MainActor
+public final class ViewerDraftSyncCoordinator {
+    private var pendingModelDraft: String?
+    private var loadedBaselineDraft: String?
+
+    public init() {}
+
+    public func recordLoadedBaseline(_ serialized: String) {
+        pendingModelDraft = nil
+        loadedBaselineDraft = serialized
+    }
+
+    public func pushModelDraft(_ serialized: String, into sourceText: inout String) {
+        if let baseline = loadedBaselineDraft, serialized == baseline {
+            return
+        }
+        loadedBaselineDraft = nil
+        guard serialized != sourceText else {
+            return
+        }
+        pendingModelDraft = serialized
+        sourceText = serialized
+    }
+
+    public func shouldReloadForSourceTextChange(_ newValue: String) -> Bool {
+        if let pending = pendingModelDraft {
+            pendingModelDraft = nil
+            if pending == newValue {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func reset() {
+        pendingModelDraft = nil
+        loadedBaselineDraft = nil
+    }
+}
+
 public enum BlobTempFileStore {
     public static func fileExtension(forMimeType mimeType: String, filename: String? = nil) -> String {
         if let filename, !filename.isEmpty {

@@ -11,7 +11,7 @@ public struct AVMediaPlayerView: View {
     @State private var viewModel: MediaPlayerViewModel
     @State private var player: AVPlayer?
     @State private var timeObserverToken: Any?
-    @State private var isSyncingFromViewModel: Bool = false
+    @State private var draftSyncCoordinator = ViewerDraftSyncCoordinator()
 
     public init(
         item: WorkspaceItem,
@@ -47,6 +47,12 @@ public struct AVMediaPlayerView: View {
         }
         .onChange(of: item.id) { _, _ in
             loadMedia()
+        }
+        .onChange(of: sourceText) { _, newValue in
+            guard draftSyncCoordinator.shouldReloadForSourceTextChange(newValue) else {
+                return
+            }
+            reloadFromExternalSourceText()
         }
     }
 
@@ -200,9 +206,29 @@ public struct AVMediaPlayerView: View {
     }
 
     private func loadMedia() {
+        draftSyncCoordinator.reset()
         detachPlayer()
         viewModel.load(item: item, bridge: bridge, contentOverride: sourceText)
-        guard let url = viewModel.playbackURL ?? viewModel.sourceURL else {
+        draftSyncCoordinator.recordLoadedBaseline(viewModel.serializedContentInline())
+        rebuildPlayer(for: viewModel.playbackURL ?? viewModel.sourceURL)
+    }
+
+    private func reloadFromExternalSourceText() {
+        let previousURL = viewModel.playbackURL ?? viewModel.sourceURL
+        let previousDuration = viewModel.durationSeconds
+        viewModel.load(item: item, bridge: bridge, contentOverride: sourceText)
+        let nextURL = viewModel.playbackURL ?? viewModel.sourceURL
+        if nextURL != previousURL || (player == nil && nextURL != nil) {
+            detachPlayer()
+            rebuildPlayer(for: nextURL)
+        } else if player != nil, viewModel.durationSeconds == 0, previousDuration > 0 {
+            viewModel.durationSeconds = previousDuration
+        }
+        draftSyncCoordinator.recordLoadedBaseline(viewModel.serializedContentInline())
+    }
+
+    private func rebuildPlayer(for url: URL?) {
+        guard let url else {
             return
         }
         let asset = AVURLAsset(url: url)
@@ -240,9 +266,6 @@ public struct AVMediaPlayerView: View {
 
     private func syncDraft() {
         let serialized = viewModel.serializedContentInline()
-        if serialized != sourceText {
-            isSyncingFromViewModel = true
-            sourceText = serialized
-        }
+        draftSyncCoordinator.pushModelDraft(serialized, into: &sourceText)
     }
 }

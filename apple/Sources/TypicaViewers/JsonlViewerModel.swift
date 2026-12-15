@@ -92,6 +92,18 @@ public final class JsonlViewerViewModel {
         self.pageSize = max(1, pageSize)
     }
 
+    public var isFileBacked: Bool {
+        activeFilePath != nil
+    }
+
+    public var isSourceEditable: Bool {
+        !isFileBacked
+    }
+
+    public var viewportSourceText: String {
+        rows.map(\.rawJson).joined(separator: "\n")
+    }
+
     public var currentPage: Int {
         Int(offset / max(1, pageSize)) + 1
     }
@@ -152,13 +164,32 @@ public final class JsonlViewerViewModel {
         offset = 0
         do {
             let schema = try TypicaFormatEngine.sniffJsonlSchemaFromFile(path: path, sampleLimit: 200)
-            columns = schema.map {
-                JsonlColumnDescriptor(
-                    name: $0.path,
-                    fieldType: $0.fieldType,
-                    nullable: $0.nullable,
-                    presentCount: $0.presentCount
+            let needsFlattening = schema.contains { $0.fieldType == "object" || $0.fieldType == "mixed" }
+            if needsFlattening {
+                let sampledLines = try Self.readSampleNonEmptyLines(fromFileAtPath: path, maxLines: 200)
+                let sampleRows = sampledLines.enumerated().map { idx, rawLine in
+                    JsonlViewportRow(
+                        id: idx + 1,
+                        rowIndex: idx + 1,
+                        rawJson: rawLine,
+                        cells: Self.decodeCells(from: rawLine)
+                    )
+                }
+                let schemaTypes = Dictionary(
+                    schema.filter { $0.fieldType != "object" && $0.fieldType != "mixed" }
+                        .map { ($0.path, $0.fieldType) },
+                    uniquingKeysWith: { first, _ in first }
                 )
+                columns = Self.inferColumns(from: sampleRows, knownTypes: schemaTypes)
+            } else {
+                columns = schema.map {
+                    JsonlColumnDescriptor(
+                        name: $0.path,
+                        fieldType: $0.fieldType,
+                        nullable: $0.nullable,
+                        presentCount: $0.presentCount
+                    )
+                }
             }
             errorMessage = nil
         } catch {
@@ -326,16 +357,9 @@ public final class JsonlViewerViewModel {
         offset: UInt64,
         limit: UInt64
     ) throws -> FfiJsonlViewport {
-        guard let handle = FileHandle(forReadingAtPath: path) else {
-            throw TypicaFormatError.storage("Unable to open JSONL file")
-        }
-        defer { try? handle.close() }
-
         var totalRows: UInt64 = 0
         var matchedCount: UInt64 = 0
         var collectedRows: [String] = []
-        var buffer = Data()
-        let chunkSize = 64 * 1024
         var batchLines: [String] = []
 
         func flushBatch() throws {
@@ -362,6 +386,37 @@ public final class JsonlViewerViewModel {
             }
         }
 
+        try Self.streamNonEmptyLines(fromFileAtPath: path) { line in
+            batchLines.append(line)
+            if batchLines.count >= 250 {
+                try flushBatch()
+            }
+        }
+        try flushBatch()
+
+        return FfiJsonlViewport(
+            totalLines: totalRows,
+            matchedRows: matchedCount,
+            offset: offset,
+            limit: limit,
+            rows: collectedRows
+        )
+    }
+
+    private static func streamNonEmptyLines(
+        fromFileAtPath path: String,
+        maxLines: Int? = nil,
+        handleLine: (String) throws -> Void
+    ) throws {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            throw TypicaFormatError.storage("Unable to open JSONL file")
+        }
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        let chunkSize = 64 * 1024
+        var emitted = 0
+
         while true {
             let chunk = try handle.read(upToCount: chunkSize) ?? Data()
             if chunk.isEmpty {
@@ -373,9 +428,10 @@ public final class JsonlViewerViewModel {
                 buffer.removeSubrange(buffer.startIndex...newlineRange.lowerBound)
                 if let line = String(data: lineData, encoding: .utf8),
                    !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    batchLines.append(line)
-                    if batchLines.count >= 250 {
-                        try flushBatch()
+                    try handleLine(line)
+                    emitted += 1
+                    if let maxLines, emitted >= maxLines {
+                        return
                     }
                 }
             }
@@ -384,17 +440,17 @@ public final class JsonlViewerViewModel {
         if !buffer.isEmpty,
            let tail = String(data: buffer, encoding: .utf8),
            !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            batchLines.append(tail)
+            try handleLine(tail)
         }
-        try flushBatch()
+    }
 
-        return FfiJsonlViewport(
-            totalLines: totalRows,
-            matchedRows: matchedCount,
-            offset: offset,
-            limit: limit,
-            rows: collectedRows
-        )
+    private static func readSampleNonEmptyLines(fromFileAtPath path: String, maxLines: Int) throws -> [String] {
+        var lines: [String] = []
+        lines.reserveCapacity(min(maxLines, 200))
+        try streamNonEmptyLines(fromFileAtPath: path, maxLines: maxLines) { line in
+            lines.append(line)
+        }
+        return lines
     }
 
     private static func decodeCells(from jsonString: String) -> [String: String] {
@@ -438,7 +494,10 @@ public final class JsonlViewerViewModel {
         return String(describing: value)
     }
 
-    private static func inferColumns(from rows: [JsonlViewportRow]) -> [JsonlColumnDescriptor] {
+    private static func inferColumns(
+        from rows: [JsonlViewportRow],
+        knownTypes: [String: String] = [:]
+    ) -> [JsonlColumnDescriptor] {
         var counts: [String: UInt64] = [:]
         for row in rows {
             for key in row.cells.keys {
@@ -448,7 +507,7 @@ public final class JsonlViewerViewModel {
         return counts.keys.sorted().map { key in
             JsonlColumnDescriptor(
                 name: key,
-                fieldType: "string",
+                fieldType: knownTypes[key] ?? "string",
                 nullable: (counts[key] ?? 0) < UInt64(rows.count),
                 presentCount: counts[key] ?? 0
             )

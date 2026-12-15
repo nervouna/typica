@@ -11,7 +11,6 @@ public struct JsonlViewerView: View {
     @State private var filterOpInput: JsonlFilterOperator = .eq
     @State private var filterValueInput: String = ""
     @State private var projectionInput: String = ""
-    @State private var cachedFileURL: URL?
 
     public init(
         item: WorkspaceItem,
@@ -42,8 +41,11 @@ public struct JsonlViewerView: View {
         .onChange(of: item.id) { _, _ in
             loadInitialSource()
         }
+        .onChange(of: item.blobSha256) { _, _ in
+            loadInitialSource()
+        }
         .onChange(of: sourceText) { _, newValue in
-            if cachedFileURL == nil {
+            if viewModel.isSourceEditable {
                 viewModel.updateInlineText(newValue)
             }
         }
@@ -62,6 +64,15 @@ public struct JsonlViewerView: View {
             Text("\(viewModel.matchedRows) matched / \(viewModel.totalLines) rows")
                 .font(.caption.monospaced())
                 .foregroundStyle(Color(viewerHex: theme.tokens.fgMuted))
+
+            if viewModel.isFileBacked {
+                Text("Cached Blob (Read-Only)")
+                    .font(.caption)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(viewerHex: theme.tokens.bgElevated))
+                    .clipShape(Capsule())
+            }
 
             Spacer()
 
@@ -140,11 +151,52 @@ public struct JsonlViewerView: View {
         case .table:
             tablePane
         case .source:
-            TextEditor(text: $sourceText)
-                .font(.system(size: CGFloat(theme.typography.fontSize), design: .monospaced))
-                .scrollContentBackground(.hidden)
+            if viewModel.isSourceEditable {
+                TextEditor(text: $sourceText)
+                    .font(.system(size: CGFloat(theme.typography.fontSize), design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .background(Color(viewerHex: theme.tokens.bgPrimary))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                readOnlyBlobSourcePane
+            }
+        }
+    }
+
+    private var readOnlyBlobSourcePane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.doc")
+                    .foregroundStyle(Color(viewerHex: theme.tokens.fgMuted))
+                Text("Read-only cached blob source (page \(viewModel.currentPage) of \(viewModel.totalPages)).")
+                    .font(.caption)
+                    .foregroundStyle(Color(viewerHex: theme.tokens.fgSecondary))
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color(viewerHex: theme.tokens.bgSecondary))
+
+            Divider()
+
+            if viewModel.rows.isEmpty {
+                ContentUnavailableView(
+                    "No Rows",
+                    systemImage: "doc.text",
+                    description: Text(viewModel.errorMessage ?? "No matching JSONL records in this viewport.")
+                )
+            } else {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(viewModel.viewportSourceText)
+                        .font(.system(size: CGFloat(theme.typography.fontSize), design: .monospaced))
+                        .foregroundStyle(Color(viewerHex: theme.tokens.fgPrimary))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .textSelection(.enabled)
+                }
                 .background(Color(viewerHex: theme.tokens.bgPrimary))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
@@ -242,7 +294,6 @@ public struct JsonlViewerView: View {
     }
 
     private func loadInitialSource() {
-        cachedFileURL = nil
         if let sha256 = item.blobSha256,
            let bridge,
            let blobData = try? bridge.getCachedBlob(sha256: sha256),
@@ -251,7 +302,6 @@ public struct JsonlViewerView: View {
                itemId: item.id,
                preferredExtension: "jsonl"
            ) {
-            cachedFileURL = url
             viewModel.loadFile(path: url.path)
             return
         }
