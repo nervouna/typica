@@ -6,6 +6,8 @@ const ROOT = process.cwd();
 const C_STYLE_EXTS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".rs", ".swift", ".kt", ".java", ".c", ".h"]);
 const HASH_EXTS = new Set([".py", ".sh", ".zsh", ".bash"]);
 const SQL_EXTS = new Set([".sql"]);
+const SWIFT_PACKAGE_FILE_RE = /^Package(?:@swift-[0-9]+(?:\.[0-9]+)*)?\.swift$/;
+const SWIFT_TOOLS_VERSION_LINE_RE = /^\/\/\s*swift-tools-version:\s*\d+\.\d+(?:\.\d+)?$/;
 
 const SECRET_PATTERNS = [
   { name: "private-key", regex: /-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/ },
@@ -234,6 +236,14 @@ function findHashComments(content) {
   return hits;
 }
 
+function isAllowedSwiftToolsVersionPragma(rel, content, lineNumber) {
+  if (lineNumber !== 1 || !SWIFT_PACKAGE_FILE_RE.test(path.basename(rel))) {
+    return false;
+  }
+  const firstLine = content.split("\n", 1)[0].replace(/\r$/, "");
+  return SWIFT_TOOLS_VERSION_LINE_RE.test(firstLine);
+}
+
 function runCommand(cmd, args, cwd) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
@@ -261,6 +271,9 @@ function main() {
 
     if (C_STYLE_EXTS.has(ext)) {
       for (const ln of findCStyleComments(content, ext)) {
+        if (ext === ".swift" && isAllowedSwiftToolsVersionPragma(rel, content, ln)) {
+          continue;
+        }
         failures.push(`comment forbidden: ${rel}:${ln}`);
       }
     } else if (SQL_EXTS.has(ext)) {
@@ -314,6 +327,10 @@ function main() {
 
   const swiftPkg = path.join(ROOT, "apple", "Package.swift");
   if (fs.existsSync(swiftPkg) && process.platform === "darwin") {
+    const buildFfiScript = path.join(ROOT, "apple", "scripts", "build-rust-ffi.sh");
+    if (fs.existsSync(buildFfiScript)) {
+      runCommand("sh", ["scripts/build-rust-ffi.sh"], path.join(ROOT, "apple"));
+    }
     runCommand("swift", ["test"], path.join(ROOT, "apple"));
   }
 

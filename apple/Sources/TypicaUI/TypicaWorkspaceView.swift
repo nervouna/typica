@@ -1,0 +1,575 @@
+import SwiftUI
+import TypicaCore
+
+public struct TypicaWorkspaceView: View {
+    @Bindable var store: TypicaWorkspaceStore
+    @State private var layout: WorkspaceLayoutState
+    @State private var quickCaptureText: String = ""
+    @State private var newFolderName: String = ""
+    @State private var isCreatingFolder: Bool = false
+    @FocusState private var isDetailEditorFocused: Bool
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    public init(store: TypicaWorkspaceStore, layout: WorkspaceLayoutState? = nil) {
+        self.store = store
+        self._layout = State(initialValue: layout ?? WorkspaceLayoutState())
+    }
+
+    private var dispatcher: WorkspaceCommandDispatcher {
+        WorkspaceCommandDispatcher(store: store, layout: layout)
+    }
+
+    private var splitVisibilityBinding: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: {
+                switch layout.splitVisibility {
+                case .all:
+                    return .all
+                case .doubleColumn:
+                    return .doubleColumn
+                case .detailOnly:
+                    return .detailOnly
+                }
+            },
+            set: { next in
+                if next == .detailOnly {
+                    layout.splitVisibility = .detailOnly
+                } else if next == .doubleColumn {
+                    layout.splitVisibility = .doubleColumn
+                } else {
+                    layout.splitVisibility = .all
+                }
+            }
+        )
+    }
+
+    public var body: some View {
+        GeometryReader { proxy in
+            Group {
+                switch layout.mode {
+                case .compact:
+                    compactShell
+                case .medium:
+                    mediumTwoPaneShell
+                case .regular:
+                    regularThreeColumnShell
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+            .onAppear {
+                syncLayoutSelectionFromStore()
+                layout.updateContainerMetrics(
+                    width: proxy.size.width,
+                    isCompactSizeClass: horizontalSizeClass == .compact
+                )
+            }
+            .onChange(of: proxy.size.width) { _, newWidth in
+                layout.updateContainerMetrics(
+                    width: newWidth,
+                    isCompactSizeClass: horizontalSizeClass == .compact
+                )
+            }
+            .onChange(of: horizontalSizeClass) { _, newClass in
+                layout.updateContainerMetrics(
+                    width: proxy.size.width,
+                    isCompactSizeClass: newClass == .compact
+                )
+            }
+        }
+        .sheet(isPresented: $layout.isCommandPalettePresented) {
+            CommandPaletteView(
+                layout: layout,
+                commands: store.commands,
+                theme: store.activeTheme,
+                onSelectCommand: { commandId in
+                    dispatcher.execute(commandId: commandId)
+                }
+            )
+        }
+        .background(
+            Button("") {
+                layout.openCommandPalette()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .opacity(0)
+            .frame(width: 0, height: 0)
+        )
+        .alert("New Folder", isPresented: $isCreatingFolder) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Create") {
+                let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, let folder = try? store.createFolder(name: trimmed) {
+                    selectFolder(folder.id)
+                }
+                newFolderName = ""
+            }
+            Button("Cancel", role: .cancel) {
+                newFolderName = ""
+            }
+        }
+    }
+
+    private var regularThreeColumnShell: some View {
+        NavigationSplitView(columnVisibility: splitVisibilityBinding) {
+            sidebarView
+        } content: {
+            itemListView
+        } detail: {
+            detailEditorView
+        }
+        .inspector(isPresented: $layout.isInspectorPresented) {
+            inspectorView
+        }
+    }
+
+    private var mediumTwoPaneShell: some View {
+        NavigationSplitView(columnVisibility: splitVisibilityBinding) {
+            VStack(spacing: 0) {
+                sidebarSummaryStrip
+                Divider()
+                itemListView
+            }
+            .navigationTitle("Workspace")
+        } detail: {
+            detailEditorView
+        }
+        .inspector(isPresented: $layout.isInspectorPresented) {
+            inspectorView
+        }
+    }
+
+    private var compactShell: some View {
+        NavigationStack(path: $layout.compactPath) {
+            List {
+                Section("Quick Filters") {
+                    Button {
+                        selectFolder(nil)
+                        layout.compactPath = [.folder(nil)]
+                    } label: {
+                        Label("All Items", systemImage: "tray.full")
+                    }
+                    Button {
+                        store.selectPinnedFilter()
+                        layout.compactPath = [.folder(nil)]
+                    } label: {
+                        Label("Pinned", systemImage: "pin")
+                    }
+                }
+                Section("Folders") {
+                    ForEach(store.folders) { folder in
+                        Button {
+                            selectFolder(folder.id)
+                            layout.compactPath = [.folder(folder.id)]
+                        } label: {
+                            Label(
+                                folder.name,
+                                systemImage: folder.isVault ? "lock.shield" : "folder"
+                            )
+                        }
+                    }
+                }
+                Section("Recent Items") {
+                    ForEach(store.items) { item in
+                        Button {
+                            selectItem(item.id)
+                        } label: {
+                            itemRowLabel(item)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Typica")
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        layout.openCommandPalette()
+                    } label: {
+                        Image(systemName: "command")
+                    }
+                }
+            }
+            .navigationDestination(for: CompactNavigationRoute.self) { route in
+                switch route {
+                case .folder:
+                    itemListView
+                case .item:
+                    detailEditorView
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            quickCaptureBar
+        }
+    }
+
+    private var sidebarSummaryStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button("All") {
+                    selectFolder(nil)
+                }
+                .buttonStyle(.bordered)
+                ForEach(store.folders) { folder in
+                    Button(folder.name) {
+                        selectFolder(folder.id)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+        .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
+    }
+
+    private var sidebarView: some View {
+        List {
+            Section("Library") {
+                Button {
+                    selectFolder(nil)
+                } label: {
+                    Label("All Items", systemImage: "tray.full")
+                }
+                .buttonStyle(.plain)
+                Button {
+                    store.selectPinnedFilter()
+                } label: {
+                    Label("Pinned", systemImage: "pin")
+                }
+                .buttonStyle(.plain)
+            }
+
+            Section("Folders") {
+                ForEach(store.folders) { folder in
+                    Button {
+                        selectFolder(folder.id)
+                    } label: {
+                        HStack {
+                            Label(
+                                folder.name,
+                                systemImage: folder.isVault ? "lock.shield" : "folder"
+                            )
+                            Spacer()
+                            if store.selectedFolderId == folder.id {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Section("Tags") {
+                ForEach(store.tags) { tag in
+                    Button {
+                        store.selectTag(tag.name)
+                    } label: {
+                        Label(tag.name, systemImage: "tag")
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Section("Status") {
+                HStack {
+                    Image(systemName: store.syncStatus.isSyncing ? "arrow.triangle.2.circlepath" : "icloud")
+                    Text("Outbox: \(store.syncStatus.outboxPending)")
+                    Spacer()
+                    Button("Sync") {
+                        Task {
+                            await store.triggerSync()
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                if let latency = store.coldStartLatencyMs {
+                    Text(String(format: "Cold start: %.1f ms", latency))
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                }
+            }
+        }
+        .navigationTitle("Typica")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    isCreatingFolder = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                }
+            }
+        }
+    }
+
+    private var itemListView: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                TextField(
+                    "Search FTS5 & Vault...",
+                    text: Binding(
+                        get: { store.searchQuery },
+                        set: { store.performSearch($0) }
+                    )
+                )
+                .textFieldStyle(.plain)
+            }
+            .padding(10)
+            .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
+
+            Divider()
+
+            if !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                List(store.searchHits) { hit in
+                    Button {
+                        selectItem(hit.itemId)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Image(systemName: hit.kind.systemImageName)
+                                Text(hit.title.isEmpty ? "Untitled" : hit.title)
+                                    .font(.headline)
+                                if hit.fromVault {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption)
+                                }
+                            }
+                            if !hit.snippet.isEmpty {
+                                Text(hit.snippet)
+                                    .font(.caption)
+                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                                    .lineLimit(2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listStyle(.plain)
+            } else {
+                List(store.items) { item in
+                    Button {
+                        selectItem(item.id)
+                    } label: {
+                        itemRowLabel(item)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .listStyle(.plain)
+            }
+        }
+        .navigationTitle("Items")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    dispatcher.execute(commandId: "item.new")
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+            }
+        }
+    }
+
+    private func itemRowLabel(_ item: WorkspaceItem) -> some View {
+        HStack {
+            Image(systemName: item.kind.systemImageName)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title.isEmpty ? "Untitled" : item.title)
+                    .font(.body.weight(store.selectedItemId == item.id ? .semibold : .regular))
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgPrimary))
+                Text(item.kind.displayTitle)
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            }
+            Spacer()
+            if item.pinned {
+                Image(systemName: "pin.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+            }
+            if item.decryptionLocked {
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+            }
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var detailEditorView: some View {
+        Group {
+            if let detail = store.selectedItemDetail {
+                VStack(alignment: .leading, spacing: 12) {
+                    TextField("Title", text: $layout.editorTitleDraft)
+                        .font(.title2.weight(.semibold))
+                        .textFieldStyle(.plain)
+
+                    Divider()
+
+                    TextEditor(text: $layout.editorContentDraft)
+                        .font(.body)
+                        .focused($isDetailEditorFocused)
+                        .scrollContentBackground(.hidden)
+                        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onChange(of: isDetailEditorFocused) { _, focused in
+                            layout.isEditorFocused = focused
+                        }
+                        .onChange(of: layout.mode) { _, _ in
+                            if layout.isEditorFocused {
+                                isDetailEditorFocused = true
+                            }
+                        }
+                }
+                .padding(16)
+                .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
+            } else {
+                ContentUnavailableView(
+                    "No Item Selected",
+                    systemImage: "doc.text",
+                    description: Text("Select an item or press Cmd+K to open the Command Palette.")
+                )
+            }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    dispatcher.execute(commandId: "item.save")
+                } label: {
+                    Label("Save", systemImage: "checkmark.circle")
+                }
+                .disabled(store.selectedItemDetail == nil)
+
+                Button {
+                    dispatcher.execute(commandId: "nav.toggle_inspector")
+                } label: {
+                    Label("Inspector", systemImage: "sidebar.right")
+                }
+
+                Button {
+                    layout.openCommandPalette()
+                } label: {
+                    Label("Commands", systemImage: "command")
+                }
+            }
+        }
+    }
+
+    private var inspectorView: some View {
+        List {
+            if let detail = store.selectedItemDetail {
+                Section("Metadata") {
+                    LabeledContent("Kind", value: detail.item.kind.displayTitle)
+                    LabeledContent("Revision", value: "\(detail.item.revision)")
+                    LabeledContent("Mode", value: detail.item.encryptionMode.rawValue)
+                }
+                Section("Tags") {
+                    if detail.tags.isEmpty {
+                        Text("No tags")
+                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    } else {
+                        ForEach(detail.tags) { tag in
+                            Text(tag.name)
+                        }
+                    }
+                }
+                Section("Backlinks") {
+                    if detail.backlinks.isEmpty {
+                        Text("No backlinks")
+                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    } else {
+                        ForEach(detail.backlinks, id: \.item.id) { link in
+                            Button(link.item.title) {
+                                selectItem(link.item.id)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("Select an item to inspect.")
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            }
+        }
+        .navigationTitle("Inspector")
+    }
+
+    private var quickCaptureBar: some View {
+        HStack(spacing: 8) {
+            TextField("Quick capture note...", text: $quickCaptureText)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    submitQuickCapture()
+                }
+            Button {
+                submitQuickCapture()
+            } label: {
+                Image(systemName: "plus.circle.fill")
+                    .font(.title2)
+            }
+            .disabled(quickCaptureText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+    }
+
+    private func submitQuickCapture() {
+        let draft = quickCaptureText
+        guard !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        if let created = try? store.createQuickCapture(text: draft) {
+            quickCaptureText = ""
+            layout.selectItem(
+                created.item.id,
+                title: created.item.title,
+                content: created.item.contentInline ?? ""
+            )
+        }
+    }
+
+    private func selectFolder(_ folderId: String?) {
+        store.selectFolder(folderId)
+        layout.selectFolder(folderId)
+    }
+
+    private func selectItem(_ itemId: String) {
+        commitPendingDraftIfNeeded()
+        store.selectItem(itemId)
+        if let detail = store.selectedItemDetail {
+            layout.selectItem(
+                detail.item.id,
+                title: detail.item.title,
+                content: detail.item.contentInline ?? ""
+            )
+        }
+    }
+
+    private func commitPendingDraftIfNeeded() {
+        guard let detail = store.selectedItemDetail,
+              layout.selectedItemId == detail.item.id else {
+            return
+        }
+        let currentTitle = detail.item.title
+        let currentContent = detail.item.contentInline ?? ""
+        if layout.editorTitleDraft != currentTitle || layout.editorContentDraft != currentContent {
+            try? store.updateSelectedItem(
+                title: layout.editorTitleDraft,
+                content: layout.editorContentDraft
+            )
+        }
+    }
+
+    private func syncLayoutSelectionFromStore() {
+        if layout.selectedItemId != store.selectedItemId, let detail = store.selectedItemDetail {
+            layout.selectItem(
+                detail.item.id,
+                title: detail.item.title,
+                content: detail.item.contentInline ?? ""
+            )
+        }
+    }
+}
