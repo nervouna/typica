@@ -903,6 +903,36 @@ final class TypicaEditorTests: XCTestCase {
         _ = try executor.handleKey(HardwareKeyInput(key: "j"), hasMarkedText: false, coordinator: coordinator, target: target)
         _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
         XCTAssertEqual(target.text, "top\nmid\nbottom\nmid")
+
+        target.text = "abcd"
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        let fwdDel = try executor.handleKey(HardwareKeyInput(key: "delete"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertFalse(fwdDel.consumed)
+        target.replaceUTF16Range(NSRange(location: 1, length: 1), with: "")
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "acd")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "l"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.selectedUTF16Range.location, 1)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ad")
+
+        target.text = "abcdef"
+        target.selectedUTF16Range = NSRange(location: 3, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        target.replaceUTF16Range(NSRange(location: 2, length: 1), with: "")
+        target.replaceUTF16Range(NSRange(location: 2, length: 1), with: "")
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        try sendInsertText("XY")
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "abXYef")
+
+        target.text = "123456"
+        target.selectedUTF16Range = NSRange(location: 3, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "12XY56")
     }
 
     func testVimCountedCrossLineWordAndBigWordOperators() throws {

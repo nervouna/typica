@@ -108,6 +108,7 @@ private struct RegisterValue {
 private struct RepeatableEdit {
     var invocation: FfiCommandInvocation
     var deletedBeforeInsert: Int
+    var deletedAfterInsert: Int
     var insertedText: String?
 }
 
@@ -244,6 +245,7 @@ public final class TypicaCommandExecutor {
                 lastRepeatableEdit = RepeatableEdit(
                     invocation: invocation,
                     deletedBeforeInsert: 0,
+                    deletedAfterInsert: 0,
                     insertedText: op == .change ? "" : nil
                 )
                 if op == .change {
@@ -293,7 +295,7 @@ public final class TypicaCommandExecutor {
 
         case "vim.open_line_below":
             if !isReplayingRepeat {
-                lastRepeatableEdit = RepeatableEdit(invocation: invocation, deletedBeforeInsert: 0, insertedText: "")
+                lastRepeatableEdit = RepeatableEdit(invocation: invocation, deletedBeforeInsert: 0, deletedAfterInsert: 0, insertedText: "")
             }
             clearVisualSelection()
             let ns = target.bufferText as NSString
@@ -305,7 +307,7 @@ public final class TypicaCommandExecutor {
 
         case "vim.open_line_above":
             if !isReplayingRepeat {
-                lastRepeatableEdit = RepeatableEdit(invocation: invocation, deletedBeforeInsert: 0, insertedText: "")
+                lastRepeatableEdit = RepeatableEdit(invocation: invocation, deletedBeforeInsert: 0, deletedAfterInsert: 0, insertedText: "")
             }
             clearVisualSelection()
             let ns = target.bufferText as NSString
@@ -681,7 +683,12 @@ public final class TypicaCommandExecutor {
 
     private func recordNonInsertRepeatable(_ invocation: FfiCommandInvocation) {
         if !isReplayingRepeat {
-            lastRepeatableEdit = RepeatableEdit(invocation: invocation, deletedBeforeInsert: 0, insertedText: nil)
+            lastRepeatableEdit = RepeatableEdit(
+                invocation: invocation,
+                deletedBeforeInsert: 0,
+                deletedAfterInsert: 0,
+                insertedText: nil
+            )
         }
     }
 
@@ -715,10 +722,11 @@ public final class TypicaCommandExecutor {
             endBuffer: target.bufferText,
             endLocation: target.selectedUTF16Range.location
         )
-        if session.isMutatingEntry || delta.deletedBefore > 0 || !delta.insertedText.isEmpty {
+        if session.isMutatingEntry || delta.deletedBefore > 0 || delta.deletedAfter > 0 || !delta.insertedText.isEmpty {
             lastRepeatableEdit = RepeatableEdit(
                 invocation: session.entryInvocation,
                 deletedBeforeInsert: delta.deletedBefore,
+                deletedAfterInsert: delta.deletedAfter,
                 insertedText: delta.insertedText
             )
         }
@@ -729,7 +737,7 @@ public final class TypicaCommandExecutor {
         startLocation: Int,
         endBuffer: String,
         endLocation: Int
-    ) -> (deletedBefore: Int, insertedText: String) {
+    ) -> (deletedBefore: Int, deletedAfter: Int, insertedText: String) {
         let startNS = startBuffer as NSString
         let endNS = endBuffer as NSString
         let safeStartLoc = max(0, min(startLocation, startNS.length))
@@ -743,13 +751,14 @@ public final class TypicaCommandExecutor {
             let commonPrefix = alignedCommonPrefixLength(startNS, endNS, limit: maxPrefix)
             let deletedBefore = safeStartLoc - commonPrefix
             let inserted = endNS.substring(with: NSRange(location: commonPrefix, length: safeEndLoc - commonPrefix))
-            return (deletedBefore, inserted)
+            return (deletedBefore, 0, inserted)
         }
 
-        let minLen = min(startNS.length, endNS.length)
-        let commonPrefix = alignedCommonPrefixLength(startNS, endNS, limit: minLen)
+        let maxPrefix = min(safeStartLoc, safeEndLoc)
+        let commonPrefix = alignedCommonPrefixLength(startNS, endNS, limit: maxPrefix)
+        let remainingLimit = min(startNS.length - commonPrefix, endNS.length - commonPrefix)
         var commonSuffix = 0
-        while commonPrefix + commonSuffix < minLen
+        while commonSuffix < remainingLimit
                 && startNS.character(at: startNS.length - 1 - commonSuffix)
                     == endNS.character(at: endNS.length - 1 - commonSuffix) {
             commonSuffix += 1
@@ -765,11 +774,13 @@ public final class TypicaCommandExecutor {
                 break
             }
         }
-        let deleted = max(0, startNS.length - commonPrefix - commonSuffix)
+        let startChangedEnd = startNS.length - commonSuffix
+        let deletedBefore = max(0, safeStartLoc - commonPrefix)
+        let deletedAfter = max(0, startChangedEnd - safeStartLoc)
         let inserted = endNS.substring(
             with: NSRange(location: commonPrefix, length: max(0, endNS.length - commonPrefix - commonSuffix))
         )
-        return (deleted, inserted)
+        return (deletedBefore, deletedAfter, inserted)
     }
 
     private func alignedCommonPrefixLength(_ a: NSString, _ b: NSString, limit: Int) -> Int {
@@ -818,7 +829,12 @@ public final class TypicaCommandExecutor {
             guard applied else {
                 return
             }
-            applyRecordedInsert(deletedBefore: edit.deletedBeforeInsert, insertedText: inserted, on: target)
+            applyRecordedInsert(
+                deletedBefore: edit.deletedBeforeInsert,
+                deletedAfter: edit.deletedAfterInsert,
+                insertedText: inserted,
+                on: target
+            )
             retreatCursorAfterLeavingInsert(on: target)
             return
         }
@@ -828,7 +844,12 @@ public final class TypicaCommandExecutor {
             let times = hasExplicitCount ? repeatCount : 1
             for _ in 0..<times {
                 execute(replayed, on: target, keymapMode: keymapMode, previousVimMode: previousVimMode, vimMode: .insert)
-                applyRecordedInsert(deletedBefore: edit.deletedBeforeInsert, insertedText: inserted, on: target)
+                applyRecordedInsert(
+                    deletedBefore: edit.deletedBeforeInsert,
+                    deletedAfter: edit.deletedAfterInsert,
+                    insertedText: inserted,
+                    on: target
+                )
                 retreatCursorAfterLeavingInsert(on: target)
             }
             return
@@ -836,9 +857,14 @@ public final class TypicaCommandExecutor {
 
         execute(replayed, on: target, keymapMode: keymapMode, previousVimMode: previousVimMode, vimMode: .insert)
         let times = hasExplicitCount ? repeatCount : max(1, Int(replayed.count))
-        if edit.deletedBeforeInsert > 0 || !inserted.isEmpty {
+        if edit.deletedBeforeInsert > 0 || edit.deletedAfterInsert > 0 || !inserted.isEmpty {
             for _ in 0..<times {
-                applyRecordedInsert(deletedBefore: edit.deletedBeforeInsert, insertedText: inserted, on: target)
+                applyRecordedInsert(
+                    deletedBefore: edit.deletedBeforeInsert,
+                    deletedAfter: edit.deletedAfterInsert,
+                    insertedText: inserted,
+                    on: target
+                )
             }
         }
         retreatCursorAfterLeavingInsert(on: target)
@@ -846,22 +872,21 @@ public final class TypicaCommandExecutor {
 
     private func applyRecordedInsert(
         deletedBefore: Int,
+        deletedAfter: Int,
         insertedText: String,
         on target: any TypicaTextEditingTarget
     ) {
-        if deletedBefore > 0 {
-            let ns = target.bufferText as NSString
-            let curLoc = max(0, min(target.selectedUTF16Range.location, ns.length))
-            let delStart = max(0, curLoc - deletedBefore)
-            if curLoc > delStart {
-                let safeRange = ns.rangeOfComposedCharacterSequences(
-                    for: NSRange(location: delStart, length: curLoc - delStart)
-                )
-                target.replaceUTF16Range(safeRange, with: "")
-            }
-        }
-        if !insertedText.isEmpty {
-            target.replaceUTF16Range(target.selectedUTF16Range, with: insertedText)
+        let ns = target.bufferText as NSString
+        let curLoc = max(0, min(target.selectedUTF16Range.location, ns.length))
+        let rawStart = max(0, curLoc - deletedBefore)
+        let rawEnd = min(ns.length, curLoc + deletedAfter)
+        if rawEnd > rawStart {
+            let safeRange = ns.rangeOfComposedCharacterSequences(
+                for: NSRange(location: rawStart, length: rawEnd - rawStart)
+            )
+            target.replaceUTF16Range(safeRange, with: insertedText)
+        } else if !insertedText.isEmpty {
+            target.replaceUTF16Range(NSRange(location: curLoc, length: 0), with: insertedText)
         }
     }
 
