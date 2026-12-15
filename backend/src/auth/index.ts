@@ -1,0 +1,77 @@
+export {
+  TOKEN_SCOPES,
+  TOKEN_TYPES,
+  type AppEnv,
+  type AuthContext,
+  type TokenScope,
+  type TokenType,
+} from "./types";
+export {
+  bytesToHex,
+  constantTimeEqualBytes,
+  constantTimeEqualStrings,
+  fromBase64Url,
+  generateBearerToken,
+  generateRandomBytes,
+  sha256Bytes,
+  sha256Hex,
+  toBase64Url,
+} from "./crypto";
+export {
+  MAX_PBKDF2_ITERATIONS,
+  MIN_PBKDF2_ITERATIONS,
+  PBKDF2_ALGORITHM_ID,
+  PBKDF2_HASH_BYTES,
+  PBKDF2_ITERATIONS,
+  PBKDF2_SALT_BYTES,
+  hashPassword,
+  verifyPassword,
+  verifyPasswordConstantTime,
+} from "./password";
+export {
+  DEFAULT_SESSION_TTL_MS,
+  authenticateBearerToken,
+  createToken,
+  extractBearerToken,
+  issueSessionToken,
+  listTokens,
+  revokeToken,
+  type CreatedTokenResult,
+  type CreateTokenInput,
+  type PublicTokenRecord,
+} from "./tokens";
+export {
+  hasScope,
+  isFolderAllowed,
+  requireAuth,
+  requireFolderAccess,
+  requireScope,
+  requireScopes,
+  type FolderIdResolver,
+  type RequireFolderAccessOptions,
+} from "./middleware";
+export {
+  CHALLENGE_TTL_MS,
+  OWNER_WEBAUTHN_USER_ID,
+  WebAuthnConfigError,
+  consumePasskeyChallenge,
+  createPasskeyChallenge,
+  extractChallengeFromClientData,
+  parseStoredOriginList,
+  resolveWebAuthnConfig,
+  validateRequestOrigin,
+  type ChallengeFlow,
+  type ChallengeRecord,
+  type ResolvedWebAuthnConfig,
+} from "./webauthn";
+export {
+  DEFAULT_PASSWORD_LOGIN_RATE_LIMIT,
+  GLOBAL_PASSWORD_LOGIN_BUCKET,
+  checkRateLimit,
+  clearRateLimits,
+  extractClientIp,
+  getPasswordLoginRateLimitKeys,
+  recordRateLimitFailure,
+  type RateLimitCheckResult,
+  type RateLimitConfig,
+} from "./rate-limit";
