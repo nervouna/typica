@@ -803,3 +803,164 @@ fn vim_find_and_replace_accept_space_events() {
     );
     assert_eq!(engine.vim().mode(), VimMode::Insert);
 }
+
+#[test]
+fn vim_open_line_preserves_count() {
+    let mut engine = KeymapEngine::new(KeymapMode::Vim);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('3')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let open_below = dispatch_one(&mut engine, key('o'));
+    assert_eq!(
+        open_below.ime_signal,
+        Some(ImeSignal::RestoreSavedInputSource)
+    );
+    let below_inv = assert_command(open_below, CommandId::VimOpenLineBelow);
+    assert_eq!(below_inv.count, 3);
+    assert_eq!(engine.vim().mode(), VimMode::Insert);
+
+    dispatch_one(&mut engine, esc());
+    assert_eq!(engine.vim().mode(), VimMode::Normal);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('3')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let open_above = dispatch_one(&mut engine, key('O'));
+    assert_eq!(
+        open_above.ime_signal,
+        Some(ImeSignal::RestoreSavedInputSource)
+    );
+    let above_inv = assert_command(open_above, CommandId::VimOpenLineAbove);
+    assert_eq!(above_inv.count, 3);
+    assert_eq!(engine.vim().mode(), VimMode::Insert);
+
+    dispatch_one(&mut engine, esc());
+    assert_eq!(engine.vim().mode(), VimMode::Normal);
+
+    let single_below = assert_command(
+        dispatch_one(&mut engine, key('o')),
+        CommandId::VimOpenLineBelow,
+    );
+    assert_eq!(single_below.count, 1);
+}
+
+#[test]
+fn emacs_universal_arg_persists_across_chord_prefixes() {
+    let mut engine = KeymapEngine::new(KeymapMode::Emacs);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('u')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('3')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let other_window = assert_command(
+        dispatch_one(&mut engine, key('o')),
+        CommandId::EmacsOtherWindow,
+    );
+    assert_eq!(other_window.count, 3);
+    assert_eq!(engine.emacs().prefix(), typica_keymap::EmacsPrefix::Idle);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let plain_other_window = assert_command(
+        dispatch_one(&mut engine, key('o')),
+        CommandId::EmacsOtherWindow,
+    );
+    assert_eq!(plain_other_window.count, 1);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('u')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('3')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('c')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let toggle_preview = assert_command(
+        dispatch_one(&mut engine, key('p')),
+        CommandId::EmacsTogglePreview,
+    );
+    assert_eq!(toggle_preview.count, 3);
+    assert_eq!(engine.emacs().prefix(), typica_keymap::EmacsPrefix::Idle);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('u')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('c')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let search = assert_command(dispatch_one(&mut engine, key('s')), CommandId::NavSearch);
+    assert_eq!(search.count, 4);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('u')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('5')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert_command(
+        dispatch_one(&mut engine, ctrl('g')),
+        CommandId::EmacsKeyboardQuit,
+    );
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let after_quit = assert_command(
+        dispatch_one(&mut engine, key('o')),
+        CommandId::EmacsOtherWindow,
+    );
+    assert_eq!(after_quit.count, 1);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('u')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('7')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('z')).resolution,
+        KeyResolution::Consumed
+    ));
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let after_unknown = assert_command(
+        dispatch_one(&mut engine, key('o')),
+        CommandId::EmacsOtherWindow,
+    );
+    assert_eq!(after_unknown.count, 1);
+}
