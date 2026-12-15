@@ -5,7 +5,8 @@ use crate::error::SyncError;
 use crate::reconcile::{
     delete_folder_permanent_idempotent, delete_item_permanent_idempotent,
     delete_tag_permanent_idempotent, sync_valid_outgoing_links, upsert_folders_topological,
-    upsert_item_detail_safely, upsert_tag_reconciled, valid_outgoing_links,
+    upsert_item_detail_for_applied_push, upsert_item_detail_safely,
+    upsert_item_detail_unconditional, upsert_tag_reconciled, valid_outgoing_links,
 };
 use crate::types::{
     OutboxPushReport, PushMutationOutcome, PushMutationResult, PushMutationStatus, PushOutcomeKind,
@@ -286,7 +287,7 @@ fn apply_push_response(
 
         match res.status {
             PushMutationStatus::Applied => {
-                persist_applied_result(storage, &res, now_ms)?;
+                persist_applied_result(storage, entry.id, &res, now_ms)?;
                 storage.mark_outbox_acked(&entry.client_mutation_id, now_ms)?;
                 report.mutations_processed += 1;
                 report.applied_count += 1;
@@ -330,12 +331,14 @@ fn apply_push_response(
 
 fn persist_applied_result(
     storage: &Storage,
+    outbox_id: i64,
     res: &PushMutationResult,
     now_ms: i64,
 ) -> Result<(), SyncError> {
     if let Some(ref detail) = res.item {
-        upsert_item_detail_safely(storage, detail, now_ms)?;
-        sync_valid_outgoing_links(storage, std::slice::from_ref(detail))?;
+        if upsert_item_detail_for_applied_push(storage, detail, outbox_id, now_ms)? {
+            sync_valid_outgoing_links(storage, std::slice::from_ref(detail))?;
+        }
         return Ok(());
     }
     if let Some(ref folder) = res.folder {
@@ -424,18 +427,26 @@ fn persist_conflict_result(
     match res.entity_type {
         SyncEntityType::Item => {
             if let Some(curr) = current_item {
-                upsert_item_detail_safely(storage, curr, now_ms)?;
+                upsert_item_detail_unconditional(storage, curr, now_ms)?;
             }
-            if let Some(conf) = conflict_item {
-                upsert_item_detail_safely(storage, conf, now_ms)?;
-            }
+            let conf_upserted = if let Some(conf) = conflict_item {
+                upsert_item_detail_safely(storage, conf, now_ms)?
+            } else {
+                false
+            };
             if let Some(curr) = current_item {
                 sync_valid_outgoing_links(storage, std::slice::from_ref(curr))?;
             }
             if let Some(conf) = conflict_item {
-                sync_valid_outgoing_links(storage, std::slice::from_ref(conf))?;
+                if conf_upserted {
+                    sync_valid_outgoing_links(storage, std::slice::from_ref(conf))?;
+                }
                 if let Some(master_key) = vmk {
-                    let _ = storage.rekey_verified_conflict_copy(master_key, &conf.item.id)?;
+                    let _ = storage.rekey_verified_conflict_copy_at(
+                        master_key,
+                        &conf.item.id,
+                        now_ms,
+                    )?;
                 }
             }
             if current_item.is_none() && (conflict_item.is_some() || res.op == SyncOp::Delete) {

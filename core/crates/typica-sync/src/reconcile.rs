@@ -149,11 +149,26 @@ fn ensure_blob_meta_for_item(
     Ok(())
 }
 
-pub(crate) fn upsert_item_detail_safely(
+#[derive(Clone, Copy)]
+enum SyncUpsertPolicy {
+    Safe { excluding_outbox_id: Option<i64> },
+    Unconditional,
+}
+
+fn reconcile_item_detail(
     storage: &Storage,
     detail: &ItemDetail,
     now_ms: i64,
-) -> Result<(), SyncError> {
+    policy: SyncUpsertPolicy,
+) -> Result<bool, SyncError> {
+    if let SyncUpsertPolicy::Safe {
+        excluding_outbox_id,
+    } = policy
+        && !storage.can_apply_sync_item_upsert(&detail.item, excluding_outbox_id)?
+    {
+        return Ok(false);
+    }
+
     for tag_summary in &detail.tags {
         ensure_tag_summary(storage, tag_summary, now_ms)?;
     }
@@ -176,7 +191,59 @@ pub(crate) fn upsert_item_detail_safely(
     };
 
     let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
-    storage.upsert_item(&item, &tag_ids, &preserved_links)?;
+    match policy {
+        SyncUpsertPolicy::Safe {
+            excluding_outbox_id,
+        } => Ok(storage.upsert_item_from_sync_safely(
+            &item,
+            &tag_ids,
+            &preserved_links,
+            excluding_outbox_id,
+        )?),
+        SyncUpsertPolicy::Unconditional => {
+            storage.upsert_item(&item, &tag_ids, &preserved_links)?;
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn upsert_item_detail_safely(
+    storage: &Storage,
+    detail: &ItemDetail,
+    now_ms: i64,
+) -> Result<bool, SyncError> {
+    reconcile_item_detail(
+        storage,
+        detail,
+        now_ms,
+        SyncUpsertPolicy::Safe {
+            excluding_outbox_id: None,
+        },
+    )
+}
+
+pub(crate) fn upsert_item_detail_for_applied_push(
+    storage: &Storage,
+    detail: &ItemDetail,
+    outbox_id: i64,
+    now_ms: i64,
+) -> Result<bool, SyncError> {
+    reconcile_item_detail(
+        storage,
+        detail,
+        now_ms,
+        SyncUpsertPolicy::Safe {
+            excluding_outbox_id: Some(outbox_id),
+        },
+    )
+}
+
+pub(crate) fn upsert_item_detail_unconditional(
+    storage: &Storage,
+    detail: &ItemDetail,
+    now_ms: i64,
+) -> Result<(), SyncError> {
+    let _ = reconcile_item_detail(storage, detail, now_ms, SyncUpsertPolicy::Unconditional)?;
     Ok(())
 }
 
@@ -249,5 +316,128 @@ pub(crate) fn delete_tag_permanent_idempotent(
         Ok(()) => Ok(true),
         Err(typica_storage::StorageError::NotFound { .. }) => Ok(false),
         Err(err) => Err(SyncError::Storage(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upsert_item_detail_safely;
+    use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
+    use typica_model::{
+        AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, Item, ItemCreate,
+        ItemDetail, ItemKind,
+    };
+    use typica_storage::Storage;
+
+    #[test]
+    fn upsert_item_detail_safely_preserves_rekeyed_row_while_pending_and_after_ack() {
+        let storage = Storage::open_in_memory().unwrap();
+        let bundle = setup_vault_credentials("reconcile-pass", KdfParams::interactive()).unwrap();
+        storage
+            .create_folder(
+                FolderCreate {
+                    id: Some("f1".to_owned()),
+                    parent_id: None,
+                    name: "Vault".to_owned(),
+                    icon: None,
+                    sort_order: None,
+                    is_vault: Some(true),
+                    ai_index_policy: None,
+                },
+                100,
+            )
+            .unwrap();
+
+        let orig_enc =
+            encrypt_inline_item(&bundle.vmk, "vk_1", "orig", "Orig", Some("OrigBody")).unwrap();
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some("orig".to_owned()),
+                    folder_id: Some("f1".to_owned()),
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                    content_inline: orig_enc.content_inline,
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::E2eeV1,
+                    encryption_meta: Some(serde_json::to_value(&orig_enc.encryption_meta).unwrap()),
+                    ai_index_status: Some(AiIndexStatus::Disabled),
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "sync",
+                100,
+            )
+            .unwrap();
+
+        let conf_enc = encrypt_inline_item(
+            &bundle.vmk,
+            "vk_1",
+            "orig",
+            "Conflict",
+            Some("ConflictBody"),
+        )
+        .unwrap();
+        let mut conf_meta = conf_enc.encryption_meta.clone();
+        conf_meta.source_item_id = Some("orig".to_owned());
+        let stale_conf_detail = ItemDetail {
+            item: Item {
+                id: "conf".to_owned(),
+                folder_id: Some("f1".to_owned()),
+                kind: ItemKind::Markdown,
+                mime_type: "text/markdown".to_owned(),
+                title: ENCRYPTED_TITLE_PLACEHOLDER.to_owned(),
+                content_inline: conf_enc.content_inline.clone(),
+                blob_sha256: None,
+                blob_url: None,
+                byte_size: conf_enc.content_inline.as_deref().map_or(0, str::len) as u64,
+                metadata: serde_json::json!({}),
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conf_meta).unwrap()),
+                ai_index_status: AiIndexStatus::Disabled,
+                revision: 1,
+                pinned: false,
+                created_at: 100,
+                updated_at: 100,
+                deleted_at: None,
+            },
+            tags: Vec::new(),
+            backlinks: Vec::new(),
+            outgoing_links: Vec::new(),
+        };
+        assert!(upsert_item_detail_safely(&storage, &stale_conf_detail, 100).unwrap());
+        assert!(
+            storage
+                .rekey_verified_conflict_copy_at(&bundle.vmk, "conf", 200)
+                .unwrap()
+        );
+        let rekeyed = storage.get_item("conf").unwrap().unwrap();
+        assert_eq!(rekeyed.revision, 2);
+
+        assert!(!upsert_item_detail_safely(&storage, &stale_conf_detail, 300).unwrap());
+        let mut same_rev_server_alias = stale_conf_detail.clone();
+        same_rev_server_alias.item.revision = 2;
+        assert!(!upsert_item_detail_safely(&storage, &same_rev_server_alias, 300).unwrap());
+        let still_rekeyed = storage.get_item("conf").unwrap().unwrap();
+        assert_eq!(still_rekeyed.content_inline, rekeyed.content_inline);
+        assert_eq!(still_rekeyed.encryption_meta, rekeyed.encryption_meta);
+
+        let entry = storage.peek_outbox(1, i64::MAX).unwrap().pop().unwrap();
+        storage
+            .mark_outbox_acked(&entry.client_mutation_id, 400)
+            .unwrap();
+        storage.prune_acked_outbox(None).unwrap();
+
+        assert!(!upsert_item_detail_safely(&storage, &stale_conf_detail, 500).unwrap());
+        assert!(!upsert_item_detail_safely(&storage, &same_rev_server_alias, 500).unwrap());
+        let after_ack = storage.get_item("conf").unwrap().unwrap();
+        assert_eq!(after_ack.revision, 2);
+        assert_eq!(after_ack.content_inline, rekeyed.content_inline);
+        assert_eq!(after_ack.encryption_meta, rekeyed.encryption_meta);
     }
 }

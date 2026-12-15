@@ -67,13 +67,16 @@ pub fn apply_delta_page_with_vmk(
     for cfg in &delta.entities.config {
         storage.upsert_config_from_sync(cfg)?;
     }
+    let mut upserted_items = Vec::with_capacity(delta.entities.items.len());
     for detail in &delta.entities.items {
-        upsert_item_detail_safely(storage, detail, now_ms)?;
+        if upsert_item_detail_safely(storage, detail, now_ms)? {
+            upserted_items.push(detail.clone());
+        }
     }
-    sync_valid_outgoing_links(storage, &delta.entities.items)?;
+    sync_valid_outgoing_links(storage, &upserted_items)?;
     if let Some(master_key) = vmk {
         for detail in &delta.entities.items {
-            let _ = storage.rekey_verified_conflict_copy(master_key, &detail.item.id)?;
+            let _ = storage.rekey_verified_conflict_copy_at(master_key, &detail.item.id, now_ms)?;
         }
     }
 

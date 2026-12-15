@@ -1148,6 +1148,8 @@ fn ffi_decrypts_encrypted_conflict_copies() {
         .expect("get conflict item")
         .expect("exists");
     assert!(!fetched.item.decryption_locked);
+    assert_eq!(fetched.item.revision, 2);
+    assert_eq!(ws.outbox_pending_count().expect("outbox"), 1);
     assert_eq!(fetched.item.title, "Vault Conflict Title");
     assert_eq!(
         fetched.item.content_inline.as_deref(),
@@ -1190,11 +1192,13 @@ fn ffi_decrypts_encrypted_conflict_copies() {
                 pinned: None,
                 archived: None,
                 tag_names: None,
-                base_revision: 1,
+                base_revision: fetched.item.revision,
             },
             "apple".to_string(),
         )
         .expect("patch conflict item");
+    assert_eq!(patched.item.revision, 3);
+    assert_eq!(ws.outbox_pending_count().expect("outbox after patch"), 2);
     assert_eq!(patched.item.title, "Resolved Conflict Title");
     assert_eq!(
         patched.item.content_inline.as_deref(),
@@ -1309,56 +1313,84 @@ fn ffi_sync_pull_and_push_conflict_refresh_vault_index() {
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let first = req.lines().next().unwrap_or("");
                     let body = if first.contains("/v1/sync/push") {
-                        json!({
-                            "results": [{
-                                "client_mutation_id": extract_first_cid(&req),
-                                "status": "conflict",
-                                "replayed": false,
-                                "entity_type": "item",
-                                "entity_id": "local-e2ee-1",
-                                "op": "upsert",
-                                "base_revision": 1,
-                                "current_revision": 2,
-                                "conflict_item_id": "push-conflict-copy-1",
-                                "current_item": {
-                                    "id": "local-e2ee-1",
-                                    "kind": "markdown",
-                                    "mime_type": "text/markdown",
-                                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
-                                    "content_inline": winner_enc.content_inline,
-                                    "folder_id": null,
-                                    "encryption_mode": "e2ee_v1",
-                                    "encryption_meta": winner_enc.encryption_meta,
-                                    "ai_index_status": "disabled",
-                                    "pinned": false,
+                        let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let parsed: Value = serde_json::from_str(req_body).unwrap_or_default();
+                        let mutations = parsed["mutations"].as_array().cloned().unwrap_or_default();
+                        let mut results = Vec::new();
+                        for (idx, mutation) in mutations.iter().enumerate() {
+                            let cid = mutation["client_mutation_id"]
+                                .as_str()
+                                .unwrap_or("cid")
+                                .to_string();
+                            let eid = mutation["entity_id"]
+                                .as_str()
+                                .unwrap_or("local-e2ee-1")
+                                .to_string();
+                            if eid == "local-e2ee-1" {
+                                results.push(json!({
+                                    "client_mutation_id": cid,
+                                    "status": "conflict",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": "local-e2ee-1",
+                                    "op": "upsert",
+                                    "base_revision": 1,
+                                    "current_revision": 2,
+                                    "conflict_item_id": "push-conflict-copy-1",
+                                    "current_item": {
+                                        "id": "local-e2ee-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": winner_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": winner_enc.encryption_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 2,
+                                        "created_at": 1700000000000_i64,
+                                        "updated_at": 1700000000100_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    },
+                                    "conflict_item": {
+                                        "id": "push-conflict-copy-1",
+                                        "kind": "markdown",
+                                        "mime_type": "text/markdown",
+                                        "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                                        "content_inline": push_conflict_enc.content_inline,
+                                        "folder_id": null,
+                                        "encryption_mode": "e2ee_v1",
+                                        "encryption_meta": push_conflict_meta,
+                                        "ai_index_status": "disabled",
+                                        "pinned": false,
+                                        "revision": 1,
+                                        "created_at": 1700000000100_i64,
+                                        "updated_at": 1700000000100_i64,
+                                        "deleted_at": null,
+                                        "tags": [],
+                                        "backlinks": [],
+                                        "outgoing_links": []
+                                    }
+                                }));
+                            } else {
+                                results.push(json!({
+                                    "client_mutation_id": cid,
+                                    "status": "applied",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": eid,
+                                    "op": "upsert",
                                     "revision": 2,
-                                    "created_at": 1700000000000_i64,
-                                    "updated_at": 1700000000100_i64,
-                                    "deleted_at": null,
-                                    "tags": [],
-                                    "backlinks": [],
-                                    "outgoing_links": []
-                                },
-                                "conflict_item": {
-                                    "id": "push-conflict-copy-1",
-                                    "kind": "markdown",
-                                    "mime_type": "text/markdown",
-                                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
-                                    "content_inline": push_conflict_enc.content_inline,
-                                    "folder_id": null,
-                                    "encryption_mode": "e2ee_v1",
-                                    "encryption_meta": push_conflict_meta,
-                                    "ai_index_status": "disabled",
-                                    "pinned": false,
-                                    "revision": 1,
-                                    "created_at": 1700000000100_i64,
-                                    "updated_at": 1700000000100_i64,
-                                    "deleted_at": null,
-                                    "tags": [],
-                                    "backlinks": [],
-                                    "outgoing_links": []
-                                }
-                            }],
+                                    "seq": 2 + idx
+                                }));
+                            }
+                        }
+                        json!({
+                            "results": results,
                             "conflicts": [],
                             "latest_seq": 2
                         })

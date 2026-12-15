@@ -26,8 +26,8 @@ use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
     ByteRange, ContentRange, DeltaPullConfig, OutboxPushConfig, PushOutcomeKind, SyncClientConfig,
     SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent,
-    SyncWsMessage, WsListenerConfig, apply_delta_page, pull_delta_all, pull_delta_once,
-    push_outbox_all, push_outbox_once, sha256_hex,
+    SyncWsMessage, WsListenerConfig, apply_delta_page, apply_delta_page_with_vmk, pull_delta_all,
+    pull_delta_once, push_outbox_all, push_outbox_once, sha256_hex,
 };
 
 struct PrefixedStream {
@@ -746,9 +746,39 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         if let Some(title) = data.get("title").and_then(Value::as_str) {
                             updated.item.title = title.to_owned();
                         }
-                        if let Some(content) = data.get("content_inline").and_then(Value::as_str) {
-                            updated.item.content_inline = Some(content.to_owned());
-                            updated.item.byte_size = content.len() as u64;
+                        if let Some(content_val) = data.get("content_inline") {
+                            updated.item.content_inline =
+                                content_val.as_str().map(ToOwned::to_owned);
+                            updated.item.byte_size =
+                                updated.item.content_inline.as_deref().map_or(0, str::len) as u64;
+                        }
+                        if let Some(mode_val) = data.get("encryption_mode")
+                            && let Ok(mode) =
+                                serde_json::from_value::<EncryptionMode>(mode_val.clone())
+                        {
+                            updated.item.encryption_mode = mode;
+                        }
+                        if let Some(meta_val) = data.get("encryption_meta") {
+                            updated.item.encryption_meta = if meta_val.is_null() {
+                                None
+                            } else {
+                                Some(meta_val.clone())
+                            };
+                        }
+                        if let Some(ai_val) = data.get("ai_index_status")
+                            && let Ok(status) =
+                                serde_json::from_value::<AiIndexStatus>(ai_val.clone())
+                        {
+                            updated.item.ai_index_status = status;
+                        }
+                        if let Some(folder_val) = data.get("folder_id") {
+                            updated.item.folder_id = folder_val.as_str().map(ToOwned::to_owned);
+                        }
+                        if let Some(meta_val) = data.get("metadata") {
+                            updated.item.metadata = meta_val.clone();
+                        }
+                        if let Some(pinned) = data.get("pinned").and_then(Value::as_bool) {
+                            updated.item.pinned = pinned;
                         }
                         updated.item.revision += 1;
                         updated.item.updated_at = 4_000;
@@ -4130,8 +4160,9 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
     engine.pull_now().await.unwrap();
 
     let rekeyed = storage.get_item("conf-same").unwrap().unwrap();
+    assert_eq!(rekeyed.revision, 2);
     let rekeyed_meta: typica_crypto::EncryptionMeta =
-        serde_json::from_value(rekeyed.encryption_meta.unwrap()).unwrap();
+        serde_json::from_value(rekeyed.encryption_meta.clone().unwrap()).unwrap();
     assert_eq!(rekeyed_meta.source_item_id, None);
     let plain = decrypt_inline_item(
         &bundle.vmk,
@@ -4142,6 +4173,65 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
     .unwrap();
     assert_eq!(plain.title, "Same Conflict");
     assert_eq!(plain.content_inline.as_deref(), Some("SameConflictBody"));
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+    let conf_revs = storage.list_item_revisions("conf-same").unwrap();
+    assert_eq!(conf_revs.len(), 1);
+    assert_eq!(conf_revs[0].revision, 2);
+
+    let stale_alias_delta = SyncDeltaResponse {
+        since_seq: 0,
+        latest_seq: 6,
+        has_more: false,
+        entries: vec![SyncLogEntry {
+            seq: 5,
+            entity_type: SyncEntityType::Item,
+            entity_id: "conf-same".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_500,
+        }],
+        entities: SyncDeltaEntities {
+            items: vec![same_conf_detail.clone()],
+            folders: Vec::new(),
+            tags: Vec::new(),
+            config: Vec::new(),
+        },
+    };
+    apply_delta_page_with_vmk(&storage, &stale_alias_delta, Some(&bundle.vmk), 1_500).unwrap();
+    let after_pending_hydration = storage.get_item("conf-same").unwrap().unwrap();
+    assert_eq!(after_pending_hydration.revision, 2);
+    assert_eq!(
+        after_pending_hydration.content_inline,
+        rekeyed.content_inline
+    );
+    assert_eq!(
+        after_pending_hydration
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id")),
+        None
+    );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+
+    let rekey_push_rep = engine.push_now().await.unwrap();
+    assert_eq!(rekey_push_rep.applied_count, 1);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+    storage.prune_acked_outbox(None).unwrap();
+
+    apply_delta_page_with_vmk(&storage, &stale_alias_delta, Some(&bundle.vmk), 1_600).unwrap();
+    let after_pushed_hydration = storage.get_item("conf-same").unwrap().unwrap();
+    assert_eq!(after_pushed_hydration.revision, 2);
+    assert_eq!(
+        after_pushed_hydration.content_inline,
+        rekeyed.content_inline
+    );
+    assert_eq!(
+        after_pushed_hydration
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id")),
+        None
+    );
 
     let untouched_spoof = storage.get_item("spoof-cross").unwrap().unwrap();
     let untouched_meta: typica_crypto::EncryptionMeta =
@@ -4156,7 +4246,21 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
         Err(typica_storage::StorageError::Unauthorized(_))
     ));
 
-    storage.delete_item("orig-a", true, "owner", 2_000).unwrap();
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items.remove("orig-a");
+        let del_seq = s.next_seq();
+        s.sync_log.push(SyncLogEntry {
+            seq: del_seq,
+            entity_type: SyncEntityType::Item,
+            entity_id: "orig-a".to_owned(),
+            op: SyncOp::Delete,
+            payload: Some(json!({ "permanent": true })),
+            created_at: 2_000,
+        });
+    }
+    engine.pull_now().await.unwrap();
+    assert!(storage.get_item("orig-a").unwrap().is_none());
     let after_delete = storage.get_item("conf-same").unwrap().unwrap();
     assert_eq!(
         storage
@@ -4164,6 +4268,39 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
             .unwrap()
             .content_inline
             .as_deref(),
+        Some("SameConflictBody")
+    );
+
+    let fresh_storage = Arc::new(Storage::open_in_memory().unwrap());
+    let fresh_client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let fresh_engine = SyncEngine::new(
+        fresh_client,
+        Arc::clone(&fresh_storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+    fresh_engine.set_vault_master_key(Some(bundle.vmk.clone()));
+    fresh_engine.pull_now().await.unwrap();
+    assert!(fresh_storage.get_item("orig-a").unwrap().is_none());
+    let fresh_conf = fresh_storage.get_item("conf-same").unwrap().unwrap();
+    assert_eq!(fresh_conf.revision, 2);
+    assert_eq!(
+        fresh_conf
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id")),
+        None
+    );
+    assert_eq!(fresh_storage.count_outbox_pending().unwrap(), 0);
+    let fresh_plain = fresh_storage
+        .decrypt_e2ee_inline_item(&bundle.vmk, &fresh_conf, None)
+        .unwrap();
+    assert_eq!(fresh_plain.title, "Same Conflict");
+    assert_eq!(
+        fresh_plain.content_inline.as_deref(),
         Some("SameConflictBody")
     );
 
@@ -4205,12 +4342,20 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
         )
         .unwrap();
 
-    server
-        .state
-        .lock()
-        .unwrap()
-        .queued_push_failures
-        .push_back(MockHttpResponse::json(
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items
+            .insert("push-conf-b".to_owned(), push_conflict.clone());
+        let conf_seq = s.next_seq();
+        s.sync_log.push(SyncLogEntry {
+            seq: conf_seq,
+            entity_type: SyncEntityType::Item,
+            entity_id: "push-conf-b".to_owned(),
+            op: SyncOp::Upsert,
+            payload: Some(json!({ "conflict_of": "orig-b" })),
+            created_at: 3_000,
+        });
+        s.queued_push_failures.push_back(MockHttpResponse::json(
             409,
             &json!({
                 "results": [{
@@ -4220,7 +4365,7 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
                     "entity_type": "item",
                     "entity_id": "orig-b",
                     "op": "upsert",
-                    "seq": 99,
+                    "seq": conf_seq,
                     "base_revision": 1,
                     "current_revision": 2,
                     "conflict_item_id": "push-conf-b",
@@ -4228,13 +4373,17 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
                     "conflict_item": push_conflict
                 }],
                 "conflicts": [],
-                "latest_seq": 99
+                "latest_seq": conf_seq
             }),
         ));
+    }
 
     let push_rep = engine.push_now().await.unwrap();
     assert_eq!(push_rep.conflict_count, 1);
+    assert_eq!(push_rep.applied_count, 1);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
     let push_rekeyed = storage.get_item("push-conf-b").unwrap().unwrap();
+    assert_eq!(push_rekeyed.revision, 2);
     let push_rekeyed_meta: typica_crypto::EncryptionMeta =
         serde_json::from_value(push_rekeyed.encryption_meta.unwrap()).unwrap();
     assert_eq!(push_rekeyed_meta.source_item_id, None);
@@ -4250,6 +4399,224 @@ async fn sync_engine_rekeys_same_folder_conflict_copies_and_skips_cross_folder_a
         .as_deref(),
         Some("OfflineBodyB")
     );
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items.remove("orig-b");
+        let del_seq = s.next_seq();
+        s.sync_log.push(SyncLogEntry {
+            seq: del_seq,
+            entity_type: SyncEntityType::Item,
+            entity_id: "orig-b".to_owned(),
+            op: SyncOp::Delete,
+            payload: Some(json!({ "permanent": true })),
+            created_at: 4_000,
+        });
+    }
+    let fresh_after_push_storage = Arc::new(Storage::open_in_memory().unwrap());
+    let fresh_after_push_client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let fresh_after_push_engine = SyncEngine::new(
+        fresh_after_push_client,
+        Arc::clone(&fresh_after_push_storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+    fresh_after_push_engine.set_vault_master_key(Some(bundle.vmk.clone()));
+    fresh_after_push_engine.pull_now().await.unwrap();
+    assert!(
+        fresh_after_push_storage
+            .get_item("orig-b")
+            .unwrap()
+            .is_none()
+    );
+    let fresh_push_conf = fresh_after_push_storage
+        .get_item("push-conf-b")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fresh_after_push_storage
+            .decrypt_e2ee_inline_item(&bundle.vmk, &fresh_push_conf, None)
+            .unwrap()
+            .content_inline
+            .as_deref(),
+        Some("OfflineBodyB")
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn unlock_rekey_survives_sync_now_initial_pull_and_fresh_client_recovery_after_source_delete()
+{
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let bundle = setup_vault_credentials("unlock-sync-pass", KdfParams::interactive()).unwrap();
+    let folder = Folder {
+        id: "vault-f".to_owned(),
+        parent_id: None,
+        name: "Vault".to_owned(),
+        icon: None,
+        sort_order: 0,
+        is_vault: true,
+        ai_index_policy: AiIndexPolicy::Disabled,
+        created_at: 100,
+        updated_at: 100,
+        deleted_at: None,
+    };
+    let orig_enc =
+        encrypt_inline_item(&bundle.vmk, "vk_1", "orig-v", "Orig V", Some("OrigBodyV")).unwrap();
+    let mut orig_detail = make_item(
+        "orig-v",
+        Some("vault-f"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        orig_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    orig_detail.item.encryption_mode = EncryptionMode::E2eeV1;
+    orig_detail.item.encryption_meta =
+        Some(serde_json::to_value(&orig_enc.encryption_meta).unwrap());
+    orig_detail.item.ai_index_status = AiIndexStatus::Disabled;
+
+    let conf_enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        "orig-v",
+        "Unlock Conflict",
+        Some("UnlockConflictBody"),
+    )
+    .unwrap();
+    let mut conf_meta = conf_enc.encryption_meta.clone();
+    conf_meta.source_item_id = Some("orig-v".to_owned());
+    let mut conf_detail = make_item(
+        "conf-v",
+        Some("vault-f"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        conf_enc.content_inline.as_deref().unwrap(),
+        1,
+        None,
+    );
+    conf_detail.item.encryption_mode = EncryptionMode::E2eeV1;
+    conf_detail.item.encryption_meta = Some(serde_json::to_value(&conf_meta).unwrap());
+    conf_detail.item.ai_index_status = AiIndexStatus::Disabled;
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.folders.insert(folder.id.clone(), folder.clone());
+        s.items.insert("orig-v".to_owned(), orig_detail.clone());
+        s.items.insert("conf-v".to_owned(), conf_detail.clone());
+        for (entity_type, entity_id) in [
+            (SyncEntityType::Folder, "vault-f"),
+            (SyncEntityType::Item, "orig-v"),
+            (SyncEntityType::Item, "conf-v"),
+        ] {
+            let seq = s.next_seq();
+            s.sync_log.push(SyncLogEntry {
+                seq,
+                entity_type,
+                entity_id: entity_id.to_owned(),
+                op: SyncOp::Upsert,
+                payload: None,
+                created_at: 1_000,
+            });
+        }
+    }
+
+    let engine =
+        SyncEngine::new(client, Arc::clone(&storage), SyncEngineConfig::default()).unwrap();
+    engine.pull_now().await.unwrap();
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+    assert_eq!(storage.get_item("conf-v").unwrap().unwrap().revision, 1);
+
+    assert_eq!(
+        storage
+            .rekey_all_verified_conflict_copies(&bundle.vmk)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        storage
+            .rekey_all_verified_conflict_copies(&bundle.vmk)
+            .unwrap(),
+        0
+    );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+    let rekeyed = storage.get_item("conf-v").unwrap().unwrap();
+    assert_eq!(rekeyed.revision, 2);
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq = s.next_seq();
+        s.sync_log.push(SyncLogEntry {
+            seq,
+            entity_type: SyncEntityType::Item,
+            entity_id: "conf-v".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_500,
+        });
+    }
+
+    engine.set_vault_master_key(Some(bundle.vmk.clone()));
+    let sync_rep = engine.sync_now().await.unwrap();
+    assert_eq!(sync_rep.push.applied_count, 1);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    let after_sync = storage.get_item("conf-v").unwrap().unwrap();
+    assert_eq!(after_sync.revision, 2);
+    assert_eq!(after_sync.content_inline, rekeyed.content_inline);
+    assert_eq!(
+        after_sync
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id")),
+        None
+    );
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.items.remove("orig-v");
+        let del_seq = s.next_seq();
+        s.sync_log.push(SyncLogEntry {
+            seq: del_seq,
+            entity_type: SyncEntityType::Item,
+            entity_id: "orig-v".to_owned(),
+            op: SyncOp::Delete,
+            payload: Some(json!({ "permanent": true })),
+            created_at: 2_000,
+        });
+    }
+
+    let fresh_storage = Arc::new(Storage::open_in_memory().unwrap());
+    let fresh_client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let fresh_engine = SyncEngine::new(
+        fresh_client,
+        Arc::clone(&fresh_storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+    fresh_engine.set_vault_master_key(Some(bundle.vmk.clone()));
+    fresh_engine.pull_now().await.unwrap();
+    assert!(fresh_storage.get_item("orig-v").unwrap().is_none());
+    let recovered = fresh_storage.get_item("conf-v").unwrap().unwrap();
+    assert_eq!(recovered.revision, 2);
+    assert_eq!(fresh_storage.count_outbox_pending().unwrap(), 0);
+    let plain = fresh_storage
+        .decrypt_e2ee_inline_item(&bundle.vmk, &recovered, None)
+        .unwrap();
+    assert_eq!(plain.title, "Unlock Conflict");
+    assert_eq!(plain.content_inline.as_deref(), Some("UnlockConflictBody"));
 
     server.shutdown();
 }

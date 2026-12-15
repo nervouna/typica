@@ -2194,22 +2194,26 @@ fn vault_search_index_rejects_cross_folder_and_unauthenticated_conflict_aliases(
         "Legit Conflict A"
     );
 
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
     assert!(
         !storage
             .rekey_verified_conflict_copy(&vmk, "item-a-spoof-cross")
             .unwrap()
     );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
     assert!(
         !storage
             .rekey_verified_conflict_copy(&vmk, "item-a-spoof-missing")
             .unwrap()
     );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
     assert!(
         storage
             .rekey_verified_conflict_copy(&vmk, "item-a-conflict")
             .unwrap()
     );
     let rekeyed_item = storage.get_item("item-a-conflict").unwrap().unwrap();
+    assert_eq!(rekeyed_item.revision, 2);
     assert_eq!(
         rekeyed_item
             .encryption_meta
@@ -2217,6 +2221,38 @@ fn vault_search_index_rejects_cross_folder_and_unauthenticated_conflict_aliases(
             .and_then(|v| v.get("source_item_id")),
         None
     );
+    let revisions = storage.list_item_revisions("item-a-conflict").unwrap();
+    assert_eq!(revisions.len(), 2);
+    assert_eq!(revisions[0].revision, 2);
+    assert_eq!(revisions[0].content_inline, rekeyed_item.content_inline);
+    assert_eq!(revisions[0].encryption_meta, rekeyed_item.encryption_meta);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+    let queued = storage.peek_outbox(10, i64::MAX).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].entity_type, SyncEntityType::Item);
+    assert_eq!(queued[0].entity_id.as_deref(), Some("item-a-conflict"));
+    assert_eq!(queued[0].op, SyncOp::Upsert);
+    assert_eq!(queued[0].base_revision, Some(1));
+    let queued_data = queued[0].data.as_ref().unwrap();
+    assert_eq!(
+        queued_data["content_inline"].as_str(),
+        rekeyed_item.content_inline.as_deref()
+    );
+    assert_eq!(
+        queued_data["encryption_meta"],
+        rekeyed_item.encryption_meta.clone().unwrap()
+    );
+    assert!(
+        queued_data["encryption_meta"]
+            .get("source_item_id")
+            .is_none()
+    );
+    assert!(
+        !storage
+            .rekey_verified_conflict_copy(&vmk, "item-a-conflict")
+            .unwrap()
+    );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
     storage
         .delete_item("item-a-orig", true, "owner", 108)
         .unwrap();
