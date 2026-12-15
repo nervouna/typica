@@ -22,6 +22,8 @@ async function resetTables() {
     testEnv.DB.prepare("DELETE FROM blobs"),
     testEnv.DB.prepare("DELETE FROM tags"),
     testEnv.DB.prepare("DELETE FROM folders"),
+    testEnv.DB.prepare("DELETE FROM sync_mutations"),
+    testEnv.DB.prepare("DELETE FROM sync_log"),
     testEnv.DB.prepare("DELETE FROM auth_tokens"),
     testEnv.DB.prepare("DELETE FROM auth_owner"),
   ]);

@@ -23,6 +23,7 @@ async function resetAllTables() {
     testEnv.DB.prepare("DELETE FROM tags"),
     testEnv.DB.prepare("DELETE FROM folders"),
     testEnv.DB.prepare("DELETE FROM config_entries"),
+    testEnv.DB.prepare("DELETE FROM sync_mutations"),
     testEnv.DB.prepare("DELETE FROM sync_log"),
     testEnv.DB.prepare("DELETE FROM auth_rate_limits"),
     testEnv.DB.prepare("DELETE FROM auth_challenges"),

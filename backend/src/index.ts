@@ -1,4 +1,3 @@
-import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
 import type { AppEnv } from "./auth/index";
 import { authRoutes } from "./routes/auth";
@@ -8,9 +7,12 @@ import { folderRoutes } from "./routes/folders";
 import { graphRoutes } from "./routes/graph";
 import { itemRoutes } from "./routes/items";
 import { publicShareRoutes, shareApiRoutes } from "./routes/shares";
+import { syncRoutes } from "./routes/sync";
 import { tagRoutes } from "./routes/tags";
+import { SyncHub } from "./sync/hub";
 
 export type { AppEnv };
+export { SyncHub };
 
 export const app = new Hono<AppEnv>();
 
@@ -52,12 +54,7 @@ app.route("/v1/blobs", blobRoutes);
 app.route("/v1/config", configRoutes);
 app.route("/v1/shares", shareApiRoutes);
 app.route("/s", publicShareRoutes);
-
-export class SyncHub extends DurableObject<Cloudflare.Env> {
-  async fetch(_request: Request): Promise<Response> {
-    return new Response("Not implemented", { status: 501 });
-  }
-}
+app.route("/v1/sync", syncRoutes);
 
 export default {
   fetch: app.fetch,
