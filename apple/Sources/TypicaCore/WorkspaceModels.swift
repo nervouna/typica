@@ -1,0 +1,825 @@
+import Foundation
+import TypicaFFI
+
+public enum WorkspaceError: Error, Equatable, Sendable, LocalizedError {
+    case storage(String)
+    case crypto(String)
+    case format(String)
+    case sync(String)
+    case auth(String)
+    case notFound(String)
+    case conflict(String)
+    case invalidInput(String)
+    case vaultLocked(String)
+    case unimplemented(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .storage(let message),
+             .crypto(let message),
+             .format(let message),
+             .sync(let message),
+             .auth(let message),
+             .notFound(let message),
+             .conflict(let message),
+             .invalidInput(let message),
+             .vaultLocked(let message),
+             .unimplemented(let message):
+            return message
+        }
+    }
+
+    init(ffiError: FfiError) {
+        switch ffiError {
+        case .Storage(let message):
+            self = .storage(message)
+        case .Crypto(let message):
+            self = .crypto(message)
+        case .Format(let message):
+            self = .format(message)
+        case .Sync(let message):
+            self = .sync(message)
+        case .Auth(let message):
+            self = .auth(message)
+        case .NotFound(let message):
+            self = .notFound(message)
+        case .Conflict(let message):
+            self = .conflict(message)
+        case .InvalidInput(let message):
+            self = .invalidInput(message)
+        case .VaultLocked(let message):
+            self = .vaultLocked(message)
+        }
+    }
+}
+
+public enum ItemKind: String, CaseIterable, Hashable, Sendable {
+    case markdown
+    case plaintext
+    case link
+    case html
+    case json
+    case jsonl
+    case xml
+    case image
+    case audio
+    case video
+    case file
+
+    init(ffi: FfiItemKind) {
+        switch ffi {
+        case .markdown: self = .markdown
+        case .plaintext: self = .plaintext
+        case .link: self = .link
+        case .html: self = .html
+        case .json: self = .json
+        case .jsonl: self = .jsonl
+        case .xml: self = .xml
+        case .image: self = .image
+        case .audio: self = .audio
+        case .video: self = .video
+        case .file: self = .file
+        }
+    }
+
+    var ffiValue: FfiItemKind {
+        switch self {
+        case .markdown: return .markdown
+        case .plaintext: return .plaintext
+        case .link: return .link
+        case .html: return .html
+        case .json: return .json
+        case .jsonl: return .jsonl
+        case .xml: return .xml
+        case .image: return .image
+        case .audio: return .audio
+        case .video: return .video
+        case .file: return .file
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .markdown: return "Markdown"
+        case .plaintext: return "Plain Text"
+        case .link: return "Link"
+        case .html: return "HTML"
+        case .json: return "JSON"
+        case .jsonl: return "JSONL"
+        case .xml: return "XML"
+        case .image: return "Image"
+        case .audio: return "Audio"
+        case .video: return "Video"
+        case .file: return "File"
+        }
+    }
+
+    public var systemImageName: String {
+        switch self {
+        case .markdown: return "doc.richtext"
+        case .plaintext: return "doc.plaintext"
+        case .link: return "link"
+        case .html: return "chevron.left.forwardslash.chevron.right"
+        case .json: return "curlybraces"
+        case .jsonl: return "tablecells"
+        case .xml: return "chevron.left.slash.chevron.right"
+        case .image: return "photo"
+        case .audio: return "waveform"
+        case .video: return "play.rectangle"
+        case .file: return "doc"
+        }
+    }
+}
+
+public enum EncryptionMode: String, Hashable, Sendable {
+    case none
+    case e2eeV1
+
+    init(ffi: FfiEncryptionMode) {
+        switch ffi {
+        case .none: self = .none
+        case .e2eeV1: self = .e2eeV1
+        }
+    }
+}
+
+public enum LinkType: String, Hashable, Sendable {
+    case reference
+    case embed
+
+    init(ffi: FfiLinkType) {
+        switch ffi {
+        case .reference: self = .reference
+        case .embed: self = .embed
+        }
+    }
+}
+
+public enum KeymapMode: String, CaseIterable, Hashable, Sendable {
+    case `default`
+    case vim
+    case emacs
+
+    init(ffi: FfiKeymapMode) {
+        switch ffi {
+        case .default: self = .default
+        case .vim: self = .vim
+        case .emacs: self = .emacs
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .default: return "Default"
+        case .vim: return "Vim"
+        case .emacs: return "Emacs"
+        }
+    }
+}
+
+public enum ThemeAppearance: String, Hashable, Sendable {
+    case light
+    case dark
+
+    init(ffi: FfiThemeAppearance) {
+        switch ffi {
+        case .light: self = .light
+        case .dark: self = .dark
+        }
+    }
+}
+
+public struct WorkspaceFolder: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let parentId: String?
+    public let name: String
+    public let icon: String?
+    public let sortOrder: Int64
+    public let isVault: Bool
+    public let createdAt: Int64
+    public let updatedAt: Int64
+    public let deletedAt: Int64?
+
+    init(ffi: FfiFolder) {
+        self.id = ffi.id
+        self.parentId = ffi.parentId
+        self.name = ffi.name
+        self.icon = ffi.icon
+        self.sortOrder = ffi.sortOrder
+        self.isVault = ffi.isVault
+        self.createdAt = ffi.createdAt
+        self.updatedAt = ffi.updatedAt
+        self.deletedAt = ffi.deletedAt
+    }
+}
+
+public struct WorkspaceTag: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let color: String?
+    public let createdAt: Int64
+    public let deletedAt: Int64?
+
+    init(ffi: FfiTag) {
+        self.id = ffi.id
+        self.name = ffi.name
+        self.color = ffi.color
+        self.createdAt = ffi.createdAt
+        self.deletedAt = ffi.deletedAt
+    }
+
+    init(summary: FfiTagSummary) {
+        self.id = summary.id
+        self.name = summary.name
+        self.color = summary.color
+        self.createdAt = 0
+        self.deletedAt = nil
+    }
+}
+
+public struct WorkspaceItem: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let kind: ItemKind
+    public let mimeType: String
+    public let title: String
+    public let contentInline: String?
+    public let blobSha256: String?
+    public let folderId: String?
+    public let encryptionMode: EncryptionMode
+    public let decryptionLocked: Bool
+    public let pinned: Bool
+    public let revision: UInt64
+    public let createdAt: Int64
+    public let updatedAt: Int64
+    public let deletedAt: Int64?
+
+    init(ffi: FfiItem) {
+        self.id = ffi.id
+        self.kind = ItemKind(ffi: ffi.kind)
+        self.mimeType = ffi.mimeType
+        self.title = ffi.title
+        self.contentInline = ffi.contentInline
+        self.blobSha256 = ffi.blobSha256
+        self.folderId = ffi.folderId
+        self.encryptionMode = EncryptionMode(ffi: ffi.encryptionMode)
+        self.decryptionLocked = ffi.decryptionLocked
+        self.pinned = ffi.pinned
+        self.revision = ffi.revision
+        self.createdAt = ffi.createdAt
+        self.updatedAt = ffi.updatedAt
+        self.deletedAt = ffi.deletedAt
+    }
+}
+
+public struct WorkspaceLinkedItemSummary: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let kind: ItemKind
+    public let folderId: String?
+    public let updatedAt: Int64
+
+    init(ffi: FfiLinkedItemSummary) {
+        self.id = ffi.id
+        self.title = ffi.title
+        self.kind = ItemKind(ffi: ffi.kind)
+        self.folderId = ffi.folderId
+        self.updatedAt = ffi.updatedAt
+    }
+}
+
+public struct WorkspaceItemLinkNeighbor: Hashable, Sendable {
+    public let item: WorkspaceLinkedItemSummary
+    public let linkType: LinkType
+    public let contextSnippet: String?
+
+    init(ffi: FfiItemLinkNeighbor) {
+        self.item = WorkspaceLinkedItemSummary(ffi: ffi.item)
+        self.linkType = LinkType(ffi: ffi.linkType)
+        self.contextSnippet = ffi.contextSnippet
+    }
+}
+
+public struct WorkspaceItemDetail: Hashable, Sendable {
+    public let item: WorkspaceItem
+    public let tags: [WorkspaceTag]
+    public let backlinks: [WorkspaceItemLinkNeighbor]
+    public let outgoingLinks: [WorkspaceItemLinkNeighbor]
+
+    init(ffi: FfiItemDetail) {
+        self.item = WorkspaceItem(ffi: ffi.item)
+        self.tags = ffi.tags.map(WorkspaceTag.init(summary:))
+        self.backlinks = ffi.backlinks.map(WorkspaceItemLinkNeighbor.init(ffi:))
+        self.outgoingLinks = ffi.outgoingLinks.map(WorkspaceItemLinkNeighbor.init(ffi:))
+    }
+}
+
+public struct WorkspaceItemRevision: Hashable, Sendable {
+    public let itemId: String
+    public let revision: UInt64
+    public let actor: String
+    public let title: String
+    public let contentInline: String?
+    public let createdAt: Int64
+
+    init(ffi: FfiItemRevision) {
+        self.itemId = ffi.itemId
+        self.revision = ffi.revision
+        self.actor = ffi.actor
+        self.title = ffi.title
+        self.contentInline = ffi.contentInline
+        self.createdAt = ffi.createdAt
+    }
+}
+
+public struct WorkspaceItemFilter: Hashable, Sendable {
+    public var folderId: String?
+    public var kind: ItemKind?
+    public var pinnedOnly: Bool
+    public var archived: Bool?
+    public var includeDeleted: Bool
+    public var limit: UInt32
+    public var offset: UInt32
+
+    public init(
+        folderId: String? = nil,
+        kind: ItemKind? = nil,
+        pinnedOnly: Bool = false,
+        archived: Bool? = nil,
+        includeDeleted: Bool = false,
+        limit: UInt32 = 200,
+        offset: UInt32 = 0
+    ) {
+        self.folderId = folderId
+        self.kind = kind
+        self.pinnedOnly = pinnedOnly
+        self.archived = archived
+        self.includeDeleted = includeDeleted
+        self.limit = limit
+        self.offset = offset
+    }
+
+    var ffiValue: FfiItemFilter {
+        FfiItemFilter(
+            folderId: folderId,
+            kind: kind?.ffiValue,
+            pinnedOnly: pinnedOnly,
+            archived: archived,
+            includeDeleted: includeDeleted,
+            limit: limit,
+            offset: offset
+        )
+    }
+}
+
+public struct WorkspaceItemCreate: Hashable, Sendable {
+    public var id: String?
+    public var kind: ItemKind
+    public var title: String
+    public var contentInline: String?
+    public var folderId: String?
+    public var tagNames: [String]
+    public var pinned: Bool
+    public var encrypt: Bool
+
+    public init(
+        id: String? = nil,
+        kind: ItemKind = .markdown,
+        title: String,
+        contentInline: String? = nil,
+        folderId: String? = nil,
+        tagNames: [String] = [],
+        pinned: Bool = false,
+        encrypt: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.contentInline = contentInline
+        self.folderId = folderId
+        self.tagNames = tagNames
+        self.pinned = pinned
+        self.encrypt = encrypt
+    }
+
+    var ffiValue: FfiItemCreate {
+        FfiItemCreate(
+            id: id,
+            kind: kind.ffiValue,
+            title: title,
+            contentInline: contentInline,
+            folderId: folderId,
+            tagNames: tagNames,
+            pinned: pinned,
+            encrypt: encrypt
+        )
+    }
+}
+
+public struct WorkspaceItemPatch: Hashable, Sendable {
+    public var title: String?
+    public var contentInline: String?
+    public var clearContent: Bool
+    public var folderId: String?
+    public var clearFolder: Bool
+    public var pinned: Bool?
+    public var archived: Bool?
+    public var tagNames: [String]?
+    public var baseRevision: UInt64
+
+    public init(
+        title: String? = nil,
+        contentInline: String? = nil,
+        clearContent: Bool = false,
+        folderId: String? = nil,
+        clearFolder: Bool = false,
+        pinned: Bool? = nil,
+        archived: Bool? = nil,
+        tagNames: [String]? = nil,
+        baseRevision: UInt64
+    ) {
+        self.title = title
+        self.contentInline = contentInline
+        self.clearContent = clearContent
+        self.folderId = folderId
+        self.clearFolder = clearFolder
+        self.pinned = pinned
+        self.archived = archived
+        self.tagNames = tagNames
+        self.baseRevision = baseRevision
+    }
+
+    var ffiValue: FfiItemPatch {
+        FfiItemPatch(
+            title: title,
+            contentInline: contentInline,
+            clearContent: clearContent,
+            folderId: folderId,
+            clearFolder: clearFolder,
+            pinned: pinned,
+            archived: archived,
+            tagNames: tagNames,
+            baseRevision: baseRevision
+        )
+    }
+}
+
+public struct WorkspaceSearchHit: Identifiable, Hashable, Sendable {
+    public var id: String { itemId }
+    public let itemId: String
+    public let title: String
+    public let kind: ItemKind
+    public let folderId: String?
+    public let snippet: String
+    public let score: Double
+    public let fromVault: Bool
+
+    init(ffi: FfiSearchHit) {
+        self.itemId = ffi.itemId
+        self.title = ffi.title
+        self.kind = ItemKind(ffi: ffi.kind)
+        self.folderId = ffi.folderId
+        self.snippet = ffi.snippet
+        self.score = ffi.score
+        self.fromVault = ffi.fromVault
+    }
+}
+
+public struct WorkspaceSyncConfig: Hashable, Sendable {
+    public let baseUrl: String
+    public let bearerToken: String?
+    public let deviceId: String?
+
+    public init(baseUrl: String, bearerToken: String? = nil, deviceId: String? = nil) {
+        self.baseUrl = baseUrl
+        self.bearerToken = bearerToken
+        self.deviceId = deviceId
+    }
+
+    var ffiValue: FfiSyncConfig {
+        FfiSyncConfig(baseUrl: baseUrl, bearerToken: bearerToken, deviceId: deviceId)
+    }
+}
+
+public struct WorkspaceSyncReport: Hashable, Sendable {
+    public let pulledChanges: UInt64
+    public let pushedAcked: UInt64
+    public let pushedRejected: UInt64
+    public let lastSyncedSeq: UInt64
+    public let outboxPending: UInt64
+
+    init(ffi: FfiSyncReport) {
+        self.pulledChanges = ffi.pulledChanges
+        self.pushedAcked = ffi.pushedAcked
+        self.pushedRejected = ffi.pushedRejected
+        self.lastSyncedSeq = ffi.lastSyncedSeq
+        self.outboxPending = ffi.outboxPending
+    }
+}
+
+public struct WorkspaceSyncStatus: Equatable, Sendable {
+    public var isConfigured: Bool
+    public var isSyncing: Bool
+    public var outboxPending: UInt64
+    public var lastSyncedSeq: UInt64
+    public var lastReport: WorkspaceSyncReport?
+    public var lastError: String?
+    public var lastSyncedAt: Date?
+    public var lastRefreshedAt: Date?
+
+    public init(
+        isConfigured: Bool = false,
+        isSyncing: Bool = false,
+        outboxPending: UInt64 = 0,
+        lastSyncedSeq: UInt64 = 0,
+        lastReport: WorkspaceSyncReport? = nil,
+        lastError: String? = nil,
+        lastSyncedAt: Date? = nil,
+        lastRefreshedAt: Date? = nil
+    ) {
+        self.isConfigured = isConfigured
+        self.isSyncing = isSyncing
+        self.outboxPending = outboxPending
+        self.lastSyncedSeq = lastSyncedSeq
+        self.lastReport = lastReport
+        self.lastError = lastError
+        self.lastSyncedAt = lastSyncedAt
+        self.lastRefreshedAt = lastRefreshedAt
+    }
+}
+
+public struct WorkspaceVaultSetup: Hashable, Sendable {
+    public let vaultKdfSalt: String
+    public let vaultKeyCheck: String
+    public let recoveryKeyMnemonic: String
+    public let recoveryKeyBase32: String
+
+    init(ffi: FfiVaultSetupResult) {
+        self.vaultKdfSalt = ffi.vaultKdfSalt
+        self.vaultKeyCheck = ffi.vaultKeyCheck
+        self.recoveryKeyMnemonic = ffi.recoveryKeyMnemonic
+        self.recoveryKeyBase32 = ffi.recoveryKeyBase32
+    }
+}
+
+public struct WorkspaceSemanticColors: Hashable, Sendable {
+    public let bgPrimary: String
+    public let bgSecondary: String
+    public let bgElevated: String
+    public let bgSelection: String
+    public let bgCursorLine: String
+    public let bgHover: String
+    public let fgPrimary: String
+    public let fgSecondary: String
+    public let fgMuted: String
+    public let accent: String
+    public let accentFg: String
+    public let border: String
+    public let borderFocus: String
+    public let success: String
+    public let warning: String
+    public let error: String
+    public let info: String
+
+    public init(
+        bgPrimary: String,
+        bgSecondary: String,
+        bgElevated: String,
+        bgSelection: String,
+        bgCursorLine: String,
+        bgHover: String,
+        fgPrimary: String,
+        fgSecondary: String,
+        fgMuted: String,
+        accent: String,
+        accentFg: String,
+        border: String,
+        borderFocus: String,
+        success: String,
+        warning: String,
+        error: String,
+        info: String
+    ) {
+        self.bgPrimary = bgPrimary
+        self.bgSecondary = bgSecondary
+        self.bgElevated = bgElevated
+        self.bgSelection = bgSelection
+        self.bgCursorLine = bgCursorLine
+        self.bgHover = bgHover
+        self.fgPrimary = fgPrimary
+        self.fgSecondary = fgSecondary
+        self.fgMuted = fgMuted
+        self.accent = accent
+        self.accentFg = accentFg
+        self.border = border
+        self.borderFocus = borderFocus
+        self.success = success
+        self.warning = warning
+        self.error = error
+        self.info = info
+    }
+
+    init(ffi: FfiSemanticColors) {
+        self.bgPrimary = ffi.bgPrimary
+        self.bgSecondary = ffi.bgSecondary
+        self.bgElevated = ffi.bgElevated
+        self.bgSelection = ffi.bgSelection
+        self.bgCursorLine = ffi.bgCursorLine
+        self.bgHover = ffi.bgHover
+        self.fgPrimary = ffi.fgPrimary
+        self.fgSecondary = ffi.fgSecondary
+        self.fgMuted = ffi.fgMuted
+        self.accent = ffi.accent
+        self.accentFg = ffi.accentFg
+        self.border = ffi.border
+        self.borderFocus = ffi.borderFocus
+        self.success = ffi.success
+        self.warning = ffi.warning
+        self.error = ffi.error
+        self.info = ffi.info
+    }
+}
+
+public struct WorkspaceThemeTypography: Hashable, Sendable {
+    public let proseFont: String
+    public let uiFont: String
+    public let monoFont: String
+    public let cjkFallbackFont: String
+    public let fontSize: Double
+    public let lineHeightMultiple: Double
+    public let paragraphSpacing: Double
+    public let letterSpacing: Double
+    public let maxLineWidthChars: UInt32
+    public let cjkLatinAutoSpacing: Bool
+
+    public init(
+        proseFont: String,
+        uiFont: String,
+        monoFont: String,
+        cjkFallbackFont: String,
+        fontSize: Double,
+        lineHeightMultiple: Double,
+        paragraphSpacing: Double,
+        letterSpacing: Double,
+        maxLineWidthChars: UInt32,
+        cjkLatinAutoSpacing: Bool
+    ) {
+        self.proseFont = proseFont
+        self.uiFont = uiFont
+        self.monoFont = monoFont
+        self.cjkFallbackFont = cjkFallbackFont
+        self.fontSize = fontSize
+        self.lineHeightMultiple = lineHeightMultiple
+        self.paragraphSpacing = paragraphSpacing
+        self.letterSpacing = letterSpacing
+        self.maxLineWidthChars = maxLineWidthChars
+        self.cjkLatinAutoSpacing = cjkLatinAutoSpacing
+    }
+
+    init(ffi: FfiThemeTypography) {
+        self.proseFont = ffi.proseFont
+        self.uiFont = ffi.uiFont
+        self.monoFont = ffi.monoFont
+        self.cjkFallbackFont = ffi.cjkFallbackFont
+        self.fontSize = ffi.fontSize
+        self.lineHeightMultiple = ffi.lineHeightMultiple
+        self.paragraphSpacing = ffi.paragraphSpacing
+        self.letterSpacing = ffi.letterSpacing
+        self.maxLineWidthChars = ffi.maxLineWidthChars
+        self.cjkLatinAutoSpacing = ffi.cjkLatinAutoSpacing
+    }
+}
+
+public struct WorkspaceTheme: Identifiable, Hashable, Sendable {
+    public let version: UInt32
+    public let id: String
+    public let name: String
+    public let appearance: ThemeAppearance
+    public let tokens: WorkspaceSemanticColors
+    public let typography: WorkspaceThemeTypography
+
+    public init(
+        version: UInt32,
+        id: String,
+        name: String,
+        appearance: ThemeAppearance,
+        tokens: WorkspaceSemanticColors,
+        typography: WorkspaceThemeTypography
+    ) {
+        self.version = version
+        self.id = id
+        self.name = name
+        self.appearance = appearance
+        self.tokens = tokens
+        self.typography = typography
+    }
+
+    init(ffi: FfiResolvedTheme) {
+        self.version = ffi.version
+        self.id = ffi.id
+        self.name = ffi.name
+        self.appearance = ThemeAppearance(ffi: ffi.appearance)
+        self.tokens = WorkspaceSemanticColors(ffi: ffi.tokens)
+        self.typography = WorkspaceThemeTypography(ffi: ffi.typography)
+    }
+
+    public static var fallbackLight: WorkspaceTheme {
+        if let first = TypicaFFI.builtinThemePresets().first {
+            return WorkspaceTheme(ffi: first)
+        }
+        return WorkspaceTheme(
+            version: 1,
+            id: "light",
+            name: "Typica Light",
+            appearance: .light,
+            tokens: WorkspaceSemanticColors(
+                bgPrimary: "#FFFFFF",
+                bgSecondary: "#F7F7F5",
+                bgElevated: "#FFFFFF",
+                bgSelection: "#D7E8FF",
+                bgCursorLine: "#F5F7FA",
+                bgHover: "#ECECE8",
+                fgPrimary: "#1C1B18",
+                fgSecondary: "#57554E",
+                fgMuted: "#8C897F",
+                accent: "#2563EB",
+                accentFg: "#FFFFFF",
+                border: "#E5E4DF",
+                borderFocus: "#2563EB",
+                success: "#15803D",
+                warning: "#B45309",
+                error: "#DC2626",
+                info: "#0284C7"
+            ),
+            typography: WorkspaceThemeTypography(
+                proseFont: "New York, Charter, Georgia, serif",
+                uiFont: "-apple-system, BlinkMacSystemFont, Inter, sans-serif",
+                monoFont: "JetBrains Mono, SF Mono, Menlo, monospace",
+                cjkFallbackFont: "PingFang SC, Hiragino Sans, Noto Sans CJK SC, sans-serif",
+                fontSize: 16.0,
+                lineHeightMultiple: 1.6,
+                paragraphSpacing: 12.0,
+                letterSpacing: 0.0,
+                maxLineWidthChars: 72,
+                cjkLatinAutoSpacing: true
+            )
+        )
+    }
+}
+
+public struct WorkspaceColdStartSnapshot: Hashable, Sendable {
+    public let lastOpenItemId: String?
+    public let lastOpenItem: WorkspaceItemDetail?
+    public let recentItems: [WorkspaceItem]
+    public let folders: [WorkspaceFolder]
+    public let tags: [WorkspaceTag]
+    public let theme: WorkspaceTheme
+    public let keymapMode: KeymapMode
+    public let vaultConfigured: Bool
+    public let vaultUnlocked: Bool
+    public let pinConfigured: Bool
+    public let outboxPending: UInt64
+    public let lastSyncedSeq: UInt64
+
+    init(ffi: FfiColdStartSnapshot) {
+        self.lastOpenItemId = ffi.lastOpenItemId
+        self.lastOpenItem = ffi.lastOpenItem.map(WorkspaceItemDetail.init(ffi:))
+        self.recentItems = ffi.recentItems.map(WorkspaceItem.init(ffi:))
+        self.folders = ffi.folders.map(WorkspaceFolder.init(ffi:))
+        self.tags = ffi.tags.map(WorkspaceTag.init(ffi:))
+        self.theme = WorkspaceTheme(ffi: ffi.theme)
+        self.keymapMode = KeymapMode(ffi: ffi.keymapMode)
+        self.vaultConfigured = ffi.vaultConfigured
+        self.vaultUnlocked = ffi.vaultUnlocked
+        self.pinConfigured = ffi.pinConfigured
+        self.outboxPending = ffi.outboxPending
+        self.lastSyncedSeq = ffi.lastSyncedSeq
+    }
+}
+
+public struct ColdStartTiming: Sendable {
+    public let snapshot: WorkspaceColdStartSnapshot
+    public let elapsedMilliseconds: Double
+
+    public init(snapshot: WorkspaceColdStartSnapshot, elapsedMilliseconds: Double) {
+        self.snapshot = snapshot
+        self.elapsedMilliseconds = elapsedMilliseconds
+    }
+}
+
+public struct WorkspaceCommand: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let category: String
+
+    public init(id: String, title: String, category: String) {
+        self.id = id
+        self.title = title
+        self.category = category
+    }
+
+    init(ffi: FfiCommandDescriptor) {
+        self.id = ffi.id
+        self.title = ffi.title
+        self.category = ffi.category
+    }
+}

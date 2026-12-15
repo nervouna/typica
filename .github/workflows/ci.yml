@@ -48,9 +48,10 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Run Swift tests if present
+      - name: Build Rust FFI and run Swift tests if present
         run: |
           if [ -f apple/Package.swift ]; then
+            sh apple/scripts/build-rust-ffi.sh
             cd apple
             swift test
           else

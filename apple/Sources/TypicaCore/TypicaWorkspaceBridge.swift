@@ -1,0 +1,337 @@
+import Foundation
+import TypicaFFI
+
+public final class TypicaWorkspaceBridge: @unchecked Sendable {
+    private let workspace: TypicaWorkspace
+
+    public init(
+        databaseURL: URL,
+        blobsDirectoryURL: URL,
+        blobMaxBytes: UInt64 = 128 * 1024 * 1024
+    ) throws {
+        self.workspace = try Self.mapFfiCall {
+            try TypicaWorkspace.open(
+                dbPath: databaseURL.path,
+                blobsDir: blobsDirectoryURL.path,
+                blobMaxBytes: blobMaxBytes
+            )
+        }
+    }
+
+    public init(inMemoryBlobsDirectoryURL: URL) throws {
+        self.workspace = try Self.mapFfiCall {
+            try TypicaWorkspace.openInMemory(blobsDir: inMemoryBlobsDirectoryURL.path)
+        }
+    }
+
+    private init(workspace: TypicaWorkspace) {
+        self.workspace = workspace
+    }
+
+    private static func mapFfiCall<T>(_ block: () throws -> T) throws -> T {
+        do {
+            return try block()
+        } catch let error as FfiError {
+            throw WorkspaceError(ffiError: error)
+        }
+    }
+
+    private static func elapsedMilliseconds(since start: DispatchTime) -> Double {
+        let nanos = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+        return Double(nanos) / 1_000_000.0
+    }
+
+    public static func defaultStorageLocations(appGroupOrSupportBase: URL? = nil) -> (
+        databaseURL: URL, blobsDirectoryURL: URL
+    ) {
+        let base = appGroupOrSupportBase
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("Typica", isDirectory: true)
+        return (
+            base.appendingPathComponent("typica.db", isDirectory: false),
+            base.appendingPathComponent("blobs", isDirectory: true)
+        )
+    }
+
+    public static func openAndColdStart(
+        databaseURL: URL,
+        blobsDirectoryURL: URL,
+        blobMaxBytes: UInt64 = 128 * 1024 * 1024,
+        recentLimit: UInt32 = 50
+    ) throws -> (bridge: TypicaWorkspaceBridge, timing: ColdStartTiming) {
+        let start = DispatchTime.now()
+        let workspace = try mapFfiCall {
+            try TypicaWorkspace.open(
+                dbPath: databaseURL.path,
+                blobsDir: blobsDirectoryURL.path,
+                blobMaxBytes: blobMaxBytes
+            )
+        }
+        let ffiSnapshot = try mapFfiCall {
+            try workspace.coldStartSnapshot(recentLimit: recentLimit)
+        }
+        let elapsedMs = elapsedMilliseconds(since: start)
+        let bridge = TypicaWorkspaceBridge(workspace: workspace)
+        let timing = ColdStartTiming(
+            snapshot: WorkspaceColdStartSnapshot(ffi: ffiSnapshot),
+            elapsedMilliseconds: elapsedMs
+        )
+        return (bridge, timing)
+    }
+
+    public func loadColdStartSnapshot(recentLimit: UInt32 = 50) throws -> ColdStartTiming {
+        let start = DispatchTime.now()
+        let ffiSnapshot = try Self.mapFfiCall {
+            try workspace.coldStartSnapshot(recentLimit: recentLimit)
+        }
+        let elapsedMs = Self.elapsedMilliseconds(since: start)
+        return ColdStartTiming(
+            snapshot: WorkspaceColdStartSnapshot(ffi: ffiSnapshot),
+            elapsedMilliseconds: elapsedMs
+        )
+    }
+
+    public func setLastOpenItemId(_ itemId: String?) throws {
+        try Self.mapFfiCall {
+            try workspace.setLastOpenItemId(itemId: itemId)
+        }
+    }
+
+    public func createFolder(
+        name: String,
+        parentId: String? = nil,
+        isVault: Bool = false
+    ) throws -> WorkspaceFolder {
+        let folder = try Self.mapFfiCall {
+            try workspace.createFolder(name: name, parentId: parentId, isVault: isVault)
+        }
+        return WorkspaceFolder(ffi: folder)
+    }
+
+    public func listFolders(
+        parentId: String? = nil,
+        includeDeleted: Bool = false
+    ) throws -> [WorkspaceFolder] {
+        let folders = try Self.mapFfiCall {
+            try workspace.listFolders(parentId: parentId, includeDeleted: includeDeleted)
+        }
+        return folders.map(WorkspaceFolder.init(ffi:))
+    }
+
+    public func deleteFolder(id: String, permanent: Bool = false) throws {
+        try Self.mapFfiCall {
+            try workspace.deleteFolder(id: id, permanent: permanent)
+        }
+    }
+
+    public func createTag(name: String, color: String? = nil) throws -> WorkspaceTag {
+        let tag = try Self.mapFfiCall {
+            try workspace.createTag(name: name, color: color)
+        }
+        return WorkspaceTag(ffi: tag)
+    }
+
+    public func listTags(
+        query: String? = nil,
+        includeDeleted: Bool = false
+    ) throws -> [WorkspaceTag] {
+        let tags = try Self.mapFfiCall {
+            try workspace.listTags(query: query, includeDeleted: includeDeleted)
+        }
+        return tags.map(WorkspaceTag.init(ffi:))
+    }
+
+    public func createItem(
+        _ input: WorkspaceItemCreate,
+        actor: String = "owner"
+    ) throws -> WorkspaceItemDetail {
+        let detail = try Self.mapFfiCall {
+            try workspace.createItem(input: input.ffiValue, actor: actor)
+        }
+        return WorkspaceItemDetail(ffi: detail)
+    }
+
+    public func getItem(id: String) throws -> WorkspaceItemDetail? {
+        let detail = try Self.mapFfiCall {
+            try workspace.getItem(id: id)
+        }
+        return detail.map(WorkspaceItemDetail.init(ffi:))
+    }
+
+    public func listItems(_ filter: WorkspaceItemFilter = WorkspaceItemFilter()) throws -> [WorkspaceItem] {
+        let items = try Self.mapFfiCall {
+            try workspace.listItems(filter: filter.ffiValue)
+        }
+        return items.map(WorkspaceItem.init(ffi:))
+    }
+
+    public func patchItem(
+        id: String,
+        patch: WorkspaceItemPatch,
+        actor: String = "owner"
+    ) throws -> WorkspaceItemDetail {
+        let detail = try Self.mapFfiCall {
+            try workspace.patchItem(id: id, patch: patch.ffiValue, actor: actor)
+        }
+        return WorkspaceItemDetail(ffi: detail)
+    }
+
+    public func deleteItem(id: String, permanent: Bool = false, actor: String = "owner") throws {
+        try Self.mapFfiCall {
+            try workspace.deleteItem(id: id, permanent: permanent, actor: actor)
+        }
+    }
+
+    public func listItemRevisions(itemId: String) throws -> [WorkspaceItemRevision] {
+        let revisions = try Self.mapFfiCall {
+            try workspace.listItemRevisions(itemId: itemId)
+        }
+        return revisions.map(WorkspaceItemRevision.init(ffi:))
+    }
+
+    public func restoreItemRevision(
+        itemId: String,
+        revision: UInt64,
+        actor: String = "owner"
+    ) throws -> WorkspaceItemDetail {
+        let detail = try Self.mapFfiCall {
+            try workspace.restoreItemRevision(itemId: itemId, revision: revision, actor: actor)
+        }
+        return WorkspaceItemDetail(ffi: detail)
+    }
+
+    public func getBacklinks(itemId: String) throws -> [WorkspaceItemLinkNeighbor] {
+        let neighbors = try Self.mapFfiCall {
+            try workspace.getBacklinks(itemId: itemId)
+        }
+        return neighbors.map(WorkspaceItemLinkNeighbor.init(ffi:))
+    }
+
+    public func search(
+        query: String,
+        kind: ItemKind? = nil,
+        folderId: String? = nil,
+        limit: UInt32 = 50,
+        offset: UInt32 = 0
+    ) throws -> [WorkspaceSearchHit] {
+        let hits = try Self.mapFfiCall {
+            try workspace.search(
+                query: query,
+                kind: kind?.ffiValue,
+                folderId: folderId,
+                limit: limit,
+                offset: offset
+            )
+        }
+        return hits.map(WorkspaceSearchHit.init(ffi:))
+    }
+
+    public func setupVault(passphrase: String) throws -> WorkspaceVaultSetup {
+        let result = try Self.mapFfiCall {
+            try workspace.setupVault(passphrase: passphrase)
+        }
+        return WorkspaceVaultSetup(ffi: result)
+    }
+
+    public func unlockVault(passphrase: String) throws -> Bool {
+        try Self.mapFfiCall {
+            try workspace.unlockVault(passphrase: passphrase)
+        }
+    }
+
+    public func lockVault() {
+        workspace.lockVault()
+    }
+
+    public func isVaultUnlocked() -> Bool {
+        workspace.isVaultUnlocked()
+    }
+
+    public func setLocalPin(_ pin: String) throws {
+        try Self.mapFfiCall {
+            try workspace.setLocalPin(pin: pin)
+        }
+    }
+
+    public func verifyLocalPin(_ pin: String) throws -> Bool {
+        try Self.mapFfiCall {
+            try workspace.verifyLocalPin(pin: pin)
+        }
+    }
+
+    public func configureSync(_ config: WorkspaceSyncConfig) throws {
+        try Self.mapFfiCall {
+            try workspace.configureSync(config: config.ffiValue)
+        }
+    }
+
+    public func syncNow() throws -> WorkspaceSyncReport {
+        let report = try Self.mapFfiCall {
+            try workspace.syncNow()
+        }
+        return WorkspaceSyncReport(ffi: report)
+    }
+
+    public func pullNow() throws -> WorkspaceSyncReport {
+        let report = try Self.mapFfiCall {
+            try workspace.pullNow()
+        }
+        return WorkspaceSyncReport(ffi: report)
+    }
+
+    public func pushNow() throws -> WorkspaceSyncReport {
+        let report = try Self.mapFfiCall {
+            try workspace.pushNow()
+        }
+        return WorkspaceSyncReport(ffi: report)
+    }
+
+    public func outboxPendingCount() throws -> UInt64 {
+        try Self.mapFfiCall {
+            try workspace.outboxPendingCount()
+        }
+    }
+
+    public func getConfig(key: String) throws -> String? {
+        try Self.mapFfiCall {
+            try workspace.getConfig(key: key)
+        }
+    }
+
+    public func setConfig(
+        key: String,
+        valueJson: String,
+        baseRevision: UInt64? = nil
+    ) throws -> UInt64 {
+        try Self.mapFfiCall {
+            try workspace.setConfig(key: key, valueJson: valueJson, baseRevision: baseRevision)
+        }
+    }
+
+    public func backgroundSnapshot(recentLimit: UInt32 = 50) async throws -> WorkspaceColdStartSnapshot {
+        try await Task.detached(priority: .userInitiated) {
+            try self.loadColdStartSnapshot(recentLimit: recentLimit).snapshot
+        }.value
+    }
+
+    public func triggerSyncAsync() async throws -> WorkspaceSyncReport {
+        try await Task.detached(priority: .utility) {
+            try self.syncNow()
+        }.value
+    }
+
+    public static func listCommands() -> [WorkspaceCommand] {
+        TypicaFFI.listKeymapCommands().map(WorkspaceCommand.init(ffi:))
+    }
+
+    public static func builtinThemes() -> [WorkspaceTheme] {
+        TypicaFFI.builtinThemePresets().map(WorkspaceTheme.init(ffi:))
+    }
+
+    public static func resolveTheme(id: String) throws -> WorkspaceTheme {
+        let theme = try mapFfiCall {
+            try TypicaFFI.resolveTheme(id: id)
+        }
+        return WorkspaceTheme(ffi: theme)
+    }
+}
