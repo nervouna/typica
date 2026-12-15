@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+getrandom = "0.4.4"
+hex = "0.4.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+url = "2.5.9"
+zeroize = { version = "1.9.2", features = ["derive"] }
+typica-crypto = { path = "../core/crates/typica-crypto" }
+typica-formats = { path = "../core/crates/typica-formats" }
+typica-keymap = { path = "../core/crates/typica-keymap" }
+typica-model = { path = "../core/crates/typica-model" }
+typica-storage = { path = "../core/crates/typica-storage" }
+typica-sync = { path = "../core/crates/typica-sync" }
+typica-theme = { path = "../core/crates/typica-theme" }

@@ -1,0 +1,1936 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use typica_crypto::{
+    DecryptedItemData, EncryptedItemData, KdfParams, VaultMasterKey, decrypt_inline_item,
+    derive_vault_master_key, encrypt_inline_item, hash_pin, setup_vault_credentials, verify_pin,
+    verify_vault_key_check,
+};
+use typica_formats::{MarkdownDocument, extract_links_from_text};
+use typica_keymap::KeymapMode;
+use typica_model::{
+    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder, FolderCreate,
+    Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, ItemPatch, ItemRevision,
+    PushMutation, SyncEntityType, SyncOp, Tag, TagSummary,
+};
+use typica_storage::{
+    BlobCache, DateFilterField, ItemFilter, LocalSearchHit, LocalSearchQuery, Storage,
+    StorageError, VaultSearchIndex,
+};
+use typica_sync::{
+    DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
+};
+use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets};
+
+use crate::error::LinuxCoreError;
+use crate::keyring::{KEYRING_ACCOUNT_SYNC_TOKEN, KEYRING_ACCOUNT_VAULT_PASSPHRASE, SecretKeyring};
+use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
+use crate::theme_css::generate_gtk_css;
+
+const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
+const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
+const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
+const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
+const DEFAULT_VAULT_KEY_ID: &str = "vk_1";
+
+const CONFIG_THEME_ACTIVE: &str = "theme.active";
+const CONFIG_KEYMAP_MODE: &str = "editor.keymap_mode";
+const CONFIG_KEYMAP_OVERRIDES: &str = "keymap.overrides";
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn new_uuid() -> Result<String, LinuxCoreError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemView {
+    pub id: String,
+    pub folder_id: Option<String>,
+    pub kind: ItemKind,
+    pub mime_type: String,
+    pub title: String,
+    pub content_inline: Option<String>,
+    pub blob_sha256: Option<String>,
+    pub byte_size: u64,
+    pub encryption_mode: EncryptionMode,
+    pub decryption_locked: bool,
+    pub revision: u64,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemViewDetail {
+    pub item: ItemView,
+    pub tags: Vec<TagSummary>,
+    pub backlinks: Vec<ItemLinkNeighbor>,
+    pub outgoing_links: Vec<ItemLinkNeighbor>,
+    pub decryption_locked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColdStartSnapshot {
+    pub last_open_item_id: Option<String>,
+    pub last_open_item: Option<ItemViewDetail>,
+    pub recent_items: Vec<ItemView>,
+    pub folders: Vec<Folder>,
+    pub tags: Vec<Tag>,
+    pub active_theme: ResolvedTheme,
+    pub keymap_mode: KeymapMode,
+    pub keymap_overrides_json: Option<String>,
+    pub vault_configured: bool,
+    pub vault_unlocked: bool,
+    pub pin_configured: bool,
+    pub outbox_pending: u64,
+    pub last_synced_seq: u64,
+    pub cold_start_latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterCriteria {
+    pub folder_id: Option<String>,
+    pub tag_name: Option<String>,
+    pub pinned_only: bool,
+    pub kind: Option<ItemKind>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinuxItemCreate {
+    pub title: String,
+    pub kind: ItemKind,
+    pub content_inline: Option<String>,
+    pub folder_id: Option<String>,
+    pub pinned: bool,
+    pub tag_names: Vec<String>,
+    pub encrypt: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LinuxItemPatch {
+    pub base_revision: u64,
+    pub title: Option<String>,
+    pub content_inline: Option<String>,
+    pub clear_content: bool,
+    pub folder_id: Option<String>,
+    pub clear_folder: bool,
+    pub pinned: Option<bool>,
+    pub tag_names: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncConfiguration {
+    pub base_url: String,
+    pub bearer_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    pub pulled_changes: u64,
+    pub pushed_acked: u64,
+    pub pushed_rejected: u64,
+    pub last_synced_seq: u64,
+    pub outbox_pending: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum SaveDraftOutcome {
+    NoChanges,
+    Saved(ItemViewDetail),
+    ConflictDetected { conflict: DraftConflict },
+}
+
+struct DecryptedFields {
+    title: Option<String>,
+    content: Option<Option<String>>,
+    locked: bool,
+}
+
+struct SealedPendingDraft {
+    item_id: String,
+    base_revision: Option<u64>,
+    encrypted: EncryptedItemData,
+}
+
+pub struct LinuxWorkspaceState {
+    storage: Arc<Storage>,
+    blob_cache: Mutex<BlobCache>,
+    vault_vmk: Mutex<Option<VaultMasterKey>>,
+    vault_index: Mutex<Option<VaultSearchIndex>>,
+    vault_index_generation: AtomicU64,
+    sync_config: Mutex<Option<SyncConfiguration>>,
+    keyring: Arc<dyn SecretKeyring>,
+    runtime: tokio::runtime::Runtime,
+    folders: Vec<Folder>,
+    tags: Vec<Tag>,
+    items: Vec<ItemView>,
+    filter: FilterCriteria,
+    active_theme: ResolvedTheme,
+    keymap_mode: KeymapMode,
+    layout: AdaptiveLayoutState,
+    sealed_pending_draft: Option<SealedPendingDraft>,
+    vault_configured: bool,
+    vault_unlocked: bool,
+    pin_configured: bool,
+    outbox_pending: u64,
+    last_synced_seq: u64,
+    cold_start_latency_ms: Option<f64>,
+}
+
+impl LinuxWorkspaceState {
+    pub fn open(
+        db_path: impl AsRef<Path>,
+        blobs_dir: impl AsRef<Path>,
+        blob_max_bytes: u64,
+        keyring: Arc<dyn SecretKeyring>,
+    ) -> Result<Self, LinuxCoreError> {
+        let db = db_path.as_ref();
+        if let Some(parent) = db.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let storage = Storage::open(db)?;
+        Self::from_storage(
+            storage,
+            blobs_dir.as_ref().to_path_buf(),
+            blob_max_bytes,
+            keyring,
+        )
+    }
+
+    pub fn open_in_memory(
+        blobs_dir: impl AsRef<Path>,
+        keyring: Arc<dyn SecretKeyring>,
+    ) -> Result<Self, LinuxCoreError> {
+        let storage = Storage::open_in_memory()?;
+        Self::from_storage(
+            storage,
+            blobs_dir.as_ref().to_path_buf(),
+            128 * 1024 * 1024,
+            keyring,
+        )
+    }
+
+    fn from_storage(
+        storage: Storage,
+        blobs_dir: PathBuf,
+        max_bytes: u64,
+        keyring: Arc<dyn SecretKeyring>,
+    ) -> Result<Self, LinuxCoreError> {
+        fs::create_dir_all(&blobs_dir)?;
+        let blob_cache = BlobCache::new(blobs_dir, max_bytes)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        let active_theme = builtin_presets().into_iter().next().ok_or_else(|| {
+            LinuxCoreError::NotFound("no built-in theme presets available".to_string())
+        })?;
+        Ok(Self {
+            storage: Arc::new(storage),
+            blob_cache: Mutex::new(blob_cache),
+            vault_vmk: Mutex::new(None),
+            vault_index: Mutex::new(None),
+            vault_index_generation: AtomicU64::new(0),
+            sync_config: Mutex::new(None),
+            keyring,
+            runtime,
+            folders: Vec::new(),
+            tags: Vec::new(),
+            items: Vec::new(),
+            filter: FilterCriteria::default(),
+            active_theme,
+            keymap_mode: KeymapMode::Default,
+            layout: AdaptiveLayoutState::default(),
+            sealed_pending_draft: None,
+            vault_configured: false,
+            vault_unlocked: false,
+            pin_configured: false,
+            outbox_pending: 0,
+            last_synced_seq: 0,
+            cold_start_latency_ms: None,
+        })
+    }
+
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    pub fn tags(&self) -> &[Tag] {
+        &self.tags
+    }
+
+    pub fn items(&self) -> &[ItemView] {
+        &self.items
+    }
+
+    pub fn filter(&self) -> &FilterCriteria {
+        &self.filter
+    }
+
+    pub fn active_theme(&self) -> &ResolvedTheme {
+        &self.active_theme
+    }
+
+    pub fn active_theme_css(&self) -> String {
+        generate_gtk_css(&self.active_theme)
+    }
+
+    pub fn keymap_mode(&self) -> KeymapMode {
+        self.keymap_mode
+    }
+
+    pub fn layout(&self) -> &AdaptiveLayoutState {
+        &self.layout
+    }
+
+    pub fn layout_mut(&mut self) -> &mut AdaptiveLayoutState {
+        &mut self.layout
+    }
+
+    pub fn vault_configured(&self) -> bool {
+        self.vault_configured
+    }
+
+    pub fn is_vault_unlocked(&self) -> bool {
+        self.vault_vmk.lock().expect("vmk lock").is_some()
+    }
+
+    pub fn pin_configured(&self) -> bool {
+        self.pin_configured
+    }
+
+    pub fn outbox_pending(&self) -> u64 {
+        self.outbox_pending
+    }
+
+    pub fn last_synced_seq(&self) -> u64 {
+        self.last_synced_seq
+    }
+
+    pub fn cold_start_latency_ms(&self) -> Option<f64> {
+        self.cold_start_latency_ms
+    }
+
+    pub fn bootstrap_cold_start(
+        &mut self,
+        recent_limit: usize,
+    ) -> Result<ColdStartSnapshot, LinuxCoreError> {
+        let start = Instant::now();
+        let last_open_item_id = self.storage.get_sync_state(SYNC_STATE_LAST_OPEN_ITEM)?;
+        let last_open_item = match last_open_item_id.as_deref() {
+            Some(id) => self
+                .storage
+                .get_item_detail(id)?
+                .map(|d| self.to_item_view_detail_snapshot(d))
+                .transpose()?,
+            None => None,
+        };
+        let raw_items = self.storage.list_items(&ItemFilter {
+            include_deleted: false,
+            limit: recent_limit.max(1),
+            offset: 0,
+            ..Default::default()
+        })?;
+        let mut recent_items = Vec::with_capacity(raw_items.len());
+        for item in raw_items {
+            recent_items.push(self.to_item_view(item)?);
+        }
+        let folders = self.storage.list_folders(None, false)?;
+        let tags = self.storage.list_tags(None, false)?;
+        let active_theme = self.resolve_active_theme()?;
+        let keymap_mode = self.resolve_keymap_mode()?;
+        let keymap_overrides_json = self
+            .storage
+            .get_config(CONFIG_KEYMAP_OVERRIDES)?
+            .map(|e| serde_json::to_string(&e.value))
+            .transpose()?;
+        let vault_configured = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_SALT)?
+            .is_some()
+            && self
+                .storage
+                .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+                .is_some();
+        let vault_unlocked = self.is_vault_unlocked();
+        let pin_configured = self
+            .storage
+            .get_sync_state(SYNC_STATE_LOCAL_PIN_HASH)?
+            .is_some();
+        let outbox_pending = self.storage.count_outbox_pending()? as u64;
+        let last_synced_seq = self.storage.last_synced_seq()?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        self.folders = folders.clone();
+        self.tags = tags.clone();
+        self.items = recent_items.clone();
+        self.active_theme = active_theme.clone();
+        self.keymap_mode = keymap_mode;
+        self.vault_configured = vault_configured;
+        self.vault_unlocked = vault_unlocked;
+        self.pin_configured = pin_configured;
+        self.outbox_pending = outbox_pending;
+        self.last_synced_seq = last_synced_seq;
+        self.cold_start_latency_ms = Some(elapsed_ms);
+        self.layout.draft.reconcile(last_open_item.as_ref());
+
+        Ok(ColdStartSnapshot {
+            last_open_item_id,
+            last_open_item,
+            recent_items,
+            folders,
+            tags,
+            active_theme,
+            keymap_mode,
+            keymap_overrides_json,
+            vault_configured,
+            vault_unlocked,
+            pin_configured,
+            outbox_pending,
+            last_synced_seq,
+            cold_start_latency_ms: elapsed_ms,
+        })
+    }
+
+    pub fn set_last_open_item_id(&self, item_id: Option<String>) -> Result<(), LinuxCoreError> {
+        match item_id {
+            Some(id) => self
+                .storage
+                .set_sync_state(SYNC_STATE_LAST_OPEN_ITEM, &id, now_ms())?,
+            None => {
+                let _ = self.storage.delete_sync_state(SYNC_STATE_LAST_OPEN_ITEM)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn select_folder(&mut self, folder_id: Option<String>) -> Result<(), LinuxCoreError> {
+        self.filter.folder_id = folder_id.clone();
+        self.filter.tag_name = None;
+        self.filter.pinned_only = false;
+        self.layout.selected_folder_id = folder_id;
+        self.reload_filtered_items()
+    }
+
+    pub fn select_tag(&mut self, tag_name: Option<String>) -> Result<(), LinuxCoreError> {
+        self.filter.tag_name = tag_name;
+        self.filter.folder_id = None;
+        self.filter.pinned_only = false;
+        self.layout.selected_folder_id = None;
+        self.reload_filtered_items()
+    }
+
+    pub fn set_pinned_only(&mut self, pinned_only: bool) -> Result<(), LinuxCoreError> {
+        self.filter.pinned_only = pinned_only;
+        if pinned_only {
+            self.filter.folder_id = None;
+            self.filter.tag_name = None;
+            self.layout.selected_folder_id = None;
+        }
+        self.reload_filtered_items()
+    }
+
+    pub fn set_kind_filter(&mut self, kind: Option<ItemKind>) -> Result<(), LinuxCoreError> {
+        self.filter.kind = kind;
+        self.reload_filtered_items()
+    }
+
+    pub fn reload_filtered_items(&mut self) -> Result<(), LinuxCoreError> {
+        let raw = self.storage.list_items(&ItemFilter {
+            folder_id: self.filter.folder_id.clone(),
+            kind: self.filter.kind,
+            tag: self.filter.tag_name.clone(),
+            pinned: self.filter.pinned_only.then_some(true),
+            include_deleted: false,
+            limit: 200,
+            offset: 0,
+            ..Default::default()
+        })?;
+        let mut views = Vec::with_capacity(raw.len());
+        for item in raw {
+            views.push(self.to_item_view(item)?);
+        }
+        self.items = views;
+        self.folders = self.storage.list_folders(None, false)?;
+        self.tags = self.storage.list_tags(None, false)?;
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        self.last_synced_seq = self.storage.last_synced_seq()?;
+        Ok(())
+    }
+
+    pub fn select_item(
+        &mut self,
+        item_id: Option<&str>,
+    ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        self.select_item_with_actor(item_id, "owner")
+    }
+
+    pub fn select_item_with_actor(
+        &mut self,
+        item_id: Option<&str>,
+        actor: &str,
+    ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        if self.layout.draft.selected_item_id.as_deref() == item_id {
+            return match item_id {
+                Some(id) => self.get_item_snapshot(id),
+                None => Ok(None),
+            };
+        }
+
+        match self.save_dirty_draft(actor)? {
+            SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
+            SaveDraftOutcome::ConflictDetected { conflict } => {
+                return Err(LinuxCoreError::Conflict(format!(
+                    "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                    conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                )));
+            }
+        }
+
+        let Some(id) = item_id else {
+            self.layout.draft.select_none();
+            self.layout.reset_cursor_tracking();
+            self.set_last_open_item_id(None)?;
+            return Ok(None);
+        };
+        let detail = self.get_item_snapshot(id)?;
+        self.layout.draft.apply_detail(detail.as_ref());
+        self.layout.reset_cursor_tracking();
+        let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        if let Some(vmk) = vmk {
+            let _ = self.restore_sealed_pending_draft(&vmk)?;
+        }
+        if detail.is_some() {
+            self.set_last_open_item_id(Some(id.to_string()))?;
+        }
+        Ok(detail)
+    }
+
+    pub fn reconcile_selected_item(&mut self, detail: &ItemViewDetail) -> DraftResolution {
+        self.layout.draft.reconcile(Some(detail))
+    }
+
+    pub fn create_folder(
+        &mut self,
+        name: &str,
+        parent_id: Option<String>,
+        is_vault: bool,
+    ) -> Result<Folder, LinuxCoreError> {
+        let ts = now_ms();
+        let id = new_uuid()?;
+        let created = self.storage.create_folder(
+            FolderCreate {
+                id: Some(id),
+                parent_id: parent_id.map(Some),
+                name: name.to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(is_vault),
+                ai_index_policy: None,
+            },
+            ts,
+        )?;
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type: SyncEntityType::Folder,
+            entity_id: Some(created.id.clone()),
+            op: SyncOp::Upsert,
+            base_revision: None,
+            permanent: None,
+            data: Some(serde_json::to_value(&created)?),
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        self.folders = self.storage.list_folders(None, false)?;
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        Ok(created)
+    }
+
+    pub fn delete_folder(&mut self, id: &str, permanent: bool) -> Result<(), LinuxCoreError> {
+        let existing = self.storage.get_folder(id)?;
+        let ts = now_ms();
+        self.storage.delete_folder(id, permanent, ts)?;
+        if existing.is_some() {
+            let mutation = PushMutation {
+                client_mutation_id: new_uuid()?,
+                entity_type: SyncEntityType::Folder,
+                entity_id: Some(id.to_string()),
+                op: SyncOp::Delete,
+                base_revision: None,
+                permanent: Some(permanent),
+                data: None,
+                payload: None,
+            };
+            self.storage.enqueue_outbox(&mutation, ts)?;
+        }
+        self.reload_filtered_items()
+    }
+
+    pub fn create_tag(&mut self, name: &str, color: Option<&str>) -> Result<Tag, LinuxCoreError> {
+        let ts = now_ms();
+        let created = self.storage.create_tag(None, name, color, ts)?;
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type: SyncEntityType::Tag,
+            entity_id: Some(created.id.clone()),
+            op: SyncOp::Upsert,
+            base_revision: None,
+            permanent: None,
+            data: Some(serde_json::to_value(&created)?),
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        self.tags = self.storage.list_tags(None, false)?;
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        Ok(created)
+    }
+
+    pub fn create_item(
+        &mut self,
+        input: LinuxItemCreate,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.create_item_with_actor(input, "owner")
+    }
+
+    pub fn create_item_with_actor(
+        &mut self,
+        input: LinuxItemCreate,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        let ts = now_ms();
+        let item_id = new_uuid()?;
+        let folder_is_vault = self.is_vault_folder(input.folder_id.as_deref())?;
+        let should_encrypt = input.encrypt || folder_is_vault;
+        let tag_ids = self.resolve_or_create_tag_ids(&input.tag_names, ts)?;
+        let mime_type = input.kind.default_mime_type().to_string();
+
+        let (stored_title, stored_content, enc_mode, enc_meta, stored_tags) = if should_encrypt {
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                &item_id,
+                &input.title,
+                input.content_inline.as_deref(),
+                "vault must be unlocked before creating E2EE items",
+            )?;
+            (
+                Some(ph),
+                enc_content,
+                EncryptionMode::E2eeV1,
+                Some(meta_val),
+                None,
+            )
+        } else {
+            (
+                Some(input.title.clone()),
+                input.content_inline.clone(),
+                EncryptionMode::None,
+                None,
+                if input.tag_names.is_empty() {
+                    None
+                } else {
+                    Some(input.tag_names.clone())
+                },
+            )
+        };
+
+        let detail = self.storage.create_item(
+            ItemCreate {
+                id: Some(item_id.clone()),
+                kind: input.kind,
+                title: stored_title,
+                content_inline: stored_content,
+                blob_sha256: None,
+                mime_type: Some(mime_type),
+                metadata: None,
+                extracted_text: None,
+                folder_id: input.folder_id,
+                encryption_mode: enc_mode,
+                encryption_meta: enc_meta,
+                ai_index_status: None,
+                pinned: Some(input.pinned),
+                tags: stored_tags,
+                tag_ids: if tag_ids.is_empty() {
+                    None
+                } else {
+                    Some(tag_ids)
+                },
+            },
+            actor,
+            ts,
+        )?;
+
+        self.sync_links_for_item(&detail.item)?;
+        self.update_vault_index_for_detail(&detail, input.title, input.content_inline)?;
+        self.enqueue_item_upsert(&detail, None, ts)?;
+        let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
+        let view = self.to_item_view_detail(reloaded)?;
+        self.reload_filtered_items()?;
+        Ok(view)
+    }
+
+    pub fn get_item(&self, id: &str) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        let Some(detail) = self.storage.get_item_detail(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.to_item_view_detail(detail)?))
+    }
+
+    pub fn get_item_snapshot(&self, id: &str) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        let Some(detail) = self.storage.get_item_detail(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.to_item_view_detail_snapshot(detail)?))
+    }
+
+    pub fn patch_item(
+        &mut self,
+        id: &str,
+        patch: LinuxItemPatch,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        if patch.clear_folder && patch.folder_id.is_some() {
+            return Err(LinuxCoreError::InvalidInput(
+                "clear_folder and folder_id cannot both be set".to_string(),
+            ));
+        }
+        let existing = self
+            .storage
+            .get_item_detail(id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {id}")))?;
+        let effective_folder_id = if patch.clear_folder {
+            None
+        } else {
+            patch
+                .folder_id
+                .as_deref()
+                .or(existing.item.folder_id.as_deref())
+        };
+        let dest_is_vault = self.is_vault_folder(effective_folder_id)?;
+        let was_e2ee = existing.item.encryption_mode == EncryptionMode::E2eeV1;
+        let should_be_e2ee = was_e2ee || dest_is_vault;
+
+        if !was_e2ee && dest_is_vault && existing.item.blob_sha256.is_some() {
+            return Err(LinuxCoreError::InvalidInput(
+                "cannot move unencrypted blob-backed item into a vault folder".to_string(),
+            ));
+        }
+
+        let ts = now_ms();
+        let next_tag_ids = patch
+            .tag_names
+            .as_ref()
+            .map(|names| self.resolve_or_create_tag_ids(names, ts))
+            .transpose()?;
+
+        let folder_id = if patch.clear_folder {
+            Some(None)
+        } else {
+            patch.folder_id.map(Some)
+        };
+
+        let (
+            title_patch,
+            content_patch,
+            enc_mode_patch,
+            meta_patch,
+            ai_status_patch,
+            extracted_patch,
+            plain_view,
+        ) = if should_be_e2ee {
+            let (current_title, current_content) = if was_e2ee {
+                let dec = self.decrypt_for_view(&existing.item)?;
+                if dec.locked {
+                    return Err(LinuxCoreError::VaultLocked(
+                        "vault must be unlocked to edit an E2EE item".to_string(),
+                    ));
+                }
+                (dec.title.unwrap_or_default(), dec.content.unwrap_or(None))
+            } else {
+                (
+                    existing.item.title.clone(),
+                    existing.item.content_inline.clone(),
+                )
+            };
+            let next_title = patch.title.unwrap_or(current_title);
+            let next_content = if patch.clear_content {
+                None
+            } else if patch.content_inline.is_some() {
+                patch.content_inline
+            } else {
+                current_content
+            };
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                &existing.item.id,
+                &next_title,
+                next_content.as_deref(),
+                if was_e2ee {
+                    "vault locked"
+                } else {
+                    "vault must be unlocked before moving items into a vault folder"
+                },
+            )?;
+            (
+                Some(ph),
+                Some(enc_content),
+                if was_e2ee {
+                    None
+                } else {
+                    Some(EncryptionMode::E2eeV1)
+                },
+                Some(Some(meta_val)),
+                if was_e2ee {
+                    None
+                } else {
+                    Some(AiIndexStatus::Disabled)
+                },
+                if was_e2ee { None } else { Some(None) },
+                Some((next_title, next_content)),
+            )
+        } else {
+            let content_p = if patch.clear_content {
+                Some(None)
+            } else {
+                patch.content_inline.map(Some)
+            };
+            (patch.title, content_p, None, None, None, None, None)
+        };
+
+        let updated = self.storage.patch_item(
+            id,
+            ItemPatch {
+                base_revision: patch.base_revision,
+                folder_id,
+                kind: None,
+                mime_type: None,
+                title: title_patch,
+                content_inline: content_patch,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: extracted_patch,
+                encryption_mode: enc_mode_patch,
+                encryption_meta: meta_patch,
+                ai_index_status: ai_status_patch,
+                pinned: patch.pinned,
+                tags: None,
+                tag_ids: next_tag_ids,
+            },
+            actor,
+            ts,
+        )?;
+
+        self.sync_links_for_item(&updated.item)?;
+        if let Some((plain_title, plain_content)) = plain_view {
+            self.update_vault_index_for_detail(&updated, plain_title, plain_content)?;
+        }
+        self.enqueue_item_upsert(&updated, Some(existing.item.revision), ts)?;
+        let view = self.to_item_view_detail(updated)?;
+        self.reload_filtered_items()?;
+        Ok(view)
+    }
+
+    pub fn save_dirty_draft(&mut self, actor: &str) -> Result<SaveDraftOutcome, LinuxCoreError> {
+        if !self.layout.draft.is_dirty() {
+            return Ok(SaveDraftOutcome::NoChanges);
+        }
+        if let Some(conflict) = self.layout.draft.conflict.clone() {
+            return Ok(SaveDraftOutcome::ConflictDetected { conflict });
+        }
+        let Some(item_id) = self.layout.draft.selected_item_id.clone() else {
+            return Ok(SaveDraftOutcome::NoChanges);
+        };
+        let Some(base_revision) = self.layout.draft.base_revision else {
+            return Ok(SaveDraftOutcome::NoChanges);
+        };
+        let title = self.layout.draft.title_draft.clone();
+        let content = self.layout.draft.content_draft.clone();
+
+        match self.patch_item(
+            &item_id,
+            LinuxItemPatch {
+                base_revision,
+                title: Some(title),
+                content_inline: Some(content),
+                ..Default::default()
+            },
+            actor,
+        ) {
+            Ok(saved) => {
+                self.layout.draft.apply_detail(Some(&saved));
+                Ok(SaveDraftOutcome::Saved(saved))
+            }
+            Err(LinuxCoreError::Storage(StorageError::RevisionConflict { actual, .. })) => {
+                let incoming = self.get_item_snapshot(&item_id)?;
+                let conflict = DraftConflict {
+                    item_id,
+                    base_revision: Some(base_revision),
+                    incoming_revision: actual,
+                    incoming_title: incoming
+                        .as_ref()
+                        .map(|d| d.item.title.clone())
+                        .unwrap_or_default(),
+                    incoming_content: incoming.and_then(|d| d.item.content_inline),
+                };
+                self.layout.draft.conflict = Some(conflict.clone());
+                Ok(SaveDraftOutcome::ConflictDetected { conflict })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn resolve_draft_conflict_as_copy(
+        &mut self,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        let item_id =
+            self.layout.draft.selected_item_id.clone().ok_or_else(|| {
+                LinuxCoreError::InvalidInput("no active item selected".to_string())
+            })?;
+        let existing = self
+            .storage
+            .get_item_detail(&item_id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {item_id}")))?;
+        let conflict_title = format!("{} (Conflict Copy)", self.layout.draft.title_draft);
+        let conflict_content = Some(self.layout.draft.content_draft.clone());
+        let tag_names: Vec<String> = existing.tags.iter().map(|t| t.name.clone()).collect();
+        let created = self.create_item_with_actor(
+            LinuxItemCreate {
+                title: conflict_title,
+                kind: existing.item.kind,
+                content_inline: conflict_content,
+                folder_id: existing.item.folder_id.clone(),
+                pinned: false,
+                tag_names,
+                encrypt: existing.item.encryption_mode == EncryptionMode::E2eeV1,
+            },
+            actor,
+        )?;
+        let latest = self.get_item_snapshot(&item_id)?;
+        self.layout.draft.apply_detail(latest.as_ref());
+        Ok(created)
+    }
+
+    pub fn delete_item(
+        &mut self,
+        id: &str,
+        permanent: bool,
+        actor: &str,
+    ) -> Result<(), LinuxCoreError> {
+        let existing = self
+            .storage
+            .get_item(id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {id}")))?;
+        let ts = now_ms();
+        self.storage.delete_item(id, permanent, actor, ts)?;
+        {
+            let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+            if let Some(idx) = idx_guard.as_mut() {
+                idx.remove_item(id)?;
+            }
+            self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+        }
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type: SyncEntityType::Item,
+            entity_id: Some(id.to_string()),
+            op: SyncOp::Delete,
+            base_revision: Some(existing.revision),
+            permanent: Some(permanent),
+            data: None,
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        if self.layout.draft.selected_item_id.as_deref() == Some(id) {
+            self.layout.draft.select_none();
+        }
+        self.reload_filtered_items()
+    }
+
+    pub fn list_item_revisions(&self, item_id: &str) -> Result<Vec<ItemRevision>, LinuxCoreError> {
+        Ok(self.storage.list_item_revisions(item_id)?)
+    }
+
+    pub fn restore_item_revision(
+        &mut self,
+        item_id: &str,
+        revision: u64,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        let existing = self
+            .storage
+            .get_item(item_id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {item_id}")))?;
+        let target_rev = self
+            .storage
+            .get_item_revision(item_id, revision)?
+            .ok_or_else(|| {
+                LinuxCoreError::NotFound(format!("item revision not found: {item_id}@{revision}"))
+            })?;
+        let in_vault = self.is_vault_folder(existing.folder_id.as_deref())?;
+        let was_or_is_e2ee = existing.encryption_mode == EncryptionMode::E2eeV1
+            || target_rev.encryption_mode == EncryptionMode::E2eeV1
+            || in_vault;
+        if was_or_is_e2ee && !self.is_vault_unlocked() {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before restoring an E2EE or vault item revision"
+                    .to_string(),
+            ));
+        }
+
+        let ts = now_ms();
+        let should_encrypt_plain_rev = (in_vault
+            || existing.encryption_mode == EncryptionMode::E2eeV1)
+            && target_rev.encryption_mode == EncryptionMode::None;
+        if should_encrypt_plain_rev {
+            if in_vault && target_rev.blob_sha256.is_some() {
+                return Err(LinuxCoreError::InvalidInput(
+                    "cannot restore unencrypted blob-backed revision inside a vault folder"
+                        .to_string(),
+                ));
+            }
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                item_id,
+                &target_rev.title,
+                target_rev.content_inline.as_deref(),
+                "vault must be unlocked before restoring into a vault folder",
+            )?;
+            let restored = if existing.deleted_at.is_none() {
+                self.storage.patch_item(
+                    item_id,
+                    ItemPatch {
+                        base_revision: existing.revision,
+                        folder_id: None,
+                        kind: target_rev.kind,
+                        mime_type: target_rev.mime_type,
+                        title: Some(ph),
+                        content_inline: Some(enc_content),
+                        blob_sha256: Some(target_rev.blob_sha256),
+                        metadata: Some(target_rev.metadata),
+                        extracted_text: Some(None),
+                        encryption_mode: Some(EncryptionMode::E2eeV1),
+                        encryption_meta: Some(Some(meta_val)),
+                        ai_index_status: Some(AiIndexStatus::Disabled),
+                        pinned: None,
+                        tags: None,
+                        tag_ids: None,
+                    },
+                    actor,
+                    ts,
+                )?
+            } else {
+                let raw_restored = self
+                    .storage
+                    .restore_item_revision(item_id, revision, actor, ts)?;
+                self.storage.patch_item(
+                    item_id,
+                    ItemPatch {
+                        base_revision: raw_restored.item.revision,
+                        folder_id: None,
+                        kind: None,
+                        mime_type: None,
+                        title: Some(ph),
+                        content_inline: Some(enc_content),
+                        blob_sha256: None,
+                        metadata: None,
+                        extracted_text: Some(None),
+                        encryption_mode: Some(EncryptionMode::E2eeV1),
+                        encryption_meta: Some(Some(meta_val)),
+                        ai_index_status: Some(AiIndexStatus::Disabled),
+                        pinned: None,
+                        tags: None,
+                        tag_ids: None,
+                    },
+                    actor,
+                    ts,
+                )?
+            };
+            self.sync_links_for_item(&restored.item)?;
+            self.update_vault_index_for_detail(
+                &restored,
+                target_rev.title,
+                target_rev.content_inline,
+            )?;
+            self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
+            let view = self.to_item_view_detail(restored)?;
+            self.reload_filtered_items()?;
+            return Ok(view);
+        }
+
+        if target_rev.encryption_mode == EncryptionMode::E2eeV1 {
+            let mut candidate = existing.clone();
+            candidate.title = target_rev.title.clone();
+            candidate.content_inline = target_rev.content_inline.clone();
+            candidate.encryption_mode = target_rev.encryption_mode;
+            candidate.encryption_meta = target_rev.encryption_meta.clone();
+            let _ = self.decrypt_for_view(&candidate)?;
+        }
+
+        let restored = self
+            .storage
+            .restore_item_revision(item_id, revision, actor, ts)?;
+        self.sync_links_for_item(&restored.item)?;
+        if restored.item.encryption_mode == EncryptionMode::E2eeV1 {
+            let dec = self.decrypt_for_view(&restored.item)?;
+            if !dec.locked {
+                self.update_vault_index_for_detail(
+                    &restored,
+                    dec.title.unwrap_or_default(),
+                    dec.content.unwrap_or(None),
+                )?;
+            }
+        }
+        self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
+        let view = self.to_item_view_detail(restored)?;
+        self.reload_filtered_items()?;
+        Ok(view)
+    }
+
+    pub fn get_backlinks(&self, item_id: &str) -> Result<Vec<ItemLinkNeighbor>, LinuxCoreError> {
+        Ok(self.storage.get_backlinks(item_id)?)
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        kind: Option<ItemKind>,
+        folder_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<LocalSearchHit>, LinuxCoreError> {
+        let kinds = kind.into_iter().collect();
+        let idx_guard = self.vault_index.lock().expect("vault idx lock");
+        let res = self.storage.search_with_vault(
+            &LocalSearchQuery {
+                query: query.to_string(),
+                kinds,
+                folder_id: folder_id.map(str::to_string),
+                tags: Vec::new(),
+                date_field: DateFilterField::default(),
+                date_from: None,
+                date_to: None,
+                limit: limit.max(1),
+                offset,
+            },
+            idx_guard.as_ref(),
+        )?;
+        Ok(res.results)
+    }
+
+    pub fn parse_markdown(&self, source: &str) -> MarkdownDocument {
+        MarkdownDocument::parse(source)
+    }
+
+    pub fn set_active_theme(&mut self, theme_id: &str) -> Result<ResolvedTheme, LinuxCoreError> {
+        let registry = ThemeRegistry::new();
+        let resolved = registry.resolve(theme_id)?;
+        let ts = now_ms();
+        let existing_rev = self
+            .storage
+            .get_config(CONFIG_THEME_ACTIVE)?
+            .map(|e| e.revision);
+        let entry = self.storage.set_config(
+            CONFIG_THEME_ACTIVE,
+            Value::String(resolved.id.clone()),
+            existing_rev,
+            ts,
+        )?;
+        self.enqueue_config_upsert(CONFIG_THEME_ACTIVE, existing_rev, &entry, ts)?;
+        self.active_theme = resolved.clone();
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        Ok(resolved)
+    }
+
+    pub fn set_keymap_mode(&mut self, mode: KeymapMode) -> Result<(), LinuxCoreError> {
+        let mode_str = match mode {
+            KeymapMode::Default => "default",
+            KeymapMode::Vim => "vim",
+            KeymapMode::Emacs => "emacs",
+        };
+        let ts = now_ms();
+        let existing_rev = self
+            .storage
+            .get_config(CONFIG_KEYMAP_MODE)?
+            .map(|e| e.revision);
+        let entry = self.storage.set_config(
+            CONFIG_KEYMAP_MODE,
+            Value::String(mode_str.to_string()),
+            existing_rev,
+            ts,
+        )?;
+        self.enqueue_config_upsert(CONFIG_KEYMAP_MODE, existing_rev, &entry, ts)?;
+        self.keymap_mode = mode;
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        Ok(())
+    }
+
+    pub fn setup_vault(&mut self, passphrase: &str) -> Result<(), LinuxCoreError> {
+        let has_salt = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_SALT)?
+            .is_some();
+        let has_check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .is_some();
+        if has_salt || has_check {
+            return Err(LinuxCoreError::Conflict(
+                "vault is already configured".to_string(),
+            ));
+        }
+        let bundle = setup_vault_credentials(passphrase, KdfParams::interactive())?;
+        let ts = now_ms();
+        self.storage
+            .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
+        self.storage
+            .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
+        self.install_vault_index(Some(bundle.vmk))?;
+        self.vault_configured = true;
+        self.vault_unlocked = true;
+        Ok(())
+    }
+
+    pub fn unlock_vault(&mut self, passphrase: &str) -> Result<bool, LinuxCoreError> {
+        let salt = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_SALT)?
+            .ok_or_else(|| LinuxCoreError::VaultLocked("vault is not configured".to_string()))?;
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| LinuxCoreError::VaultLocked("vault key check is missing".to_string()))?;
+        let vmk = derive_vault_master_key(passphrase, &salt)?;
+        if !verify_vault_key_check(&vmk, &check)? {
+            return Ok(false);
+        }
+        self.install_vault_index(Some(vmk.clone()))?;
+        self.vault_unlocked = true;
+        if !self.restore_sealed_pending_draft(&vmk)?
+            && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+        {
+            let detail = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(detail.as_ref());
+        }
+        self.reload_filtered_items()?;
+        Ok(true)
+    }
+
+    pub fn lock_vault(&mut self) -> Result<(), LinuxCoreError> {
+        let sealed_draft = self.seal_dirty_draft_if_needed()?;
+        {
+            let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+            *vmk_guard = None;
+        }
+        {
+            let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+            self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+            if let Some(idx) = idx_guard.take() {
+                idx.lock();
+            }
+        }
+        self.vault_unlocked = false;
+        if sealed_draft {
+            self.layout
+                .draft
+                .redact_locked(self.layout.draft.base_revision);
+        } else if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+            let detail = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(detail.as_ref());
+        }
+        self.reload_filtered_items()
+    }
+
+    pub fn store_vault_passphrase_in_keyring(
+        &self,
+        passphrase: &str,
+    ) -> Result<(), LinuxCoreError> {
+        Ok(self
+            .keyring
+            .store_secret(KEYRING_ACCOUNT_VAULT_PASSPHRASE, passphrase)?)
+    }
+
+    pub fn unlock_vault_from_keyring(&mut self) -> Result<bool, LinuxCoreError> {
+        let Some(passphrase) = self.keyring.load_secret(KEYRING_ACCOUNT_VAULT_PASSPHRASE)? else {
+            return Ok(false);
+        };
+        self.unlock_vault(&passphrase)
+    }
+
+    pub fn set_local_pin(&mut self, pin: &str) -> Result<(), LinuxCoreError> {
+        let phc = hash_pin(pin)?;
+        self.storage
+            .set_sync_state(SYNC_STATE_LOCAL_PIN_HASH, &phc, now_ms())?;
+        self.pin_configured = true;
+        Ok(())
+    }
+
+    pub fn verify_local_pin(&self, pin: &str) -> Result<bool, LinuxCoreError> {
+        let phc = self
+            .storage
+            .get_sync_state(SYNC_STATE_LOCAL_PIN_HASH)?
+            .ok_or_else(|| LinuxCoreError::NotFound("local PIN is not configured".to_string()))?;
+        Ok(verify_pin(pin, &phc)?)
+    }
+
+    pub fn store_sync_token_in_keyring(&self, token: &str) -> Result<(), LinuxCoreError> {
+        Ok(self
+            .keyring
+            .store_secret(KEYRING_ACCOUNT_SYNC_TOKEN, token)?)
+    }
+
+    pub fn load_sync_token_from_keyring(&self) -> Result<Option<String>, LinuxCoreError> {
+        Ok(self.keyring.load_secret(KEYRING_ACCOUNT_SYNC_TOKEN)?)
+    }
+
+    pub fn configure_sync(
+        &self,
+        base_url: &str,
+        bearer_token: Option<String>,
+    ) -> Result<(), LinuxCoreError> {
+        url::Url::parse(base_url).map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+        *self.sync_config.lock().expect("sync config lock") = Some(SyncConfiguration {
+            base_url: base_url.to_string(),
+            bearer_token,
+        });
+        Ok(())
+    }
+
+    pub fn register_local_blob(
+        &self,
+        mime_type: &str,
+        bytes: &[u8],
+        pinned: bool,
+    ) -> Result<String, LinuxCoreError> {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha = hex::encode(hasher.finalize());
+        let ts = now_ms();
+        let resolved_mime = {
+            let trimmed = mime_type.trim();
+            if trimmed.is_empty() {
+                "application/octet-stream".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            let _ = guard.put(&self.storage, Some(&sha), bytes, pinned, ts)?;
+        }
+        self.storage.upsert_blob_meta(&BlobMeta {
+            sha256: sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&sha)?,
+            mime_type: resolved_mime,
+            byte_size: bytes.len() as u64,
+            is_encrypted: false,
+            thumb_r2_key: None,
+            created_at: ts,
+        })?;
+        Ok(sha)
+    }
+
+    pub fn sync_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        let engine = self.build_sync_engine()?;
+        let rep = match self.runtime.block_on(engine.sync_now()) {
+            Ok(rep) => {
+                let mutated = Self::pull_mutated_items_or_tags(&rep.initial_pull)
+                    || rep.push.applied_count > 0
+                    || rep.push.conflict_count > 0
+                    || rep
+                        .follow_up_pull
+                        .as_ref()
+                        .is_some_and(Self::pull_mutated_items_or_tags);
+                if mutated {
+                    self.refresh_vault_index_if_unlocked()?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                return Err(err.into());
+            }
+        };
+        self.reload_filtered_items()?;
+        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+            let latest = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(latest.as_ref());
+        }
+        let pulled = rep.initial_pull.entries_applied
+            + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
+        Ok(SyncReport {
+            pulled_changes: pulled as u64,
+            pushed_acked: rep.push.applied_count as u64,
+            pushed_rejected: rep
+                .push
+                .mutations_processed
+                .saturating_sub(rep.push.applied_count) as u64,
+            last_synced_seq: self.last_synced_seq,
+            outbox_pending: self.outbox_pending,
+        })
+    }
+
+    fn resolve_active_theme(&self) -> Result<ResolvedTheme, LinuxCoreError> {
+        let registry = ThemeRegistry::new();
+        if let Some(entry) = self.storage.get_config(CONFIG_THEME_ACTIVE)?
+            && let Some(id) = entry.value.as_str()
+            && let Ok(theme) = registry.resolve(id)
+        {
+            return Ok(theme);
+        }
+        builtin_presets().into_iter().next().ok_or_else(|| {
+            LinuxCoreError::NotFound("no built-in theme presets available".to_string())
+        })
+    }
+
+    fn resolve_keymap_mode(&self) -> Result<KeymapMode, LinuxCoreError> {
+        if let Some(entry) = self.storage.get_config(CONFIG_KEYMAP_MODE)?
+            && let Some(mode_str) = entry.value.as_str()
+        {
+            return Ok(match mode_str {
+                "vim" => KeymapMode::Vim,
+                "emacs" => KeymapMode::Emacs,
+                _ => KeymapMode::Default,
+            });
+        }
+        Ok(KeymapMode::Default)
+    }
+
+    fn enqueue_config_upsert(
+        &self,
+        key: &str,
+        base_revision: Option<u64>,
+        entry: &typica_model::ConfigEntry,
+        ts: i64,
+    ) -> Result<(), LinuxCoreError> {
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type: SyncEntityType::Config,
+            entity_id: Some(key.to_string()),
+            op: SyncOp::Upsert,
+            base_revision,
+            permanent: None,
+            data: Some(serde_json::to_value(entry)?),
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        Ok(())
+    }
+
+    fn resolve_or_create_tag_ids(
+        &self,
+        names: &[String],
+        ts: i64,
+    ) -> Result<Vec<String>, LinuxCoreError> {
+        let mut ids = Vec::new();
+        for raw in names {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self.storage.get_tag_by_name(trimmed)? {
+                if !ids.contains(&existing.id) {
+                    ids.push(existing.id);
+                }
+            } else {
+                let created = self.storage.create_tag(None, trimmed, None, ts)?;
+                let created_id = created.id.clone();
+                ids.push(created_id.clone());
+                let mutation = PushMutation {
+                    client_mutation_id: new_uuid()?,
+                    entity_type: SyncEntityType::Tag,
+                    entity_id: Some(created_id),
+                    op: SyncOp::Upsert,
+                    base_revision: None,
+                    permanent: None,
+                    data: Some(json!({
+                        "id": created.id,
+                        "name": created.name,
+                        "color": created.color
+                    })),
+                    payload: None,
+                };
+                self.storage.enqueue_outbox(&mutation, ts)?;
+            }
+        }
+        Ok(ids)
+    }
+
+    fn list_all_items(&self, mut filter: ItemFilter) -> Result<Vec<Item>, LinuxCoreError> {
+        const PAGE_SIZE: usize = 200;
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            filter.limit = PAGE_SIZE;
+            filter.offset = offset;
+            let page = self.storage.list_items(&filter)?;
+            let count = page.len();
+            all.extend(page);
+            if count < PAGE_SIZE {
+                break;
+            }
+            offset += count;
+        }
+        Ok(all)
+    }
+
+    fn is_vault_folder(&self, folder_id: Option<&str>) -> Result<bool, LinuxCoreError> {
+        let mut current = folder_id.map(str::to_string);
+        let mut visited = HashSet::new();
+        while let Some(fid) = current {
+            if !visited.insert(fid.clone()) {
+                break;
+            }
+            let Some(folder) = self.storage.get_folder(&fid)? else {
+                break;
+            };
+            if folder.is_vault {
+                return Ok(true);
+            }
+            current = folder.parent_id;
+        }
+        Ok(false)
+    }
+
+    fn encrypt_inline_fields(
+        &self,
+        item_id: &str,
+        title: &str,
+        content_inline: Option<&str>,
+        locked_message: &str,
+    ) -> Result<(String, Option<String>, Value), LinuxCoreError> {
+        let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        let vmk = vmk_guard
+            .as_ref()
+            .ok_or_else(|| LinuxCoreError::VaultLocked(locked_message.to_string()))?;
+        let enc = encrypt_inline_item(vmk, DEFAULT_VAULT_KEY_ID, item_id, title, content_inline)?;
+        let meta_val = serde_json::to_value(&enc.encryption_meta)?;
+        Ok((
+            ENCRYPTED_TITLE_PLACEHOLDER.to_string(),
+            enc.content_inline,
+            meta_val,
+        ))
+    }
+
+    fn sync_links_for_item(&self, item: &Item) -> Result<(), LinuxCoreError> {
+        if item.encryption_mode == EncryptionMode::E2eeV1 {
+            self.storage.set_item_links(&item.id, &[])?;
+            for bl in self.storage.get_backlinks(&item.id)? {
+                let _ =
+                    self.storage
+                        .delete_item_link(&bl.source_item_id, &item.id, bl.link_type)?;
+            }
+            return Ok(());
+        }
+        let text = item.content_inline.as_deref().unwrap_or("");
+        let extracted = extract_links_from_text(text);
+        if extracted.is_empty() {
+            self.storage.set_item_links(&item.id, &[])?;
+            return Ok(());
+        }
+        let all_items = self.list_all_items(ItemFilter::default())?;
+        let mut links = Vec::new();
+        for ex in extracted {
+            let target_norm = ex.target_id.trim();
+            if let Some(target) = all_items.iter().find(|c| {
+                c.id != item.id
+                    && c.deleted_at.is_none()
+                    && c.encryption_mode != EncryptionMode::E2eeV1
+                    && (c.id == target_norm || c.title.eq_ignore_ascii_case(target_norm))
+            }) {
+                links.push(ItemLink {
+                    source_item_id: item.id.clone(),
+                    target_item_id: target.id.clone(),
+                    link_type: ex.link_type,
+                    context_snippet: Some(ex.context_snippet),
+                });
+            }
+        }
+        self.storage.set_item_links(&item.id, &links)?;
+        Ok(())
+    }
+
+    fn update_vault_index_for_detail(
+        &self,
+        detail: &ItemDetail,
+        title: String,
+        content_inline: Option<String>,
+    ) -> Result<(), LinuxCoreError> {
+        if detail.item.encryption_mode != EncryptionMode::E2eeV1 {
+            return Ok(());
+        }
+        let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+        if let Some(idx) = idx_guard.as_mut() {
+            let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+            let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
+            idx.upsert_decrypted_item_with_tag_ids(
+                &detail.item,
+                &DecryptedItemData {
+                    title,
+                    content_inline,
+                },
+                &tag_names,
+                &tag_ids,
+            )?;
+        }
+        self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn enqueue_item_upsert(
+        &self,
+        detail: &ItemDetail,
+        base_revision: Option<u64>,
+        ts: i64,
+    ) -> Result<(), LinuxCoreError> {
+        let item = &detail.item;
+        let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+        let data = json!({
+            "id": item.id,
+            "kind": item.kind,
+            "title": item.title,
+            "content_inline": item.content_inline,
+            "blob_sha256": item.blob_sha256,
+            "mime_type": item.mime_type,
+            "metadata": item.metadata,
+            "folder_id": item.folder_id,
+            "encryption_mode": item.encryption_mode,
+            "encryption_meta": item.encryption_meta,
+            "ai_index_status": item.ai_index_status,
+            "pinned": item.pinned,
+            "tags": tag_names
+        });
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type: SyncEntityType::Item,
+            entity_id: Some(item.id.clone()),
+            op: SyncOp::Upsert,
+            base_revision,
+            permanent: None,
+            data: Some(data),
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        Ok(())
+    }
+
+    fn decrypt_for_view(&self, item: &Item) -> Result<DecryptedFields, LinuxCoreError> {
+        if item.encryption_mode != EncryptionMode::E2eeV1 {
+            return Ok(DecryptedFields {
+                title: None,
+                content: None,
+                locked: false,
+            });
+        }
+        let vmk = {
+            let guard = self.vault_vmk.lock().expect("vmk lock");
+            guard.clone()
+        };
+        let Some(vmk) = vmk else {
+            return Ok(DecryptedFields {
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content: Some(None),
+                locked: true,
+            });
+        };
+        let dec = self.storage.decrypt_e2ee_inline_item(&vmk, item, None)?;
+        Ok(DecryptedFields {
+            title: Some(dec.title),
+            content: Some(dec.content_inline),
+            locked: false,
+        })
+    }
+
+    fn decrypt_for_view_snapshot(&self, item: &Item) -> Result<DecryptedFields, LinuxCoreError> {
+        match self.decrypt_for_view(item) {
+            Ok(dec) => Ok(dec),
+            Err(LinuxCoreError::Storage(StorageError::Crypto(_))) => Ok(DecryptedFields {
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content: Some(None),
+                locked: true,
+            }),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn to_item_view(&self, item: Item) -> Result<ItemView, LinuxCoreError> {
+        let dec = self.decrypt_for_view_snapshot(&item)?;
+        Ok(ItemView {
+            id: item.id,
+            folder_id: item.folder_id,
+            kind: item.kind,
+            mime_type: item.mime_type,
+            title: dec.title.unwrap_or(item.title),
+            content_inline: dec.content.unwrap_or(item.content_inline),
+            blob_sha256: item.blob_sha256,
+            byte_size: item.byte_size,
+            encryption_mode: item.encryption_mode,
+            decryption_locked: dec.locked,
+            revision: item.revision,
+            pinned: item.pinned,
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+            deleted_at: item.deleted_at,
+        })
+    }
+
+    fn to_item_view_detail(&self, detail: ItemDetail) -> Result<ItemViewDetail, LinuxCoreError> {
+        let dec = self.decrypt_for_view(&detail.item)?;
+        let item = ItemView {
+            id: detail.item.id,
+            folder_id: detail.item.folder_id,
+            kind: detail.item.kind,
+            mime_type: detail.item.mime_type,
+            title: dec.title.unwrap_or(detail.item.title),
+            content_inline: dec.content.unwrap_or(detail.item.content_inline),
+            blob_sha256: detail.item.blob_sha256,
+            byte_size: detail.item.byte_size,
+            encryption_mode: detail.item.encryption_mode,
+            decryption_locked: dec.locked,
+            revision: detail.item.revision,
+            pinned: detail.item.pinned,
+            created_at: detail.item.created_at,
+            updated_at: detail.item.updated_at,
+            deleted_at: detail.item.deleted_at,
+        };
+        Ok(ItemViewDetail {
+            item,
+            tags: detail.tags,
+            backlinks: detail.backlinks,
+            outgoing_links: detail.outgoing_links,
+            decryption_locked: dec.locked,
+        })
+    }
+
+    fn to_item_view_detail_snapshot(
+        &self,
+        detail: ItemDetail,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        let dec = self.decrypt_for_view_snapshot(&detail.item)?;
+        let item = ItemView {
+            id: detail.item.id,
+            folder_id: detail.item.folder_id,
+            kind: detail.item.kind,
+            mime_type: detail.item.mime_type,
+            title: dec.title.unwrap_or(detail.item.title),
+            content_inline: dec.content.unwrap_or(detail.item.content_inline),
+            blob_sha256: detail.item.blob_sha256,
+            byte_size: detail.item.byte_size,
+            encryption_mode: detail.item.encryption_mode,
+            decryption_locked: dec.locked,
+            revision: detail.item.revision,
+            pinned: detail.item.pinned,
+            created_at: detail.item.created_at,
+            updated_at: detail.item.updated_at,
+            deleted_at: detail.item.deleted_at,
+        };
+        Ok(ItemViewDetail {
+            item,
+            tags: detail.tags,
+            backlinks: detail.backlinks,
+            outgoing_links: detail.outgoing_links,
+            decryption_locked: dec.locked,
+        })
+    }
+
+    fn install_vault_index(
+        &self,
+        target_vmk: Option<VaultMasterKey>,
+    ) -> Result<(), LinuxCoreError> {
+        const MAX_REFRESH_RETRIES: usize = 4;
+        for _ in 0..MAX_REFRESH_RETRIES {
+            let (vmk, start_gen) = {
+                let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+                let vmk = match target_vmk.as_ref() {
+                    Some(vmk) => vmk.clone(),
+                    None => match vmk_guard.as_ref() {
+                        Some(vmk) => vmk.clone(),
+                        None => return Ok(()),
+                    },
+                };
+                let _idx_guard = self.vault_index.lock().expect("vault idx lock");
+                (vmk, self.vault_index_generation.load(Ordering::SeqCst))
+            };
+            if target_vmk.is_some() {
+                let _ = self.storage.rekey_all_verified_conflict_copies(&vmk)?;
+            }
+            let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
+            let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+            if target_vmk.is_none() && vmk_guard.is_none() {
+                return Ok(());
+            }
+            let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+            if self.vault_index_generation.load(Ordering::SeqCst) == start_gen {
+                if let Some(vmk) = target_vmk {
+                    *vmk_guard = Some(vmk);
+                }
+                *idx_guard = Some(refreshed);
+                self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_vault_index_if_unlocked(&self) -> Result<(), LinuxCoreError> {
+        self.install_vault_index(None)
+    }
+
+    fn build_sync_engine(&self) -> Result<SyncEngine, LinuxCoreError> {
+        let guard = self.sync_config.lock().expect("sync config lock");
+        let cfg_in = guard
+            .as_ref()
+            .ok_or_else(|| LinuxCoreError::Auth("sync is not configured".to_string()))?;
+        let mut cfg = SyncClientConfig::new(cfg_in.base_url.clone());
+        cfg.bearer_token = cfg_in.bearer_token.clone();
+        let client = SyncHttpClient::new(cfg)?;
+        let engine = SyncEngine::new(client, self.storage.clone(), SyncEngineConfig::default())?;
+        let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        engine.set_vault_master_key(vmk);
+        Ok(engine)
+    }
+
+    fn is_selected_draft_encrypted(&self, item_id: &str) -> Result<bool, LinuxCoreError> {
+        if self.layout.draft.is_encrypted {
+            return Ok(true);
+        }
+        if let Some(item) = self.storage.get_item(item_id)? {
+            if item.encryption_mode == EncryptionMode::E2eeV1 {
+                return Ok(true);
+            }
+            if self.is_vault_folder(item.folder_id.as_deref())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn seal_dirty_draft_if_needed(&mut self) -> Result<bool, LinuxCoreError> {
+        if !self.layout.draft.is_dirty() {
+            return Ok(false);
+        }
+        let Some(selected_id) = self.layout.draft.selected_item_id.clone() else {
+            return Ok(false);
+        };
+        let is_encrypted = self
+            .is_selected_draft_encrypted(&selected_id)
+            .unwrap_or(self.layout.draft.is_encrypted);
+        if !is_encrypted {
+            return Ok(false);
+        }
+        let Some(vmk) = self.vault_vmk.lock().expect("vmk lock").clone() else {
+            return Ok(false);
+        };
+
+        let should_seal = match self.save_dirty_draft("owner") {
+            Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => false,
+            Ok(SaveDraftOutcome::ConflictDetected { .. }) | Err(_) => true,
+        };
+        if !should_seal {
+            return Ok(false);
+        }
+
+        let encrypted = encrypt_inline_item(
+            &vmk,
+            DEFAULT_VAULT_KEY_ID,
+            &selected_id,
+            &self.layout.draft.title_draft,
+            Some(&self.layout.draft.content_draft),
+        )?;
+        self.sealed_pending_draft = Some(SealedPendingDraft {
+            item_id: selected_id,
+            base_revision: self.layout.draft.base_revision,
+            encrypted,
+        });
+        Ok(true)
+    }
+
+    fn restore_sealed_pending_draft(
+        &mut self,
+        vmk: &VaultMasterKey,
+    ) -> Result<bool, LinuxCoreError> {
+        let Some(sealed) = self.sealed_pending_draft.take() else {
+            return Ok(false);
+        };
+        if self.layout.draft.selected_item_id.as_deref() != Some(sealed.item_id.as_str()) {
+            self.sealed_pending_draft = Some(sealed);
+            return Ok(false);
+        }
+        let decrypted = decrypt_inline_item(
+            vmk,
+            &sealed.item_id,
+            sealed.encrypted.content_inline.as_deref(),
+            &sealed.encrypted.encryption_meta,
+        )?;
+        let detail = self.get_item_snapshot(&sealed.item_id)?;
+        let restored_content = decrypted.content_inline.unwrap_or_default();
+        match detail {
+            Some(ref d) => {
+                self.layout.draft.apply_detail(Some(d));
+                self.layout.draft.title_draft = decrypted.title;
+                self.layout.draft.content_draft = restored_content;
+                self.layout.draft.base_revision = sealed.base_revision.or(Some(d.item.revision));
+                if self.layout.draft.base_revision != Some(d.item.revision) {
+                    self.layout.draft.conflict = Some(DraftConflict {
+                        item_id: d.item.id.clone(),
+                        base_revision: self.layout.draft.base_revision,
+                        incoming_revision: d.item.revision,
+                        incoming_title: d.item.title.clone(),
+                        incoming_content: d.item.content_inline.clone(),
+                    });
+                }
+            }
+            None => {
+                self.layout.draft.selected_item_id = Some(sealed.item_id);
+                self.layout.draft.clean_title.clear();
+                self.layout.draft.clean_content.clear();
+                self.layout.draft.title_draft = decrypted.title;
+                self.layout.draft.content_draft = restored_content;
+                self.layout.draft.base_revision = sealed.base_revision;
+                self.layout.draft.locked = false;
+                self.layout.draft.is_encrypted = true;
+                self.layout.draft.conflict = None;
+            }
+        }
+        Ok(true)
+    }
+
+    fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
+        rep.items_upserted > 0
+            || rep.items_deleted > 0
+            || rep.tags_upserted > 0
+            || rep.tags_deleted > 0
+    }
+}
