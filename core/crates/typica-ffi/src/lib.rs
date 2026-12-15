@@ -1,1 +1,31 @@
-pub const CRATE_NAME: &str = "typica-ffi";
+uniffi::setup_scaffolding!();
+
+pub mod error;
+pub mod formats;
+pub mod keymap;
+pub mod theme;
+pub mod types;
+pub mod workspace;
+
+pub use error::FfiError;
+pub use formats::{
+    FfiExtractedLink, FfiJsonlSchemaField, FfiJsonlViewport, FfiMarkdownBlock,
+    FfiMarkdownBlockKind, FfiMarkdownDocument, FfiMarkdownSpan, FfiMarkdownUpdate, FfiXmlNode,
+    apply_json_patch_json, evaluate_jsonpath_json, extract_links, format_json, query_jsonl_text,
+    query_jsonl_viewport_from_file, query_xml_nodes, sniff_jsonl_schema_from_file, validate_json,
+};
+pub use keymap::{
+    FfiCommandDescriptor, FfiImeSignal, FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode,
+    FfiKeymapOutput, FfiVimMode, list_keymap_commands,
+};
+pub use theme::{
+    FfiResolvedTheme, FfiSemanticColors, FfiSyntaxColors, FfiThemeAppearance, FfiThemeTypography,
+    builtin_theme_presets, resolve_custom_theme_json, resolve_theme,
+};
+pub use types::{
+    FfiColdStartSnapshot, FfiEncryptionMode, FfiFolder, FfiItem, FfiItemCreate, FfiItemDetail,
+    FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiLinkType,
+    FfiLinkedItemSummary, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
+    FfiVaultSetupResult,
+};
+pub use workspace::TypicaWorkspace;
