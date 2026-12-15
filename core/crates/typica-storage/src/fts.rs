@@ -98,6 +98,25 @@ fn segment_cjk_runs(input: &str) -> Vec<TextSegment> {
     segments
 }
 
+fn push_cjk_bigrams(chars: &[char], out: &mut Vec<String>) {
+    for pair in chars.windows(2) {
+        let mut bigram = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
+        bigram.push(pair[0]);
+        bigram.push(pair[1]);
+        out.push(bigram);
+    }
+}
+
+fn join_augmented_text(input: &str, tokens: Vec<String>) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    if tokens.is_empty() {
+        return input.to_owned();
+    }
+    format!("{input} {}", tokens.join(" "))
+}
+
 pub fn extract_cjk_bigrams(input: &str) -> Vec<String> {
     if input.is_empty() {
         return Vec::new();
@@ -111,25 +130,52 @@ pub fn extract_cjk_bigrams(input: &str) -> Vec<String> {
         if chars.len() < 2 {
             continue;
         }
-        for pair in chars.windows(2) {
-            let mut bigram = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
-            bigram.push(pair[0]);
-            bigram.push(pair[1]);
-            bigrams.push(bigram);
-        }
+        push_cjk_bigrams(&chars, &mut bigrams);
     }
     bigrams
 }
 
 pub fn augment_text_with_cjk_bigrams(input: &str) -> String {
+    join_augmented_text(input, extract_cjk_bigrams(input))
+}
+
+pub fn extract_cjk_fts_tokens(input: &str) -> Vec<String> {
     if input.is_empty() {
-        return String::new();
+        return Vec::new();
     }
-    let bigrams = extract_cjk_bigrams(input);
-    if bigrams.is_empty() {
-        return input.to_owned();
+    let segments = segment_cjk_runs(input);
+    let mut tokens = Vec::new();
+    for (idx, seg) in segments.iter().enumerate() {
+        if !seg.is_cjk {
+            continue;
+        }
+        let chars: Vec<char> = seg.text.chars().collect();
+        if chars.len() >= 2 {
+            push_cjk_bigrams(&chars, &mut tokens);
+        }
+        let prev_alnum = idx > 0
+            && segments[idx - 1]
+                .text
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let next_alnum = idx + 1 < segments.len()
+            && segments[idx + 1]
+                .text
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if (chars.len() >= 2 || prev_alnum || next_alnum)
+            && let Some(&trailing) = chars.last()
+        {
+            tokens.push(trailing.to_string());
+        }
     }
-    format!("{input} {}", bigrams.join(" "))
+    tokens
+}
+
+pub fn augment_text_for_fts(input: &str) -> String {
+    join_augmented_text(input, extract_cjk_fts_tokens(input))
 }
 
 pub fn build_fts_match_query(raw: &str) -> Option<String> {

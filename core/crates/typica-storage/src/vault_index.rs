@@ -1,5 +1,5 @@
 use crate::error::StorageError;
-use crate::fts::{augment_text_with_cjk_bigrams, build_fts_match_query, build_search_snippet};
+use crate::fts::{augment_text_for_fts, build_fts_match_query, build_search_snippet};
 use crate::models::{DateFilterField, LocalSearchHit, LocalSearchQuery, LocalSearchResult};
 use crate::storage::{Storage, normalize_bm25_score};
 use rusqlite::types::Value as SqlValue;
@@ -131,12 +131,10 @@ impl VaultSearchIndex {
         )?;
         tx.execute("DELETE FROM vault_fts WHERE item_id = ?1", [&item.id])?;
 
-        let aug_title = augment_text_with_cjk_bigrams(&decrypted.title);
-        let aug_content =
-            augment_text_with_cjk_bigrams(decrypted.content_inline.as_deref().unwrap_or(""));
-        let aug_extracted =
-            augment_text_with_cjk_bigrams(item.extracted_text.as_deref().unwrap_or(""));
-        let aug_tags = augment_text_with_cjk_bigrams(&tags.join(" "));
+        let aug_title = augment_text_for_fts(&decrypted.title);
+        let aug_content = augment_text_for_fts(decrypted.content_inline.as_deref().unwrap_or(""));
+        let aug_extracted = augment_text_for_fts(item.extracted_text.as_deref().unwrap_or(""));
+        let aug_tags = augment_text_for_fts(&tags.join(" "));
 
         tx.execute(
             "INSERT INTO vault_fts (item_id, title, content, extracted_text, tags)

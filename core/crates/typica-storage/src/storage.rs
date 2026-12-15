@@ -1,5 +1,5 @@
 use crate::error::StorageError;
-use crate::fts::{augment_text_with_cjk_bigrams, build_fts_match_query, build_search_snippet};
+use crate::fts::{augment_text_for_fts, build_fts_match_query, build_search_snippet};
 use crate::models::{
     DateFilterField, ItemFilter, LocalSearchHit, LocalSearchQuery, LocalSearchResult,
 };
@@ -1470,8 +1470,8 @@ impl Storage {
 
         let limit_idx = values.len() + 1;
         let offset_idx = values.len() + 2;
-        values.push(SqlValue::Integer(query.limit as i64));
-        values.push(SqlValue::Integer(query.offset as i64));
+        values.push(SqlValue::Integer(query.limit.min(i64::MAX as usize) as i64));
+        values.push(SqlValue::Integer(query.offset.min(i64::MAX as usize) as i64));
 
         let data_sql = format!(
             "SELECT i.id, i.folder_id, i.kind, i.mime_type, i.title, i.content_inline, i.extracted_text,
@@ -1578,10 +1578,32 @@ impl Storage {
 
         let mut unpaged = query.clone();
         unpaged.offset = 0;
-        unpaged.limit = 10_000;
+        unpaged.limit = if query.limit == 0 {
+            0
+        } else {
+            query
+                .offset
+                .saturating_add(query.limit)
+                .min(i64::MAX as usize)
+        };
 
-        let mut merged: Vec<LocalSearchHit> = self.search_fts(&unpaged)?.results;
-        merged.extend(vault_idx.search(&unpaged)?.results);
+        let persistent = self.search_fts(&unpaged)?;
+        let vault_res = vault_idx.search(&unpaged)?;
+        let total = persistent.total.saturating_add(vault_res.total);
+
+        if total == 0 || query.limit == 0 || query.offset >= total {
+            return Ok(LocalSearchResult {
+                query: query.query.clone(),
+                total,
+                limit: query.limit,
+                offset: query.offset,
+                results: Vec::new(),
+            });
+        }
+
+        let mut merged = Vec::with_capacity(persistent.results.len() + vault_res.results.len());
+        merged.extend(persistent.results);
+        merged.extend(vault_res.results);
         merged.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
@@ -1589,11 +1611,10 @@ impl Storage {
                 .then_with(|| a.item_id.cmp(&b.item_id))
         });
 
-        let total = merged.len();
-        let page = if query.offset >= total || query.limit == 0 {
+        let page = if query.offset >= merged.len() {
             Vec::new()
         } else {
-            let end = (query.offset + query.limit).min(total);
+            let end = query.offset.saturating_add(query.limit).min(merged.len());
             merged[query.offset..end].to_vec()
         };
 
@@ -1929,6 +1950,79 @@ fn replace_item_links_tx(
     Ok(())
 }
 
+fn insert_item_fts_row_tx(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    title: &str,
+    content_inline: Option<&str>,
+    extracted_text: Option<&str>,
+    tag_names: &[String],
+) -> Result<(), StorageError> {
+    let aug_title = augment_text_for_fts(title);
+    let aug_content = augment_text_for_fts(content_inline.unwrap_or(""));
+    let aug_extracted = augment_text_for_fts(extracted_text.unwrap_or(""));
+    let aug_tags = augment_text_for_fts(&tag_names.join(" "));
+
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    stmt.execute(params![
+        item_id,
+        aug_title,
+        aug_content,
+        aug_extracted,
+        aug_tags
+    ])?;
+    Ok(())
+}
+
+pub(crate) fn rebuild_persistent_fts_tx(tx: &Transaction<'_>) -> Result<(), StorageError> {
+    tx.execute("DELETE FROM items_fts", [])?;
+    let mut rows_to_index = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, title, content_inline, extracted_text
+             FROM items
+             WHERE encryption_mode = 'none' AND deleted_at IS NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            rows_to_index.push(row?);
+        }
+    }
+    if rows_to_index.is_empty() {
+        return Ok(());
+    }
+    let item_ids: Vec<String> = rows_to_index
+        .iter()
+        .map(|(id, _, _, _)| id.clone())
+        .collect();
+    let tag_names_map = fetch_item_tag_names_map_conn(tx, &item_ids)?;
+    for (item_id, title, content_inline, extracted_text) in rows_to_index {
+        let tag_names = tag_names_map
+            .get(&item_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        insert_item_fts_row_tx(
+            tx,
+            &item_id,
+            &title,
+            content_inline.as_deref(),
+            extracted_text.as_deref(),
+            tag_names,
+        )?;
+    }
+    Ok(())
+}
+
 fn sync_item_fts_tx(tx: &Transaction<'_>, item_id: &str) -> Result<(), StorageError> {
     tx.execute("DELETE FROM items_fts WHERE item_id = ?1", [item_id])?;
     let Some(item) = fetch_item_conn(tx, item_id)? else {
@@ -1939,18 +2033,14 @@ fn sync_item_fts_tx(tx: &Transaction<'_>, item_id: &str) -> Result<(), StorageEr
     }
 
     let tag_names = fetch_item_tag_names_conn(tx, item_id)?;
-    let title = augment_text_with_cjk_bigrams(&item.title);
-    let content = augment_text_with_cjk_bigrams(item.content_inline.as_deref().unwrap_or(""));
-    let extracted_text =
-        augment_text_with_cjk_bigrams(item.extracted_text.as_deref().unwrap_or(""));
-    let tags_text = augment_text_with_cjk_bigrams(&tag_names.join(" "));
-
-    tx.execute(
-        "INSERT INTO items_fts (item_id, title, content, extracted_text, tags)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![item.id, title, content, extracted_text, tags_text],
-    )?;
-    Ok(())
+    insert_item_fts_row_tx(
+        tx,
+        &item.id,
+        &item.title,
+        item.content_inline.as_deref(),
+        item.extracted_text.as_deref(),
+        &tag_names,
+    )
 }
 
 fn sync_items_fts_tx(tx: &Transaction<'_>, item_ids: &[String]) -> Result<(), StorageError> {

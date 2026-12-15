@@ -10,8 +10,8 @@ pub mod vault_index;
 pub use blob_cache::BlobCache;
 pub use error::StorageError;
 pub use fts::{
-    augment_text_with_cjk_bigrams, build_fts_match_query, build_search_snippet,
-    extract_cjk_bigrams, is_cjk_char,
+    augment_text_for_fts, augment_text_with_cjk_bigrams, build_fts_match_query,
+    build_search_snippet, extract_cjk_bigrams, extract_cjk_fts_tokens, is_cjk_char,
 };
 pub use models::{
     BlobCacheEntry, BlobCacheStats, DateFilterField, EvictionReport, ItemFilter, LocalSearchHit,
