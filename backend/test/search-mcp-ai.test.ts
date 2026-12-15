@@ -1460,6 +1460,515 @@ describe("Streamable HTTP MCP server (/mcp) and specs/mcp-schema.json", () => {
     expect(missingCheck.data.revision).toBe(1);
     expect(missingCheck.data.blob_sha256).toBe(missingSha);
   });
+
+  it("publishes MCP create_item, update_item, restore_revision, and delete_item (plus new tags) to /v1/sync/delta and /v1/sync/ws", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const folder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token: ownerToken,
+      body: { name: "MCP Sync Folder" },
+    });
+    expect(folder.status).toBe(201);
+
+    const mcpToken = await createScopedToken(ownerToken, {
+      name: "SyncMcpClient",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+      folder_scope: [folder.data.id],
+    });
+
+    const baselineDelta = await apiJson<{ latest_seq: number }>("/v1/sync/delta?since_seq=0&limit=50", {
+      token: ownerToken,
+    });
+    expect(baselineDelta.status).toBe(200);
+    const baselineSeq = baselineDelta.data.latest_seq;
+
+    const wsResponse = await exports.default.fetch("http://localhost:8787/v1/sync/ws", {
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        Upgrade: "websocket",
+      },
+    });
+    expect(wsResponse.status).toBe(101);
+    const ws = wsResponse.webSocket!;
+    ws.accept();
+
+    const wsMessages: Array<Record<string, unknown>> = [];
+    const wsWaiters: Array<() => void> = [];
+    ws.addEventListener("message", (event) => {
+      const raw = typeof event.data === "string" ? event.data : "";
+      if (!raw) {
+        return;
+      }
+      wsMessages.push(JSON.parse(raw) as Record<string, unknown>);
+      while (wsWaiters.length > 0) {
+        wsWaiters.shift()?.();
+      }
+    });
+
+    const waitForWsCount = async (expected: number) => {
+      const deadline = Date.now() + 3000;
+      while (wsMessages.length < expected) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`Timed out waiting for ${expected} WS messages; got ${wsMessages.length}`);
+        }
+        await Promise.race([
+          new Promise<void>((resolve) => wsWaiters.push(resolve)),
+          new Promise<void>((resolve) => setTimeout(resolve, Math.min(remaining, 50))),
+        ]);
+      }
+    };
+
+    try {
+      const createdRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "create_item",
+          arguments: {
+            folder_id: folder.data.id,
+            kind: "markdown",
+            title: "MCP Sync Note",
+            content_inline: "Initial MCP content",
+            tags: ["mcp-sync-one"],
+          },
+        },
+      );
+      expect(createdRes.data.result?.isError).toBe(false);
+      const createdItem = JSON.parse(createdRes.data.result!.content[0].text) as {
+        id: string;
+        revision: number;
+      };
+      expect(createdItem.revision).toBe(1);
+
+      const updatedRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "update_item",
+          arguments: {
+            id: createdItem.id,
+            base_revision: 1,
+            title: "MCP Sync Note Updated",
+            content_inline: "Updated MCP content",
+            tags: ["mcp-sync-one", "mcp-sync-two"],
+          },
+        },
+      );
+      expect(updatedRes.data.result?.isError).toBe(false);
+      const updatedItem = JSON.parse(updatedRes.data.result!.content[0].text) as { revision: number };
+      expect(updatedItem.revision).toBe(2);
+
+      const restoredRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "restore_revision",
+          arguments: {
+            id: createdItem.id,
+            revision: 1,
+            base_revision: 2,
+          },
+        },
+      );
+      expect(restoredRes.data.result?.isError).toBe(false);
+      const restoredItem = JSON.parse(restoredRes.data.result!.content[0].text) as {
+        revision: number;
+      };
+      expect(restoredItem.revision).toBe(3);
+
+      const deletedRes = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "delete_item",
+          arguments: { id: createdItem.id },
+        },
+      );
+      expect(deletedRes.data.result?.isError).toBe(false);
+      expect(JSON.parse(deletedRes.data.result!.content[0].text)).toMatchObject({
+        ok: true,
+        id: createdItem.id,
+        permanent: false,
+      });
+
+      await waitForWsCount(6);
+
+      const deltaRes = await apiJson<{
+        entries: Array<{
+          seq: number;
+          entity_type: string;
+          entity_id: string;
+          op: string;
+          payload: Record<string, unknown> | null;
+        }>;
+        entities: {
+          items: Array<{ id: string; revision: number; deleted_at: number | null }>;
+          tags: Array<{ id: string; name: string }>;
+        };
+      }>(`/v1/sync/delta?since_seq=${baselineSeq}&limit=50`, { token: ownerToken });
+      expect(deltaRes.status).toBe(200);
+
+      const tagOne = deltaRes.data.entities.tags.find((t) => t.name === "mcp-sync-one");
+      const tagTwo = deltaRes.data.entities.tags.find((t) => t.name === "mcp-sync-two");
+      expect(tagOne).toBeDefined();
+      expect(tagTwo).toBeDefined();
+
+      expect(deltaRes.data.entries.map((e) => [e.entity_type, e.entity_id, e.op])).toEqual([
+        ["tag", tagOne!.id, "upsert"],
+        ["item", createdItem.id, "upsert"],
+        ["tag", tagTwo!.id, "upsert"],
+        ["item", createdItem.id, "upsert"],
+        ["item", createdItem.id, "upsert"],
+        ["item", createdItem.id, "delete"],
+      ]);
+      expect(deltaRes.data.entries[1].payload).toMatchObject({
+        folder_id: folder.data.id,
+        revision: 1,
+      });
+      expect(deltaRes.data.entries[3].payload).toMatchObject({
+        folder_id: folder.data.id,
+        revision: 2,
+      });
+      expect(deltaRes.data.entries[4].payload).toMatchObject({
+        folder_id: folder.data.id,
+        revision: 3,
+      });
+      expect(deltaRes.data.entries[5].payload).toMatchObject({
+        folder_id: folder.data.id,
+        permanent: false,
+        revision: 4,
+      });
+
+      for (let i = 1; i < deltaRes.data.entries.length; i += 1) {
+        expect(deltaRes.data.entries[i].seq).toBeGreaterThan(deltaRes.data.entries[i - 1].seq);
+      }
+
+      expect(
+        wsMessages.map((m) => [m.seq, m.entity_type, m.entity_id, m.op]),
+      ).toEqual(
+        deltaRes.data.entries.map((e) => [e.seq, e.entity_type, e.entity_id, e.op]),
+      );
+
+      const syncedItem = deltaRes.data.entities.items.find((i) => i.id === createdItem.id);
+      expect(syncedItem?.revision).toBe(4);
+      expect(syncedItem?.deleted_at).not.toBeNull();
+    } finally {
+      ws.close(1000, "test complete");
+    }
+  });
+
+  it("guards MCP update_item, restore_revision, and delete_item against concurrent races without committing stale side effects", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const mcpToken = await createScopedToken(ownerToken, {
+      name: "RaceMcpClient",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+    });
+
+    const linkedTarget = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        kind: "markdown",
+        title: "Linked Target",
+        content_inline: "target body",
+      },
+    });
+    expect(linkedTarget.status).toBe(201);
+
+    const createRacingEnv = (onBeforeBatch: () => Promise<void>): Cloudflare.Env => {
+      let raced = false;
+      const racingDb = new Proxy(testEnv.DB, {
+        get(target, prop, receiver) {
+          if (prop === "batch") {
+            return async (statements: D1PreparedStatement[]) => {
+              if (!raced) {
+                raced = true;
+                await onBeforeBatch();
+              }
+              return target.batch(statements);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return { ...testEnv, DB: racingDb };
+    };
+
+    const wsResponse = await exports.default.fetch("http://localhost:8787/v1/sync/ws", {
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        Upgrade: "websocket",
+      },
+    });
+    expect(wsResponse.status).toBe(101);
+    const ws = wsResponse.webSocket!;
+    ws.accept();
+    const wsMessages: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (event) => {
+      const raw = typeof event.data === "string" ? event.data : "";
+      if (raw) {
+        wsMessages.push(JSON.parse(raw) as Record<string, unknown>);
+      }
+    });
+
+    try {
+      const updateRaceItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token: ownerToken,
+        body: {
+          kind: "markdown",
+          title: "Update Race Item",
+          content_inline: `keep body [[${linkedTarget.data.id}]]`,
+          tags: ["keep-tag"],
+        },
+      });
+      expect(updateRaceItem.status).toBe(201);
+      const item1 = updateRaceItem.data.id;
+
+      const updateRaceEnv = createRacingEnv(async () => {
+        const delRes = await apiJson<{ ok: boolean }>(`/v1/items/${item1}`, {
+          method: "DELETE",
+          token: ownerToken,
+        });
+        expect(delRes.status).toBe(200);
+      });
+
+      const staleUpdate = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "update_item",
+          arguments: {
+            id: item1,
+            base_revision: 1,
+            title: "Stale MCP Update",
+            content_inline: "stale update without link",
+            tags: ["keep-tag", "raced-mcp-tag"],
+          },
+        },
+        { customEnv: updateRaceEnv },
+      );
+      expect(staleUpdate.data.result?.isError).toBe(true);
+      expect(staleUpdate.data.result?.content[0].text).toContain("Revision conflict");
+
+      const row1 = await testEnv.DB.prepare(
+        "SELECT title, content_inline, revision, deleted_at FROM items WHERE id = ?",
+      )
+        .bind(item1)
+        .first<{ title: string; content_inline: string; revision: number; deleted_at: number | null }>();
+      expect(row1?.revision).toBe(2);
+      expect(row1?.deleted_at).not.toBeNull();
+      expect(row1?.title).toBe("Update Race Item");
+
+      const revs1 = await testEnv.DB.prepare(
+        "SELECT revision FROM item_revisions WHERE item_id = ? ORDER BY revision ASC",
+      )
+        .bind(item1)
+        .all<{ revision: number }>();
+      expect(revs1.results).toEqual([{ revision: 1 }]);
+
+      const tags1 = await testEnv.DB.prepare(
+        "SELECT t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = ? ORDER BY t.name ASC",
+      )
+        .bind(item1)
+        .all<{ name: string }>();
+      expect(tags1.results).toEqual([{ name: "keep-tag" }]);
+
+      const racedTagRow = await testEnv.DB.prepare("SELECT id FROM tags WHERE name = ?")
+        .bind("raced-mcp-tag")
+        .first();
+      expect(racedTagRow).toBeNull();
+
+      const links1 = await testEnv.DB.prepare(
+        "SELECT target_item_id FROM item_links WHERE source_item_id = ?",
+      )
+        .bind(item1)
+        .all<{ target_item_id: string }>();
+      expect(links1.results).toEqual([{ target_item_id: linkedTarget.data.id }]);
+
+      const fts1 = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+        .bind(item1)
+        .first();
+      expect(fts1).toBeNull();
+
+      const logs1 = await testEnv.DB.prepare(
+        "SELECT entity_type, op FROM sync_log WHERE entity_id = ? ORDER BY seq ASC",
+      )
+        .bind(item1)
+        .all<{ entity_type: string; op: string }>();
+      expect(logs1.results).toEqual([
+        { entity_type: "item", op: "upsert" },
+        { entity_type: "item", op: "delete" },
+      ]);
+
+      const restoreRaceItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token: ownerToken,
+        body: {
+          kind: "markdown",
+          title: "Restore Race V1",
+          content_inline: `v1 link [[${linkedTarget.data.id}]]`,
+        },
+      });
+      expect(restoreRaceItem.status).toBe(201);
+      const item2 = restoreRaceItem.data.id;
+
+      const patchItem2 = await apiJson<{ revision: number }>(`/v1/items/${item2}`, {
+        method: "PATCH",
+        token: ownerToken,
+        body: {
+          base_revision: 1,
+          title: "Restore Race V2",
+          content_inline: "v2 no link",
+        },
+      });
+      expect(patchItem2.status).toBe(200);
+
+      const restoreRaceEnv = createRacingEnv(async () => {
+        const delRes = await apiJson<{ ok: boolean }>(`/v1/items/${item2}`, {
+          method: "DELETE",
+          token: ownerToken,
+        });
+        expect(delRes.status).toBe(200);
+      });
+
+      const staleRestore = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "restore_revision",
+          arguments: {
+            id: item2,
+            revision: 1,
+            base_revision: 2,
+          },
+        },
+        { customEnv: restoreRaceEnv },
+      );
+      expect(staleRestore.data.result?.isError).toBe(true);
+      expect(staleRestore.data.result?.content[0].text).toContain("Revision conflict");
+
+      const row2 = await testEnv.DB.prepare(
+        "SELECT title, content_inline, revision, deleted_at FROM items WHERE id = ?",
+      )
+        .bind(item2)
+        .first<{ title: string; content_inline: string; revision: number; deleted_at: number | null }>();
+      expect(row2?.revision).toBe(3);
+      expect(row2?.deleted_at).not.toBeNull();
+      expect(row2?.title).toBe("Restore Race V2");
+
+      const revs2 = await testEnv.DB.prepare(
+        "SELECT revision FROM item_revisions WHERE item_id = ? ORDER BY revision ASC",
+      )
+        .bind(item2)
+        .all<{ revision: number }>();
+      expect(revs2.results).toEqual([{ revision: 1 }, { revision: 2 }]);
+
+      const links2 = await testEnv.DB.prepare(
+        "SELECT target_item_id FROM item_links WHERE source_item_id = ?",
+      )
+        .bind(item2)
+        .all<{ target_item_id: string }>();
+      expect(links2.results).toEqual([]);
+
+      const fts2 = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+        .bind(item2)
+        .first();
+      expect(fts2).toBeNull();
+
+      const logs2 = await testEnv.DB.prepare(
+        "SELECT entity_type, op FROM sync_log WHERE entity_id = ? ORDER BY seq ASC",
+      )
+        .bind(item2)
+        .all<{ entity_type: string; op: string }>();
+      expect(logs2.results).toEqual([
+        { entity_type: "item", op: "upsert" },
+        { entity_type: "item", op: "upsert" },
+        { entity_type: "item", op: "delete" },
+      ]);
+
+      const deleteRaceItem = await apiJson<{ id: string }>("/v1/items", {
+        method: "POST",
+        token: ownerToken,
+        body: {
+          kind: "markdown",
+          title: "Delete Race V1",
+          content_inline: "searchable alive body",
+        },
+      });
+      expect(deleteRaceItem.status).toBe(201);
+      const item3 = deleteRaceItem.data.id;
+
+      const deleteRaceEnv = createRacingEnv(async () => {
+        const patchRes = await apiJson<{ revision: number }>(`/v1/items/${item3}`, {
+          method: "PATCH",
+          token: ownerToken,
+          body: {
+            base_revision: 1,
+            title: "Delete Race V2",
+            content_inline: "concurrently updated searchable body",
+          },
+        });
+        expect(patchRes.status).toBe(200);
+      });
+
+      const staleDelete = await mcpRpc<{ content: Array<{ text: string }>; isError?: boolean }>(
+        mcpToken,
+        "tools/call",
+        {
+          name: "delete_item",
+          arguments: { id: item3 },
+        },
+        { customEnv: deleteRaceEnv },
+      );
+      expect(staleDelete.data.result?.isError).toBe(true);
+      expect(staleDelete.data.result?.content[0].text).toContain("Revision conflict");
+
+      const row3 = await testEnv.DB.prepare(
+        "SELECT title, revision, deleted_at FROM items WHERE id = ?",
+      )
+        .bind(item3)
+        .first<{ title: string; revision: number; deleted_at: number | null }>();
+      expect(row3?.revision).toBe(2);
+      expect(row3?.deleted_at).toBeNull();
+      expect(row3?.title).toBe("Delete Race V2");
+
+      const fts3 = await testEnv.DB.prepare("SELECT item_id FROM items_fts WHERE item_id = ?")
+        .bind(item3)
+        .first();
+      expect(fts3).not.toBeNull();
+
+      const logs3 = await testEnv.DB.prepare(
+        "SELECT entity_type, op FROM sync_log WHERE entity_id = ? ORDER BY seq ASC",
+      )
+        .bind(item3)
+        .all<{ entity_type: string; op: string }>();
+      expect(logs3.results).toEqual([
+        { entity_type: "item", op: "upsert" },
+        { entity_type: "item", op: "upsert" },
+      ]);
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      expect(
+        wsMessages.filter((m) => m.entity_id === item1).map((m) => m.op),
+      ).toEqual(["upsert", "delete"]);
+      expect(
+        wsMessages.filter((m) => m.entity_id === item2).map((m) => m.op),
+      ).toEqual(["upsert", "upsert", "delete"]);
+      expect(
+        wsMessages.filter((m) => m.entity_id === item3).map((m) => m.op),
+      ).toEqual(["upsert", "upsert"]);
+
+      const stub = testEnv.SYNC_HUB.getByName("singleton");
+      expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
+    } finally {
+      ws.close(1000, "test complete");
+    }
+  });
 });
 
 describe("Multimodal AI Queue pipeline and toggles (POST /v1/ai/reindex/:id)", () => {

@@ -3,7 +3,12 @@ import { z } from "zod";
 import mcpSchema from "../../../specs/mcp-schema.json";
 import { enqueueAiReindex } from "../ai/pipeline";
 import { hasScope, isFolderAllowed, type AuthContext } from "../auth/index";
-import { buildFtsSyncStatements, loadItemTagNames } from "../lib/fts";
+import {
+  buildFtsSyncStatements,
+  buildFtsSyncStatementsFromPlan,
+  loadItemTagNames,
+  prepareFtsSyncPlan,
+} from "../lib/fts";
 import {
   DEFAULT_MIME_BY_KIND,
   ITEM_KINDS,
@@ -18,7 +23,11 @@ import {
   executeItemQuery,
   itemQuerySchema,
 } from "../lib/item-query";
-import { buildItemLinkStatements } from "../lib/links";
+import {
+  buildItemLinkStatements,
+  buildItemLinkStatementsFromPlan,
+  prepareItemLinkPlan,
+} from "../lib/links";
 import { isBlobAccessibleForAuth } from "../routes/blobs";
 import {
   SearchForbiddenError,
@@ -26,6 +35,24 @@ import {
   executeHybridSearch,
   searchQuerySchema,
 } from "../search/hybrid";
+import {
+  buildItemInsertStatement,
+  buildItemRevisionStatement,
+  buildTagCreateStatements,
+  fetchItemRow,
+  resolveTagAssignments,
+  type ItemRevisionRow,
+  type ItemRow,
+  type TagCreateOp,
+} from "../sync/entities";
+import {
+  buildConditionalSyncLogStatement,
+  buildSyncLogStatement,
+  buildTagSyncEntries,
+  runWithSyncSeq,
+  runWithSyncSeqs,
+  type SyncLogEntryInput,
+} from "../sync/log";
 import { JsonPatchError, applyJsonPatch, type JsonPatchOperation } from "./json-patch";
 import { XmlQueryError, queryXmlNodes } from "./xml-query";
 
@@ -64,43 +91,6 @@ class McpToolExecutionError extends Error {
     this.name = "McpToolExecutionError";
   }
 }
-
-type ItemRow = {
-  id: string;
-  folder_id: string | null;
-  kind: string;
-  mime_type: string;
-  title: string;
-  content_inline: string | null;
-  blob_sha256: string | null;
-  byte_size: number;
-  metadata_json: string;
-  extracted_text: string | null;
-  encryption_mode: string;
-  encryption_meta_json: string | null;
-  ai_index_status: string;
-  revision: number;
-  pinned: number;
-  created_at: number;
-  updated_at: number;
-  deleted_at: number | null;
-};
-
-type RevisionRow = {
-  id: string;
-  item_id: string;
-  revision: number;
-  kind: string | null;
-  mime_type: string | null;
-  title: string;
-  content_inline: string | null;
-  blob_sha256: string | null;
-  metadata_json: string;
-  encryption_mode: string;
-  encryption_meta_json: string | null;
-  actor: string;
-  created_at: number;
-};
 
 const TOOL_REQUIRED_SCOPES = new Map<string, string[]>(
   mcpSchema.tools.map((tool) => [tool.name, tool.requiredScopes]),
@@ -230,15 +220,6 @@ function toolErrorResult(message: string) {
   };
 }
 
-async function fetchItemRow(db: D1Database, itemId: string): Promise<ItemRow | null> {
-  return db
-    .prepare(
-      "SELECT id, folder_id, kind, mime_type, title, content_inline, blob_sha256, byte_size, metadata_json, extracted_text, encryption_mode, encryption_meta_json, ai_index_status, revision, pinned, created_at, updated_at, deleted_at FROM items WHERE id = ?",
-    )
-    .bind(itemId)
-    .first<ItemRow>();
-}
-
 function assertItemAccessibleForMcp(auth: AuthContext, row: ItemRow | null): asserts row is ItemRow {
   if (!row || row.deleted_at !== null) {
     throw new McpToolExecutionError("Item not found");
@@ -249,48 +230,6 @@ function assertItemAccessibleForMcp(auth: AuthContext, row: ItemRow | null): ass
   if (row.encryption_mode !== "none") {
     throw new McpToolExecutionError("Encrypted vault items are excluded from remote MCP");
   }
-}
-
-async function resolveTagNamesToIds(
-  db: D1Database,
-  tagsInput: string[],
-  now: number,
-): Promise<{ tagIds: string[]; tagNames: string[]; statements: D1PreparedStatement[] }> {
-  const tagIds: string[] = [];
-  const tagNames: string[] = [];
-  const statements: D1PreparedStatement[] = [];
-  const seen = new Set<string>();
-
-  for (const rawName of tagsInput) {
-    const existing = await db
-      .prepare("SELECT id, name, deleted_at FROM tags WHERE id = ? OR name = ?")
-      .bind(rawName, rawName)
-      .first<{ id: string; name: string; deleted_at: number | null }>();
-
-    if (existing) {
-      if (seen.has(existing.id)) {
-        continue;
-      }
-      seen.add(existing.id);
-      if (existing.deleted_at !== null) {
-        statements.push(db.prepare("UPDATE tags SET deleted_at = NULL WHERE id = ?").bind(existing.id));
-      }
-      tagIds.push(existing.id);
-      tagNames.push(existing.name);
-    } else {
-      const id = ulid();
-      seen.add(id);
-      statements.push(
-        db
-          .prepare("INSERT INTO tags (id, name, color, created_at, deleted_at) VALUES (?, ?, NULL, ?, NULL)")
-          .bind(id, rawName, now),
-      );
-      tagIds.push(id);
-      tagNames.push(rawName);
-    }
-  }
-
-  return { tagIds, tagNames, statements };
 }
 
 async function loadReadableItemContent(
@@ -649,8 +588,19 @@ async function executeMcpTool(
       const pinnedInt = args.pinned ? 1 : 0;
 
       const tagResolution = args.tags
-        ? await resolveTagNamesToIds(env.DB, args.tags, now)
-        : { tagIds: [], tagNames: [], statements: [] };
+        ? await resolveTagAssignments(env.DB, Array.from(new Set(args.tags)), undefined, now)
+        : {
+            ok: true as const,
+            tagIds: [] as string[],
+            tagNames: [] as string[],
+            tags: [],
+            tagCreates: [] as TagCreateOp[],
+            createStatements: [] as D1PreparedStatement[],
+            mutatedTagIds: [] as string[],
+          };
+      if (!tagResolution.ok) {
+        throw new McpToolExecutionError(tagResolution.error);
+      }
 
       const linkStatements = await buildItemLinkStatements(env.DB, itemId, "none", contentInline);
       const ftsStatements = await buildFtsSyncStatements(
@@ -666,33 +616,68 @@ async function executeMcpTool(
         tagResolution.tagNames,
       );
 
-      await env.DB.batch([
-        env.DB.prepare(
-          "INSERT INTO items (id, folder_id, kind, mime_type, title, content_inline, blob_sha256, byte_size, metadata_json, extracted_text, encryption_mode, encryption_meta_json, ai_index_status, revision, pinned, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'none', NULL, 'pending', 1, ?, ?, ?, NULL)",
-        ).bind(
-          itemId,
+      const createdRow: ItemRow = {
+        id: itemId,
+        folder_id: folderId,
+        kind: args.kind,
+        mime_type: mimeType,
+        title: args.title,
+        content_inline: contentInline,
+        blob_sha256: blobSha256,
+        byte_size: byteSize,
+        metadata_json: metadataJson,
+        extracted_text: null,
+        encryption_mode: "none",
+        encryption_meta_json: null,
+        ai_index_status: "pending",
+        revision: 1,
+        pinned: pinnedInt,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      };
+
+      await runWithSyncSeqs(env, 1 + tagResolution.mutatedTagIds.length, async (seqs) => {
+        const tagSyncEntries = buildTagSyncEntries(tagResolution.mutatedTagIds, seqs, now);
+        const itemSyncEntry: SyncLogEntryInput = {
+          seq: seqs[seqs.length - 1],
+          entityType: "item",
+          entityId: itemId,
+          op: "upsert",
+          payload: { folder_id: folderId, revision: 1 },
+          createdAt: now,
           folderId,
-          args.kind,
-          mimeType,
-          args.title,
-          contentInline,
-          blobSha256,
-          byteSize,
-          metadataJson,
-          pinnedInt,
-          now,
-          now,
-        ),
-        env.DB.prepare(
-          "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, 'none', NULL, ?, ?)",
-        ).bind(ulid(), itemId, args.kind, mimeType, args.title, contentInline, blobSha256, metadataJson, actor, now),
-        ...tagResolution.statements,
-        ...tagResolution.tagIds.map((tagId) =>
-          env.DB.prepare("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)").bind(itemId, tagId),
-        ),
-        ...linkStatements,
-        ...ftsStatements,
-      ]);
+        };
+        await env.DB.batch([
+          buildItemInsertStatement(env.DB, createdRow),
+          buildItemRevisionStatement(env.DB, {
+            itemId,
+            revision: 1,
+            kind: args.kind,
+            mimeType,
+            title: args.title,
+            contentInline,
+            blobSha256,
+            metadataJson,
+            encryptionMode: "none",
+            encryptionMetaJson: null,
+            actor,
+            createdAt: now,
+          }),
+          ...tagResolution.createStatements,
+          ...tagResolution.tagIds.map((tagId) =>
+            env.DB.prepare("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)").bind(
+              itemId,
+              tagId,
+            ),
+          ),
+          ...linkStatements,
+          ...ftsStatements,
+          ...tagSyncEntries.map((entry) => buildSyncLogStatement(env.DB, entry)),
+          buildSyncLogStatement(env.DB, itemSyncEntry),
+        ]);
+        return { value: true, broadcasts: [...tagSyncEntries, itemSyncEntry] };
+      });
 
       await enqueueAiReindex(env, {
         id: itemId,
@@ -834,30 +819,30 @@ async function executeMcpTool(
         nextContentInline !== null ? utf8ByteLength(nextContentInline) : existing.byte_size;
       const actor = mcpActorName(auth);
 
-      let tagStatements: D1PreparedStatement[] = [];
+      let tagAssignment: { tagIds: string[]; tagCreates: TagCreateOp[] } | null = null;
+      let mutatedTagIds: string[] = [];
       let nextTagNames: string[] | undefined;
       if (args.tags !== undefined) {
-        const resolved = await resolveTagNamesToIds(env.DB, args.tags, now);
+        const resolved = await resolveTagAssignments(
+          env.DB,
+          Array.from(new Set(args.tags)),
+          undefined,
+          now,
+        );
+        if (!resolved.ok) {
+          throw new McpToolExecutionError(resolved.error);
+        }
         nextTagNames = resolved.tagNames;
-        tagStatements = [
-          env.DB.prepare("DELETE FROM item_tags WHERE item_id = ?").bind(existing.id),
-          ...resolved.statements,
-          ...resolved.tagIds.map((tagId) =>
-            env.DB.prepare("INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?, ?)").bind(
-              existing.id,
-              tagId,
-            ),
-          ),
-        ];
+        mutatedTagIds = resolved.mutatedTagIds;
+        tagAssignment = {
+          tagIds: resolved.tagIds,
+          tagCreates: resolved.tagCreates,
+        };
       }
 
-      const linkStatements = await buildItemLinkStatements(
-        env.DB,
-        existing.id,
-        "none",
-        nextContentInline,
-      );
-      const ftsStatements = await buildFtsSyncStatements(
+      const prevFolderId = existing.folder_id !== nextFolderId ? existing.folder_id : undefined;
+      const linkPlan = await prepareItemLinkPlan(env.DB, existing.id, "none", nextContentInline);
+      const ftsPlan = await prepareFtsSyncPlan(
         env.DB,
         {
           id: existing.id,
@@ -870,45 +855,107 @@ async function executeMcpTool(
         nextTagNames,
       );
 
-      const batchResults = await env.DB.batch([
-        env.DB.prepare(
-          "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL AND encryption_mode = 'none'",
-        ).bind(
-          nextFolderId,
-          nextKind,
-          nextMimeType,
-          nextTitle,
-          nextContentInline,
-          nextBlobSha256,
-          nextByteSize,
-          nextMetadataJson,
-          nextRevision,
-          nextPinned,
-          now,
-          existing.id,
-          existing.revision,
-        ),
-        env.DB.prepare(
-          "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', NULL, ?, ?)",
-        ).bind(
-          ulid(),
-          existing.id,
-          nextRevision,
-          nextKind,
-          nextMimeType,
-          nextTitle,
-          nextContentInline,
-          nextBlobSha256,
-          nextMetadataJson,
-          actor,
-          now,
-        ),
-        ...tagStatements,
-        ...linkStatements,
-        ...ftsStatements,
-      ]);
+      const applied = await runWithSyncSeqs(env, 1 + mutatedTagIds.length, async (seqs) => {
+        const tagSyncEntries = buildTagSyncEntries(mutatedTagIds, seqs, now);
+        const itemSeq = seqs[seqs.length - 1];
+        const itemSyncEntry: SyncLogEntryInput = {
+          seq: itemSeq,
+          entityType: "item",
+          entityId: existing.id,
+          op: "upsert",
+          payload: {
+            folder_id: nextFolderId,
+            ...(prevFolderId !== undefined ? { prev_folder_id: prevFolderId } : {}),
+            revision: nextRevision,
+          },
+          createdAt: now,
+          folderId: nextFolderId,
+          prevFolderId,
+        };
+        const syncLogGuard = {
+          sql: "EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+          bindings: [itemSeq],
+        };
+        const tagStatements: D1PreparedStatement[] = tagAssignment
+          ? [
+              env.DB.prepare(
+                `DELETE FROM item_tags WHERE item_id = ? AND ${syncLogGuard.sql}`,
+              ).bind(existing.id, ...syncLogGuard.bindings),
+              ...buildTagCreateStatements(env.DB, tagAssignment.tagCreates, now, syncLogGuard),
+              ...tagAssignment.tagIds.map((tagId) =>
+                env.DB.prepare(
+                  `INSERT OR IGNORE INTO item_tags (item_id, tag_id) SELECT ?, ? WHERE ${syncLogGuard.sql}`,
+                ).bind(existing.id, tagId, ...syncLogGuard.bindings),
+              ),
+            ]
+          : [];
+        const linkStatements = buildItemLinkStatementsFromPlan(env.DB, linkPlan, syncLogGuard);
+        const ftsStatements = buildFtsSyncStatementsFromPlan(env.DB, ftsPlan, syncLogGuard);
 
-      if (batchResults[0].meta.changes !== 1) {
+        const batchResults = await env.DB.batch([
+          buildConditionalSyncLogStatement(
+            env.DB,
+            itemSyncEntry,
+            "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ? AND deleted_at IS ? AND encryption_mode = 'none')",
+            [existing.id, existing.revision, existing.deleted_at],
+          ),
+          env.DB.prepare(
+            "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS ? AND encryption_mode = 'none' AND EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+          ).bind(
+            nextFolderId,
+            nextKind,
+            nextMimeType,
+            nextTitle,
+            nextContentInline,
+            nextBlobSha256,
+            nextByteSize,
+            nextMetadataJson,
+            nextRevision,
+            nextPinned,
+            now,
+            existing.id,
+            existing.revision,
+            existing.deleted_at,
+            itemSeq,
+          ),
+          buildItemRevisionStatement(
+            env.DB,
+            {
+              itemId: existing.id,
+              revision: nextRevision,
+              kind: nextKind,
+              mimeType: nextMimeType,
+              title: nextTitle,
+              contentInline: nextContentInline,
+              blobSha256: nextBlobSha256,
+              metadataJson: nextMetadataJson,
+              encryptionMode: "none",
+              encryptionMetaJson: null,
+              actor,
+              createdAt: now,
+            },
+            syncLogGuard,
+          ),
+          ...tagStatements,
+          ...linkStatements,
+          ...ftsStatements,
+          ...tagSyncEntries.map((entry) =>
+            buildConditionalSyncLogStatement(
+              env.DB,
+              entry,
+              syncLogGuard.sql,
+              syncLogGuard.bindings,
+            ),
+          ),
+        ]);
+
+        if (batchResults[0].meta.changes !== 1) {
+          return { value: null, broadcasts: [] };
+        }
+        return { value: true, broadcasts: [...tagSyncEntries, itemSyncEntry] };
+      });
+
+      if (!applied) {
         throw new McpToolExecutionError("Revision conflict while updating item");
       }
 
@@ -945,14 +992,52 @@ async function executeMcpTool(
       assertItemAccessibleForMcp(auth, existing);
 
       const now = Date.now();
-      await env.DB.batch([
-        env.DB.prepare("UPDATE items SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(
-          now,
-          now,
-          existing.id,
-        ),
-        env.DB.prepare("DELETE FROM items_fts WHERE item_id = ?").bind(existing.id),
-      ]);
+      const nextRevision = existing.revision + 1;
+      const deleted = await runWithSyncSeq(env, async (seq) => {
+        const syncEntry: SyncLogEntryInput = {
+          seq,
+          entityType: "item",
+          entityId: existing.id,
+          op: "delete",
+          payload: {
+            folder_id: existing.folder_id,
+            permanent: false,
+            revision: nextRevision,
+          },
+          createdAt: now,
+          folderId: existing.folder_id,
+        };
+        const batchResults = await env.DB.batch([
+          buildConditionalSyncLogStatement(
+            env.DB,
+            syncEntry,
+            "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ? AND deleted_at IS ? AND encryption_mode = 'none')",
+            [existing.id, existing.revision, existing.deleted_at],
+          ),
+          env.DB.prepare(
+            "UPDATE items SET deleted_at = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS ? AND encryption_mode = 'none' AND EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+          ).bind(
+            now,
+            nextRevision,
+            now,
+            existing.id,
+            existing.revision,
+            existing.deleted_at,
+            seq,
+          ),
+          env.DB.prepare(
+            "DELETE FROM items_fts WHERE item_id = ? AND EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+          ).bind(existing.id, seq),
+        ]);
+        if (batchResults[0].meta.changes !== 1) {
+          return { value: null, broadcasts: [] };
+        }
+        return { value: true, broadcasts: [syncEntry] };
+      });
+
+      if (!deleted) {
+        throw new McpToolExecutionError("Revision conflict while deleting item");
+      }
 
       return {
         ok: true,
@@ -1032,7 +1117,7 @@ async function executeMcpTool(
         "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, actor, created_at FROM item_revisions WHERE item_id = ? AND encryption_mode = 'none' ORDER BY revision DESC LIMIT ?",
       )
         .bind(existing.id, args.limit)
-        .all<Omit<RevisionRow, "encryption_meta_json">>();
+        .all<Omit<ItemRevisionRow, "encryption_meta_json">>();
 
       return {
         item_id: existing.id,
@@ -1067,7 +1152,7 @@ async function executeMcpTool(
         "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? AND revision = ?",
       )
         .bind(existing.id, args.revision)
-        .first<RevisionRow>();
+        .first<ItemRevisionRow>();
 
       if (!targetRev) {
         throw new McpToolExecutionError("Revision not found");
@@ -1098,13 +1183,13 @@ async function executeMcpTool(
       const restoredMimeType = targetRev.mime_type ?? existing.mime_type;
       const actor = mcpActorName(auth);
       const tagNames = await loadItemTagNames(env.DB, existing.id);
-      const linkStatements = await buildItemLinkStatements(
+      const linkPlan = await prepareItemLinkPlan(
         env.DB,
         existing.id,
         "none",
         targetRev.content_inline,
       );
-      const ftsStatements = await buildFtsSyncStatements(
+      const ftsPlan = await prepareFtsSyncPlan(
         env.DB,
         {
           id: existing.id,
@@ -1117,42 +1202,76 @@ async function executeMcpTool(
         tagNames,
       );
 
-      const results = await env.DB.batch([
-        env.DB.prepare(
-          "UPDATE items SET kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS NULL AND encryption_mode = 'none'",
-        ).bind(
-          restoredKind,
-          restoredMimeType,
-          targetRev.title,
-          targetRev.content_inline,
-          targetRev.blob_sha256,
-          restoredByteSize,
-          targetRev.metadata_json,
-          nextRevision,
-          now,
-          existing.id,
-          existing.revision,
-        ),
-        env.DB.prepare(
-          "INSERT INTO item_revisions (id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', NULL, ?, ?)",
-        ).bind(
-          ulid(),
-          existing.id,
-          nextRevision,
-          restoredKind,
-          restoredMimeType,
-          targetRev.title,
-          targetRev.content_inline,
-          targetRev.blob_sha256,
-          targetRev.metadata_json,
-          actor,
-          now,
-        ),
-        ...linkStatements,
-        ...ftsStatements,
-      ]);
+      const restored = await runWithSyncSeq(env, async (seq) => {
+        const syncEntry: SyncLogEntryInput = {
+          seq,
+          entityType: "item",
+          entityId: existing.id,
+          op: "upsert",
+          payload: { folder_id: existing.folder_id, revision: nextRevision },
+          createdAt: now,
+          folderId: existing.folder_id,
+        };
+        const syncLogGuard = {
+          sql: "EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+          bindings: [seq],
+        };
+        const linkStatements = buildItemLinkStatementsFromPlan(env.DB, linkPlan, syncLogGuard);
+        const ftsStatements = buildFtsSyncStatementsFromPlan(env.DB, ftsPlan, syncLogGuard);
 
-      if (results[0].meta.changes !== 1) {
+        const results = await env.DB.batch([
+          buildConditionalSyncLogStatement(
+            env.DB,
+            syncEntry,
+            "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ? AND deleted_at IS ? AND encryption_mode = 'none')",
+            [existing.id, existing.revision, existing.deleted_at],
+          ),
+          env.DB.prepare(
+            "UPDATE items SET kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, revision = ?, updated_at = ? WHERE id = ? AND revision = ? AND deleted_at IS ? AND encryption_mode = 'none' AND EXISTS (SELECT 1 FROM sync_log WHERE seq = ?)",
+          ).bind(
+            restoredKind,
+            restoredMimeType,
+            targetRev.title,
+            targetRev.content_inline,
+            targetRev.blob_sha256,
+            restoredByteSize,
+            targetRev.metadata_json,
+            nextRevision,
+            now,
+            existing.id,
+            existing.revision,
+            existing.deleted_at,
+            seq,
+          ),
+          buildItemRevisionStatement(
+            env.DB,
+            {
+              itemId: existing.id,
+              revision: nextRevision,
+              kind: restoredKind,
+              mimeType: restoredMimeType,
+              title: targetRev.title,
+              contentInline: targetRev.content_inline,
+              blobSha256: targetRev.blob_sha256,
+              metadataJson: targetRev.metadata_json,
+              encryptionMode: "none",
+              encryptionMetaJson: null,
+              actor,
+              createdAt: now,
+            },
+            syncLogGuard,
+          ),
+          ...linkStatements,
+          ...ftsStatements,
+        ]);
+
+        if (results[0].meta.changes !== 1) {
+          return { value: null, broadcasts: [] };
+        }
+        return { value: true, broadcasts: [syncEntry] };
+      });
+
+      if (!restored) {
         throw new McpToolExecutionError("Revision conflict while restoring item");
       }
 

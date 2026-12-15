@@ -60,7 +60,6 @@ app.route("/v1/blobs", blobRoutes);
 app.route("/v1/config", configRoutes);
 app.route("/v1/shares", shareApiRoutes);
 app.route("/s", publicShareRoutes);
-app.route("/s", publicShareRoutes);
 app.route("/mcp", mcpRoutes);
 app.route("/v1/sync", syncRoutes);
 

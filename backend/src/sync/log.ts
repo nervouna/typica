@@ -127,6 +127,20 @@ export function buildConditionalSyncLogStatement(
     );
 }
 
+export function buildTagSyncEntries(
+  mutatedTagIds: string[],
+  seqs: number[],
+  createdAt: number,
+): SyncLogEntryInput[] {
+  return mutatedTagIds.map((tagId, idx) => ({
+    seq: seqs[idx],
+    entityType: "tag",
+    entityId: tagId,
+    op: "upsert",
+    createdAt,
+  }));
+}
+
 export function toBroadcastEvent(entry: SyncLogEntryInput): SyncBroadcastEvent {
   return {
     seq: entry.seq,
