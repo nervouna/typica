@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: Repo Gates & Static Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install backend deps if present
+        run: |
+          if [ -f backend/package.json ]; then
+            cd backend && npm ci
+          fi
+      - name: Run repository gates
+        run: node scripts/check-gates.mjs
+
+  rust-core:
+    name: Rust Core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Rust gates if present
+        run: |
+          if [ -f core/Cargo.toml ]; then
+            cd core
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace
+          else
+            echo "core/ not initialized yet"
+          fi
+
+  apple-native:
+    name: Apple Native (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Swift tests if present
+        run: |
+          if [ -f apple/Package.swift ]; then
+            cd apple
+            swift test
+          else
+            echo "apple/ not initialized yet"
+          fi
