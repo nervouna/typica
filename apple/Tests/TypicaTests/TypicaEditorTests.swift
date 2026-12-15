@@ -935,6 +935,123 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertEqual(target.text, "12XY56")
     }
 
+    func testVimDotRepeatPreservesPriorEditOnCursorOnlyInsertNavigation() throws {
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "abcd")
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        let resX = try executor.handleKey(HardwareKeyInput(key: "!"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertFalse(resX.consumed)
+        target.replaceUTF16Range(target.selectedUTF16Range, with: "!")
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "!abcd")
+
+        target.text = "abcd"
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        let leftRes = try executor.handleKey(HardwareKeyInput(key: "left"), hasMarkedText: false, coordinator: coordinator, target: target)
+        if !leftRes.consumed {
+            target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        }
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(coordinator.vimMode, .normal)
+        XCTAssertEqual(target.text, "abcd")
+
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ab!cd")
+
+        target.text = "one two"
+        target.selectedUTF16Range = NSRange(location: 4, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "c"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        _ = try executor.handleKey(HardwareKeyInput(key: "w"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(coordinator.vimMode, .insert)
+        XCTAssertEqual(target.text, "one ")
+        let leftMutRes = try executor.handleKey(HardwareKeyInput(key: "left"), hasMarkedText: false, coordinator: coordinator, target: target)
+        if !leftMutRes.consumed {
+            target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        }
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "one ")
+
+        target.text = "foo bar"
+        target.selectedUTF16Range = NSRange(location: 4, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "foo ")
+    }
+
+    func testVimDotRepeatCountsInsertDeletionsInComposedCharacters() throws {
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        let executor = TypicaCommandExecutor()
+        let target = TestableTextBuffer(text: "a😀b", selectedUTF16Range: NSRange(location: 3, length: 0))
+
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        target.replaceUTF16Range(NSRange(location: 1, length: 2), with: "")
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ab")
+
+        target.text = "wxyz"
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "wyz")
+
+        target.text = "a😀b"
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        target.replaceUTF16Range(NSRange(location: 1, length: 2), with: "")
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ab")
+
+        target.text = "wxyz"
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "wyz")
+
+        target.text = "a👨‍👩‍👧b"
+        target.selectedUTF16Range = NSRange(location: 9, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        target.replaceUTF16Range(NSRange(location: 1, length: 8), with: "")
+        target.replaceUTF16Range(NSRange(location: 1, length: 0), with: "*")
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "a*b")
+
+        target.text = "123"
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "1*3")
+
+        target.text = "abc"
+        target.selectedUTF16Range = NSRange(location: 2, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        target.replaceUTF16Range(NSRange(location: 1, length: 1), with: "")
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ac")
+
+        target.text = "x😀y"
+        target.selectedUTF16Range = NSRange(location: 3, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "xy")
+
+        target.text = "abc"
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "i"), hasMarkedText: false, coordinator: coordinator, target: target)
+        target.replaceUTF16Range(NSRange(location: 1, length: 1), with: "")
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "escape"), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "ac")
+
+        target.text = "x😀y"
+        target.selectedUTF16Range = NSRange(location: 1, length: 0)
+        _ = try executor.handleKey(HardwareKeyInput(key: "."), hasMarkedText: false, coordinator: coordinator, target: target)
+        XCTAssertEqual(target.text, "xy")
+    }
+
     func testVimCountedCrossLineWordAndBigWordOperators() throws {
         let coordinator = TypicaKeymapCoordinator(mode: .vim)
         let executor = TypicaCommandExecutor()

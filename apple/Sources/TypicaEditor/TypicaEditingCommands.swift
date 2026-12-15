@@ -716,6 +716,9 @@ public final class TypicaCommandExecutor {
             return
         }
         pendingInsertSession = nil
+        if target.bufferText == session.startBuffer && !session.isMutatingEntry {
+            return
+        }
         let delta = extractInsertSessionDelta(
             startBuffer: session.startBuffer,
             startLocation: session.startLocation,
@@ -738,6 +741,9 @@ public final class TypicaCommandExecutor {
         endBuffer: String,
         endLocation: Int
     ) -> (deletedBefore: Int, deletedAfter: Int, insertedText: String) {
+        if startBuffer == endBuffer {
+            return (0, 0, "")
+        }
         let startNS = startBuffer as NSString
         let endNS = endBuffer as NSString
         let safeStartLoc = max(0, min(startLocation, startNS.length))
@@ -749,7 +755,10 @@ public final class TypicaCommandExecutor {
            endNS.substring(from: safeEndLoc) == startNS.substring(from: safeStartLoc) {
             let maxPrefix = min(safeStartLoc, safeEndLoc)
             let commonPrefix = alignedCommonPrefixLength(startNS, endNS, limit: maxPrefix)
-            let deletedBefore = safeStartLoc - commonPrefix
+            let deletedBefore = composedCharacterCount(
+                in: startNS,
+                range: NSRange(location: commonPrefix, length: max(0, safeStartLoc - commonPrefix))
+            )
             let inserted = endNS.substring(with: NSRange(location: commonPrefix, length: safeEndLoc - commonPrefix))
             return (deletedBefore, 0, inserted)
         }
@@ -775,12 +784,32 @@ public final class TypicaCommandExecutor {
             }
         }
         let startChangedEnd = startNS.length - commonSuffix
-        let deletedBefore = max(0, safeStartLoc - commonPrefix)
-        let deletedAfter = max(0, startChangedEnd - safeStartLoc)
+        let deletedBefore = composedCharacterCount(
+            in: startNS,
+            range: NSRange(location: commonPrefix, length: max(0, safeStartLoc - commonPrefix))
+        )
+        let deletedAfter = composedCharacterCount(
+            in: startNS,
+            range: NSRange(location: safeStartLoc, length: max(0, startChangedEnd - safeStartLoc))
+        )
         let inserted = endNS.substring(
             with: NSRange(location: commonPrefix, length: max(0, endNS.length - commonPrefix - commonSuffix))
         )
         return (deletedBefore, deletedAfter, inserted)
+    }
+
+    private func composedCharacterCount(in ns: NSString, range: NSRange) -> Int {
+        let safeStart = max(0, min(range.location, ns.length))
+        let safeEnd = max(safeStart, min(NSMaxRange(range), ns.length))
+        var count = 0
+        var pos = safeStart
+        while pos < safeEnd {
+            let seq = ns.rangeOfComposedCharacterSequence(at: pos)
+            let next = max(pos + 1, min(safeEnd, NSMaxRange(seq)))
+            count += 1
+            pos = next
+        }
+        return count
     }
 
     private func alignedCommonPrefixLength(_ a: NSString, _ b: NSString, limit: Int) -> Int {
@@ -878,8 +907,12 @@ public final class TypicaCommandExecutor {
     ) {
         let ns = target.bufferText as NSString
         let curLoc = max(0, min(target.selectedUTF16Range.location, ns.length))
-        let rawStart = max(0, curLoc - deletedBefore)
-        let rawEnd = min(ns.length, curLoc + deletedAfter)
+        let rawStart = deletedBefore > 0
+            ? retreatComposedChars(in: ns, from: curLoc, steps: deletedBefore, limit: 0)
+            : curLoc
+        let rawEnd = deletedAfter > 0
+            ? advanceComposedChars(in: ns, from: curLoc, steps: deletedAfter, limit: ns.length)
+            : curLoc
         if rawEnd > rawStart {
             let safeRange = ns.rangeOfComposedCharacterSequences(
                 for: NSRange(location: rawStart, length: rawEnd - rawStart)
