@@ -5,10 +5,12 @@ use typica_keymap::{CommandId, KeyCode, KeyEvent, KeymapMode, Modifiers, VimMode
 use typica_linux_core::{
     AdaptiveLayoutState, DraftResolution, ImeAction, ImeBackend, ImeCoordinator,
     InMemoryImeSwitcher, InMemoryKeyring, InputMethodDescriptor, KeyController, KeyModifiers,
-    LayoutMode, LinuxItemCreate, LinuxItemPatch, LinuxWorkspaceState, SaveDraftOutcome,
-    SecretKeyring, SplitVisibility, generate_gtk_css, rank_commands, translate_gdk_keyval,
+    LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxItemPatch, LinuxWorkspaceState,
+    SaveDraftOutcome, SecretKeyring, SplitVisibility, generate_gtk_css, rank_commands,
+    translate_gdk_keyval,
 };
-use typica_model::ItemKind;
+use typica_model::{ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemKind};
+use typica_storage::Storage;
 use typica_theme::{dark_preset, light_preset};
 
 fn make_workspace() -> (TempDir, LinuxWorkspaceState) {
@@ -530,4 +532,259 @@ fn custom_theme_css_and_vim_emacs_edge_cases_work() {
     assert!(layout.is_command_palette_open);
     layout.close_command_palette();
     assert!(!layout.is_command_palette_open);
+}
+
+#[test]
+fn restoring_plaintext_revision_inside_vault_preserves_encryption_and_redacts_on_lock() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    let created = ws
+        .create_item(LinuxItemCreate {
+            title: "Plain Original Title".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Plain Original Secret Body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create plaintext item");
+    assert_eq!(created.item.encryption_mode, EncryptionMode::None);
+
+    ws.setup_vault("vault-restore-pass").expect("setup vault");
+    let vault = ws
+        .create_folder("Vault", None, true)
+        .expect("create vault folder");
+
+    let moved = ws
+        .patch_item(
+            &created.item.id,
+            LinuxItemPatch {
+                base_revision: created.item.revision,
+                folder_id: Some(vault.id.clone()),
+                content_inline: Some("Edited Vault Body".to_string()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .expect("move into vault");
+    assert_eq!(moved.item.encryption_mode, EncryptionMode::E2eeV1);
+
+    ws.lock_vault().expect("lock vault");
+    let locked_restore = ws.restore_item_revision(&created.item.id, 1, "owner");
+    assert!(matches!(
+        locked_restore,
+        Err(LinuxCoreError::VaultLocked(_))
+    ));
+
+    assert!(ws.unlock_vault("vault-restore-pass").expect("unlock vault"));
+    let restored = ws
+        .restore_item_revision(&created.item.id, 1, "owner")
+        .expect("restore revision 1 inside vault");
+    assert_eq!(restored.item.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(restored.item.title, "Plain Original Title");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("Plain Original Secret Body")
+    );
+
+    let verify_storage = Storage::open(&db_path).expect("verify storage");
+    let raw_item = verify_storage
+        .get_item(&created.item.id)
+        .expect("get raw item")
+        .expect("raw item exists");
+    assert_eq!(raw_item.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(raw_item.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(
+        !raw_item
+            .content_inline
+            .as_deref()
+            .unwrap_or("")
+            .contains("Plain Original Secret Body")
+    );
+    assert_eq!(
+        verify_storage
+            .raw_fts_count_for_item(&created.item.id)
+            .expect("fts count"),
+        0
+    );
+
+    let revisions = verify_storage
+        .list_item_revisions(&created.item.id)
+        .expect("list revisions");
+    let latest_rev = revisions
+        .iter()
+        .find(|r| r.revision == restored.item.revision)
+        .expect("latest revision");
+    assert_eq!(latest_rev.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(latest_rev.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(
+        !latest_rev
+            .content_inline
+            .as_deref()
+            .unwrap_or("")
+            .contains("Plain Original Secret Body")
+    );
+
+    let outbox = verify_storage
+        .peek_outbox(100, i64::MAX)
+        .expect("peek outbox");
+    let restore_outbox = outbox
+        .iter()
+        .rfind(|entry| entry.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .expect("outbox entry for restored item");
+    let outbox_data = restore_outbox.data.as_ref().expect("outbox data");
+    assert_eq!(
+        outbox_data.get("encryption_mode").and_then(|v| v.as_str()),
+        Some("e2ee_v1")
+    );
+    assert_eq!(
+        outbox_data.get("title").and_then(|v| v.as_str()),
+        Some(ENCRYPTED_TITLE_PLACEHOLDER)
+    );
+    assert!(
+        !outbox_data
+            .to_string()
+            .contains("Plain Original Secret Body")
+    );
+
+    ws.select_item(Some(&created.item.id))
+        .expect("select restored item");
+    assert_eq!(ws.layout().draft.title_draft, "Plain Original Title");
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "Plain Original Secret Body"
+    );
+
+    ws.lock_vault().expect("lock vault after restore");
+    assert!(ws.layout().draft.locked);
+    assert!(ws.layout().draft.title_draft.is_empty());
+    assert!(ws.layout().draft.content_draft.is_empty());
+    let locked_snap = ws
+        .get_item_snapshot(&created.item.id)
+        .expect("snapshot")
+        .expect("exists");
+    assert!(locked_snap.decryption_locked);
+    assert_eq!(locked_snap.item.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(locked_snap.item.content_inline.is_none());
+}
+
+#[test]
+fn select_item_preserves_and_saves_dirty_drafts_and_aborts_on_save_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    let item_a = ws
+        .create_item(LinuxItemCreate {
+            title: "Note A".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body A".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create A");
+    let item_b = ws
+        .create_item(LinuxItemCreate {
+            title: "Note B".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body B".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create B");
+
+    ws.select_item(Some(&item_a.item.id)).expect("select A");
+    ws.layout_mut().draft.title_draft = "Note A Edited".to_string();
+    ws.layout_mut().draft.content_draft = "Body A Edited".to_string();
+    assert!(ws.layout().draft.is_dirty());
+
+    ws.select_item(Some(&item_a.item.id))
+        .expect("reselect A keeps dirty draft");
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(item_a.item.id.as_str())
+    );
+    assert_eq!(ws.layout().draft.title_draft, "Note A Edited");
+    assert_eq!(ws.layout().draft.content_draft, "Body A Edited");
+    assert!(ws.layout().draft.is_dirty());
+
+    ws.select_item(Some(&item_b.item.id))
+        .expect("switch to B saves A");
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(item_b.item.id.as_str())
+    );
+    assert_eq!(ws.layout().draft.title_draft, "Note B");
+    assert!(!ws.layout().draft.is_dirty());
+
+    let saved_a = ws
+        .get_item(&item_a.item.id)
+        .expect("get A")
+        .expect("A exists");
+    assert_eq!(saved_a.item.title, "Note A Edited");
+    assert_eq!(
+        saved_a.item.content_inline.as_deref(),
+        Some("Body A Edited")
+    );
+
+    ws.layout_mut().draft.title_draft = "Note B Unsaved".to_string();
+    ws.layout_mut().draft.content_draft = "Body B Unsaved".to_string();
+    ws.patch_item(
+        &item_b.item.id,
+        LinuxItemPatch {
+            base_revision: item_b.item.revision,
+            content_inline: Some("Remote B".to_string()),
+            ..Default::default()
+        },
+        "sync",
+    )
+    .expect("concurrent patch on B");
+
+    let switch_err = ws.select_item(Some(&item_a.item.id));
+    assert!(matches!(switch_err, Err(LinuxCoreError::Conflict(_))));
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(item_b.item.id.as_str())
+    );
+    assert_eq!(ws.layout().draft.title_draft, "Note B Unsaved");
+    assert_eq!(ws.layout().draft.content_draft, "Body B Unsaved");
+    assert!(ws.layout().draft.conflict.is_some());
+
+    let resolved_copy = ws
+        .resolve_draft_conflict_as_copy("owner")
+        .expect("resolve conflict copy");
+    assert_eq!(
+        resolved_copy.item.content_inline.as_deref(),
+        Some("Body B Unsaved")
+    );
+
+    ws.select_item(Some(&item_a.item.id))
+        .expect("switch to A after resolving conflict");
+    ws.layout_mut().draft.content_draft = "Body A Must Survive Error".to_string();
+
+    let external_storage = Storage::open(&db_path).expect("open external storage");
+    external_storage
+        .delete_item(&item_a.item.id, true, "sync", 9_999_999)
+        .expect("external hard delete A");
+
+    let not_found_err = ws.select_item(Some(&item_b.item.id));
+    assert!(matches!(not_found_err, Err(LinuxCoreError::NotFound(_))));
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(item_a.item.id.as_str())
+    );
+    assert_eq!(ws.layout().draft.content_draft, "Body A Must Survive Error");
 }

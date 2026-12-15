@@ -489,6 +489,31 @@ impl LinuxWorkspaceState {
         &mut self,
         item_id: Option<&str>,
     ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        self.select_item_with_actor(item_id, "owner")
+    }
+
+    pub fn select_item_with_actor(
+        &mut self,
+        item_id: Option<&str>,
+        actor: &str,
+    ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        if self.layout.draft.selected_item_id.as_deref() == item_id {
+            return match item_id {
+                Some(id) => self.get_item_snapshot(id),
+                None => Ok(None),
+            };
+        }
+
+        match self.save_dirty_draft(actor)? {
+            SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
+            SaveDraftOutcome::ConflictDetected { conflict } => {
+                return Err(LinuxCoreError::Conflict(format!(
+                    "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                    conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                )));
+            }
+        }
+
         let Some(id) = item_id else {
             self.layout.draft.select_none();
             self.layout.reset_cursor_tracking();
@@ -974,6 +999,93 @@ impl LinuxWorkspaceState {
         }
 
         let ts = now_ms();
+        let should_encrypt_plain_rev = (in_vault
+            || existing.encryption_mode == EncryptionMode::E2eeV1)
+            && target_rev.encryption_mode == EncryptionMode::None;
+        if should_encrypt_plain_rev {
+            if in_vault && target_rev.blob_sha256.is_some() {
+                return Err(LinuxCoreError::InvalidInput(
+                    "cannot restore unencrypted blob-backed revision inside a vault folder"
+                        .to_string(),
+                ));
+            }
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                item_id,
+                &target_rev.title,
+                target_rev.content_inline.as_deref(),
+                "vault must be unlocked before restoring into a vault folder",
+            )?;
+            let restored = if existing.deleted_at.is_none() {
+                self.storage.patch_item(
+                    item_id,
+                    ItemPatch {
+                        base_revision: existing.revision,
+                        folder_id: None,
+                        kind: target_rev.kind,
+                        mime_type: target_rev.mime_type,
+                        title: Some(ph),
+                        content_inline: Some(enc_content),
+                        blob_sha256: Some(target_rev.blob_sha256),
+                        metadata: Some(target_rev.metadata),
+                        extracted_text: Some(None),
+                        encryption_mode: Some(EncryptionMode::E2eeV1),
+                        encryption_meta: Some(Some(meta_val)),
+                        ai_index_status: Some(AiIndexStatus::Disabled),
+                        pinned: None,
+                        tags: None,
+                        tag_ids: None,
+                    },
+                    actor,
+                    ts,
+                )?
+            } else {
+                let raw_restored = self
+                    .storage
+                    .restore_item_revision(item_id, revision, actor, ts)?;
+                self.storage.patch_item(
+                    item_id,
+                    ItemPatch {
+                        base_revision: raw_restored.item.revision,
+                        folder_id: None,
+                        kind: None,
+                        mime_type: None,
+                        title: Some(ph),
+                        content_inline: Some(enc_content),
+                        blob_sha256: None,
+                        metadata: None,
+                        extracted_text: Some(None),
+                        encryption_mode: Some(EncryptionMode::E2eeV1),
+                        encryption_meta: Some(Some(meta_val)),
+                        ai_index_status: Some(AiIndexStatus::Disabled),
+                        pinned: None,
+                        tags: None,
+                        tag_ids: None,
+                    },
+                    actor,
+                    ts,
+                )?
+            };
+            self.sync_links_for_item(&restored.item)?;
+            self.update_vault_index_for_detail(
+                &restored,
+                target_rev.title,
+                target_rev.content_inline,
+            )?;
+            self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
+            let view = self.to_item_view_detail(restored)?;
+            self.reload_filtered_items()?;
+            return Ok(view);
+        }
+
+        if target_rev.encryption_mode == EncryptionMode::E2eeV1 {
+            let mut candidate = existing.clone();
+            candidate.title = target_rev.title.clone();
+            candidate.content_inline = target_rev.content_inline.clone();
+            candidate.encryption_mode = target_rev.encryption_mode;
+            candidate.encryption_meta = target_rev.encryption_meta.clone();
+            let _ = self.decrypt_for_view(&candidate)?;
+        }
+
         let restored = self
             .storage
             .restore_item_revision(item_id, revision, actor, ts)?;

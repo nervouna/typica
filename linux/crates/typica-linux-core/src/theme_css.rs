@@ -139,6 +139,11 @@ pub fn generate_gtk_css(theme: &ResolvedTheme) -> String {
     );
     let _ = writeln!(
         css,
+        ".typica-status-banner {{\n  padding: 6px 10px;\n  border-radius: 6px;\n  background-color: {};\n  color: {};\n}}\n.typica-status-error {{\n  background-color: {};\n  color: {};\n  border: 1px solid {};\n}}",
+        s.bg_elevated, s.fg_primary, s.bg_elevated, s.error, s.error
+    );
+    let _ = writeln!(
+        css,
         ".typica-syntax-heading {{ color: {}; font-weight: 700; }}\n.typica-syntax-link {{ color: {}; }}\n.typica-syntax-code {{ color: {}; background-color: {}; font-family: {}; }}\n.typica-syntax-blockquote {{ color: {}; }}",
         syn.heading, syn.link, syn.code, syn.code_bg, mono_fonts, syn.blockquote
     );

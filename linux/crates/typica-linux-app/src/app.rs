@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use libadwaita::prelude::*;
 use typica_keymap::{CommandId, KeymapMode, VimMode};
 use typica_linux_core::{
     ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController, KeyModifiers, LayoutMode,
-    LinuxItemCreate, LinuxWorkspaceState, SecretKeyring,
+    LinuxItemCreate, LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring,
 };
 use typica_model::ItemKind;
 
@@ -50,6 +50,23 @@ fn vim_badge_text(mode: KeymapMode, vim: VimMode) -> &'static str {
     }
 }
 
+struct ProgrammaticEditGuard {
+    flag: Rc<Cell<bool>>,
+}
+
+impl ProgrammaticEditGuard {
+    fn new(flag: Rc<Cell<bool>>) -> Self {
+        flag.set(true);
+        Self { flag }
+    }
+}
+
+impl Drop for ProgrammaticEditGuard {
+    fn drop(&mut self) {
+        self.flag.set(false);
+    }
+}
+
 struct AppContext {
     workspace: LinuxWorkspaceState,
     key_controller: KeyController,
@@ -59,6 +76,7 @@ struct AppContext {
     inner_split: adw::NavigationSplitView,
     sidebar_list: gtk4::ListBox,
     item_list: gtk4::ListBox,
+    status_label: gtk4::Label,
     title_entry: gtk4::Entry,
     editor_view: gtk4::TextView,
     editor_buffer: gtk4::TextBuffer,
@@ -66,7 +84,7 @@ struct AppContext {
     mode_badge: gtk4::Label,
     inspector_box: gtk4::Box,
     inspector_meta_label: gtk4::Label,
-    sync_programmatic_edit: bool,
+    sync_programmatic_edit: Rc<Cell<bool>>,
 }
 
 impl AppContext {
@@ -137,6 +155,9 @@ impl AppContext {
                 }
                 row.set_child(Some(&title_lbl));
                 self.item_list.append(&row);
+                if selected_id == Some(hit.item_id.as_str()) {
+                    self.item_list.select_row(Some(&row));
+                }
             }
             return;
         }
@@ -159,21 +180,44 @@ impl AppContext {
             }
             row.set_child(Some(&lbl));
             self.item_list.append(&row);
+            if selected_id == Some(item.id.as_str()) {
+                self.item_list.select_row(Some(&row));
+            }
         }
     }
 
-    fn sync_editor_from_draft(&mut self) {
-        self.sync_programmatic_edit = true;
-        let locked = self.workspace.layout().draft.locked;
-        let has_item = self.workspace.layout().draft.selected_item_id.is_some();
-        self.title_entry
-            .set_text(&self.workspace.layout().draft.title_draft);
-        self.editor_buffer
-            .set_text(&self.workspace.layout().draft.content_draft);
-        self.title_entry.set_sensitive(has_item && !locked);
-        self.editor_view.set_editable(has_item && !locked);
-        self.sync_programmatic_edit = false;
-        self.refresh_inspector();
+    fn set_error_status(&self, message: &str) {
+        self.status_label.add_css_class("typica-status-error");
+        self.status_label.set_text(message);
+        self.status_label.set_visible(true);
+    }
+
+    fn clear_status(&self) {
+        self.status_label.remove_css_class("typica-status-error");
+        self.status_label.set_text("");
+        self.status_label.set_visible(false);
+    }
+
+    fn sync_editor_from_draft(ctx: &Rc<RefCell<Self>>) {
+        let (title, content, has_item, locked, title_entry, editor_buffer, editor_view, sync_flag) = {
+            let guard = ctx.borrow();
+            guard.refresh_inspector();
+            (
+                guard.workspace.layout().draft.title_draft.clone(),
+                guard.workspace.layout().draft.content_draft.clone(),
+                guard.workspace.layout().draft.selected_item_id.is_some(),
+                guard.workspace.layout().draft.locked,
+                guard.title_entry.clone(),
+                guard.editor_buffer.clone(),
+                guard.editor_view.clone(),
+                guard.sync_programmatic_edit.clone(),
+            )
+        };
+        let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
+        title_entry.set_text(&title);
+        editor_buffer.set_text(&content);
+        title_entry.set_sensitive(has_item && !locked);
+        editor_view.set_editable(has_item && !locked);
     }
 
     fn refresh_inspector(&self) {
@@ -233,14 +277,18 @@ impl AppContext {
         ));
     }
 
-    fn apply_ime_actions(&self, actions: &[ImeAction]) {
+    fn apply_ime_actions(
+        editor_buffer: &gtk4::TextBuffer,
+        im_context: &gtk4::IMMulticontext,
+        actions: &[ImeAction],
+    ) {
         for action in actions {
             match action {
                 ImeAction::CommitText(text) => {
-                    self.editor_buffer.insert_at_cursor(text);
+                    editor_buffer.insert_at_cursor(text);
                 }
                 ImeAction::FlushImPreedit => {
-                    self.im_context.reset();
+                    im_context.reset();
                 }
                 ImeAction::SetInputMethod(_) | ImeAction::ExitVimInsertToNormal => {}
             }
@@ -274,42 +322,88 @@ impl AppContext {
                 let ctx_weak = Rc::downgrade(ctx);
                 present_quick_capture(&parent, move |title, content| {
                     if let Some(ctx_rc) = ctx_weak.upgrade() {
-                        let mut guard = ctx_rc.borrow_mut();
-                        let folder_id = guard.workspace.filter().folder_id.clone();
-                        if let Ok(created) = guard.workspace.create_item(LinuxItemCreate {
-                            title,
-                            kind: ItemKind::Markdown,
-                            content_inline: Some(content),
-                            folder_id,
-                            pinned: false,
-                            tag_names: Vec::new(),
-                            encrypt: false,
-                        }) {
-                            let _ = guard.workspace.select_item(Some(&created.item.id));
-                            guard.sync_editor_from_draft();
-                            guard.refresh_item_list(None);
+                        let should_sync_editor = {
+                            let mut guard = ctx_rc.borrow_mut();
+                            let folder_id = guard.workspace.filter().folder_id.clone();
+                            match guard.workspace.create_item(LinuxItemCreate {
+                                title,
+                                kind: ItemKind::Markdown,
+                                content_inline: Some(content),
+                                folder_id,
+                                pinned: false,
+                                tag_names: Vec::new(),
+                                encrypt: false,
+                            }) {
+                                Ok(created) => {
+                                    match guard.workspace.select_item(Some(&created.item.id)) {
+                                        Ok(_) => {
+                                            guard.clear_status();
+                                            guard.refresh_item_list(None);
+                                            true
+                                        }
+                                        Err(err) => {
+                                            guard.set_error_status(&format!(
+                                                "Created note, but kept current unsaved draft: {err}"
+                                            ));
+                                            guard.refresh_item_list(None);
+                                            false
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    guard
+                                        .set_error_status(&format!("Failed to create note: {err}"));
+                                    false
+                                }
+                            }
+                        };
+                        if should_sync_editor {
+                            Self::sync_editor_from_draft(&ctx_rc);
                         }
                     }
                 });
             }
             CommandId::ItemSave | CommandId::EmacsSaveBuffer => {
                 let mut guard = ctx.borrow_mut();
-                let _ = guard.workspace.save_dirty_draft("owner");
+                match guard.workspace.save_dirty_draft("owner") {
+                    Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {
+                        guard.clear_status();
+                    }
+                    Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
+                        guard.set_error_status(&format!(
+                            "Save conflict on item {} (incoming rev {})",
+                            conflict.item_id, conflict.incoming_revision
+                        ));
+                    }
+                    Err(err) => {
+                        guard.set_error_status(&format!("Failed to save draft: {err}"));
+                    }
+                }
                 guard.refresh_item_list(None);
                 guard.refresh_inspector();
             }
             CommandId::SyncTrigger => {
-                let mut guard = ctx.borrow_mut();
-                let _ = guard.workspace.sync_now();
-                guard.refresh_sidebar();
-                guard.refresh_item_list(None);
-                guard.sync_editor_from_draft();
+                {
+                    let mut guard = ctx.borrow_mut();
+                    match guard.workspace.sync_now() {
+                        Ok(_) => guard.clear_status(),
+                        Err(err) => guard.set_error_status(&format!("Sync failed: {err}")),
+                    }
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                }
+                Self::sync_editor_from_draft(ctx);
             }
             CommandId::AppLockVault => {
-                let mut guard = ctx.borrow_mut();
-                let _ = guard.workspace.lock_vault();
-                guard.sync_editor_from_draft();
-                guard.refresh_item_list(None);
+                {
+                    let mut guard = ctx.borrow_mut();
+                    match guard.workspace.lock_vault() {
+                        Ok(()) => guard.clear_status(),
+                        Err(err) => guard.set_error_status(&format!("Lock vault failed: {err}")),
+                    }
+                    guard.refresh_item_list(None);
+                }
+                Self::sync_editor_from_draft(ctx);
             }
             _ => {}
         }
@@ -397,6 +491,12 @@ pub fn build_application() -> adw::Application {
         detail_header.pack_end(&inspector_btn);
         detail_header.pack_end(&save_btn);
 
+        let status_label = gtk4::Label::new(None);
+        status_label.set_halign(gtk4::Align::Start);
+        status_label.set_wrap(true);
+        status_label.add_css_class("typica-status-banner");
+        status_label.set_visible(false);
+
         let title_entry = gtk4::Entry::new();
         title_entry.set_placeholder_text(Some("Note title"));
         let editor_view = gtk4::TextView::new();
@@ -419,6 +519,7 @@ pub fn build_application() -> adw::Application {
         editor_column.set_margin_bottom(8);
         editor_column.set_margin_start(12);
         editor_column.set_margin_end(12);
+        editor_column.append(&status_label);
         editor_column.append(&title_entry);
         editor_column.append(&editor_scroller);
 
@@ -459,6 +560,7 @@ pub fn build_application() -> adw::Application {
         window.set_content(Some(&outer_split));
 
         let im_context = gtk4::IMMulticontext::new();
+        let sync_programmatic_edit = Rc::new(Cell::new(false));
 
         let ctx = Rc::new(RefCell::new(AppContext {
             workspace,
@@ -469,6 +571,7 @@ pub fn build_application() -> adw::Application {
             inner_split,
             sidebar_list: sidebar_list.clone(),
             item_list: item_list.clone(),
+            status_label,
             title_entry: title_entry.clone(),
             editor_view: editor_view.clone(),
             editor_buffer: editor_buffer.clone(),
@@ -476,17 +579,17 @@ pub fn build_application() -> adw::Application {
             mode_badge,
             inspector_box,
             inspector_meta_label,
-            sync_programmatic_edit: false,
+            sync_programmatic_edit: sync_programmatic_edit.clone(),
         }));
 
         {
             let mut guard = ctx.borrow_mut();
             guard.refresh_sidebar();
             guard.refresh_item_list(None);
-            guard.sync_editor_from_draft();
             guard.update_mode_badge();
             guard.apply_adaptive_layout(1240);
         }
+        AppContext::sync_editor_from_draft(&ctx);
 
         {
             let ctx_ref = ctx.clone();
@@ -524,10 +627,32 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             item_list.connect_row_activated(move |_list, row| {
                 let id = row.widget_name().to_string();
-                let mut guard = ctx_ref.borrow_mut();
-                let _ = guard.workspace.select_item(Some(&id));
-                guard.sync_editor_from_draft();
-                guard.refresh_item_list(None);
+                let should_sync_editor = {
+                    let mut guard = ctx_ref.borrow_mut();
+                    if guard.workspace.layout().draft.selected_item_id.as_deref()
+                        == Some(id.as_str())
+                    {
+                        false
+                    } else {
+                        match guard.workspace.select_item(Some(&id)) {
+                            Ok(_) => {
+                                guard.clear_status();
+                                guard.refresh_item_list(None);
+                                true
+                            }
+                            Err(err) => {
+                                guard.set_error_status(&format!(
+                                    "Could not switch item; unsaved draft preserved: {err}"
+                                ));
+                                guard.refresh_item_list(None);
+                                false
+                            }
+                        }
+                    }
+                };
+                if should_sync_editor {
+                    AppContext::sync_editor_from_draft(&ctx_ref);
+                }
             });
         }
 
@@ -541,24 +666,35 @@ pub fn build_application() -> adw::Application {
 
         {
             let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
             title_entry.connect_changed(move |entry| {
-                let mut guard = ctx_ref.borrow_mut();
-                if !guard.sync_programmatic_edit {
-                    guard.workspace.layout_mut().draft.title_draft = entry.text().to_string();
+                if sync_flag.get() {
+                    return;
                 }
+                ctx_ref
+                    .borrow_mut()
+                    .workspace
+                    .layout_mut()
+                    .draft
+                    .title_draft = entry.text().to_string();
             });
         }
 
         {
             let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
             editor_buffer.connect_changed(move |buf| {
-                let mut guard = ctx_ref.borrow_mut();
-                if !guard.sync_programmatic_edit {
-                    let start = buf.start_iter();
-                    let end = buf.end_iter();
-                    guard.workspace.layout_mut().draft.content_draft =
-                        buf.text(&start, &end, false).to_string();
+                if sync_flag.get() {
+                    return;
                 }
+                let start = buf.start_iter();
+                let end = buf.end_iter();
+                ctx_ref
+                    .borrow_mut()
+                    .workspace
+                    .layout_mut()
+                    .draft
+                    .content_draft = buf.text(&start, &end, false).to_string();
             });
         }
 
@@ -588,20 +724,34 @@ pub fn build_application() -> adw::Application {
         {
             let ctx_ref = ctx.clone();
             im_context.connect_preedit_end(move |_| {
-                let mut guard = ctx_ref.borrow_mut();
-                let outcome = guard.key_controller.on_ime_preedit_end();
-                guard.apply_ime_actions(&outcome.ime_actions);
-                guard.update_mode_badge();
+                let (outcome, editor_buffer, im_context) = {
+                    let mut guard = ctx_ref.borrow_mut();
+                    let outcome = guard.key_controller.on_ime_preedit_end();
+                    guard.update_mode_badge();
+                    (
+                        outcome,
+                        guard.editor_buffer.clone(),
+                        guard.im_context.clone(),
+                    )
+                };
+                AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
             });
         }
 
         {
             let ctx_ref = ctx.clone();
             im_context.connect_commit(move |_, text| {
-                let mut guard = ctx_ref.borrow_mut();
-                let outcome = guard.key_controller.on_ime_commit(text);
-                guard.apply_ime_actions(&outcome.ime_actions);
-                guard.update_mode_badge();
+                let (outcome, editor_buffer, im_context) = {
+                    let mut guard = ctx_ref.borrow_mut();
+                    let outcome = guard.key_controller.on_ime_commit(text);
+                    guard.update_mode_badge();
+                    (
+                        outcome,
+                        guard.editor_buffer.clone(),
+                        guard.im_context.clone(),
+                    )
+                };
+                AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
             });
         }
 
@@ -612,13 +762,13 @@ pub fn build_application() -> adw::Application {
             key_ctrl.connect_key_pressed(move |_ctrl, key, _keycode, state| {
                 let mods = modifiers_from_gdk(state);
                 let keyval = key.into_glib();
-                let outcome = {
+                let (outcome, editor_buffer, im_context) = {
                     let mut guard = ctx_ref.borrow_mut();
                     let out = guard.key_controller.handle_gdk_key(keyval, mods);
-                    guard.apply_ime_actions(&out.ime_actions);
                     guard.update_mode_badge();
-                    out
+                    (out, guard.editor_buffer.clone(), guard.im_context.clone())
                 };
+                AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
                 for inv in &outcome.commands {
                     AppContext::dispatch_command(&ctx_ref, inv.command);
                 }
