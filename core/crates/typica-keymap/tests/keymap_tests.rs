@@ -39,6 +39,12 @@ fn ctrl_bracket() -> KeyEvent {
     KeyEvent::ctrl('[')
 }
 
+fn dispatch_one(engine: &mut KeymapEngine, ev: KeyEvent) -> KeyDispatchResult {
+    let mut results = engine.process_key(ev);
+    assert_eq!(results.len(), 1, "expected 1 result, got {results:?}");
+    results.pop().expect("single result")
+}
+
 fn assert_command(res: KeyDispatchResult, expected: CommandId) -> typica_keymap::CommandInvocation {
     match res.resolution {
         KeyResolution::Command(inv) => {
@@ -81,15 +87,18 @@ fn canonical_command_ids_match_keymap_schema() {
 fn default_keymap_dispatches_standard_shortcuts() {
     let mut engine = KeymapEngine::new(KeymapMode::Default);
 
-    assert_command(engine.process_key(meta('k')), CommandId::NavQuickOpen);
-    assert_command(engine.process_key(meta('n')), CommandId::ItemNew);
-    assert_command(engine.process_key(meta('s')), CommandId::ItemSave);
     assert_command(
-        engine.process_key(meta('e')),
+        dispatch_one(&mut engine, meta('k')),
+        CommandId::NavQuickOpen,
+    );
+    assert_command(dispatch_one(&mut engine, meta('n')), CommandId::ItemNew);
+    assert_command(dispatch_one(&mut engine, meta('s')), CommandId::ItemSave);
+    assert_command(
+        dispatch_one(&mut engine, meta('e')),
         CommandId::EditorTogglePreview,
     );
 
-    let pass = engine.process_key(key('a'));
+    let pass = dispatch_one(&mut engine, key('a'));
     assert!(matches!(pass.resolution, KeyResolution::PassThrough));
     assert_eq!(pass.ime_signal, None);
 }
@@ -99,26 +108,26 @@ fn vim_mode_transitions_and_ime_signals() {
     let mut engine = KeymapEngine::new(KeymapMode::Vim);
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 
-    let res = engine.process_key(key('i'));
+    let res = dispatch_one(&mut engine, key('i'));
     assert_eq!(res.ime_signal, Some(ImeSignal::RestoreSavedInputSource));
     assert_command(res, CommandId::VimEnterInsert);
     assert_eq!(engine.vim().mode(), VimMode::Insert);
 
-    let typed = engine.process_key(key('h'));
+    let typed = dispatch_one(&mut engine, key('h'));
     assert!(matches!(typed.resolution, KeyResolution::PassThrough));
     assert_eq!(typed.ime_signal, None);
 
-    let leave_esc = engine.process_key(esc());
+    let leave_esc = dispatch_one(&mut engine, esc());
     assert_eq!(leave_esc.ime_signal, Some(ImeSignal::SwitchToAsciiAndSave));
     assert_command(leave_esc, CommandId::VimEnterNormal);
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 
-    let reenter = engine.process_key(key('a'));
+    let reenter = dispatch_one(&mut engine, key('a'));
     assert_eq!(reenter.ime_signal, Some(ImeSignal::RestoreSavedInputSource));
     assert_command(reenter, CommandId::VimEnterInsertAfter);
     assert_eq!(engine.vim().mode(), VimMode::Insert);
 
-    let leave_ctrl_bracket = engine.process_key(ctrl_bracket());
+    let leave_ctrl_bracket = dispatch_one(&mut engine, ctrl_bracket());
     assert_eq!(
         leave_ctrl_bracket.ime_signal,
         Some(ImeSignal::SwitchToAsciiAndSave)
@@ -126,17 +135,17 @@ fn vim_mode_transitions_and_ime_signals() {
     assert_command(leave_ctrl_bracket, CommandId::VimEnterNormal);
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 
-    let no_ime_on_normal_esc = engine.process_key(esc());
+    let no_ime_on_normal_esc = dispatch_one(&mut engine, esc());
     assert_eq!(no_ime_on_normal_esc.ime_signal, None);
 
-    engine.process_key(key('v'));
+    dispatch_one(&mut engine, key('v'));
     assert_eq!(engine.vim().mode(), VimMode::Visual);
-    engine.process_key(esc());
+    dispatch_one(&mut engine, esc());
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 
-    engine.process_key(key('V'));
+    dispatch_one(&mut engine, key('V'));
     assert_eq!(engine.vim().mode(), VimMode::VisualLine);
-    engine.process_key(ctrl_bracket());
+    dispatch_one(&mut engine, ctrl_bracket());
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 }
 
@@ -145,55 +154,70 @@ fn vim_counts_motions_operators_text_objects_and_registers() {
     let mut engine = KeymapEngine::new(KeymapMode::Vim);
 
     assert!(matches!(
-        engine.process_key(key('3')).resolution,
+        dispatch_one(&mut engine, key('3')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let move_res = assert_command(engine.process_key(key('j')), CommandId::VimMoveDown);
+    let move_res = assert_command(dispatch_one(&mut engine, key('j')), CommandId::VimMoveDown);
     assert_eq!(move_res.count, 3);
 
     assert!(matches!(
-        engine.process_key(key('1')).resolution,
+        dispatch_one(&mut engine, key('1')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('0')).resolution,
+        dispatch_one(&mut engine, key('0')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let goto_line = assert_command(engine.process_key(key('G')), CommandId::VimMoveLineNumber);
+    let goto_line = assert_command(
+        dispatch_one(&mut engine, key('G')),
+        CommandId::VimMoveLineNumber,
+    );
     assert_eq!(goto_line.count, 10);
     assert_eq!(
         goto_line.target,
         Some(CommandTarget::Motion(VimMotion::LineNumber(10)))
     );
 
-    assert_command(engine.process_key(key('0')), CommandId::VimMoveLineStart);
+    assert_command(
+        dispatch_one(&mut engine, key('0')),
+        CommandId::VimMoveLineStart,
+    );
 
     assert!(matches!(
-        engine.process_key(key('g')).resolution,
+        dispatch_one(&mut engine, key('g')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(engine.process_key(key('g')), CommandId::VimMoveDocStart);
+    assert_command(
+        dispatch_one(&mut engine, key('g')),
+        CommandId::VimMoveDocStart,
+    );
 
     assert!(matches!(
-        engine.process_key(key('f')).resolution,
+        dispatch_one(&mut engine, key('f')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let find_char = assert_command(engine.process_key(key('x')), CommandId::VimFindCharForward);
+    let find_char = assert_command(
+        dispatch_one(&mut engine, key('x')),
+        CommandId::VimFindCharForward,
+    );
     assert_eq!(find_char.char_arg, Some('x'));
 
     assert!(matches!(
-        engine.process_key(key('2')).resolution,
+        dispatch_one(&mut engine, key('2')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('d')).resolution,
+        dispatch_one(&mut engine, key('d')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('3')).resolution,
+        dispatch_one(&mut engine, key('3')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let del_words = assert_command(engine.process_key(key('w')), CommandId::VimDeleteMotion);
+    let del_words = assert_command(
+        dispatch_one(&mut engine, key('w')),
+        CommandId::VimDeleteMotion,
+    );
     assert_eq!(del_words.count, 6);
     assert_eq!(del_words.operator, Some(VimOperator::Delete));
     assert_eq!(
@@ -202,14 +226,14 @@ fn vim_counts_motions_operators_text_objects_and_registers() {
     );
 
     assert!(matches!(
-        engine.process_key(key('c')).resolution,
+        dispatch_one(&mut engine, key('c')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('i')).resolution,
+        dispatch_one(&mut engine, key('i')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let change_inner_word = engine.process_key(key('w'));
+    let change_inner_word = dispatch_one(&mut engine, key('w'));
     assert_eq!(
         change_inner_word.ime_signal,
         Some(ImeSignal::RestoreSavedInputSource)
@@ -224,21 +248,21 @@ fn vim_counts_motions_operators_text_objects_and_registers() {
         }))
     );
     assert_eq!(engine.vim().mode(), VimMode::Insert);
-    engine.process_key(esc());
+    dispatch_one(&mut engine, esc());
 
     assert!(matches!(
-        engine.process_key(key('"')).resolution,
+        dispatch_one(&mut engine, key('"')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('a')).resolution,
+        dispatch_one(&mut engine, key('a')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('y')).resolution,
+        dispatch_one(&mut engine, key('y')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let yank_reg = assert_command(engine.process_key(key('y')), CommandId::VimYankLine);
+    let yank_reg = assert_command(dispatch_one(&mut engine, key('y')), CommandId::VimYankLine);
     assert_eq!(yank_reg.register, Some('a'));
 
     engine.vim_mut().set_register(
@@ -254,14 +278,14 @@ fn vim_counts_motions_operators_text_objects_and_registers() {
     );
 
     assert!(matches!(
-        engine.process_key(key('"')).resolution,
+        dispatch_one(&mut engine, key('"')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('a')).resolution,
+        dispatch_one(&mut engine, key('a')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let put_reg = assert_command(engine.process_key(key('p')), CommandId::VimPutAfter);
+    let put_reg = assert_command(dispatch_one(&mut engine, key('p')), CommandId::VimPutAfter);
     assert_eq!(put_reg.register, Some('a'));
     assert_eq!(put_reg.text_arg.as_deref(), Some("hello\n"));
 }
@@ -270,94 +294,130 @@ fn vim_counts_motions_operators_text_objects_and_registers() {
 fn vim_command_mode_and_visual_operators() {
     let mut engine = KeymapEngine::new(KeymapMode::Vim);
 
-    assert_command(engine.process_key(key(':')), CommandId::VimEnterCommand);
+    assert_command(
+        dispatch_one(&mut engine, key(':')),
+        CommandId::VimEnterCommand,
+    );
     assert_eq!(engine.vim().mode(), VimMode::Command);
 
     assert!(matches!(
-        engine.process_key(key('w')).resolution,
+        dispatch_one(&mut engine, key('w')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('q')).resolution,
+        dispatch_one(&mut engine, key('q')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(backspace()).resolution,
+        dispatch_one(&mut engine, backspace()).resolution,
         KeyResolution::Pending { .. }
     ));
     assert_eq!(engine.vim().command_buffer(), "w");
 
-    let ex = assert_command(engine.process_key(enter()), CommandId::VimExCommand);
+    let ex = assert_command(dispatch_one(&mut engine, enter()), CommandId::VimExCommand);
     assert_eq!(ex.text_arg.as_deref(), Some("w"));
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 
-    engine.process_key(key('V'));
+    dispatch_one(&mut engine, key('V'));
     assert_eq!(engine.vim().mode(), VimMode::VisualLine);
-    let vis_yank = assert_command(engine.process_key(key('y')), CommandId::VimYankMotion);
+    let vis_yank = assert_command(
+        dispatch_one(&mut engine, key('y')),
+        CommandId::VimYankMotion,
+    );
     assert_eq!(vis_yank.operator, Some(VimOperator::Yank));
     assert_eq!(vis_yank.target, Some(CommandTarget::Line));
     assert_eq!(engine.vim().mode(), VimMode::Normal);
 
-    assert_command(engine.process_key(ctrl('r')), CommandId::VimRedo);
+    assert_command(dispatch_one(&mut engine, ctrl('r')), CommandId::VimRedo);
 }
 
 #[test]
 fn emacs_chords_navigation_editing_and_mark_ring() {
     let mut engine = KeymapEngine::new(KeymapMode::Emacs);
 
-    assert_command(engine.process_key(ctrl('n')), CommandId::EmacsMoveNextLine);
-    assert_command(engine.process_key(ctrl('p')), CommandId::EmacsMovePrevLine);
     assert_command(
-        engine.process_key(ctrl('f')),
+        dispatch_one(&mut engine, ctrl('n')),
+        CommandId::EmacsMoveNextLine,
+    );
+    assert_command(
+        dispatch_one(&mut engine, ctrl('p')),
+        CommandId::EmacsMovePrevLine,
+    );
+    assert_command(
+        dispatch_one(&mut engine, ctrl('f')),
         CommandId::EmacsMoveForwardChar,
     );
     assert_command(
-        engine.process_key(ctrl('b')),
+        dispatch_one(&mut engine, ctrl('b')),
         CommandId::EmacsMoveBackwardChar,
     );
-    assert_command(engine.process_key(ctrl('a')), CommandId::EmacsMoveLineStart);
-    assert_command(engine.process_key(ctrl('e')), CommandId::EmacsMoveLineEnd);
-    assert_command(engine.process_key(ctrl('k')), CommandId::EmacsKillLine);
-    assert_command(engine.process_key(ctrl('y')), CommandId::EmacsYank);
     assert_command(
-        engine.process_key(alt('x')),
+        dispatch_one(&mut engine, ctrl('a')),
+        CommandId::EmacsMoveLineStart,
+    );
+    assert_command(
+        dispatch_one(&mut engine, ctrl('e')),
+        CommandId::EmacsMoveLineEnd,
+    );
+    assert_command(
+        dispatch_one(&mut engine, ctrl('k')),
+        CommandId::EmacsKillLine,
+    );
+    assert_command(dispatch_one(&mut engine, ctrl('y')), CommandId::EmacsYank);
+    assert_command(
+        dispatch_one(&mut engine, alt('x')),
         CommandId::EmacsExecuteExtendedCommand,
     );
     assert_command(
-        engine.process_key(alt('f')),
+        dispatch_one(&mut engine, alt('f')),
         CommandId::EmacsMoveForwardWord,
     );
     assert_command(
-        engine.process_key(alt('b')),
+        dispatch_one(&mut engine, alt('b')),
         CommandId::EmacsMoveBackwardWord,
     );
 
     assert!(matches!(
-        engine.process_key(ctrl('x')).resolution,
+        dispatch_one(&mut engine, ctrl('x')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(engine.process_key(ctrl('s')), CommandId::EmacsSaveBuffer);
+    assert_command(
+        dispatch_one(&mut engine, ctrl('s')),
+        CommandId::EmacsSaveBuffer,
+    );
 
     assert!(matches!(
-        engine.process_key(ctrl('x')).resolution,
+        dispatch_one(&mut engine, ctrl('x')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(engine.process_key(ctrl('f')), CommandId::EmacsFindFile);
+    assert_command(
+        dispatch_one(&mut engine, ctrl('f')),
+        CommandId::EmacsFindFile,
+    );
 
     assert!(matches!(
-        engine.process_key(ctrl('c')).resolution,
+        dispatch_one(&mut engine, ctrl('c')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(engine.process_key(key('p')), CommandId::EmacsTogglePreview);
+    assert_command(
+        dispatch_one(&mut engine, key('p')),
+        CommandId::EmacsTogglePreview,
+    );
 
     assert!(matches!(
-        engine.process_key(ctrl('x')).resolution,
+        dispatch_one(&mut engine, ctrl('x')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(engine.process_key(ctrl('g')), CommandId::EmacsKeyboardQuit);
+    assert_command(
+        dispatch_one(&mut engine, ctrl('g')),
+        CommandId::EmacsKeyboardQuit,
+    );
 
     let set_mark_event = KeyEvent::new(KeyCode::Space, Modifiers::CTRL);
-    assert_command(engine.process_key(set_mark_event), CommandId::EmacsSetMark);
+    assert_command(
+        dispatch_one(&mut engine, set_mark_event),
+        CommandId::EmacsSetMark,
+    );
     engine.emacs_mut().mark_ring_mut().push(10);
     engine.emacs_mut().mark_ring_mut().push(42);
     assert!(engine.emacs().mark_ring().is_region_active());
@@ -370,22 +430,28 @@ fn emacs_chords_navigation_editing_and_mark_ring() {
     assert_eq!(engine.emacs().mark_ring().current(), Some(88));
 
     assert!(matches!(
-        engine.process_key(ctrl('u')).resolution,
+        dispatch_one(&mut engine, ctrl('u')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(engine.process_key(set_mark_event), CommandId::EmacsPopMark);
+    assert_command(
+        dispatch_one(&mut engine, set_mark_event),
+        CommandId::EmacsPopMark,
+    );
     assert_eq!(engine.emacs_mut().mark_ring_mut().pop(), Some(88));
     assert_eq!(engine.emacs().mark_ring().current(), Some(10));
 
     assert!(matches!(
-        engine.process_key(ctrl('u')).resolution,
+        dispatch_one(&mut engine, ctrl('u')).resolution,
         KeyResolution::Pending { .. }
     ));
     assert!(matches!(
-        engine.process_key(key('5')).resolution,
+        dispatch_one(&mut engine, key('5')).resolution,
         KeyResolution::Pending { .. }
     ));
-    let repeated = assert_command(engine.process_key(ctrl('n')), CommandId::EmacsMoveNextLine);
+    let repeated = assert_command(
+        dispatch_one(&mut engine, ctrl('n')),
+        CommandId::EmacsMoveNextLine,
+    );
     assert_eq!(repeated.count, 5);
 }
 
@@ -423,41 +489,52 @@ fn custom_keymap_override_precedence_and_layering() {
     let mut vim_engine = KeymapEngine::with_overrides(KeymapMode::Vim, overrides.clone())
         .expect("engine initializes");
 
-    let disabled_res = vim_engine.process_key(meta('e'));
+    let disabled_res = dispatch_one(&mut vim_engine, meta('e'));
     assert!(matches!(
         disabled_res.resolution,
         KeyResolution::PassThrough
     ));
 
     assert!(matches!(
-        vim_engine
-            .process_key(KeyEvent::new(KeyCode::Space, Modifiers::NONE))
-            .resolution,
+        dispatch_one(
+            &mut vim_engine,
+            KeyEvent::new(KeyCode::Space, Modifiers::NONE)
+        )
+        .resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(vim_engine.process_key(key('f')), CommandId::NavQuickOpen);
-
-    assert_command(vim_engine.process_key(key('j')), CommandId::VimMoveUp);
     assert_command(
-        vim_engine.process_key(ctrl('l')),
+        dispatch_one(&mut vim_engine, key('f')),
+        CommandId::NavQuickOpen,
+    );
+
+    assert_command(
+        dispatch_one(&mut vim_engine, key('j')),
+        CommandId::VimMoveUp,
+    );
+    assert_command(
+        dispatch_one(&mut vim_engine, ctrl('l')),
         CommandId::EditorInsertLink,
     );
 
-    let enter_ins = vim_engine.process_key(key('i'));
+    let enter_ins = dispatch_one(&mut vim_engine, key('i'));
     assert_eq!(enter_ins.ime_signal, None);
     assert_eq!(vim_engine.vim().mode(), VimMode::Insert);
 
     assert!(matches!(
-        vim_engine.process_key(key('j')).resolution,
+        dispatch_one(&mut vim_engine, key('j')).resolution,
         KeyResolution::Pending { .. }
     ));
-    assert_command(vim_engine.process_key(key('k')), CommandId::VimEnterNormal);
+    assert_command(
+        dispatch_one(&mut vim_engine, key('k')),
+        CommandId::VimEnterNormal,
+    );
     assert_eq!(vim_engine.vim().mode(), VimMode::Normal);
 
     let mut emacs_engine =
         KeymapEngine::with_overrides(KeymapMode::Emacs, overrides).expect("emacs engine");
     assert_command(
-        emacs_engine.process_key(ctrl('l')),
+        dispatch_one(&mut emacs_engine, ctrl('l')),
         CommandId::NavToggleSidebar,
     );
 
@@ -466,4 +543,263 @@ fn custom_keymap_override_precedence_and_layering() {
         KeymapOverrides::from_json_str(bad_cmd),
         Err(KeymapError::InvalidJson(_))
     ));
+}
+
+#[test]
+fn override_mismatch_flushes_buffered_keys_and_ime_signals_in_order() {
+    let overrides_json = r#"{
+      "version": 1,
+      "imeAutoSwitch": true,
+      "presets": {
+        "vim": {
+          "normal": [
+            { "keys": "i x", "command": "nav.quick_open" }
+          ],
+          "insert": [
+            { "keys": "j k", "command": "vim.enter_normal" }
+          ]
+        }
+      }
+    }"#;
+    let overrides = KeymapOverrides::from_json_str(overrides_json).expect("valid overrides");
+    let mut engine = KeymapEngine::with_overrides(KeymapMode::Vim, overrides).expect("engine");
+
+    let pending_i = dispatch_one(&mut engine, key('i'));
+    assert!(matches!(
+        pending_i.resolution,
+        KeyResolution::Pending { .. }
+    ));
+
+    let flushed_normal = engine.process_key(key('h'));
+    assert_eq!(flushed_normal.len(), 2);
+    assert_eq!(
+        flushed_normal[0].ime_signal,
+        Some(ImeSignal::RestoreSavedInputSource)
+    );
+    assert_eq!(flushed_normal[0].event, Some(key('i')));
+    assert_command(flushed_normal[0].clone(), CommandId::VimEnterInsert);
+    assert!(matches!(
+        flushed_normal[1].resolution,
+        KeyResolution::PassThrough
+    ));
+    assert_eq!(flushed_normal[1].event, Some(key('h')));
+    assert_eq!(engine.vim().mode(), VimMode::Insert);
+
+    let pending_j = dispatch_one(&mut engine, key('j'));
+    assert!(matches!(
+        pending_j.resolution,
+        KeyResolution::Pending { .. }
+    ));
+
+    let flushed_just = engine.process_key(key('u'));
+    assert_eq!(flushed_just.len(), 2);
+    assert!(matches!(
+        flushed_just[0].resolution,
+        KeyResolution::PassThrough
+    ));
+    assert_eq!(flushed_just[0].event, Some(key('j')));
+    assert!(matches!(
+        flushed_just[1].resolution,
+        KeyResolution::PassThrough
+    ));
+    assert_eq!(flushed_just[1].event, Some(key('u')));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('s')).resolution,
+        KeyResolution::PassThrough
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('t')).resolution,
+        KeyResolution::PassThrough
+    ));
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('j')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let j_then_j = engine.process_key(key('j'));
+    assert_eq!(j_then_j.len(), 2);
+    assert!(matches!(j_then_j[0].resolution, KeyResolution::PassThrough));
+    assert_eq!(j_then_j[0].event, Some(key('j')));
+    assert!(matches!(
+        j_then_j[1].resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let exit_insert = dispatch_one(&mut engine, key('k'));
+    assert_eq!(
+        exit_insert.ime_signal,
+        Some(ImeSignal::SwitchToAsciiAndSave)
+    );
+    assert_command(exit_insert, CommandId::VimEnterNormal);
+    assert_eq!(engine.vim().mode(), VimMode::Normal);
+}
+
+#[test]
+fn disabled_multi_key_sequences_are_suppressed() {
+    let overrides_json = r#"{
+      "version": 1,
+      "disabled": [
+        { "keys": "C-x C-s", "when": "emacs" }
+      ]
+    }"#;
+    let overrides = KeymapOverrides::from_json_str(overrides_json).expect("valid overrides");
+    let mut engine = KeymapEngine::with_overrides(KeymapMode::Emacs, overrides).expect("engine");
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let second = dispatch_one(&mut engine, ctrl('s'));
+    assert!(matches!(second.resolution, KeyResolution::PassThrough));
+    assert_eq!(engine.emacs().prefix(), typica_keymap::EmacsPrefix::Idle);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let find_file = engine.process_key(ctrl('f'));
+    assert_eq!(find_file.len(), 2);
+    assert!(matches!(
+        find_file[0].resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert_command(find_file[1].clone(), CommandId::EmacsFindFile);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('u')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, ctrl('x')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let after_cu = dispatch_one(&mut engine, ctrl('s'));
+    assert!(matches!(after_cu.resolution, KeyResolution::PassThrough));
+    assert_eq!(engine.emacs().prefix(), typica_keymap::EmacsPrefix::Idle);
+}
+
+#[test]
+fn vim_change_overrides_enter_insert_mode_with_ime_signal() {
+    let overrides_json = r#"{
+      "version": 1,
+      "imeAutoSwitch": true,
+      "presets": {
+        "vim": {
+          "normal": [
+            { "keys": "S", "command": "vim.change_line" },
+            { "keys": "Q", "command": "vim.change_to_line_end" }
+          ]
+        }
+      }
+    }"#;
+    let overrides = KeymapOverrides::from_json_str(overrides_json).expect("valid overrides");
+    let mut engine = KeymapEngine::with_overrides(KeymapMode::Vim, overrides).expect("engine");
+
+    let res_line = dispatch_one(&mut engine, key('S'));
+    assert_eq!(
+        res_line.ime_signal,
+        Some(ImeSignal::RestoreSavedInputSource)
+    );
+    assert_command(res_line, CommandId::VimChangeLine);
+    assert_eq!(engine.vim().mode(), VimMode::Insert);
+
+    dispatch_one(&mut engine, esc());
+    assert_eq!(engine.vim().mode(), VimMode::Normal);
+
+    let res_eol = dispatch_one(&mut engine, key('Q'));
+    assert_eq!(res_eol.ime_signal, Some(ImeSignal::RestoreSavedInputSource));
+    assert_command(res_eol, CommandId::VimChangeToLineEnd);
+    assert_eq!(engine.vim().mode(), VimMode::Insert);
+}
+
+#[test]
+fn vim_find_and_replace_accept_space_events() {
+    let mut engine = KeymapEngine::new(KeymapMode::Vim);
+    let space = KeyEvent::new(KeyCode::Space, Modifiers::NONE);
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('f')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let find_space = assert_command(
+        dispatch_one(&mut engine, space),
+        CommandId::VimFindCharForward,
+    );
+    assert_eq!(find_space.char_arg, Some(' '));
+    assert_eq!(
+        find_space.target,
+        Some(CommandTarget::Motion(VimMotion::FindCharForward(' ')))
+    );
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('t')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let till_space = assert_command(
+        dispatch_one(&mut engine, space),
+        CommandId::VimTillCharForward,
+    );
+    assert_eq!(till_space.char_arg, Some(' '));
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('F')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let find_back_space = assert_command(
+        dispatch_one(&mut engine, space),
+        CommandId::VimFindCharBackward,
+    );
+    assert_eq!(find_back_space.char_arg, Some(' '));
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('T')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let till_back_space = assert_command(
+        dispatch_one(&mut engine, space),
+        CommandId::VimTillCharBackward,
+    );
+    assert_eq!(till_back_space.char_arg, Some(' '));
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('r')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let replace_space = assert_command(dispatch_one(&mut engine, space), CommandId::VimReplaceChar);
+    assert_eq!(replace_space.char_arg, Some(' '));
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('d')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('f')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let df_space = assert_command(dispatch_one(&mut engine, space), CommandId::VimDeleteMotion);
+    assert_eq!(df_space.char_arg, Some(' '));
+    assert_eq!(
+        df_space.target,
+        Some(CommandTarget::Motion(VimMotion::FindCharForward(' ')))
+    );
+
+    assert!(matches!(
+        dispatch_one(&mut engine, key('c')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('t')).resolution,
+        KeyResolution::Pending { .. }
+    ));
+    let ct_space_res = dispatch_one(&mut engine, space);
+    assert_eq!(
+        ct_space_res.ime_signal,
+        Some(ImeSignal::RestoreSavedInputSource)
+    );
+    let ct_space = assert_command(ct_space_res, CommandId::VimChangeMotion);
+    assert_eq!(ct_space.char_arg, Some(' '));
+    assert_eq!(
+        ct_space.target,
+        Some(CommandTarget::Motion(VimMotion::TillCharForward(' ')))
+    );
+    assert_eq!(engine.vim().mode(), VimMode::Insert);
 }

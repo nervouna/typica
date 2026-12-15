@@ -17,7 +17,7 @@ pub struct KeymapEngine {
     default_engine: DefaultEngine,
     vim_engine: VimEngine,
     emacs_engine: EmacsEngine,
-    pending_override_keys: Vec<KeyEvent>,
+    pending_keys: Vec<KeyEvent>,
 }
 
 impl KeymapEngine {
@@ -33,7 +33,7 @@ impl KeymapEngine {
             default_engine: DefaultEngine::new(),
             vim_engine: VimEngine::new(true),
             emacs_engine: EmacsEngine::new(),
-            pending_override_keys: Vec::new(),
+            pending_keys: Vec::new(),
         }
     }
 
@@ -50,7 +50,7 @@ impl KeymapEngine {
             default_engine: DefaultEngine::new(),
             vim_engine: VimEngine::new(ime_auto),
             emacs_engine: EmacsEngine::new(),
-            pending_override_keys: Vec::new(),
+            pending_keys: Vec::new(),
         })
     }
 
@@ -61,7 +61,7 @@ impl KeymapEngine {
     pub fn set_mode(&mut self, mode: KeymapMode) {
         if self.mode != mode {
             self.mode = mode;
-            self.pending_override_keys.clear();
+            self.pending_keys.clear();
             self.vim_engine.reset();
             self.emacs_engine.reset();
         }
@@ -77,7 +77,7 @@ impl KeymapEngine {
             .set_ime_auto_switch(overrides.ime_auto_switch);
         self.overrides = overrides;
         self.compiled = compiled;
-        self.pending_override_keys.clear();
+        self.pending_keys.clear();
         Ok(())
     }
 
@@ -160,6 +160,66 @@ impl KeymapEngine {
             .any(|d| d.sequence == seq && self.context_matches(d.when))
     }
 
+    fn longest_disabled_prefix(&self, seq: &[KeyEvent]) -> Option<usize> {
+        (1..=seq.len())
+            .rev()
+            .find(|&len| self.is_disabled(&seq[..len]))
+    }
+
+    fn match_override(&self, seq: &[KeyEvent]) -> (Option<CompiledBinding>, bool) {
+        let mut exact_match: Option<CompiledBinding> = None;
+        let mut has_prefix_match = false;
+        for layer in self.candidate_override_layers() {
+            for binding in layer {
+                if !self.context_matches(binding.when) {
+                    continue;
+                }
+                if binding.sequence == seq {
+                    if exact_match.is_none() {
+                        exact_match = Some(binding.clone());
+                    }
+                } else if binding.sequence.len() > seq.len() && binding.sequence.starts_with(seq) {
+                    has_prefix_match = true;
+                }
+            }
+        }
+        (exact_match, has_prefix_match)
+    }
+
+    fn match_disabled(&self, seq: &[KeyEvent]) -> (bool, bool) {
+        let mut exact = false;
+        let mut has_prefix = false;
+        for disabled in &self.compiled.disabled {
+            if !self.context_matches(disabled.when) {
+                continue;
+            }
+            if disabled.sequence == seq {
+                exact = true;
+            } else if disabled.sequence.len() > seq.len() && disabled.sequence.starts_with(seq) {
+                has_prefix = true;
+            }
+        }
+        (exact, has_prefix)
+    }
+
+    fn is_vim_or_emacs_idle(&self) -> bool {
+        match self.mode {
+            KeymapMode::Default => true,
+            KeymapMode::Vim => self.vim_engine.pending_display().is_empty(),
+            KeymapMode::Emacs => {
+                matches!(self.emacs_engine.prefix(), crate::emacs::EmacsPrefix::Idle)
+            }
+        }
+    }
+
+    fn pending_hint(&self) -> String {
+        self.pending_keys
+            .iter()
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn sync_vim_state_for_override(&mut self, command: CommandId) -> Option<ImeSignal> {
         if self.mode != KeymapMode::Vim {
             return None;
@@ -172,7 +232,10 @@ impl KeymapEngine {
             | CommandId::VimEnterInsertLineStart
             | CommandId::VimEnterInsertLineEnd
             | CommandId::VimOpenLineBelow
-            | CommandId::VimOpenLineAbove => Some(VimMode::Insert),
+            | CommandId::VimOpenLineAbove
+            | CommandId::VimChangeMotion
+            | CommandId::VimChangeLine
+            | CommandId::VimChangeToLineEnd => Some(VimMode::Insert),
             CommandId::VimEnterVisual => Some(VimMode::Visual),
             CommandId::VimEnterVisualLine => Some(VimMode::VisualLine),
             CommandId::VimEnterCommand => Some(VimMode::Command),
@@ -203,69 +266,7 @@ impl KeymapEngine {
         }
     }
 
-    pub fn process_key(&mut self, event: KeyEvent) -> KeyDispatchResult {
-        let ev = event.normalized();
-        let mut candidate_seq = self.pending_override_keys.clone();
-        candidate_seq.push(ev);
-
-        let mut exact_match: Option<CompiledBinding> = None;
-        let mut has_prefix_match = false;
-
-        let vim_or_emacs_idle = match self.mode {
-            KeymapMode::Default => true,
-            KeymapMode::Vim => self.vim_engine.pending_display().is_empty(),
-            KeymapMode::Emacs => {
-                matches!(self.emacs_engine.prefix(), crate::emacs::EmacsPrefix::Idle)
-            }
-        };
-
-        if vim_or_emacs_idle || !self.pending_override_keys.is_empty() {
-            for layer in self.candidate_override_layers() {
-                for binding in layer {
-                    if !self.context_matches(binding.when) {
-                        continue;
-                    }
-                    if binding.sequence == candidate_seq {
-                        if exact_match.is_none() {
-                            exact_match = Some(binding.clone());
-                        }
-                    } else if binding.sequence.starts_with(&candidate_seq) {
-                        has_prefix_match = true;
-                    }
-                }
-            }
-        }
-
-        if has_prefix_match && exact_match.is_none() {
-            self.pending_override_keys.push(ev);
-            let hint = self
-                .pending_override_keys
-                .iter()
-                .map(|k| k.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
-            return KeyDispatchResult::pending(hint);
-        }
-
-        if let Some(binding) = exact_match {
-            self.pending_override_keys.clear();
-            let ime = self.sync_vim_state_for_override(binding.command);
-            let mut inv = CommandInvocation::simple(binding.command);
-            inv.args = binding.args;
-            return KeyDispatchResult::command_with_ime(inv, ime);
-        }
-
-        if !self.pending_override_keys.is_empty() {
-            let buffered = std::mem::take(&mut self.pending_override_keys);
-            for prev in buffered {
-                let _ = self.dispatch_underlying(prev);
-            }
-        }
-
-        if self.is_disabled(&[ev]) {
-            return KeyDispatchResult::pass_through();
-        }
-
+    fn dispatch_underlying_with_fallback(&mut self, ev: KeyEvent) -> KeyDispatchResult {
         let res = self.dispatch_underlying(ev);
         if matches!(res.resolution, KeyResolution::PassThrough)
             && self.mode != KeymapMode::Default
@@ -276,5 +277,120 @@ impl KeymapEngine {
             return self.default_engine.handle_key(ev);
         }
         res
+    }
+
+    fn replay_events(
+        &mut self,
+        events: &[KeyEvent],
+        emit_final_pending: bool,
+        out: &mut Vec<KeyDispatchResult>,
+    ) {
+        for (idx, &ev) in events.iter().enumerate() {
+            let is_last = idx + 1 == events.len();
+            self.process_event_into(ev, emit_final_pending && is_last, out);
+        }
+    }
+
+    fn process_event_into(
+        &mut self,
+        ev: KeyEvent,
+        emit_pending: bool,
+        out: &mut Vec<KeyDispatchResult>,
+    ) {
+        let mut candidate_seq = self.pending_keys.clone();
+        candidate_seq.push(ev);
+
+        let check_sequences = self.is_vim_or_emacs_idle() || !self.pending_keys.is_empty();
+        let (exact_override, has_override_prefix) = if check_sequences {
+            self.match_override(&candidate_seq)
+        } else {
+            (None, false)
+        };
+        let (exact_disabled, has_disabled_prefix) = if check_sequences {
+            self.match_disabled(&candidate_seq)
+        } else {
+            (false, false)
+        };
+
+        if has_override_prefix && exact_override.is_none() {
+            self.pending_keys.push(ev);
+            if emit_pending {
+                out.push(KeyDispatchResult::pending(self.pending_hint()).with_event(ev));
+            }
+            return;
+        }
+
+        if let Some(binding) = exact_override {
+            self.pending_keys.clear();
+            let ime = self.sync_vim_state_for_override(binding.command);
+            let mut inv = CommandInvocation::simple(binding.command);
+            inv.args = binding.args;
+            out.push(KeyDispatchResult::command_with_ime(inv, ime).with_event(ev));
+            return;
+        }
+
+        if has_disabled_prefix && !exact_disabled {
+            self.pending_keys.push(ev);
+            if emit_pending {
+                out.push(KeyDispatchResult::pending(self.pending_hint()).with_event(ev));
+            }
+            return;
+        }
+
+        if exact_disabled {
+            self.pending_keys.clear();
+            out.push(KeyDispatchResult::pass_through().with_event(ev));
+            return;
+        }
+
+        if !self.pending_keys.is_empty() {
+            if let Some(disabled_len) = self.longest_disabled_prefix(&self.pending_keys) {
+                let drained: Vec<KeyEvent> = self.pending_keys.drain(..disabled_len).collect();
+                let last_ev = *drained.last().expect("non-empty disabled prefix");
+                out.push(KeyDispatchResult::pass_through().with_event(last_ev));
+                let mut tail = std::mem::take(&mut self.pending_keys);
+                tail.push(ev);
+                self.replay_events(&tail, emit_pending, out);
+                return;
+            }
+
+            let first = self.pending_keys.remove(0);
+            let mut tail = std::mem::take(&mut self.pending_keys);
+            tail.push(ev);
+            if self.is_disabled(&[first]) {
+                out.push(KeyDispatchResult::pass_through().with_event(first));
+            } else {
+                out.push(
+                    self.dispatch_underlying_with_fallback(first)
+                        .with_event(first),
+                );
+            }
+            self.replay_events(&tail, emit_pending, out);
+            return;
+        }
+
+        if self.mode == KeymapMode::Emacs {
+            let emacs_prefix = match self.emacs_engine.prefix() {
+                crate::emacs::EmacsPrefix::CtrlX => Some(KeyEvent::ctrl('x')),
+                crate::emacs::EmacsPrefix::CtrlC => Some(KeyEvent::ctrl('c')),
+                _ => None,
+            };
+            if let Some(prefix_ev) = emacs_prefix
+                && self.is_disabled(&[prefix_ev, ev])
+            {
+                self.emacs_engine.reset();
+                out.push(KeyDispatchResult::pass_through().with_event(ev));
+                return;
+            }
+        }
+
+        out.push(self.dispatch_underlying_with_fallback(ev).with_event(ev));
+    }
+
+    pub fn process_key(&mut self, event: KeyEvent) -> Vec<KeyDispatchResult> {
+        let ev = event.normalized();
+        let mut out = Vec::new();
+        self.process_event_into(ev, true, &mut out);
+        out
     }
 }

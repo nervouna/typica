@@ -1,4 +1,5 @@
 use crate::command::CommandId;
+use crate::keys::KeyEvent;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -200,6 +201,8 @@ pub enum KeyResolution {
 pub struct KeyDispatchResult {
     pub resolution: KeyResolution,
     pub ime_signal: Option<ImeSignal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<KeyEvent>,
 }
 
 impl KeyDispatchResult {
@@ -207,6 +210,7 @@ impl KeyDispatchResult {
         Self {
             resolution: KeyResolution::Command(invocation),
             ime_signal: None,
+            event: None,
         }
     }
 
@@ -214,6 +218,7 @@ impl KeyDispatchResult {
         Self {
             resolution: KeyResolution::Command(invocation),
             ime_signal,
+            event: None,
         }
     }
 
@@ -221,6 +226,7 @@ impl KeyDispatchResult {
         Self {
             resolution: KeyResolution::Pending { hint: hint.into() },
             ime_signal: None,
+            event: None,
         }
     }
 
@@ -228,6 +234,7 @@ impl KeyDispatchResult {
         Self {
             resolution: KeyResolution::PassThrough,
             ime_signal: None,
+            event: None,
         }
     }
 
@@ -235,6 +242,12 @@ impl KeyDispatchResult {
         Self {
             resolution: KeyResolution::Consumed,
             ime_signal: None,
+            event: None,
         }
+    }
+
+    pub fn with_event(mut self, event: KeyEvent) -> Self {
+        self.event = Some(event);
+        self
     }
 }

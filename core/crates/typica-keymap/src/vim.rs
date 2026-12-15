@@ -238,18 +238,9 @@ impl VimEngine {
             return KeyDispatchResult::pending(format!(":{}", self.command_buffer));
         }
 
-        if !ev.modifiers.has_non_shift() {
-            match ev.code {
-                KeyCode::Char(ch) => {
-                    self.command_buffer.push(ch);
-                    return KeyDispatchResult::pending(format!(":{}", self.command_buffer));
-                }
-                KeyCode::Space => {
-                    self.command_buffer.push(' ');
-                    return KeyDispatchResult::pending(format!(":{}", self.command_buffer));
-                }
-                _ => {}
-            }
+        if let Some(ch) = event_char(ev) {
+            self.command_buffer.push(ch);
+            return KeyDispatchResult::pending(format!(":{}", self.command_buffer));
         }
 
         KeyDispatchResult::consumed()
@@ -270,9 +261,7 @@ impl VimEngine {
                 KeyDispatchResult::consumed()
             }
             PendingPrefix::ReplaceChar => {
-                if !ev.modifiers.has_non_shift()
-                    && let KeyCode::Char(ch) = ev.code
-                {
+                if let Some(ch) = event_char(ev) {
                     let count = self.effective_count();
                     self.clear_pending();
                     let mut inv = CommandInvocation::with_count(CommandId::VimReplaceChar, count);
@@ -283,9 +272,7 @@ impl VimEngine {
                 KeyDispatchResult::consumed()
             }
             PendingPrefix::FindChar(dir) => {
-                if !ev.modifiers.has_non_shift()
-                    && let KeyCode::Char(ch) = ev.code
-                {
+                if let Some(ch) = event_char(ev) {
                     let motion = match dir {
                         FindDirection::Forward => VimMotion::FindCharForward(ch),
                         FindDirection::Backward => VimMotion::FindCharBackward(ch),
@@ -966,4 +953,15 @@ fn parse_text_object_kind(ch: char) -> Option<TextObjectKind> {
 
 fn is_valid_register_name(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '"' | '+' | '*' | '_' | '-' | '/' | '.')
+}
+
+fn event_char(ev: KeyEvent) -> Option<char> {
+    if ev.modifiers.has_non_shift() {
+        return None;
+    }
+    match ev.code {
+        KeyCode::Char(ch) => Some(ch),
+        KeyCode::Space => Some(' '),
+        _ => None,
+    }
 }
