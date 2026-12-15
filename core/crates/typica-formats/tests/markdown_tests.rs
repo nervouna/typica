@@ -295,6 +295,7 @@ fn incremental_edits_match_full_reparse_and_shift_trailing_blocks() {
 
     assert!(update.shifted_blocks > 20);
     let full = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks(), full.blocks());
     assert_eq!(doc.spans(), full.spans());
 
     let fence_insert_pos = doc.text().find("## Section 2").unwrap();
@@ -305,12 +306,14 @@ fn incremental_edits_match_full_reparse_and_shift_trailing_blocks() {
     ))
     .unwrap();
     let full_after_open = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks(), full_after_open.blocks());
     assert_eq!(doc.spans(), full_after_open.spans());
 
     let after_section_4 = doc.text().find("## Section 5").unwrap();
     doc.apply_edit(TextEdit::new(after_section_4, after_section_4, "```\n\n"))
         .unwrap();
     let full_after_close = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks(), full_after_close.blocks());
     assert_eq!(doc.spans(), full_after_close.spans());
 }
 
@@ -322,4 +325,31 @@ fn handles_currency_and_snake_case_without_false_positive_spans() {
 
     assert!(!spans.iter().any(|s| s.kind == MarkdownSpanKind::InlineMath));
     assert!(!spans.iter().any(|s| s.kind == MarkdownSpanKind::Emphasis));
+}
+
+#[test]
+fn rejects_colon_only_table_delimiters_without_panicking() {
+    for text in ["| A |\n| : |", "| A |\n| :: |", "| A | B |\n| : | --- |"] {
+        let doc = MarkdownDocument::parse(text);
+        let spans = doc.spans();
+        assert!(
+            !spans
+                .iter()
+                .any(|s| matches!(s.kind, MarkdownSpanKind::Table { .. })),
+            "unexpected table span for {text:?}"
+        );
+    }
+}
+
+#[test]
+fn incremental_realign_does_not_duplicate_blank_blocks_or_shift_lines() {
+    let initial = "# A\n\ntext\n\n# B\n\nbody\n\n# C\n";
+    let mut doc = MarkdownDocument::parse(initial);
+    let pos = initial.find('A').unwrap();
+    let update = doc.apply_edit(TextEdit::new(pos, pos + 1, "AA")).unwrap();
+
+    let full = MarkdownDocument::parse(doc.text());
+    assert_eq!(doc.blocks().len(), full.blocks().len());
+    assert_eq!(doc.blocks(), full.blocks());
+    assert!(update.shifted_blocks > 0);
 }

@@ -304,22 +304,21 @@ impl MarkdownDocument {
         while line_idx < tail_lines.len() {
             let (block, next_line_idx) = parse_block(&self.text, &tail_lines, line_idx, start_line);
             let cur_utf8_end = block.range.utf8.end;
-            let cur_line_end = block.line_end;
             let last_kind = block.kind;
             new_blocks.push(block);
             line_idx = next_line_idx;
 
             if cur_utf8_end >= edit_new_end_utf8
+                && let Some(next_line) = tail_lines.get(next_line_idx)
                 && let Some(matched_idx) = find_realignment_block(
                     &self.blocks,
                     dirty_end_idx,
-                    cur_utf8_end,
+                    next_line.content_start,
                     delta_utf8,
                     last_kind,
                 )
             {
                 resume_old_idx = Some(matched_idx);
-                let _ = cur_line_end;
                 break;
             }
         }
@@ -371,13 +370,13 @@ impl MarkdownDocument {
 fn find_realignment_block(
     old_blocks: &[MarkdownBlock],
     min_idx: usize,
-    cur_utf8_end: usize,
+    next_utf8_start: usize,
     delta_utf8: isize,
     last_parsed_kind: MarkdownBlockKind,
 ) -> Option<usize> {
     for (idx, blk) in old_blocks.iter().enumerate().skip(min_idx) {
         let shifted_start = shift_offset(blk.range.utf8.start, delta_utf8);
-        if shifted_start == cur_utf8_end {
+        if shifted_start == next_utf8_start {
             let safe_boundary = blk.kind != MarkdownBlockKind::Paragraph
                 || matches!(
                     last_parsed_kind,
@@ -391,7 +390,7 @@ fn find_realignment_block(
                 return Some(idx);
             }
         }
-        if shifted_start > cur_utf8_end {
+        if shifted_start > next_utf8_start {
             break;
         }
     }
@@ -751,13 +750,15 @@ fn parse_table_delimiter(line: &str) -> Option<Vec<TableAlignment>> {
     let mut alignments = Vec::with_capacity(ranges.len());
     for (s, e) in ranges {
         let cell = line[s..e].trim();
-        if cell.is_empty() {
-            return None;
-        }
         let left_colon = cell.starts_with(':');
         let right_colon = cell.ends_with(':');
-        let inner = &cell[usize::from(left_colon)..cell.len() - usize::from(right_colon)];
-        if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
+        let prefix_len = usize::from(left_colon);
+        let suffix_len = usize::from(right_colon);
+        if cell.len() <= prefix_len + suffix_len {
+            return None;
+        }
+        let inner = &cell[prefix_len..cell.len() - suffix_len];
+        if !inner.bytes().all(|b| b == b'-') {
             return None;
         }
         let align = match (left_colon, right_colon) {
