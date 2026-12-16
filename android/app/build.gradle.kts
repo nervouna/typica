@@ -69,6 +69,9 @@ android {
                 "jna.library.path",
                 project(":core-ffi").layout.buildDirectory.dir("host-native").get().asFile.absolutePath
             )
+            it.testLogging {
+                showStandardStreams = true
+            }
         }
     }
 }
