@@ -23,6 +23,7 @@ public sealed partial class MainWindow
 
     public bool IsAppLocked => _securityCoordinator?.IsAppLocked == true;
     public string? ActiveBearerToken => _securityCoordinator?.ActiveBearerToken;
+    public string? TrustedSyncEndpointUrl => _securityCoordinator?.EndpointUrl;
 
     public WorkspaceSecurityCoordinator EnsureSecurityCoordinator(string? configDirectory = null)
     {

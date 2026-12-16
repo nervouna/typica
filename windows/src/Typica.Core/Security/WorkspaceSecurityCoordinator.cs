@@ -780,7 +780,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _endpointUrl = normalizedEndpoint;
         _activeBearerToken = token;
         _secretStore.SaveString(SecretAccountKeys.BearerToken, token);
-        _bridge.SetConfig(EndpointConfigKey, JsonSerializer.Serialize(normalizedEndpoint));
+        _secretStore.SaveString(SecretAccountKeys.EndpointUrl, normalizedEndpoint);
         ConfigureSyncSession(normalizedEndpoint, token);
         RaiseSessionChanged();
     }
@@ -818,7 +818,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     private string? ReadPersistedEndpoint()
     {
-        var candidate = ReadPersistedStringConfig(EndpointConfigKey);
+        var candidate = _secretStore.ReadString(SecretAccountKeys.EndpointUrl);
         return EndpointValidator.TryNormalize(candidate);
     }
 

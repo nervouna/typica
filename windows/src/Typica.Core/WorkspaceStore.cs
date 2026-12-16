@@ -799,6 +799,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         VaultConfigured = snapshot.VaultConfigured;
         VaultUnlocked = snapshot.VaultUnlocked;
         PinConfigured = snapshot.PinConfigured;
+        IsVaultLockedScreenActive = snapshot.VaultConfigured && !snapshot.VaultUnlocked;
         OutboxPendingCount = snapshot.OutboxPending;
         LastSyncedSeq = snapshot.LastSyncedSeq;
         SyncStatus = snapshot.OutboxPending > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;

@@ -227,6 +227,8 @@ public sealed class PinLockoutAndStartupGateTests : IDisposable
 
         coordinator.SetLocalPin("1357");
         coordinator.BootstrapColdStartGated();
+        Assert.True(coordinator.IsAppLocked);
+        Assert.True(coordinator.VerifyPinAndUnlock("1357"));
         coordinator.ConfigureIdleLockTimeout(TimeSpan.FromMinutes(5));
 
         clockNow = clockNow.AddMinutes(4);

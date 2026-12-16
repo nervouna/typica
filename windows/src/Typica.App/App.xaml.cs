@@ -47,7 +47,7 @@ public sealed partial class App : Application
             return;
         }
 
-        var endpointRaw = TryReadStringConfig(_bridge, "sync.endpoint");
+        var endpointRaw = _window?.TrustedSyncEndpointUrl;
         if (string.IsNullOrWhiteSpace(endpointRaw))
         {
             return;
@@ -59,7 +59,7 @@ public sealed partial class App : Application
             return;
         }
 
-        var token = _window?.ActiveBearerToken ?? TryReadStringConfig(_bridge, "sync.bearer_token");
+        var token = _window?.ActiveBearerToken;
         var deviceId = TryReadStringConfig(_bridge, "sync.device_id");
         _store.ConfigureSync(new WorkspaceSyncConfiguration(normalized, token, deviceId));
         _ = _store.TriggerBackgroundSyncAsync();

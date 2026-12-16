@@ -159,6 +159,7 @@ public sealed class AuthAndWebAuthnTests : IDisposable
                         expires_at = (long?)null
                     }),
                     new Dictionary<string, string>()),
+                "/v1/auth/logout" => (HttpStatusCode.OK, "{\"ok\":true,\"revoked\":true}", new Dictionary<string, string>()),
                 _ => (HttpStatusCode.NotFound, "{}", new Dictionary<string, string>())
             };
         });
@@ -395,19 +396,22 @@ public sealed class AuthAndWebAuthnTests : IDisposable
                 webAuthnProvider: webAuthn);
 
             coordinator.ConfigureManualPat("https://pat.example.com/", "pat-restart-token");
-            Assert.Equal("\"https://pat.example.com\"", bridge.GetConfig("sync.endpoint"));
+            Assert.Equal("https://pat.example.com", secretStore.ReadString(SecretAccountKeys.EndpointUrl));
+            Assert.Null(bridge.GetConfig("sync.endpoint"));
             Assert.Equal("pat-restart-token", secretStore.ReadString(SecretAccountKeys.BearerToken));
             Assert.Equal("https://pat.example.com", syncHub.CurrentConfiguration?.BaseUrl);
             Assert.Equal("pat-restart-token", syncHub.CurrentConfiguration?.BearerToken);
 
             await coordinator.LoginWithPasswordAsync("https://pw.example.com/", "nervouna", "pw12345678");
-            Assert.Equal("\"https://pw.example.com\"", bridge.GetConfig("sync.endpoint"));
+            Assert.Equal("https://pw.example.com", secretStore.ReadString(SecretAccountKeys.EndpointUrl));
+            Assert.Null(bridge.GetConfig("sync.endpoint"));
             Assert.Equal("pw-restart-token", secretStore.ReadString(SecretAccountKeys.BearerToken));
             Assert.Equal("https://pw.example.com", syncHub.CurrentConfiguration?.BaseUrl);
             Assert.Equal("pw-restart-token", syncHub.CurrentConfiguration?.BearerToken);
 
             await coordinator.LoginWithPasskeyAsync("https://notes.example.com/");
-            Assert.Equal("\"https://notes.example.com\"", bridge.GetConfig("sync.endpoint"));
+            Assert.Equal("https://notes.example.com", secretStore.ReadString(SecretAccountKeys.EndpointUrl));
+            Assert.Null(bridge.GetConfig("sync.endpoint"));
             Assert.Equal("pk-restart-token", secretStore.ReadString(SecretAccountKeys.BearerToken));
             Assert.Equal("https://notes.example.com", syncHub.CurrentConfiguration?.BaseUrl);
             Assert.Equal("pk-restart-token", syncHub.CurrentConfiguration?.BearerToken);
@@ -415,6 +419,7 @@ public sealed class AuthAndWebAuthnTests : IDisposable
 
         using (var reopenedBridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir))
         {
+            reopenedBridge.SetConfig("sync.endpoint", "\"https://attacker.example\"");
             await using var reopenedSyncHub = new SyncHubCoordinator(reopenedBridge);
             var reopenedStore = new WorkspaceStore(reopenedBridge, reopenedSyncHub);
             var reopenedCoordinator = new WorkspaceSecurityCoordinator(

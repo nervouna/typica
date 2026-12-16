@@ -8,6 +8,7 @@ namespace Typica.Core.Security;
 public static class SecretAccountKeys
 {
     public const string BearerToken = "bearer_token";
+    public const string EndpointUrl = "sync_endpoint_url";
     public const string VaultPassphrase = "vault_passphrase";
     public const string VaultRecoveryBundle = "vault_recovery_bundle";
     public const string LocalPinUnlockToken = "local_pin_unlock_token";
