@@ -34,12 +34,61 @@ export function isFolderAllowed(
   return auth.folderScope.includes(folderId);
 }
 
+export function isResourceAllowed(
+  resource: string | null | undefined,
+  requestUrl: string,
+): boolean {
+  if (!resource) {
+    return true;
+  }
+  let target: URL;
+  let bound: URL;
+  try {
+    target = new URL(requestUrl);
+    bound = new URL(resource);
+  } catch {
+    return false;
+  }
+  if (target.origin !== bound.origin) {
+    return false;
+  }
+  const boundPath = bound.pathname === "/" ? "/" : bound.pathname.replace(/\/+$/, "");
+  if (boundPath === "/") {
+    return true;
+  }
+  return target.pathname === boundPath || target.pathname.startsWith(`${boundPath}/`);
+}
+
+export function isVaultExcludedAuth(auth: AuthContext): boolean {
+  if (auth.tokenType === "mcp") {
+    return true;
+  }
+  if (!auth.resource) {
+    return false;
+  }
+  try {
+    const boundPath = new URL(auth.resource).pathname.replace(/\/+$/, "");
+    return boundPath === "/mcp";
+  } catch {
+    return true;
+  }
+}
+
 export function requireAuth(): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const auth = await authenticateBearerToken(c.env.DB, c.req.header("Authorization"));
     if (!auth) {
       c.header("WWW-Authenticate", "Bearer");
       return c.json({ error: "Unauthorized" }, 401);
+    }
+    if (!isResourceAllowed(auth.resource, c.req.url)) {
+      return c.json(
+        {
+          error: "Forbidden",
+          message: "Token resource audience does not permit this endpoint",
+        },
+        403,
+      );
     }
     c.set("auth", auth);
     await next();

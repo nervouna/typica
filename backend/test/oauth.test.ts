@@ -28,6 +28,7 @@ async function generatePkcePair(): Promise<{ verifier: string; challenge: string
 
 async function resetAllTables() {
   await testEnv.DB.batch([
+    testEnv.DB.prepare("DELETE FROM oauth_consent_sessions"),
     testEnv.DB.prepare("DELETE FROM oauth_refresh_tokens"),
     testEnv.DB.prepare("DELETE FROM oauth_authorization_codes"),
     testEnv.DB.prepare("DELETE FROM oauth_clients"),
@@ -1106,5 +1107,909 @@ describe("OAuth 2.1 Authorization, PKCE S256, Rotation, Revocation, and Isolatio
       "SELECT COUNT(*) AS cnt FROM auth_tokens WHERE token_type = 'mcp' AND revoked_at IS NULL",
     ).first<{ cnt: number }>();
     expect(activeMcpTokenCount?.cnt).toBe(0);
+  });
+
+  it("supports authenticated HTML consent form submission via single-use request-bound consent_session without exposing owner bearer token", async () => {
+    const ownerToken = await setupOwnerAndToken();
+
+    const normalFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Consent Inbox", is_vault: false }),
+    });
+    expect(normalFolderRes.status).toBe(201);
+    const normalFolder = await normalFolderRes.json<{ id: string }>();
+
+    const vaultFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Consent Vault", is_vault: true }),
+    });
+    expect(vaultFolderRes.status).toBe(201);
+    const vaultFolder = await vaultFolderRes.json<{ id: string }>();
+
+    const redirectUri = "http://127.0.0.1:43010/cb";
+    const reg = await registerOAuthClient({
+      client_name: "ConsentFormClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read items:write search",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    const pkce = await generatePkcePair();
+    const resourceUrl = `${BASE_URL}/mcp`;
+    const authorizeUrl = new URL(`${BASE_URL}/oauth/authorize`);
+    authorizeUrl.searchParams.set("response_type", "code");
+    authorizeUrl.searchParams.set("client_id", clientId);
+    authorizeUrl.searchParams.set("redirect_uri", redirectUri);
+    authorizeUrl.searchParams.set("code_challenge", pkce.challenge);
+    authorizeUrl.searchParams.set("code_challenge_method", "S256");
+    authorizeUrl.searchParams.set("scope", "items:read search");
+    authorizeUrl.searchParams.set("state", "consent-state-1");
+    authorizeUrl.searchParams.set("resource", resourceUrl);
+
+    const getRes = await exports.default.fetch(authorizeUrl.toString(), {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(getRes.status).toBe(200);
+    const html = await getRes.text();
+    expect(html).toContain("Consent Inbox");
+    expect(html).not.toContain("Consent Vault");
+    expect(html).not.toContain(ownerToken);
+    expect(html).not.toContain('name="username"');
+    expect(html).not.toContain('name="password"');
+    const consentMatch = html.match(/<input[^>]*name="consent_session"[^>]*value="([^"]+)"/);
+    expect(consentMatch).not.toBeNull();
+    const consentSession = consentMatch![1];
+    expect(consentSession.length).toBeGreaterThan(20);
+
+    const submitFormRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkce.challenge,
+      code_challenge_method: "S256",
+      state: "consent-state-1",
+      resource: resourceUrl,
+      consent_session: consentSession,
+      scopes: ["items:read", "search"],
+      folder_scope: [normalFolder.id, ""],
+      decision: "approve",
+    });
+    expect(submitFormRes.status).toBe(302);
+    const approvedLocation = new URL(submitFormRes.headers.get("Location")!);
+    expect(approvedLocation.searchParams.get("state")).toBe("consent-state-1");
+    const code = approvedLocation.searchParams.get("code")!;
+    expect(code.length).toBeGreaterThan(20);
+
+    const tokenRes = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: clientId,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: pkce.verifier,
+      resource: resourceUrl,
+    });
+    expect(tokenRes.status).toBe(200);
+
+    const replayFormRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkce.challenge,
+      code_challenge_method: "S256",
+      state: "consent-state-1",
+      resource: resourceUrl,
+      consent_session: consentSession,
+      scopes: ["items:read", "search"],
+      decision: "approve",
+    });
+    expect(replayFormRes.status).toBe(401);
+
+    const pkceMismatch = await generatePkcePair();
+    const mismatchGet = await exports.default.fetch(
+      `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(pkceMismatch.challenge)}&code_challenge_method=S256&scope=items:read&state=st-a`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    const mismatchHtml = await mismatchGet.text();
+    const mismatchConsent = mismatchHtml.match(/<input[^>]*name="consent_session"[^>]*value="([^"]+)"/)![1];
+
+    const tamperedStateRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkceMismatch.challenge,
+      code_challenge_method: "S256",
+      state: "st-tampered",
+      consent_session: mismatchConsent,
+      scopes: ["items:read"],
+      decision: "approve",
+    });
+    expect(tamperedStateRes.status).toBe(401);
+
+    const scopeEscGet = await exports.default.fetch(
+      `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(pkceMismatch.challenge)}&code_challenge_method=S256&scope=items:read&state=st-b`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    const scopeEscHtml = await scopeEscGet.text();
+    const scopeEscConsent = scopeEscHtml.match(/<input[^>]*name="consent_session"[^>]*value="([^"]+)"/)![1];
+
+    const scopeEscRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkceMismatch.challenge,
+      code_challenge_method: "S256",
+      state: "st-b",
+      consent_session: scopeEscConsent,
+      scopes: ["items:read", "items:write"],
+      decision: "approve",
+    });
+    expect(scopeEscRes.status).toBe(400);
+
+    const vaultFolderConsentGet = await exports.default.fetch(
+      `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(pkceMismatch.challenge)}&code_challenge_method=S256&scope=items:read&state=st-v`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    const vaultFolderConsentHtml = await vaultFolderConsentGet.text();
+    const vaultFolderConsent = vaultFolderConsentHtml.match(
+      /<input[^>]*name="consent_session"[^>]*value="([^"]+)"/,
+    )![1];
+
+    const vaultFolderRejectRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkceMismatch.challenge,
+      code_challenge_method: "S256",
+      state: "st-v",
+      consent_session: vaultFolderConsent,
+      scopes: ["items:read"],
+      folder_scope: [vaultFolder.id],
+      decision: "approve",
+    });
+    expect(vaultFolderRejectRes.status).toBe(400);
+
+    const denyGet = await exports.default.fetch(
+      `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(pkceMismatch.challenge)}&code_challenge_method=S256&scope=items:read&state=st-d`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    const denyHtml = await denyGet.text();
+    const denyConsent = denyHtml.match(/<input[^>]*name="consent_session"[^>]*value="([^"]+)"/)![1];
+
+    const denyFormRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkceMismatch.challenge,
+      code_challenge_method: "S256",
+      state: "st-d",
+      consent_session: denyConsent,
+      scopes: ["items:read"],
+      decision: "deny",
+    });
+    expect(denyFormRes.status).toBe(302);
+    expect(new URL(denyFormRes.headers.get("Location")!).searchParams.get("error")).toBe("access_denied");
+
+    const reuseAfterDenyRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkceMismatch.challenge,
+      code_challenge_method: "S256",
+      state: "st-d",
+      consent_session: denyConsent,
+      scopes: ["items:read"],
+      decision: "approve",
+    });
+    expect(reuseAfterDenyRes.status).toBe(401);
+
+    const logoutGet = await exports.default.fetch(
+      `${BASE_URL}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(pkceMismatch.challenge)}&code_challenge_method=S256&scope=items:read&state=st-c`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    const logoutHtml = await logoutGet.text();
+    const logoutConsent = logoutHtml.match(/<input[^>]*name="consent_session"[^>]*value="([^"]+)"/)![1];
+
+    const logoutRes = await exports.default.fetch(`${BASE_URL}/v1/auth/logout`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(logoutRes.status).toBe(200);
+
+    const afterLogoutRes = await postForm(`${BASE_URL}/oauth/authorize`, {
+      consent_form: "1",
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkceMismatch.challenge,
+      code_challenge_method: "S256",
+      state: "st-c",
+      consent_session: logoutConsent,
+      scopes: ["items:read"],
+      decision: "approve",
+    });
+    expect(afterLogoutRes.status).toBe(401);
+  });
+
+  it("atomically revokes issued token families when authorization codes are exchanged concurrently", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const redirectUri = "http://127.0.0.1:43011/cb";
+    const reg = await registerOAuthClient({
+      client_name: "ConcurrentCodeClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read search",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    for (let round = 0; round < 5; round += 1) {
+      const pkce = await generatePkcePair();
+      const authRes = await postForm(
+        `${BASE_URL}/oauth/authorize`,
+        {
+          response_type: "code",
+          client_id: clientId,
+          redirect_uri: redirectUri,
+          code_challenge: pkce.challenge,
+          code_challenge_method: "S256",
+          scope: "items:read search",
+          state: `race-${round}`,
+        },
+        { Authorization: `Bearer ${ownerToken}` },
+      );
+      expect(authRes.status).toBe(302);
+      const code = new URL(authRes.headers.get("Location")!).searchParams.get("code")!;
+
+      const [resA, resB, resC] = await Promise.all([
+        postForm(`${BASE_URL}/oauth/token`, {
+          grant_type: "authorization_code",
+          client_id: clientId,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: pkce.verifier,
+        }),
+        postForm(`${BASE_URL}/oauth/token`, {
+          grant_type: "authorization_code",
+          client_id: clientId,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: pkce.verifier,
+        }),
+        postForm(`${BASE_URL}/oauth/token`, {
+          grant_type: "authorization_code",
+          client_id: clientId,
+          code,
+          redirect_uri: redirectUri,
+          code_verifier: pkce.verifier,
+        }),
+      ]);
+
+      const responses = [resA, resB, resC];
+      const successes = responses.filter((r) => r.status === 200);
+      const failures = responses.filter((r) => r.status === 400);
+      expect(successes.length).toBeLessThanOrEqual(1);
+      expect(failures.length).toBeGreaterThanOrEqual(2);
+      expect(successes.length + failures.length).toBe(3);
+
+      for (const failed of failures) {
+        const errBody = await failed.json<{ error: string }>();
+        expect(errBody.error).toBe("invalid_grant");
+      }
+
+      for (const ok of successes) {
+        const issued = await ok.json<{ access_token: string; refresh_token: string }>();
+        expect((await mcpRpc(issued.access_token, "tools/list")).status).toBe(401);
+        const restProbe = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+          headers: { Authorization: `Bearer ${issued.access_token}` },
+        });
+        expect(restProbe.status).toBe(401);
+        const refreshProbe = await postForm(`${BASE_URL}/oauth/token`, {
+          grant_type: "refresh_token",
+          client_id: clientId,
+          refresh_token: issued.refresh_token,
+        });
+        expect(refreshProbe.status).toBe(400);
+        expect((await refreshProbe.json<{ error: string }>()).error).toBe("invalid_grant");
+      }
+    }
+
+    const activeRefreshCount = await testEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM oauth_refresh_tokens WHERE client_id = ? AND revoked_at IS NULL",
+    )
+      .bind(clientId)
+      .first<{ cnt: number }>();
+    expect(activeRefreshCount?.cnt).toBe(0);
+
+    const activeMcpTokenCount = await testEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM auth_tokens WHERE token_type = 'mcp' AND revoked_at IS NULL",
+    ).first<{ cnt: number }>();
+    expect(activeMcpTokenCount?.cnt).toBe(0);
+
+    const codeStates = await testEnv.DB.prepare(
+      "SELECT COUNT(*) AS total, SUM(CASE WHEN used_at IS NOT NULL AND revoked_at IS NOT NULL AND family_id IS NOT NULL THEN 1 ELSE 0 END) AS coordinated FROM oauth_authorization_codes WHERE client_id = ?",
+    )
+      .bind(clientId)
+      .first<{ total: number; coordinated: number }>();
+    expect(codeStates?.total).toBe(5);
+    expect(codeStates?.coordinated).toBe(5);
+  });
+
+  it("persists OAuth resource audience and isolates e2ee_v1 vault records on /v1/items and /v1/sync for OAuth and mcp tokens", async () => {
+    const ownerToken = await setupOwnerAndToken();
+
+    const patRes = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Owner Sync PAT",
+        token_type: "pat",
+        scopes: ["items:read", "items:write", "search"],
+      }),
+    });
+    expect(patRes.status).toBe(201);
+    const patToken = (await patRes.json<{ token: string }>()).token;
+
+    const normalFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Public Workspace", is_vault: false }),
+    });
+    expect(normalFolderRes.status).toBe(201);
+    const normalFolder = await normalFolderRes.json<{ id: string }>();
+
+    const vaultFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "E2EE Vault", is_vault: true }),
+    });
+    expect(vaultFolderRes.status).toBe(201);
+    const vaultFolder = await vaultFolderRes.json<{ id: string }>();
+
+    const normalItemRes = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        folder_id: normalFolder.id,
+        kind: "markdown",
+        title: "Normal Visible Note",
+        content_inline: "Plaintext visible body",
+      }),
+    });
+    expect(normalItemRes.status).toBe(201);
+    const normalItem = await normalItemRes.json<{ id: string; revision: number }>();
+
+    const vaultInNormalRes = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        folder_id: normalFolder.id,
+        kind: "markdown",
+        title: "[Encrypted]",
+        content_inline: "secret-ciphertext-in-normal-folder",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: { nonce: "n-norm", wrapped_dek: "dek-norm", key_id: "k1" },
+      }),
+    });
+    expect(vaultInNormalRes.status).toBe(201);
+    const vaultInNormal = await vaultInNormalRes.json<{ id: string }>();
+
+    const vaultInVaultPush = await exports.default.fetch(`${BASE_URL}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        mutations: [
+          {
+            client_mutation_id: "owner-vault-push-mut-1",
+            entity_type: "item",
+            entity_id: "01JVAULTITEMPUSH0000000001",
+            op: "upsert",
+            data: {
+              folder_id: vaultFolder.id,
+              kind: "markdown",
+              title: "[Encrypted]",
+              content_inline: "secret-ciphertext-via-sync-push",
+              encryption_mode: "e2ee_v1",
+              encryption_meta: { nonce: "n-push", wrapped_dek: "dek-push", key_id: "k1" },
+            },
+          },
+        ],
+      }),
+    });
+    expect(vaultInVaultPush.status).toBe(200);
+    const vaultInVaultId = "01JVAULTITEMPUSH0000000001";
+
+    const redirectUri = "http://127.0.0.1:43012/cb";
+    const reg = await registerOAuthClient({
+      client_name: "ResourceIsolationClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read items:write search",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    const pkceMcp = await generatePkcePair();
+    const mcpAuthRes = await postForm(
+      `${BASE_URL}/oauth/authorize`,
+      {
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: pkceMcp.challenge,
+        code_challenge_method: "S256",
+        scope: "items:read items:write search",
+        resource: `${BASE_URL}/mcp`,
+      },
+      { Authorization: `Bearer ${ownerToken}` },
+    );
+    expect(mcpAuthRes.status).toBe(302);
+    const mcpCode = new URL(mcpAuthRes.headers.get("Location")!).searchParams.get("code")!;
+    const mcpTokRes = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: clientId,
+      code: mcpCode,
+      redirect_uri: redirectUri,
+      code_verifier: pkceMcp.verifier,
+      resource: `${BASE_URL}/mcp`,
+    });
+    expect(mcpTokRes.status).toBe(200);
+    const mcpResourceTokens = await mcpTokRes.json<{ access_token: string; refresh_token: string }>();
+
+    const mcpOk = await mcpRpc(mcpResourceTokens.access_token, "tools/call", {
+      name: "list_items",
+      arguments: {},
+    });
+    expect(mcpOk.status).toBe(200);
+    expect(
+      (JSON.parse(mcpOk.data.result.content[0].text) as { items: Array<{ id: string }> }).items.map(
+        (i) => i.id,
+      ),
+    ).toEqual([normalItem.id]);
+
+    for (const path of [
+      "/v1/items",
+      `/v1/items/${normalItem.id}`,
+      `/v1/items/${vaultInNormal.id}`,
+      "/v1/sync/delta?since_seq=0",
+    ]) {
+      const blocked = await exports.default.fetch(`${BASE_URL}${path}`, {
+        headers: { Authorization: `Bearer ${mcpResourceTokens.access_token}` },
+      });
+      expect(blocked.status).toBe(403);
+    }
+
+    const mcpResourcePushBlocked = await exports.default.fetch(`${BASE_URL}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${mcpResourceTokens.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        mutations: [
+          {
+            client_mutation_id: "mcp-aud-push-blocked",
+            entity_type: "item",
+            op: "upsert",
+            data: { folder_id: normalFolder.id, kind: "markdown", title: "X" },
+          },
+        ],
+      }),
+    });
+    expect(mcpResourcePushBlocked.status).toBe(403);
+
+    const rotatedMcpRes = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: mcpResourceTokens.refresh_token,
+    });
+    expect(rotatedMcpRes.status).toBe(200);
+    const rotatedMcp = await rotatedMcpRes.json<{ access_token: string }>();
+    expect((await mcpRpc(rotatedMcp.access_token, "tools/list")).status).toBe(200);
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items`, {
+          headers: { Authorization: `Bearer ${rotatedMcp.access_token}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    const unrestrictedOAuthTokens = await issuePublicOAuthTokens(
+      ownerToken,
+      clientId,
+      redirectUri,
+      "items:read items:write search",
+    );
+    const restToken = unrestrictedOAuthTokens.access_token;
+
+    const listItemsRes = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+      headers: { Authorization: `Bearer ${restToken}` },
+    });
+    expect(listItemsRes.status).toBe(200);
+    const listedBody = await listItemsRes.json<{ items: Array<{ id: string }>; total: number }>();
+    expect(listedBody.items.map((i) => i.id)).toEqual([normalItem.id]);
+    expect(listedBody.total).toBe(1);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items?folder_id=${vaultFolder.id}`, {
+          headers: { Authorization: `Bearer ${restToken}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    for (const vaultPath of [
+      `/v1/items/${vaultInNormal.id}`,
+      `/v1/items/${vaultInVaultId}`,
+      `/v1/items/${vaultInNormal.id}/revisions`,
+      `/v1/items/${vaultInNormal.id}/backlinks`,
+    ]) {
+      expect(
+        (
+          await exports.default.fetch(`${BASE_URL}${vaultPath}`, {
+            headers: { Authorization: `Bearer ${restToken}` },
+          })
+        ).status,
+      ).toBe(403);
+    }
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${vaultInNormal.id}/query`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ start_line: 1, end_line: 1 }),
+        })
+      ).status,
+    ).toBe(403);
+
+    const storedResources = await testEnv.DB.prepare(
+      "SELECT resource FROM auth_tokens WHERE token_type = 'mcp' ORDER BY created_at ASC",
+    ).all<{ resource: string | null }>();
+    expect(storedResources.results.some((row) => row.resource === `${BASE_URL}/mcp`)).toBe(true);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            folder_id: normalFolder.id,
+            kind: "markdown",
+            title: "[Encrypted]",
+            content_inline: "oauth-cannot-write-e2ee",
+            encryption_mode: "e2ee_v1",
+            encryption_meta: { nonce: "n", wrapped_dek: "d", key_id: "k" },
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            folder_id: vaultFolder.id,
+            kind: "markdown",
+            title: "Cannot enter vault folder",
+            content_inline: "nope",
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${vaultInNormal.id}`, {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ base_revision: 1, title: "Tampered" }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${normalItem.id}`, {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            base_revision: normalItem.revision,
+            folder_id: vaultFolder.id,
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${normalItem.id}`, {
+          method: "PATCH",
+          headers: {
+            Authorization: `Bearer ${restToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            base_revision: normalItem.revision,
+            encryption_mode: "e2ee_v1",
+            encryption_meta: { nonce: "n", wrapped_dek: "d", key_id: "k" },
+          }),
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${vaultInNormal.id}`, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${restToken}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${vaultInNormal.id}/restore/1`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${restToken}` },
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(403);
+
+    const deltaRes = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0&limit=10`, {
+      headers: { Authorization: `Bearer ${restToken}` },
+    });
+    expect(deltaRes.status).toBe(200);
+    const deltaJson = await deltaRes.json<{
+      entries: Array<{ entity_id: string }>;
+      entities: {
+        items: Array<{ id: string }>;
+        folders: Array<{ id: string }>;
+      };
+    }>();
+    expect(deltaJson.entries.some((e) => e.entity_id === vaultInNormal.id)).toBe(false);
+    expect(deltaJson.entries.some((e) => e.entity_id === vaultInVaultId)).toBe(false);
+    expect(deltaJson.entries.some((e) => e.entity_id === vaultFolder.id)).toBe(false);
+    expect(deltaJson.entities.items.map((i) => i.id)).toEqual([normalItem.id]);
+    expect(deltaJson.entities.folders.map((f) => f.id)).toEqual([normalFolder.id]);
+
+    const pagedDelta1 = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0&limit=1`, {
+      headers: { Authorization: `Bearer ${restToken}` },
+    });
+    expect(pagedDelta1.status).toBe(200);
+    const paged1Body = await pagedDelta1.json<{
+      latest_seq: number;
+      has_more: boolean;
+      entries: Array<{ entity_id: string }>;
+    }>();
+    expect(paged1Body.entries).toHaveLength(1);
+    expect(paged1Body.entries[0].entity_id).toBe(normalFolder.id);
+    expect(paged1Body.has_more).toBe(true);
+
+    const pagedDelta2 = await exports.default.fetch(
+      `${BASE_URL}/v1/sync/delta?since_seq=${paged1Body.latest_seq}&limit=1`,
+      { headers: { Authorization: `Bearer ${restToken}` } },
+    );
+    expect(pagedDelta2.status).toBe(200);
+    const paged2Body = await pagedDelta2.json<{
+      entries: Array<{ entity_id: string }>;
+      entities: { items: Array<{ id: string }> };
+    }>();
+    expect(paged2Body.entries).toHaveLength(1);
+    expect(paged2Body.entries[0].entity_id).toBe(normalItem.id);
+    expect(paged2Body.entities.items.map((i) => i.id)).toEqual([normalItem.id]);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/sync/delta?folder_id=${vaultFolder.id}`, {
+          headers: { Authorization: `Bearer ${restToken}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    for (const badMutations of [
+      [
+        {
+          client_mutation_id: "oauth-push-e2ee-create",
+          entity_type: "item",
+          op: "upsert",
+          data: {
+            folder_id: normalFolder.id,
+            kind: "markdown",
+            title: "[Encrypted]",
+            content_inline: "bad",
+            encryption_mode: "e2ee_v1",
+          },
+        },
+      ],
+      [
+        {
+          client_mutation_id: "oauth-push-e2ee-update",
+          entity_type: "item",
+          entity_id: vaultInNormal.id,
+          op: "upsert",
+          base_revision: 1,
+          data: { title: "Tampered" },
+        },
+      ],
+      [
+        {
+          client_mutation_id: "oauth-push-e2ee-delete",
+          entity_type: "item",
+          entity_id: vaultInNormal.id,
+          op: "delete",
+        },
+      ],
+      [
+        {
+          client_mutation_id: "oauth-push-vault-folder-create",
+          entity_type: "folder",
+          op: "upsert",
+          data: { name: "Evil Vault", is_vault: true },
+        },
+      ],
+      [
+        {
+          client_mutation_id: "oauth-push-vault-folder-del",
+          entity_type: "folder",
+          entity_id: vaultFolder.id,
+          op: "delete",
+        },
+      ],
+      [
+        {
+          client_mutation_id: "owner-vault-push-mut-1",
+          entity_type: "item",
+          entity_id: vaultInVaultId,
+          op: "upsert",
+          data: { kind: "markdown", title: "Replay leak probe" },
+        },
+      ],
+    ]) {
+      const pushBlocked = await exports.default.fetch(`${BASE_URL}/v1/sync/push`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${restToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ mutations: badMutations }),
+      });
+      expect(pushBlocked.status).toBe(403);
+    }
+
+    const patGetVault = await exports.default.fetch(`${BASE_URL}/v1/items/${vaultInNormal.id}`, {
+      headers: { Authorization: `Bearer ${patToken}` },
+    });
+    expect(patGetVault.status).toBe(200);
+
+    const patDelta = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0&limit=10`, {
+      headers: { Authorization: `Bearer ${patToken}` },
+    });
+    expect(patDelta.status).toBe(200);
+    const patDeltaBody = await patDelta.json<{
+      entities: { items: Array<{ id: string }>; folders: Array<{ id: string }> };
+    }>();
+    expect(patDeltaBody.entities.items.map((i) => i.id)).toContain(vaultInNormal.id);
+    expect(patDeltaBody.entities.items.map((i) => i.id)).toContain(vaultInVaultId);
+    expect(patDeltaBody.entities.folders.map((f) => f.id)).toContain(vaultFolder.id);
+
+    const directMcpTokenRes = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Direct MCP Token",
+        token_type: "mcp",
+        scopes: ["items:read", "items:write", "search"],
+      }),
+    });
+    expect(directMcpTokenRes.status).toBe(201);
+    const directMcpToken = (await directMcpTokenRes.json<{ token: string }>()).token;
+
+    const linkingItemRes = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        folder_id: normalFolder.id,
+        kind: "markdown",
+        title: "Linker Note",
+        content_inline: `Refers to [[${vaultInNormal.id}]]`,
+      }),
+    });
+    expect(linkingItemRes.status).toBe(201);
+    const linkingItem = await linkingItemRes.json<{ id: string }>();
+
+    const ownerBacklinksRes = await exports.default.fetch(
+      `${BASE_URL}/v1/items/${linkingItem.id}`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(ownerBacklinksRes.status).toBe(200);
+    const ownerItemFull = await ownerBacklinksRes.json<{
+      outgoing_links: Array<{ target_item_id: string }>;
+    }>();
+    expect(ownerItemFull.outgoing_links.map((l) => l.target_item_id)).toContain(vaultInNormal.id);
+
+    const mcpItemFullRes = await exports.default.fetch(
+      `${BASE_URL}/v1/items/${linkingItem.id}`,
+      { headers: { Authorization: `Bearer ${directMcpToken}` } },
+    );
+    expect(mcpItemFullRes.status).toBe(200);
+    const mcpItemFull = await mcpItemFullRes.json<{
+      outgoing_links: Array<{ target_item_id: string }>;
+    }>();
+    expect(mcpItemFull.outgoing_links).toHaveLength(0);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${vaultInNormal.id}`, {
+          headers: { Authorization: `Bearer ${directMcpToken}` },
+        })
+      ).status,
+    ).toBe(403);
+
+    const directMcpDelta = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0`, {
+      headers: { Authorization: `Bearer ${directMcpToken}` },
+    });
+    expect(directMcpDelta.status).toBe(200);
+    const directMcpDeltaBody = await directMcpDelta.json<{
+      entities: { items: Array<{ id: string }>; folders: Array<{ id: string }> };
+    }>();
+    expect(directMcpDeltaBody.entities.items.map((i) => i.id)).not.toContain(vaultInNormal.id);
+    expect(directMcpDeltaBody.entities.items.map((i) => i.id)).not.toContain(vaultInVaultId);
+    expect(directMcpDeltaBody.entities.folders.map((f) => f.id)).not.toContain(vaultFolder.id);
   });
 });

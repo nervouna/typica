@@ -11,6 +11,7 @@ import {
   generateRandomBytes,
   getPasswordLoginRateLimitKeys,
   hasScope,
+  isResourceAllowed,
   recordRateLimitFailure,
   sha256Bytes,
   sha256Hex,
@@ -57,6 +58,7 @@ const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"] as co
 type ClientAuthMethod = (typeof AUTH_METHODS)[number];
 
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
+const CONSENT_SESSION_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
 const ACCESS_TOKEN_TTL_SECONDS = 3600;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -109,6 +111,22 @@ type AuthCodeRow = {
   code_challenge: string;
   code_challenge_method: string;
   resource: string | null;
+  family_id: string | null;
+  expires_at: number;
+  used_at: number | null;
+  revoked_at: number | null;
+  created_at: number;
+};
+
+type ConsentSessionRow = {
+  token_hash: string;
+  owner_token_id: string;
+  client_id: string;
+  redirect_uri: string;
+  scopes_json: string;
+  code_challenge: string;
+  resource: string | null;
+  state: string | null;
   expires_at: number;
   used_at: number | null;
   created_at: number;
@@ -590,6 +608,7 @@ function renderConsentHtml(params: {
   resource: string | null;
   folders: Array<{ id: string; name: string }> | null;
   hasActiveOwnerSession: boolean;
+  consentSessionToken: string | null;
 }): string {
   const scopeInputs = params.scopes
     .map((scope) => {
@@ -624,6 +643,10 @@ function renderConsentHtml(params: {
   const resourceInput =
     params.resource !== null
       ? `<input type="hidden" name="resource" value="${escapeHtml(params.resource)}" />`
+      : "";
+  const consentSessionInput =
+    params.consentSessionToken !== null
+      ? `<input type="hidden" name="consent_session" value="${escapeHtml(params.consentSessionToken)}" />`
       : "";
 
   return `<!DOCTYPE html>
@@ -662,6 +685,7 @@ code{font-size:.8rem;color:#444}
 <input type="hidden" name="code_challenge_method" value="S256" />
 ${stateInput}
 ${resourceInput}
+${consentSessionInput}
 <fieldset><legend>Requested Permissions</legend>${scopeInputs}</fieldset>
 ${folderSection}
 ${authSection}
@@ -688,14 +712,38 @@ async function revokeTokenFamily(db: D1Database, familyId: string, now: number):
   ]);
 }
 
-async function issueOAuthTokenPair(
+async function revokeCodeReplayFamilies(
+  db: D1Database,
+  codeHash: string,
+  now: number,
+): Promise<void> {
+  await db.batch([
+    db
+      .prepare(
+        "UPDATE oauth_authorization_codes SET revoked_at = COALESCE(revoked_at, ?) WHERE code_hash = ? AND used_at IS NOT NULL",
+      )
+      .bind(now, codeHash),
+    db
+      .prepare(
+        "UPDATE auth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id IN (SELECT access_token_id FROM oauth_refresh_tokens WHERE (auth_code_hash = ? OR family_id IN (SELECT family_id FROM oauth_authorization_codes WHERE code_hash = ? AND family_id IS NOT NULL AND used_at IS NOT NULL)) AND access_token_id IS NOT NULL)",
+      )
+      .bind(now, codeHash, codeHash),
+    db
+      .prepare(
+        "UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE auth_code_hash = ? OR family_id IN (SELECT family_id FROM oauth_authorization_codes WHERE code_hash = ? AND family_id IS NOT NULL AND used_at IS NOT NULL)",
+      )
+      .bind(now, codeHash, codeHash),
+  ]);
+}
+
+async function issueOAuthTokenPairFromAuthCode(
   db: D1Database,
   params: {
     client: ParsedOAuthClient;
     scopes: TokenScope[];
     folderScope: string[] | null;
     familyId: string;
-    authCodeHash: string | null;
+    authCodeHash: string;
     resource: string | null;
     now: number;
   },
@@ -704,7 +752,7 @@ async function issueOAuthTokenPair(
   refreshToken: string;
   expiresIn: number;
   scope: string;
-}> {
+} | null> {
   const accessTokenId = ulid();
   const refreshId = ulid();
   const rawAccessToken = generateBearerToken();
@@ -719,10 +767,10 @@ async function issueOAuthTokenPair(
   const scopesJson = JSON.stringify(params.scopes);
   const folderScopeJson = params.folderScope === null ? null : JSON.stringify(params.folderScope);
 
-  await db.batch([
+  const batchResults = await db.batch([
     db
       .prepare(
-        "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, expires_at, last_used_at, revoked_at, created_at) VALUES (?, ?, ?, 'mcp', ?, ?, ?, NULL, NULL, ?)",
+        "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, resource, expires_at, last_used_at, revoked_at, created_at) SELECT ?, ?, ?, 'mcp', ?, ?, ?, ?, NULL, NULL, ? FROM oauth_authorization_codes c WHERE c.code_hash = ? AND c.family_id = ? AND c.used_at IS NOT NULL AND c.revoked_at IS NULL",
       )
       .bind(
         accessTokenId,
@@ -730,27 +778,35 @@ async function issueOAuthTokenPair(
         accessTokenHash,
         scopesJson,
         folderScopeJson,
+        params.resource,
         accessExpiresAt,
         params.now,
+        params.authCodeHash,
+        params.familyId,
       ),
     db
       .prepare(
-        "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, replaced_by_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
+        "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, replaced_by_id, created_at) SELECT ?, ?, c.family_id, ?, c.code_hash, ?, ?, ?, ?, ?, NULL, NULL, NULL, ? FROM oauth_authorization_codes c WHERE c.code_hash = ? AND c.family_id = ? AND c.used_at IS NOT NULL AND c.revoked_at IS NULL",
       )
       .bind(
         refreshId,
         refreshTokenHash,
-        params.familyId,
         params.client.clientId,
-        params.authCodeHash,
         accessTokenId,
         scopesJson,
         folderScopeJson,
         params.resource,
         refreshExpiresAt,
         params.now,
+        params.authCodeHash,
+        params.familyId,
       ),
   ]);
+
+  if ((batchResults[0].meta.changes ?? 0) !== 1 || (batchResults[1].meta.changes ?? 0) !== 1) {
+    await revokeTokenFamily(db, params.familyId, params.now);
+    return null;
+  }
 
   return {
     accessToken: rawAccessToken,
@@ -772,74 +828,89 @@ async function handleAuthorizationCodeGrant(
   const code = params.single.code?.trim();
   const redirectUri = params.single.redirect_uri?.trim();
   const codeVerifier = params.single.code_verifier?.trim();
-  const resource = params.single.resource?.trim();
 
   if (!code || !redirectUri || !isValidPkceVerifier(codeVerifier)) {
     return oauthError(c, 400, "invalid_request", "Valid code, redirect_uri, and PKCE code_verifier are required");
   }
 
+  const origin = new URL(c.req.url).origin;
+  const validatedTokenResource = validateResourceParameter(params.single.resource, origin);
+
   const now = Date.now();
   const codeHash = await sha256Hex(code);
+  const fallbackFamilyId = ulid();
 
   const consumed = await c.env.DB.prepare(
-    "UPDATE oauth_authorization_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING code_hash, client_id, redirect_uri, scopes_json, folder_scope_json, code_challenge, code_challenge_method, resource, expires_at, used_at, created_at",
+    "UPDATE oauth_authorization_codes SET used_at = ?, family_id = COALESCE(family_id, ?) WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL AND expires_at > ? RETURNING code_hash, client_id, redirect_uri, scopes_json, folder_scope_json, code_challenge, code_challenge_method, resource, family_id, expires_at, used_at, revoked_at, created_at",
   )
-    .bind(now, codeHash, now)
+    .bind(now, fallbackFamilyId, codeHash, now)
     .first<AuthCodeRow>();
 
   if (!consumed) {
-    const existing = await c.env.DB.prepare(
-      "SELECT code_hash, used_at FROM oauth_authorization_codes WHERE code_hash = ?",
-    )
-      .bind(codeHash)
-      .first<{ code_hash: string; used_at: number | null }>();
-
-    if (existing && existing.used_at !== null) {
-      const linkedFamilies = await c.env.DB.prepare(
-        "SELECT DISTINCT family_id FROM oauth_refresh_tokens WHERE auth_code_hash = ?",
-      )
-        .bind(existing.code_hash)
-        .all<{ family_id: string }>();
-      for (const row of linkedFamilies.results) {
-        await revokeTokenFamily(c.env.DB, row.family_id, now);
-      }
-    }
-
+    await revokeCodeReplayFamilies(c.env.DB, codeHash, now);
     return oauthError(c, 400, "invalid_grant", "Invalid, expired, or already used authorization code");
   }
 
+  const markCodeRevoked = async () => {
+    await c.env.DB.prepare(
+      "UPDATE oauth_authorization_codes SET revoked_at = COALESCE(revoked_at, ?) WHERE code_hash = ?",
+    )
+      .bind(now, consumed.code_hash)
+      .run();
+  };
+
   if (consumed.client_id !== client.clientId || consumed.redirect_uri !== redirectUri) {
+    await markCodeRevoked();
     return oauthError(c, 400, "invalid_grant", "Authorization code client_id or redirect_uri mismatch");
   }
 
   if (consumed.code_challenge_method !== "S256") {
+    await markCodeRevoked();
     return oauthError(c, 400, "invalid_grant", "Unsupported code_challenge_method");
   }
 
-  if (resource !== undefined && resource.length > 0 && consumed.resource !== null && consumed.resource !== resource) {
+  if (validatedTokenResource === "invalid") {
+    await markCodeRevoked();
+    return oauthError(c, 400, "invalid_target", "Invalid resource indicator");
+  }
+
+  if (
+    validatedTokenResource !== null &&
+    consumed.resource !== null &&
+    consumed.resource !== validatedTokenResource
+  ) {
+    await markCodeRevoked();
     return oauthError(c, 400, "invalid_grant", "Resource parameter mismatch");
   }
 
   const computedChallenge = toBase64Url(await sha256Bytes(codeVerifier));
   if (!(await constantTimeEqualStrings(computedChallenge, consumed.code_challenge))) {
+    await markCodeRevoked();
     return oauthError(c, 400, "invalid_grant", "PKCE code_verifier verification failed");
   }
 
   const scopes = parseStoredScopes(consumed.scopes_json);
   if (!scopes) {
+    await markCodeRevoked();
     return oauthError(c, 400, "invalid_grant", "Stored authorization scopes are invalid");
   }
   const folderScope = parseStoredFolderScope(consumed.folder_scope_json);
+  const familyId = consumed.family_id ?? fallbackFamilyId;
+  const effectiveResource = consumed.resource ?? validatedTokenResource;
 
-  const issued = await issueOAuthTokenPair(c.env.DB, {
+  const issued = await issueOAuthTokenPairFromAuthCode(c.env.DB, {
     client,
     scopes,
     folderScope,
-    familyId: ulid(),
+    familyId,
     authCodeHash: consumed.code_hash,
-    resource: consumed.resource,
+    resource: effectiveResource,
     now,
   });
+
+  if (!issued) {
+    return oauthError(c, 400, "invalid_grant", "Invalid, expired, or already used authorization code");
+  }
 
   setNoStoreHeaders(c);
   return c.json({
@@ -906,18 +977,32 @@ async function handleRefreshTokenGrant(
     }
   }
 
+  const origin = new URL(c.req.url).origin;
+  const validatedRefreshResource = validateResourceParameter(params.single.resource, origin);
+  if (validatedRefreshResource === "invalid") {
+    return oauthError(c, 400, "invalid_target", "Invalid resource indicator");
+  }
+
   const precheckNow = Date.now();
   const refreshHash = await sha256Hex(rawRefreshToken);
 
   const precheck = await c.env.DB.prepare(
-    "SELECT scopes_json FROM oauth_refresh_tokens WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens f WHERE f.family_id = oauth_refresh_tokens.family_id AND f.revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM auth_tokens tok WHERE tok.id = oauth_refresh_tokens.access_token_id AND tok.revoked_at IS NOT NULL)",
+    "SELECT scopes_json, resource FROM oauth_refresh_tokens WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens f WHERE f.family_id = oauth_refresh_tokens.family_id AND f.revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM auth_tokens tok WHERE tok.id = oauth_refresh_tokens.access_token_id AND tok.revoked_at IS NOT NULL)",
   )
     .bind(refreshHash, client.clientId, precheckNow)
-    .first<{ scopes_json: string }>();
+    .first<{ scopes_json: string; resource: string | null }>();
 
   if (!precheck) {
     await revokeRefreshFamilyOnFailure(c.env.DB, refreshHash, client.clientId, precheckNow);
     return oauthError(c, 400, "invalid_grant", "Invalid, expired, or revoked refresh_token");
+  }
+
+  if (
+    validatedRefreshResource !== null &&
+    precheck.resource !== null &&
+    precheck.resource !== validatedRefreshResource
+  ) {
+    return oauthError(c, 400, "invalid_grant", "Resource parameter mismatch");
   }
 
   const grantedScopes = parseStoredScopes(precheck.scopes_json);
@@ -947,30 +1032,33 @@ async function handleRefreshTokenGrant(
   const accessExpiresAt = now + ACCESS_TOKEN_TTL_MS;
   const refreshExpiresAt = now + REFRESH_TOKEN_TTL_MS;
   const nextScopesJson = JSON.stringify(nextScopes);
+  const nextResource = precheck.resource ?? validatedRefreshResource;
 
   const batchResults = await c.env.DB.batch([
     c.env.DB.prepare(
       "UPDATE oauth_refresh_tokens SET rotated_at = ?, replaced_by_id = ? WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens f WHERE f.family_id = oauth_refresh_tokens.family_id AND f.revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM auth_tokens tok WHERE tok.id = oauth_refresh_tokens.access_token_id AND tok.revoked_at IS NOT NULL)",
     ).bind(now, refreshId, refreshHash, client.clientId, now),
     c.env.DB.prepare(
-      "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, expires_at, last_used_at, revoked_at, created_at) SELECT ?, ?, ?, 'mcp', ?, p.folder_scope_json, ?, NULL, NULL, ? FROM oauth_refresh_tokens p WHERE p.token_hash = ? AND p.replaced_by_id = ? AND p.revoked_at IS NULL",
+      "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, resource, expires_at, last_used_at, revoked_at, created_at) SELECT ?, ?, ?, 'mcp', ?, p.folder_scope_json, COALESCE(p.resource, ?), ?, NULL, NULL, ? FROM oauth_refresh_tokens p WHERE p.token_hash = ? AND p.replaced_by_id = ? AND p.revoked_at IS NULL",
     ).bind(
       accessTokenId,
       client.clientName,
       accessTokenHash,
       nextScopesJson,
+      nextResource,
       accessExpiresAt,
       now,
       refreshHash,
       refreshId,
     ),
     c.env.DB.prepare(
-      "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, replaced_by_id, created_at) SELECT ?, ?, p.family_id, p.client_id, p.auth_code_hash, ?, ?, p.folder_scope_json, p.resource, ?, NULL, NULL, NULL, ? FROM oauth_refresh_tokens p WHERE p.token_hash = ? AND p.replaced_by_id = ? AND p.revoked_at IS NULL",
+      "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, replaced_by_id, created_at) SELECT ?, ?, p.family_id, p.client_id, p.auth_code_hash, ?, ?, p.folder_scope_json, COALESCE(p.resource, ?), ?, NULL, NULL, NULL, ? FROM oauth_refresh_tokens p WHERE p.token_hash = ? AND p.replaced_by_id = ? AND p.revoked_at IS NULL",
     ).bind(
       refreshId,
       refreshTokenHash,
       accessTokenId,
       nextScopesJson,
+      nextResource,
       refreshExpiresAt,
       now,
       refreshHash,
@@ -1138,15 +1226,38 @@ oauthRoutes.get("/authorize", async (c) => {
 
   let folders: Array<{ id: string; name: string }> | null = null;
   let hasActiveOwnerSession = false;
+  let consentSessionToken: string | null = null;
   const authHeader = c.req.header("Authorization");
   if (authHeader) {
     const auth = await authenticateBearerToken(c.env.DB, authHeader);
-    if (auth && hasScope(auth, "owner")) {
+    if (auth && hasScope(auth, "owner") && isResourceAllowed(auth.resource, c.req.url)) {
       hasActiveOwnerSession = true;
       const folderRows = await c.env.DB.prepare(
         "SELECT id, name FROM folders WHERE deleted_at IS NULL AND is_vault = 0 ORDER BY sort_order ASC, name ASC",
       ).all<{ id: string; name: string }>();
       folders = folderRows.results;
+
+      const rawConsentToken = `ocs_${toBase64Url(generateRandomBytes(32))}`;
+      const consentTokenHash = await sha256Hex(rawConsentToken);
+      const now = Date.now();
+      await c.env.DB.batch([
+        c.env.DB.prepare("DELETE FROM oauth_consent_sessions WHERE expires_at <= ?").bind(now),
+        c.env.DB.prepare(
+          "INSERT INTO oauth_consent_sessions (token_hash, owner_token_id, client_id, redirect_uri, scopes_json, code_challenge, resource, state, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+        ).bind(
+          consentTokenHash,
+          auth.tokenId,
+          validated.data.client.clientId,
+          validated.data.redirectUri,
+          JSON.stringify(validated.data.scopes),
+          validated.data.codeChallenge,
+          validated.data.resource,
+          validated.data.state ?? null,
+          now + CONSENT_SESSION_TTL_MS,
+          now,
+        ),
+      ]);
+      consentSessionToken = rawConsentToken;
     }
   }
 
@@ -1160,6 +1271,7 @@ oauthRoutes.get("/authorize", async (c) => {
     resource: validated.data.resource,
     folders,
     hasActiveOwnerSession,
+    consentSessionToken,
   });
 
   setNoStoreHeaders(c);
@@ -1193,7 +1305,18 @@ oauthRoutes.post("/authorize", async (c) => {
     return validated.response;
   }
 
+  const now = Date.now();
+  const consentSession = single.consent_session?.trim();
+
   if (single.decision === "deny") {
+    if (consentSession) {
+      const consentHash = await sha256Hex(consentSession);
+      await c.env.DB.prepare(
+        "UPDATE oauth_consent_sessions SET used_at = COALESCE(used_at, ?) WHERE token_hash = ?",
+      )
+        .bind(now, consentHash)
+        .run();
+    }
     const denyTarget = new URL(validated.data.redirectUri);
     denyTarget.searchParams.set("error", "access_denied");
     if (validated.data.state !== undefined) {
@@ -1207,14 +1330,101 @@ oauthRoutes.post("/authorize", async (c) => {
   if (!folderScopeParsed.ok) {
     return oauthError(c, 400, "invalid_request", "Invalid folder_scope");
   }
+  if (folderScopeParsed.folderScope !== null && folderScopeParsed.folderScope.length > 0) {
+    for (let i = 0; i < folderScopeParsed.folderScope.length; i += 80) {
+      const chunk = folderScopeParsed.folderScope.slice(i, i + 80);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const vaultRow = await c.env.DB.prepare(
+        `SELECT id FROM folders WHERE is_vault = 1 AND id IN (${placeholders}) LIMIT 1`,
+      )
+        .bind(...chunk)
+        .first<{ id: string }>();
+      if (vaultRow) {
+        return oauthError(c, 400, "invalid_request", "Vault folders cannot be granted via OAuth");
+      }
+    }
+  }
 
-  const bearerHeader = c.req.header("Authorization") ?? (single.session_token ? `Bearer ${single.session_token}` : undefined);
+  const bearerHeader =
+    c.req.header("Authorization") ??
+    (single.session_token ? `Bearer ${single.session_token}` : undefined);
   if (bearerHeader) {
     const auth = await authenticateBearerToken(c.env.DB, bearerHeader);
     if (!auth) {
       return oauthError(c, 401, "access_denied", "Invalid or expired owner session");
     }
+    if (!isResourceAllowed(auth.resource, c.req.url)) {
+      return oauthError(c, 403, "access_denied", "Token resource audience does not permit authorization");
+    }
     if (!hasScope(auth, "owner")) {
+      return oauthError(c, 403, "access_denied", "Owner scope required to authorize OAuth clients");
+    }
+    if (consentSession) {
+      const consentHash = await sha256Hex(consentSession);
+      await c.env.DB.prepare(
+        "UPDATE oauth_consent_sessions SET used_at = COALESCE(used_at, ?) WHERE token_hash = ? AND owner_token_id = ?",
+      )
+        .bind(now, consentHash, auth.tokenId)
+        .run();
+    }
+  } else if (consentSession) {
+    const consentHash = await sha256Hex(consentSession);
+    const consumedConsent = await c.env.DB.prepare(
+      "UPDATE oauth_consent_sessions SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING token_hash, owner_token_id, client_id, redirect_uri, scopes_json, code_challenge, resource, state, expires_at, used_at, created_at",
+    )
+      .bind(now, consentHash, now)
+      .first<ConsentSessionRow>();
+
+    if (!consumedConsent) {
+      return oauthError(c, 401, "access_denied", "Invalid or expired consent session");
+    }
+    if (
+      consumedConsent.client_id !== validated.data.client.clientId ||
+      consumedConsent.redirect_uri !== validated.data.redirectUri ||
+      consumedConsent.code_challenge !== validated.data.codeChallenge ||
+      consumedConsent.resource !== validated.data.resource ||
+      consumedConsent.state !== (validated.data.state ?? null)
+    ) {
+      return oauthError(c, 401, "access_denied", "Consent session does not match authorization request");
+    }
+    const allowedConsentScopes = parseStoredScopes(consumedConsent.scopes_json);
+    if (
+      !allowedConsentScopes ||
+      validated.data.scopes.some((scope) => !allowedConsentScopes.includes(scope))
+    ) {
+      return oauthError(c, 400, "invalid_scope", "Requested scope exceeds consent session");
+    }
+
+    const ownerTokenRow = await c.env.DB.prepare(
+      "SELECT id, scopes_json, folder_scope_json, resource, expires_at, revoked_at FROM auth_tokens WHERE id = ?",
+    )
+      .bind(consumedConsent.owner_token_id)
+      .first<{
+        id: string;
+        scopes_json: string;
+        folder_scope_json: string | null;
+        resource: string | null;
+        expires_at: number | null;
+        revoked_at: number | null;
+      }>();
+
+    if (
+      !ownerTokenRow ||
+      ownerTokenRow.revoked_at !== null ||
+      (ownerTokenRow.expires_at !== null && ownerTokenRow.expires_at <= now) ||
+      ownerTokenRow.folder_scope_json !== null ||
+      !isResourceAllowed(ownerTokenRow.resource, c.req.url)
+    ) {
+      return oauthError(c, 401, "access_denied", "Invalid or expired owner session");
+    }
+    let ownerHasScope = false;
+    try {
+      const parsedOwnerScopes: unknown = JSON.parse(ownerTokenRow.scopes_json);
+      ownerHasScope = Array.isArray(parsedOwnerScopes) && parsedOwnerScopes.includes("owner");
+    } catch {
+      ownerHasScope = false;
+    }
+    if (!ownerHasScope) {
       return oauthError(c, 403, "access_denied", "Owner scope required to authorize OAuth clients");
     }
   } else {
@@ -1247,13 +1457,14 @@ oauthRoutes.post("/authorize", async (c) => {
 
   const rawCode = `ac_${toBase64Url(generateRandomBytes(32))}`;
   const codeHash = await sha256Hex(rawCode);
-  const now = Date.now();
-  const expiresAt = now + AUTH_CODE_TTL_MS;
+  const familyId = ulid();
+  const issueNow = Date.now();
+  const expiresAt = issueNow + AUTH_CODE_TTL_MS;
 
   await c.env.DB.batch([
-    c.env.DB.prepare("DELETE FROM oauth_authorization_codes WHERE expires_at <= ?").bind(now),
+    c.env.DB.prepare("DELETE FROM oauth_authorization_codes WHERE expires_at <= ?").bind(issueNow),
     c.env.DB.prepare(
-      "INSERT INTO oauth_authorization_codes (code_hash, client_id, redirect_uri, scopes_json, folder_scope_json, code_challenge, code_challenge_method, resource, expires_at, used_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 'S256', ?, ?, NULL, ?)",
+      "INSERT INTO oauth_authorization_codes (code_hash, client_id, redirect_uri, scopes_json, folder_scope_json, code_challenge, code_challenge_method, resource, family_id, expires_at, used_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, 'S256', ?, ?, ?, NULL, NULL, ?)",
     ).bind(
       codeHash,
       validated.data.client.clientId,
@@ -1262,8 +1473,9 @@ oauthRoutes.post("/authorize", async (c) => {
       folderScopeParsed.folderScope === null ? null : JSON.stringify(folderScopeParsed.folderScope),
       validated.data.codeChallenge,
       validated.data.resource,
+      familyId,
       expiresAt,
-      now,
+      issueNow,
     ),
   ]);
 
