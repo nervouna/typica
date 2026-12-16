@@ -154,7 +154,7 @@ jobs:
           ' "$ARCH"
           tar -czf "dist/typica-apple-macos-${ARCH}.tar.gz" -C stage/apple Typica.app release-manifest.json
 
-          (cd dist && shasum -a 256 typica-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && shasum -a 256 typica-*.tar.gz > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "cli-macos,apple-macos"
       - uses: actions/upload-artifact@v4
         with:
@@ -215,7 +215,7 @@ jobs:
           ' "$ARCH"
           tar -czf "dist/typica-linux-${ARCH}.tar.gz" -C stage/linux typica-linux-app release-manifest.json
 
-          (cd dist && sha256sum typica-*.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum typica-*.tar.gz > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "cli-linux,linux-app"
       - uses: actions/upload-artifact@v4
         with:
@@ -262,31 +262,75 @@ jobs:
         with:
           gradle-version: "8.11.1"
       - name: Build Rust FFI and assemble Android release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "error: ANDROID_KEYSTORE_BASE64 is set but signing password/alias secrets are missing" >&2
+              exit 1
+            fi
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          fi
           sh android/scripts/build-rust-ffi.sh
           cd android
           gradle --no-daemon :app:assembleRelease
-      - name: Stage Android APK and verify
+      - name: Sign, stage Android APK, and verify
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           rm -rf dist
           mkdir -p dist
-          APK_SOURCE=""
-          for candidate in \
-            android/app/build/outputs/apk/release/app-release.apk \
-            android/app/build/outputs/apk/release/app-release-unsigned.apk; do
-            if [ -f "$candidate" ]; then
-              APK_SOURCE="$candidate"
-              break
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "error: apksigner not found under $SDK_ROOT/build-tools" >&2
+            exit 1
+          fi
+          OUT_APK="dist/typica-android-${VERSION}.apk"
+          SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ -f "$SIGNED_APK" ]; then
+            cp "$SIGNED_APK" "$OUT_APK"
+          elif [ -f "$UNSIGNED_APK" ]; then
+            ZIPALIGN="$(find "$SDK_ROOT/build-tools" -name zipalign -type f | sort -V | tail -n 1)"
+            ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
+            if [ -n "$ZIPALIGN" ]; then
+              "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            else
+              cp "$UNSIGNED_APK" "$ALIGNED_APK"
             fi
-          done
-          if [ -z "$APK_SOURCE" ]; then
+            EPHEMERAL_KEYSTORE="$RUNNER_TEMP/ephemeral-release.p12"
+            EPHEMERAL_PASS="typica-ci-ephemeral"
+            rm -f "$EPHEMERAL_KEYSTORE"
+            keytool -genkeypair -v \
+              -keystore "$EPHEMERAL_KEYSTORE" \
+              -storetype PKCS12 \
+              -storepass "$EPHEMERAL_PASS" \
+              -keypass "$EPHEMERAL_PASS" \
+              -alias typica-release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=Typica CI, O=Typica, C=US"
+            "$APKSIGNER" sign \
+              --ks "$EPHEMERAL_KEYSTORE" \
+              --ks-type PKCS12 \
+              --ks-pass "pass:$EPHEMERAL_PASS" \
+              --key-pass "pass:$EPHEMERAL_PASS" \
+              --ks-key-alias typica-release \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          else
             echo "error: no release APK found under android/app/build/outputs/apk/release" >&2
             exit 1
           fi
-          cp "$APK_SOURCE" "dist/typica-android-${VERSION}.apk"
-          (cd dist && sha256sum "typica-android-${VERSION}.apk" > SHA256SUMS.txt)
+          "$APKSIGNER" verify --verbose "$OUT_APK"
+          (cd dist && sha256sum "typica-android-${VERSION}.apk" > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "android-apk"
       - uses: actions/upload-artifact@v4
         with:
@@ -394,7 +438,7 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           rm -f dist/SHA256SUMS.txt
-          (cd dist && LC_ALL=C ls -1 | sort | xargs sha256sum > SHA256SUMS.txt)
+          (cd dist && find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --require-all
       - uses: actions/upload-artifact@v4

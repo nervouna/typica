@@ -80,7 +80,7 @@ function crc32(buf) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function createZipBuffer(entries) {
+function createZipParts(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -132,18 +132,63 @@ function createZipBuffer(entries) {
     offset += local.length + compressed.length;
   }
 
-  const centralBuf = Buffer.concat(centralParts);
+  return {
+    localBuf: Buffer.concat(localParts),
+    centralBuf: Buffer.concat(centralParts),
+    entryCount: entries.length,
+  };
+}
+
+function buildEocd(entryCount, centralSize, centralOffset) {
   const eocd = Buffer.alloc(22);
   eocd.writeUInt32LE(0x06054b50, 0);
   eocd.writeUInt16LE(0, 4);
   eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(entries.length, 8);
-  eocd.writeUInt16LE(entries.length, 10);
-  eocd.writeUInt32LE(centralBuf.length, 12);
-  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(entryCount, 8);
+  eocd.writeUInt16LE(entryCount, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(centralOffset, 16);
   eocd.writeUInt16LE(0, 20);
+  return eocd;
+}
 
-  return Buffer.concat([...localParts, centralBuf, eocd]);
+function createZipBuffer(entries) {
+  const { localBuf, centralBuf, entryCount } = createZipParts(entries);
+  const eocd = buildEocd(entryCount, centralBuf.length, localBuf.length);
+  return Buffer.concat([localBuf, centralBuf, eocd]);
+}
+
+function buildApkSigningBlock(schemeId = 0x7109871a) {
+  const payload = Buffer.from("mock-apk-signing-block-payload", "utf8");
+  const pairLen = BigInt(4 + payload.length);
+  const pairBuf = Buffer.alloc(8 + Number(pairLen));
+  pairBuf.writeBigUInt64LE(pairLen, 0);
+  pairBuf.writeUInt32LE(schemeId, 8);
+  payload.copy(pairBuf, 12);
+
+  const blockSize = BigInt(pairBuf.length + 8 + 16);
+  const block = Buffer.alloc(8 + Number(blockSize));
+  block.writeBigUInt64LE(blockSize, 0);
+  pairBuf.copy(block, 8);
+  block.writeBigUInt64LE(blockSize, 8 + pairBuf.length);
+  Buffer.from("APK Sig Block 42", "ascii").copy(block, 8 + pairBuf.length + 8);
+  return block;
+}
+
+function createSignedApkBuffer(entries, { mode = "v2" } = {}) {
+  if (mode === "v1") {
+    return createZipBuffer([
+      ...entries,
+      { name: "META-INF/CERT.SF", data: Buffer.from("Signature-Version: 1.0\n") },
+      { name: "META-INF/CERT.RSA", data: Buffer.from("mock-pkcs7-signature") },
+    ]);
+  }
+  const schemeId = mode === "v3" ? 0xf05368c0 : 0x7109871a;
+  const { localBuf, centralBuf, entryCount } = createZipParts(entries);
+  const sigBlock = buildApkSigningBlock(schemeId);
+  const centralOffset = localBuf.length + sigBlock.length;
+  const eocd = buildEocd(entryCount, centralBuf.length, centralOffset);
+  return Buffer.concat([localBuf, sigBlock, centralBuf, eocd]);
 }
 
 function buildApplePlist(version) {
@@ -215,7 +260,7 @@ function buildCompleteDistDir(dir, version = "0.1.0", overrides = {}) {
         ]),
       },
     ]),
-    [`typica-android-${version}.apk`]: createZipBuffer([
+    [`typica-android-${version}.apk`]: createSignedApkBuffer([
       { name: "AndroidManifest.xml", data: Buffer.from("axml"), deflate: true },
       { name: "classes.dex", data: Buffer.from("dex-bytecode"), deflate: true },
       { name: "lib/arm64-v8a/libtypica_ffi.so", data: Buffer.from("elf-arm64") },
@@ -382,7 +427,7 @@ test("verifyReleaseArtifacts fails clearly on empty binaries, missing archive en
   const dirStruct = makeTempDir("typica-rel-struct-");
   try {
     buildCompleteDistDir(dirStruct, "0.1.0", {
-      "typica-android-0.1.0.apk": createZipBuffer([
+      "typica-android-0.1.0.apk": createSignedApkBuffer([
         { name: "AndroidManifest.xml", data: Buffer.from("axml") },
         { name: "classes.dex", data: Buffer.from("dex") },
         { name: "lib/arm64-v8a/libtypica_ffi.so", data: Buffer.from("arm64") },
@@ -418,4 +463,137 @@ test("repository versions and .github/workflows/release.yml satisfy release pack
   const workflowResult = validateReleaseWorkflow(REPO_ROOT);
   assert.equal(workflowResult.ok, true, workflowResult.errors.join("\n"));
   assert.deepEqual(workflowResult.errors, []);
+});
+
+test("verifyReleaseArtifacts rejects unsigned APKs and incomplete v1 signatures, and accepts v1/v3 signed APKs", () => {
+  const baseApkEntries = [
+    { name: "AndroidManifest.xml", data: Buffer.from("axml"), deflate: true },
+    { name: "classes.dex", data: Buffer.from("dex-bytecode"), deflate: true },
+    { name: "lib/arm64-v8a/libtypica_ffi.so", data: Buffer.from("elf-arm64") },
+    { name: "lib/armeabi-v7a/libtypica_ffi.so", data: Buffer.from("elf-armv7") },
+    { name: "lib/x86_64/libtypica_ffi.so", data: Buffer.from("elf-x86_64") },
+  ];
+
+  const dirUnsigned = makeTempDir("typica-rel-apk-unsigned-");
+  try {
+    buildCompleteDistDir(dirUnsigned, "0.1.0", {
+      "typica-android-0.1.0.apk": createZipBuffer(baseApkEntries),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirUnsigned,
+      version: "0.1.0",
+      targets: ["android-apk"],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("unsigned APK")));
+  } finally {
+    fs.rmSync(dirUnsigned, { recursive: true, force: true });
+  }
+
+  const dirPartialV1 = makeTempDir("typica-rel-apk-partial-v1-");
+  try {
+    buildCompleteDistDir(dirPartialV1, "0.1.0", {
+      "typica-android-0.1.0.apk": createZipBuffer([
+        ...baseApkEntries,
+        { name: "META-INF/CERT.SF", data: Buffer.from("Signature-Version: 1.0\n") },
+        { name: "META-INF/CERT.RSA", data: Buffer.alloc(0) },
+      ]),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirPartialV1,
+      version: "0.1.0",
+      targets: ["android-apk"],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("unsigned APK")));
+  } finally {
+    fs.rmSync(dirPartialV1, { recursive: true, force: true });
+  }
+
+  const dirV1 = makeTempDir("typica-rel-apk-v1-");
+  try {
+    buildCompleteDistDir(dirV1, "0.1.0", {
+      "typica-android-0.1.0.apk": createSignedApkBuffer(baseApkEntries, { mode: "v1" }),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirV1,
+      version: "0.1.0",
+      requireAll: true,
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, true, res.errors.join("\n"));
+  } finally {
+    fs.rmSync(dirV1, { recursive: true, force: true });
+  }
+
+  const dirV3 = makeTempDir("typica-rel-apk-v3-");
+  try {
+    buildCompleteDistDir(dirV3, "0.1.0", {
+      "typica-android-0.1.0.apk": createSignedApkBuffer(baseApkEntries, { mode: "v3" }),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirV3,
+      version: "0.1.0",
+      requireAll: true,
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, true, res.errors.join("\n"));
+  } finally {
+    fs.rmSync(dirV3, { recursive: true, force: true });
+  }
+});
+
+test("verifyReleaseArtifacts rejects SHA256SUMS.txt self-inclusion", () => {
+  const dir = makeTempDir("typica-rel-self-sum-");
+  try {
+    buildCompleteDistDir(dir, "0.1.0");
+    const sumsPath = path.join(dir, "SHA256SUMS.txt");
+    const existing = fs.readFileSync(sumsPath, "utf8");
+    fs.writeFileSync(sumsPath, `${existing}${"a".repeat(64)}  SHA256SUMS.txt\n`, "utf8");
+    const res = verifyReleaseArtifacts({ dir, version: "0.1.0", requireAll: true, repoRoot: REPO_ROOT });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("SHA256SUMS.txt")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and unsigned APK acceptance", () => {
+  const originalYml = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8");
+
+  const dirSelfSum = makeTempDir("typica-wf-selfsum-");
+  try {
+    fs.mkdirSync(path.join(dirSelfSum, ".github", "workflows"), { recursive: true });
+    const brokenYml = originalYml.replace(
+      /\(cd dist && find \. -maxdepth 1 -type f ! -name 'SHA256SUMS\.txt'[^\n]*\)/,
+      "(cd dist && LC_ALL=C ls -1 | sort | xargs sha256sum > SHA256SUMS.txt)",
+    );
+    assert.notEqual(brokenYml, originalYml);
+    fs.writeFileSync(path.join(dirSelfSum, ".github", "workflows", "release.yml"), brokenYml, "utf8");
+    const res = validateReleaseWorkflow(dirSelfSum);
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("SHA256SUMS.txt")));
+  } finally {
+    fs.rmSync(dirSelfSum, { recursive: true, force: true });
+  }
+
+  const dirUnsigned = makeTempDir("typica-wf-unsigned-");
+  try {
+    fs.mkdirSync(path.join(dirUnsigned, ".github", "workflows"), { recursive: true });
+    const brokenYml = originalYml
+      .replace(/apksigner/g, "disabled_tool")
+      .replace(/\$APKSIGNER/g, "$DISABLED_TOOL")
+      .replace(
+        /UNSIGNED_APK="android\/app\/build\/outputs\/apk\/release\/app-release-unsigned\.apk"/,
+        'for candidate in android/app/build/outputs/apk/release/app-release-unsigned.apk; do cp "$candidate" "dist/typica-android-${VERSION}.apk"; done',
+      );
+    fs.writeFileSync(path.join(dirUnsigned, ".github", "workflows", "release.yml"), brokenYml, "utf8");
+    const res = validateReleaseWorkflow(dirUnsigned);
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("apksigner") || e.includes("app-release-unsigned.apk")));
+  } finally {
+    fs.rmSync(dirUnsigned, { recursive: true, force: true });
+  }
 });

@@ -237,8 +237,12 @@ export function parseTarGz(filePath) {
   return entries;
 }
 
-export function parseZip(filePath) {
-  const buf = fs.readFileSync(filePath);
+const APK_SIG_BLOCK_MAGIC = "APK Sig Block 42";
+const APK_SIG_V2_ID = 0x7109871a;
+const APK_SIG_V3_ID = 0xf05368c0;
+const APK_SIG_V31_ID = 0x1b93ad61;
+
+function readZipLayout(buf) {
   if (buf.length < 22) {
     throw new Error("ZIP archive is too small");
   }
@@ -261,6 +265,12 @@ export function parseZip(filePath) {
   if (centralOffset + centralSize > eocdOffset) {
     throw new Error("Corrupt ZIP central directory bounds");
   }
+
+  return { eocdOffset, totalEntries, centralSize, centralOffset };
+}
+
+function parseZipBuffer(buf) {
+  const { totalEntries, centralOffset } = readZipLayout(buf);
 
   const entries = new Map();
   let pos = centralOffset;
@@ -312,6 +322,73 @@ export function parseZip(filePath) {
   return entries;
 }
 
+export function parseZip(filePath) {
+  return parseZipBuffer(fs.readFileSync(filePath));
+}
+
+function hasApkSigningBlock(buf) {
+  const { centralOffset } = readZipLayout(buf);
+  if (centralOffset < 32) {
+    return false;
+  }
+  const magic = buf.subarray(centralOffset - 16, centralOffset).toString("ascii");
+  if (magic !== APK_SIG_BLOCK_MAGIC) {
+    return false;
+  }
+  const footerSize = buf.readBigUInt64LE(centralOffset - 24);
+  if (footerSize < 24n || BigInt(centralOffset) < footerSize + 8n) {
+    return false;
+  }
+  const headerOffset = Number(BigInt(centralOffset) - footerSize - 8n);
+  const headerSize = buf.readBigUInt64LE(headerOffset);
+  if (headerSize !== footerSize) {
+    return false;
+  }
+  let pos = headerOffset + 8;
+  const pairsEnd = centralOffset - 24;
+  while (pos + 12 <= pairsEnd) {
+    const pairLen = buf.readBigUInt64LE(pos);
+    if (pairLen < 4n) {
+      return false;
+    }
+    const nextPos = pos + 8 + Number(pairLen);
+    if (nextPos > pairsEnd) {
+      return false;
+    }
+    const id = buf.readUInt32LE(pos + 8);
+    if ((id === APK_SIG_V2_ID || id === APK_SIG_V3_ID || id === APK_SIG_V31_ID) && pairLen > 4n) {
+      return true;
+    }
+    pos = nextPos;
+  }
+  return false;
+}
+
+function hasV1JarSignature(entries) {
+  const sfBases = new Set();
+  const certBases = new Set();
+  for (const [name, entry] of entries.entries()) {
+    if (entry.size <= 0) {
+      continue;
+    }
+    const sfMatch = name.match(/^META-INF\/([^/]+)\.SF$/i);
+    if (sfMatch) {
+      sfBases.add(sfMatch[1].toUpperCase());
+      continue;
+    }
+    const certMatch = name.match(/^META-INF\/([^/]+)\.(RSA|DSA|EC)$/i);
+    if (certMatch) {
+      certBases.add(certMatch[1].toUpperCase());
+    }
+  }
+  for (const base of sfBases) {
+    if (certBases.has(base)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function parseChecksumsFile(content) {
   const entries = new Map();
   const errors = [];
@@ -331,6 +408,10 @@ export function parseChecksumsFile(content) {
     const fileName = normalizeEntryName(match[2].trim());
     if (fileName.includes("/") || fileName === ".." || fileName === ".") {
       errors.push(`SHA256SUMS.txt line ${i + 1} contains invalid path: ${fileName}`);
+      continue;
+    }
+    if (fileName === "SHA256SUMS.txt") {
+      errors.push("SHA256SUMS.txt must not list itself");
       continue;
     }
     if (entries.has(fileName)) {
@@ -380,8 +461,14 @@ function verifySingleArtifact(dir, fileName, expectedVersion) {
   const { rule, match } = classified;
   const fullPath = path.join(dir, fileName);
   let entries;
+  let zipBuf = null;
   try {
-    entries = rule.format === "targz" ? parseTarGz(fullPath) : parseZip(fullPath);
+    if (rule.format === "targz") {
+      entries = parseTarGz(fullPath);
+    } else {
+      zipBuf = fs.readFileSync(fullPath);
+      entries = parseZipBuffer(zipBuf);
+    }
   } catch (err) {
     return {
       target: rule.target,
@@ -409,6 +496,9 @@ function verifySingleArtifact(dir, fileName, expectedVersion) {
     }
     if (match[1] && match[1] !== expectedVersion) {
       errors.push(`version mismatch in ${fileName}: expected ${expectedVersion}, got ${match[1]}`);
+    }
+    if (!hasApkSigningBlock(zipBuf) && !hasV1JarSignature(entries)) {
+      errors.push(`unsigned APK ${fileName}: missing APK Signing Block (v2/v3) and v1 JAR signature`);
     }
   }
 
@@ -611,15 +701,41 @@ export function validateReleaseWorkflow(repoRoot) {
     { pattern: /cargo build --manifest-path linux\/Cargo\.toml --release -p typica-linux-app/, message: "release.yml must build typica-linux-app in release mode" },
     { pattern: /android\/scripts\/build-rust-ffi\.sh/, message: "release.yml must build Android multi-ABI Rust FFI" },
     { pattern: /:app:assembleRelease/, message: "release.yml must assemble Android release APK" },
+    { pattern: /ANDROID_KEYSTORE_BASE64/, message: "release.yml must support ANDROID_KEYSTORE_BASE64 signing secret" },
+    { pattern: /keytool\s+-genkeypair/, message: "release.yml must generate an ephemeral keystore when ANDROID_KEYSTORE_BASE64 is absent" },
+    { pattern: /apksigner/, message: "release.yml must locate apksigner for Android release APKs" },
+    { pattern: /(?:apksigner|"\$APKSIGNER")\s+sign\b/, message: "release.yml must sign Android release APKs with apksigner" },
+    { pattern: /(?:apksigner|"\$APKSIGNER")\s+verify\b/, message: "release.yml must verify signed Android release APKs with apksigner" },
     { pattern: /windows\/scripts\/build-rust-ffi\.ps1\s+-Configuration\s+Release/, message: "release.yml must build Windows Rust FFI in Release configuration" },
     { pattern: /Typica\.App\.csproj\s+-c\s+Release\s+-p:Platform=x64/, message: "release.yml must build WinUI 3 x64 Release package" },
     { pattern: /SHA256SUMS\.txt/, message: "release.yml must generate SHA256SUMS.txt" },
+    { pattern: /find\s+\.\s+-maxdepth\s+1\s+-type\s+f\s+!\s+-name\s+['"]?SHA256SUMS\.txt['"]?/, message: "release.yml must exclude SHA256SUMS.txt from checksum inputs" },
     { pattern: /scripts\/verify-release-artifacts\.mjs[\s\S]*?--require-all/, message: "release.yml must run verify-release-artifacts.mjs --require-all" },
     { pattern: /gh release create/, message: "release.yml must publish GitHub release on tag/publish runs" },
   ];
 
+  const forbiddenPatterns = [
+    {
+      pattern: /(?:ls\b|find\b)[^\n]*sha256sum[^\n]*>\s*(?:dist\/)?SHA256SUMS\.txt/,
+      message: "release.yml must not redirect sha256sum directly to SHA256SUMS.txt inside the listed directory",
+    },
+    {
+      pattern: /for\s+candidate\s+in[\s\S]*?app-release-unsigned\.apk/,
+      message: "release.yml must not accept app-release-unsigned.apk as an unsigned candidate artifact",
+    },
+    {
+      pattern: /cp\s+[^\n]*app-release-unsigned\.apk[^\n]*dist\//,
+      message: "release.yml must not copy app-release-unsigned.apk directly to dist/",
+    },
+  ];
+
   for (const check of requiredPatterns) {
     if (!check.pattern.test(yml)) {
+      errors.push(check.message);
+    }
+  }
+  for (const check of forbiddenPatterns) {
+    if (check.pattern.test(yml)) {
       errors.push(check.message);
     }
   }
