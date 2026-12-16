@@ -779,7 +779,7 @@ public sealed class JsonTreeModel
     {
         switch (element.ValueKind)
         {
-            case JsonValueKind.Object:
+            case System.Text.Json.JsonValueKind.Object:
             {
                 var props = element.EnumerateObject()
                     .OrderBy(p => p.Name, StringComparer.Ordinal)
@@ -788,7 +788,7 @@ public sealed class JsonTreeModel
                 var noun = props.Count == 1 ? "key" : "keys";
                 return new JsonTreeNode(path, key, JsonValueKind.Object, $"{{{props.Count} {noun}}}", null, props);
             }
-            case JsonValueKind.Array:
+            case System.Text.Json.JsonValueKind.Array:
             {
                 var items = element.EnumerateArray()
                     .Select((el, idx) => BuildNode($"[{idx}]", $"{path}[{idx}]", el))
@@ -796,19 +796,19 @@ public sealed class JsonTreeModel
                 var noun = items.Count == 1 ? "item" : "items";
                 return new JsonTreeNode(path, key, JsonValueKind.Array, $"[{items.Count} {noun}]", null, items);
             }
-            case JsonValueKind.String:
+            case System.Text.Json.JsonValueKind.String:
             {
                 var s = element.GetString() ?? string.Empty;
                 return new JsonTreeNode(path, key, JsonValueKind.String, $"\"{s}\"", s, Array.Empty<JsonTreeNode>());
             }
-            case JsonValueKind.Number:
+            case System.Text.Json.JsonValueKind.Number:
             {
                 var n = element.GetRawText();
                 return new JsonTreeNode(path, key, JsonValueKind.Number, n, n, Array.Empty<JsonTreeNode>());
             }
-            case JsonValueKind.True:
+            case System.Text.Json.JsonValueKind.True:
                 return new JsonTreeNode(path, key, JsonValueKind.Bool, "true", "true", Array.Empty<JsonTreeNode>());
-            case JsonValueKind.False:
+            case System.Text.Json.JsonValueKind.False:
                 return new JsonTreeNode(path, key, JsonValueKind.Bool, "false", "false", Array.Empty<JsonTreeNode>());
             default:
                 return new JsonTreeNode(path, key, JsonValueKind.Null, "null", "null", Array.Empty<JsonTreeNode>());
@@ -1144,7 +1144,7 @@ public sealed class JsonlTableModel
         try
         {
             using var doc = JsonDocument.Parse(rawJson);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
             {
                 FlattenObject(doc.RootElement, string.Empty, cells);
                 return cells;
@@ -1162,11 +1162,11 @@ public sealed class JsonlTableModel
         foreach (var prop in obj.EnumerateObject())
         {
             var key = string.IsNullOrEmpty(prefix) ? prop.Name : $"{prefix}.{prop.Name}";
-            if (prop.Value.ValueKind == JsonValueKind.Object)
+            if (prop.Value.ValueKind == System.Text.Json.JsonValueKind.Object)
             {
                 FlattenObject(prop.Value, key, output);
             }
-            else if (prop.Value.ValueKind == JsonValueKind.String)
+            else if (prop.Value.ValueKind == System.Text.Json.JsonValueKind.String)
             {
                 output[key] = prop.Value.GetString() ?? string.Empty;
             }
