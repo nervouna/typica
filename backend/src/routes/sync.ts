@@ -1,14 +1,397 @@
 import { Hono } from "hono";
 import {
+  isVaultExcludedAuth,
   requireAuth,
   requireFolderAccess,
   requireScopes,
   type AppEnv,
+  type AuthContext,
 } from "../auth/index";
 import { parseJsonBody } from "../lib/http";
-import { querySyncDelta } from "../sync/delta";
+import { querySyncDelta, type DeltaEntry } from "../sync/delta";
 import { getSyncHubStub } from "../sync/log";
-import { PushHttpError, processSyncPush, pushRequestSchema } from "../sync/push";
+import {
+  PushHttpError,
+  processSyncPush,
+  pushRequestSchema,
+  type PushMutationInput,
+} from "../sync/push";
+
+type DeltaResult = Awaited<ReturnType<typeof querySyncDelta>>;
+
+type ItemVaultMeta = {
+  id: string;
+  folder_id: string | null;
+  encryption_mode: string;
+};
+
+type StoredMutationVaultRow = {
+  client_mutation_id: string;
+  entity_type: string;
+  entity_id: string;
+  folder_id: string | null;
+  result_json: string;
+};
+
+async function fetchByIdsChunked<T>(
+  db: D1Database,
+  ids: string[],
+  buildSql: (placeholders: string) => string,
+): Promise<T[]> {
+  if (ids.length === 0) {
+    return [];
+  }
+  const out: T[] = [];
+  const uniqueIds = Array.from(new Set(ids));
+  for (let i = 0; i < uniqueIds.length; i += 80) {
+    const chunk = uniqueIds.slice(i, i + 80);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db.prepare(buildSql(placeholders)).bind(...chunk).all<T>();
+    out.push(...rows.results);
+  }
+  return out;
+}
+
+async function loadVaultFolderIds(db: D1Database): Promise<Set<string>> {
+  const rows = await db.prepare("SELECT id FROM folders WHERE is_vault = 1").all<{ id: string }>();
+  return new Set(rows.results.map((r) => r.id));
+}
+
+function isVaultResultPayload(
+  entityType: string,
+  entityId: string,
+  folderId: string | null,
+  resultJson: string,
+  vaultFolderIds: Set<string>,
+): boolean {
+  if (folderId !== null && vaultFolderIds.has(folderId)) {
+    return true;
+  }
+  if (entityType === "folder" && vaultFolderIds.has(entityId)) {
+    return true;
+  }
+  try {
+    const parsed = JSON.parse(resultJson) as Record<string, unknown>;
+    if (entityType === "folder") {
+      const folderObj = parsed.folder as Record<string, unknown> | undefined;
+      if (folderObj?.is_vault === true || folderObj?.is_vault === 1) {
+        return true;
+      }
+    }
+    if (entityType === "item") {
+      for (const key of ["item", "conflict_item", "current_item"] as const) {
+        const itemObj = parsed[key] as Record<string, unknown> | undefined;
+        if (
+          itemObj &&
+          ((typeof itemObj.encryption_mode === "string" && itemObj.encryption_mode !== "none") ||
+            (typeof itemObj.folder_id === "string" && vaultFolderIds.has(itemObj.folder_id)))
+        ) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+async function enforceSyncPushVaultIsolation(
+  db: D1Database,
+  mutations: PushMutationInput[],
+): Promise<void> {
+  const vaultFolderIds = await loadVaultFolderIds(db);
+
+  const mutationIds = mutations.map((m) => m.client_mutation_id);
+  const storedRows = await fetchByIdsChunked<StoredMutationVaultRow>(
+    db,
+    mutationIds,
+    (placeholders) =>
+      `SELECT client_mutation_id, entity_type, entity_id, folder_id, result_json FROM sync_mutations WHERE client_mutation_id IN (${placeholders})`,
+  );
+  const storedMap = new Map(storedRows.map((row) => [row.client_mutation_id, row]));
+
+  const candidateItemIds: string[] = [];
+  const candidateBlobShas: string[] = [];
+  for (const mutation of mutations) {
+    const data = mutation.data ?? mutation.payload ?? {};
+    const entityId =
+      mutation.entity_id ??
+      (typeof data.id === "string" && data.id.trim().length > 0 ? data.id.trim() : undefined);
+    if (mutation.entity_type === "item") {
+      if (entityId) {
+        candidateItemIds.push(entityId);
+      }
+      if (typeof data.blob_sha256 === "string" && data.blob_sha256.trim().length > 0) {
+        candidateBlobShas.push(data.blob_sha256.trim());
+      }
+    }
+  }
+
+  const [itemRows, blobRows] = await Promise.all([
+    fetchByIdsChunked<ItemVaultMeta>(
+      db,
+      candidateItemIds,
+      (placeholders) =>
+        `SELECT id, folder_id, encryption_mode FROM items WHERE id IN (${placeholders})`,
+    ),
+    fetchByIdsChunked<{ sha256: string; is_encrypted: number }>(
+      db,
+      candidateBlobShas,
+      (placeholders) =>
+        `SELECT sha256, is_encrypted FROM blobs WHERE sha256 IN (${placeholders})`,
+    ),
+  ]);
+  const itemMap = new Map(itemRows.map((row) => [row.id, row]));
+  const blobMap = new Map(blobRows.map((row) => [row.sha256, row]));
+
+  for (const mutation of mutations) {
+    const stored = storedMap.get(mutation.client_mutation_id);
+    if (
+      stored &&
+      isVaultResultPayload(
+        stored.entity_type,
+        stored.entity_id,
+        stored.folder_id,
+        stored.result_json,
+        vaultFolderIds,
+      )
+    ) {
+      throw new PushHttpError(403, {
+        error: "Forbidden",
+        message: "MCP tokens cannot replay vault mutations",
+      });
+    }
+
+    const data = mutation.data ?? mutation.payload ?? {};
+    const entityId =
+      mutation.entity_id ??
+      (typeof data.id === "string" && data.id.trim().length > 0 ? data.id.trim() : undefined);
+
+    if (mutation.entity_type === "folder") {
+      if (entityId && vaultFolderIds.has(entityId)) {
+        throw new PushHttpError(403, {
+          error: "Forbidden",
+          message: "MCP tokens cannot access or mutate vault folders",
+        });
+      }
+      if (mutation.op === "upsert") {
+        if (data.is_vault === true || data.is_vault === 1) {
+          throw new PushHttpError(403, {
+            error: "Forbidden",
+            message: "MCP tokens cannot create or enable vault folders",
+          });
+        }
+        if (typeof data.parent_id === "string" && vaultFolderIds.has(data.parent_id.trim())) {
+          throw new PushHttpError(403, {
+            error: "Forbidden",
+            message: "MCP tokens cannot nest folders inside a vault folder",
+          });
+        }
+      }
+    }
+
+    if (mutation.entity_type === "item") {
+      if (entityId) {
+        const existingItem = itemMap.get(entityId);
+        if (
+          existingItem &&
+          (existingItem.encryption_mode !== "none" ||
+            (existingItem.folder_id !== null && vaultFolderIds.has(existingItem.folder_id)))
+        ) {
+          throw new PushHttpError(403, {
+            error: "Forbidden",
+            message: "MCP tokens cannot access or mutate encrypted vault items",
+          });
+        }
+      }
+      if (mutation.op === "upsert") {
+        if (data.encryption_mode !== undefined && data.encryption_mode !== "none") {
+          throw new PushHttpError(403, {
+            error: "Forbidden",
+            message: "MCP tokens cannot create or mutate encrypted vault items",
+          });
+        }
+        if (data.encryption_meta !== undefined && data.encryption_meta !== null) {
+          throw new PushHttpError(403, {
+            error: "Forbidden",
+            message: "MCP tokens cannot set vault encryption metadata",
+          });
+        }
+        if (typeof data.folder_id === "string" && vaultFolderIds.has(data.folder_id.trim())) {
+          throw new PushHttpError(403, {
+            error: "Forbidden",
+            message: "MCP tokens cannot write items into a vault folder",
+          });
+        }
+        if (typeof data.blob_sha256 === "string") {
+          const blob = blobMap.get(data.blob_sha256.trim());
+          if (blob && blob.is_encrypted === 1) {
+            throw new PushHttpError(403, {
+              error: "Forbidden",
+              message: "MCP tokens cannot attach encrypted blobs",
+            });
+          }
+        }
+      }
+    }
+  }
+}
+
+async function queryVaultFilteredSyncDelta(
+  env: Cloudflare.Env,
+  auth: AuthContext,
+  sinceSeq: number,
+  limit: number,
+  folderIdFilter?: string,
+): Promise<DeltaResult> {
+  const vaultFolderIds = await loadVaultFolderIds(env.DB);
+  const visibleEntries: DeltaEntry[] = [];
+  const itemsById = new Map<string, DeltaResult["entities"]["items"][number]>();
+  const foldersById = new Map<string, DeltaResult["entities"]["folders"][number]>();
+  const tagsById = new Map<string, DeltaResult["entities"]["tags"][number]>();
+  const configByKey = new Map<string, DeltaResult["entities"]["config"][number]>();
+
+  let cursor = sinceSeq;
+  let lastPageLatestSeq = sinceSeq;
+  let lastPageHasMore = false;
+  const batchLimit = Math.min(500, Math.max(limit * 2, 100));
+
+  for (let pageIndex = 0; pageIndex < 20; pageIndex += 1) {
+    const page = await querySyncDelta(env, auth, cursor, batchLimit, folderIdFilter);
+    lastPageLatestSeq = page.latest_seq;
+    lastPageHasMore = page.has_more;
+
+    const itemIds = page.entries
+      .filter((entry) => entry.entity_type === "item")
+      .map((entry) => entry.entity_id);
+    const itemMetas = await fetchByIdsChunked<ItemVaultMeta>(
+      env.DB,
+      itemIds,
+      (placeholders) =>
+        `SELECT id, folder_id, encryption_mode FROM items WHERE id IN (${placeholders})`,
+    );
+    const itemMetaMap = new Map(itemMetas.map((row) => [row.id, row]));
+
+    for (const item of page.entities.items) {
+      if (
+        item.encryption_mode === "none" &&
+        (item.folder_id === null || !vaultFolderIds.has(item.folder_id))
+      ) {
+        itemsById.set(item.id, item);
+      }
+    }
+    for (const folder of page.entities.folders) {
+      if (!folder.is_vault && !vaultFolderIds.has(folder.id)) {
+        foldersById.set(folder.id, folder);
+      }
+    }
+    for (const tag of page.entities.tags) {
+      tagsById.set(tag.id, tag);
+    }
+    for (const cfg of page.entities.config) {
+      configByKey.set(cfg.key, cfg);
+    }
+
+    for (const entry of page.entries) {
+      if (entry.entity_type === "folder" && vaultFolderIds.has(entry.entity_id)) {
+        continue;
+      }
+      if (
+        entry.entity_type === "item" &&
+        !(entry.op === "delete" && entry.payload?.moved_out === true)
+      ) {
+        const meta = itemMetaMap.get(entry.entity_id);
+        if (meta) {
+          if (
+            meta.encryption_mode !== "none" ||
+            (meta.folder_id !== null && vaultFolderIds.has(meta.folder_id))
+          ) {
+            continue;
+          }
+        } else if (
+          typeof entry.payload?.folder_id === "string" &&
+          vaultFolderIds.has(entry.payload.folder_id)
+        ) {
+          continue;
+        }
+      }
+      visibleEntries.push(entry);
+      if (visibleEntries.length > limit) {
+        break;
+      }
+    }
+
+    if (visibleEntries.length > limit || !page.has_more || page.latest_seq <= cursor) {
+      break;
+    }
+    cursor = page.latest_seq;
+  }
+
+  const finalEntries = visibleEntries.slice(0, limit);
+  const hasMore = visibleEntries.length > limit || lastPageHasMore;
+  const latestSeq = hasMore
+    ? finalEntries.length >= limit
+      ? finalEntries[finalEntries.length - 1].seq
+      : lastPageLatestSeq
+    : Math.max(
+        sinceSeq,
+        lastPageLatestSeq,
+        finalEntries.length > 0 ? finalEntries[finalEntries.length - 1].seq : 0,
+      );
+
+  const latestByEntity = new Map<string, DeltaEntry>();
+  for (const entry of finalEntries) {
+    latestByEntity.set(`${entry.entity_type}:${entry.entity_id}`, entry);
+  }
+
+  const neededItemIds = new Set<string>();
+  const neededFolderIds = new Set<string>();
+  const neededTagIds = new Set<string>();
+  const neededConfigKeys = new Set<string>();
+
+  for (const entry of latestByEntity.values()) {
+    if (entry.entity_type === "item") {
+      if (entry.payload?.moved_out !== true) {
+        neededItemIds.add(entry.entity_id);
+      }
+    } else if (entry.entity_type === "folder") {
+      neededFolderIds.add(entry.entity_id);
+    } else if (entry.entity_type === "tag") {
+      neededTagIds.add(entry.entity_id);
+    } else if (entry.entity_type === "config" && auth.folderScope === null) {
+      neededConfigKeys.add(entry.entity_id);
+    }
+  }
+
+  return {
+    since_seq: sinceSeq,
+    latest_seq: latestSeq,
+    has_more: hasMore,
+    entries: finalEntries,
+    entities: {
+      items: Array.from(neededItemIds)
+        .map((id) => itemsById.get(id))
+        .filter((item): item is DeltaResult["entities"]["items"][number] => item !== undefined),
+      folders: Array.from(neededFolderIds)
+        .map((id) => foldersById.get(id))
+        .filter(
+          (folder): folder is DeltaResult["entities"]["folders"][number] => folder !== undefined,
+        ),
+      tags: Array.from(neededTagIds)
+        .map((id) => tagsById.get(id))
+        .filter((tag): tag is DeltaResult["entities"]["tags"][number] => tag !== undefined),
+      config:
+        auth.folderScope === null
+          ? Array.from(neededConfigKeys)
+              .map((key) => configByKey.get(key))
+              .filter(
+                (cfg): cfg is DeltaResult["entities"]["config"][number] => cfg !== undefined,
+              )
+          : [],
+    },
+  };
+}
 
 export const syncRoutes = new Hono<AppEnv>();
 
@@ -33,6 +416,25 @@ syncRoutes.get(
       return c.json({ error: "limit must be an integer between 1 and 500" }, 400);
     }
 
+    if (isVaultExcludedAuth(auth)) {
+      if (folderIdFilter) {
+        const folderRow = await c.env.DB.prepare("SELECT is_vault FROM folders WHERE id = ?")
+          .bind(folderIdFilter)
+          .first<{ is_vault: number }>();
+        if (folderRow?.is_vault === 1) {
+          return c.json({ error: "Forbidden", message: "Vault folder access denied" }, 403);
+        }
+      }
+      const result = await queryVaultFilteredSyncDelta(
+        c.env,
+        auth,
+        sinceSeq,
+        limit,
+        folderIdFilter,
+      );
+      return c.json(result);
+    }
+
     const result = await querySyncDelta(c.env, auth, sinceSeq, limit, folderIdFilter);
     return c.json(result);
   },
@@ -50,6 +452,9 @@ syncRoutes.post(
     }
 
     try {
+      if (isVaultExcludedAuth(auth)) {
+        await enforceSyncPushVaultIsolation(c.env.DB, bodyResult.data.mutations);
+      }
       const response = await processSyncPush(c.env, auth, bodyResult.data.mutations);
       return c.json(response);
     } catch (error) {
@@ -73,9 +478,14 @@ syncRoutes.get(
       return c.json({ error: "Expected Upgrade: websocket" }, 426);
     }
     const auth = c.get("auth");
+    let effectiveFolderScope = auth.folderScope;
+    if (isVaultExcludedAuth(auth) && effectiveFolderScope !== null) {
+      const vaultFolderIds = await loadVaultFolderIds(c.env.DB);
+      effectiveFolderScope = effectiveFolderScope.filter((id) => !vaultFolderIds.has(id));
+    }
     const stub = getSyncHubStub(c.env);
     const headers = new Headers(c.req.raw.headers);
-    headers.set("X-Typica-Folder-Scope", JSON.stringify(auth.folderScope));
+    headers.set("X-Typica-Folder-Scope", JSON.stringify(effectiveFolderScope));
     headers.set("X-Typica-Token-Id", auth.tokenId);
     return stub.fetch(new Request("https://synchub.internal/ws", { headers }));
   },

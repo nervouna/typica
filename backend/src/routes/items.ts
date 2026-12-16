@@ -5,10 +5,12 @@ import { enqueueAiReindex } from "../ai/pipeline";
 import {
   hasScope,
   isFolderAllowed,
+  isVaultExcludedAuth,
   requireAuth,
   requireFolderAccess,
   requireScopes,
   type AppEnv,
+  type AuthContext,
 } from "../auth/index";
 import { buildFtsMatchQuery, buildFtsSyncStatements, loadItemTagNames } from "../lib/fts";
 import {
@@ -95,6 +97,78 @@ const restoreBodySchema = z.object({
 
 export const itemRoutes = new Hono<AppEnv>();
 
+async function isVaultFolder(db: D1Database, folderId: string | null): Promise<boolean> {
+  if (folderId === null) {
+    return false;
+  }
+  const row = await db
+    .prepare("SELECT is_vault FROM folders WHERE id = ?")
+    .bind(folderId)
+    .first<{ is_vault: number }>();
+  return row?.is_vault === 1;
+}
+
+async function isItemVaultIsolated(db: D1Database, row: ItemRow): Promise<boolean> {
+  if (row.encryption_mode !== "none") {
+    return true;
+  }
+  return isVaultFolder(db, row.folder_id);
+}
+
+async function loadVaultExcludedNeighborIds(
+  db: D1Database,
+  neighborIds: string[],
+): Promise<Set<string>> {
+  const excluded = new Set<string>();
+  const uniqueIds = Array.from(new Set(neighborIds));
+  for (let i = 0; i < uniqueIds.length; i += 80) {
+    const chunk = uniqueIds.slice(i, i + 80);
+    const placeholders = chunk.map(() => "?").join(", ");
+    const rows = await db
+      .prepare(
+        `SELECT i.id FROM items i LEFT JOIN folders f ON f.id = i.folder_id WHERE i.id IN (${placeholders}) AND (i.encryption_mode != 'none' OR f.is_vault = 1)`,
+      )
+      .bind(...chunk)
+      .all<{ id: string }>();
+    for (const row of rows.results) {
+      excluded.add(row.id);
+    }
+  }
+  return excluded;
+}
+
+async function filterLinksForAuth<
+  T extends {
+    backlinks: Array<{ item: { id: string } }>;
+    outgoing_links: Array<{ item: { id: string } }>;
+  },
+>(db: D1Database, auth: AuthContext, links: T): Promise<T> {
+  if (!isVaultExcludedAuth(auth)) {
+    return links;
+  }
+  const neighborIds = [
+    ...links.backlinks.map((entry) => entry.item.id),
+    ...links.outgoing_links.map((entry) => entry.item.id),
+  ];
+  if (neighborIds.length === 0) {
+    return links;
+  }
+  const excluded = await loadVaultExcludedNeighborIds(db, neighborIds);
+  if (excluded.size === 0) {
+    return links;
+  }
+  return {
+    ...links,
+    backlinks: links.backlinks.filter((entry) => !excluded.has(entry.item.id)),
+    outgoing_links: links.outgoing_links.filter((entry) => !excluded.has(entry.item.id)),
+  };
+}
+
+async function buildSafeItemResponse(db: D1Database, row: ItemRow, auth: AuthContext) {
+  const full = await buildFullItemResponse(db, row, auth);
+  return filterLinksForAuth(db, auth, full);
+}
+
 itemRoutes.get(
   "/",
   requireAuth(),
@@ -120,6 +194,16 @@ itemRoutes.get(
 
     const conditions: string[] = [];
     const bindings: Array<string | number> = [];
+
+    if (isVaultExcludedAuth(auth)) {
+      if (folderId && (await isVaultFolder(c.env.DB, folderId))) {
+        return c.json({ error: "Forbidden", message: "Vault folder access denied" }, 403);
+      }
+      conditions.push("i.encryption_mode = 'none'");
+      conditions.push(
+        "(i.folder_id IS NULL OR NOT EXISTS (SELECT 1 FROM folders f WHERE f.id = i.folder_id AND f.is_vault = 1))",
+      );
+    }
 
     if (!includeDeleted) {
       conditions.push("i.deleted_at IS NULL");
@@ -200,6 +284,21 @@ itemRoutes.post(
     }
     const input = bodyResult.data;
 
+    if (isVaultExcludedAuth(auth)) {
+      if (input.encryption_mode !== "none") {
+        return c.json(
+          { error: "Forbidden", message: "MCP tokens cannot create encrypted vault items" },
+          403,
+        );
+      }
+      if (input.encryption_meta !== undefined && input.encryption_meta !== null) {
+        return c.json(
+          { error: "Forbidden", message: "MCP tokens cannot set vault encryption metadata" },
+          403,
+        );
+      }
+    }
+
     const contentInline = input.content_inline ?? null;
     if (contentInline !== null) {
       const bytes = utf8ByteLength(contentInline);
@@ -211,12 +310,18 @@ itemRoutes.post(
     const folderId = input.folder_id ?? null;
     if (folderId !== null) {
       const folder = await c.env.DB.prepare(
-        "SELECT id, deleted_at FROM folders WHERE id = ?",
+        "SELECT id, is_vault, deleted_at FROM folders WHERE id = ?",
       )
         .bind(folderId)
-        .first<{ id: string; deleted_at: number | null }>();
+        .first<{ id: string; is_vault: number; deleted_at: number | null }>();
       if (!folder || folder.deleted_at !== null) {
         return c.json({ error: "Folder not found" }, 404);
+      }
+      if (isVaultExcludedAuth(auth) && folder.is_vault === 1) {
+        return c.json(
+          { error: "Forbidden", message: "MCP tokens cannot create items in a vault folder" },
+          403,
+        );
       }
     }
 
@@ -227,12 +332,18 @@ itemRoutes.post(
         return c.json({ error: "blob_sha256 must be 64-character lowercase hex" }, 400);
       }
       const blobRow = await c.env.DB.prepare(
-        "SELECT sha256, byte_size FROM blobs WHERE sha256 = ?",
+        "SELECT sha256, byte_size, is_encrypted FROM blobs WHERE sha256 = ?",
       )
         .bind(blobSha256)
-        .first<{ sha256: string; byte_size: number }>();
+        .first<{ sha256: string; byte_size: number; is_encrypted: number }>();
       if (!blobRow) {
         return c.json({ error: "Referenced blob not found" }, 404);
+      }
+      if (isVaultExcludedAuth(auth) && blobRow.is_encrypted === 1) {
+        return c.json(
+          { error: "Forbidden", message: "MCP tokens cannot attach encrypted blobs" },
+          403,
+        );
       }
       if (!(await isBlobAccessibleForAuth(c.env.DB, auth, blobSha256))) {
         return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
@@ -367,7 +478,7 @@ itemRoutes.post(
     if (created) {
       await enqueueAiReindex(c.env, created, "create");
     }
-    return c.json(await buildFullItemResponse(c.env.DB, created!, auth), 201);
+    return c.json(await buildSafeItemResponse(c.env.DB, created!, auth), 201);
   },
 );
 
@@ -381,7 +492,13 @@ itemRoutes.get("/:id", requireAuth(), requireScopes("items:read"), async (c) => 
   if (!isFolderAllowed(auth, row.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
   }
-  return c.json(await buildFullItemResponse(c.env.DB, row, auth));
+  if (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, row))) {
+    return c.json(
+      { error: "Forbidden", message: "Encrypted vault items are excluded from MCP access" },
+      403,
+    );
+  }
+  return c.json(await buildSafeItemResponse(c.env.DB, row, auth));
 });
 
 itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) => {
@@ -395,6 +512,12 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   if (!isFolderAllowed(auth, existing.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
   }
+  if (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, existing))) {
+    return c.json(
+      { error: "Forbidden", message: "Encrypted vault items are excluded from MCP access" },
+      403,
+    );
+  }
 
   const bodyResult = await parseJsonBody(c, patchItemSchema);
   if (!bodyResult.ok) {
@@ -404,6 +527,28 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
 
   if (input.folder_id !== undefined && !isFolderAllowed(auth, input.folder_id)) {
     return c.json({ error: "Forbidden", message: "Target folder access denied" }, 403);
+  }
+  if (isVaultExcludedAuth(auth)) {
+    if (input.encryption_mode !== undefined && input.encryption_mode !== "none") {
+      return c.json(
+        { error: "Forbidden", message: "MCP tokens cannot encrypt vault items" },
+        403,
+      );
+    }
+    if (input.encryption_meta !== undefined && input.encryption_meta !== null) {
+      return c.json(
+        { error: "Forbidden", message: "MCP tokens cannot set vault encryption metadata" },
+        403,
+      );
+    }
+    if (input.folder_id !== undefined && input.folder_id !== null) {
+      if (await isVaultFolder(c.env.DB, input.folder_id)) {
+        return c.json(
+          { error: "Forbidden", message: "MCP tokens cannot move items into a vault folder" },
+          403,
+        );
+      }
+    }
   }
 
   if (input.content_inline !== undefined && input.content_inline !== null) {
@@ -451,12 +596,23 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
       return c.json({ error: "blob_sha256 must be 64-character lowercase hex" }, 400);
     }
     const blobRow = await c.env.DB.prepare(
-      "SELECT sha256, byte_size FROM blobs WHERE sha256 = ?",
+      "SELECT sha256, byte_size, is_encrypted FROM blobs WHERE sha256 = ?",
     )
       .bind(nextBlobSha)
-      .first<{ sha256: string; byte_size: number }>();
+      .first<{ sha256: string; byte_size: number; is_encrypted: number }>();
     if (!blobRow) {
       return c.json({ error: "Referenced blob not found" }, 404);
+    }
+    if (
+      isVaultExcludedAuth(auth) &&
+      input.blob_sha256 !== undefined &&
+      input.blob_sha256 !== null &&
+      blobRow.is_encrypted === 1
+    ) {
+      return c.json(
+        { error: "Forbidden", message: "MCP tokens cannot attach encrypted blobs" },
+        403,
+      );
     }
     if (
       input.blob_sha256 !== undefined &&
@@ -554,7 +710,9 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   );
 
   const updateStmt = c.env.DB.prepare(
-    "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, extracted_text = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ?",
+    isVaultExcludedAuth(auth)
+      ? "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, extracted_text = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ? AND encryption_mode = 'none'"
+      : "UPDATE items SET folder_id = ?, kind = ?, mime_type = ?, title = ?, content_inline = ?, blob_sha256 = ?, byte_size = ?, metadata_json = ?, extracted_text = ?, encryption_mode = ?, encryption_meta_json = ?, ai_index_status = ?, revision = ?, pinned = ?, updated_at = ? WHERE id = ? AND revision = ?",
   ).bind(
     nextFolderId,
     nextKind,
@@ -665,7 +823,7 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   if (updated) {
     await enqueueAiReindex(c.env, updated, "update");
   }
-  return c.json(await buildFullItemResponse(c.env.DB, updated!, auth));
+  return c.json(await buildSafeItemResponse(c.env.DB, updated!, auth));
 });
 
 itemRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c) => {
@@ -686,6 +844,12 @@ itemRoutes.delete("/:id", requireAuth(), requireScopes("items:write"), async (c)
   }
   if (!isFolderAllowed(auth, existing.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
+  }
+  if (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, existing))) {
+    return c.json(
+      { error: "Forbidden", message: "Encrypted vault items are excluded from MCP access" },
+      403,
+    );
   }
 
   const now = Date.now();
@@ -753,9 +917,17 @@ itemRoutes.get("/:id/revisions", requireAuth(), requireScopes("items:read"), asy
   if (!isFolderAllowed(auth, existing.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
   }
+  if (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, existing))) {
+    return c.json(
+      { error: "Forbidden", message: "Encrypted vault items are excluded from MCP access" },
+      403,
+    );
+  }
 
   const rows = await c.env.DB.prepare(
-    "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? ORDER BY revision DESC",
+    isVaultExcludedAuth(auth)
+      ? "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? AND encryption_mode = 'none' ORDER BY revision DESC"
+      : "SELECT id, item_id, revision, kind, mime_type, title, content_inline, blob_sha256, metadata_json, encryption_mode, encryption_meta_json, actor, created_at FROM item_revisions WHERE item_id = ? ORDER BY revision DESC",
   )
     .bind(itemId)
     .all<ItemRevisionRow>();
@@ -795,6 +967,12 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   if (!isFolderAllowed(auth, existing.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
   }
+  if (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, existing))) {
+    return c.json(
+      { error: "Forbidden", message: "Encrypted vault items are excluded from MCP access" },
+      403,
+    );
+  }
 
   const rawText = await c.req.text();
   if (rawText.trim().length > 0) {
@@ -832,6 +1010,12 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   if (!targetRev) {
     return c.json({ error: "Revision not found" }, 404);
   }
+  if (isVaultExcludedAuth(auth) && targetRev.encryption_mode !== "none") {
+    return c.json(
+      { error: "Forbidden", message: "MCP tokens cannot restore encrypted vault revisions" },
+      403,
+    );
+  }
 
   if (targetRev.content_inline !== null) {
     const bytes = utf8ByteLength(targetRev.content_inline);
@@ -844,9 +1028,15 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   if (targetRev.content_inline !== null) {
     restoredByteSize = utf8ByteLength(targetRev.content_inline);
   } else if (targetRev.blob_sha256 !== null) {
-    const blobRow = await c.env.DB.prepare("SELECT byte_size FROM blobs WHERE sha256 = ?")
+    const blobRow = await c.env.DB.prepare("SELECT byte_size, is_encrypted FROM blobs WHERE sha256 = ?")
       .bind(targetRev.blob_sha256)
-      .first<{ byte_size: number }>();
+      .first<{ byte_size: number; is_encrypted: number }>();
+    if (isVaultExcludedAuth(auth) && blobRow?.is_encrypted === 1) {
+      return c.json(
+        { error: "Forbidden", message: "MCP tokens cannot restore encrypted blobs" },
+        403,
+      );
+    }
     restoredByteSize = blobRow?.byte_size ?? 0;
   }
 
@@ -951,7 +1141,7 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
   if (restored) {
     await enqueueAiReindex(c.env, restored, "restore");
   }
-  return c.json(await buildFullItemResponse(c.env.DB, restored!, auth));
+  return c.json(await buildSafeItemResponse(c.env.DB, restored!, auth));
 });
 
 itemRoutes.get("/:id/backlinks", requireAuth(), requireScopes("items:read"), async (c) => {
@@ -964,8 +1154,18 @@ itemRoutes.get("/:id/backlinks", requireAuth(), requireScopes("items:read"), asy
   if (!isFolderAllowed(auth, existing.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
   }
+  if (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, existing))) {
+    return c.json(
+      { error: "Forbidden", message: "Encrypted vault items are excluded from MCP access" },
+      403,
+    );
+  }
 
-  const links = await fetchItemLinks(c.env.DB, itemId, auth);
+  const links = await filterLinksForAuth(
+    c.env.DB,
+    auth,
+    await fetchItemLinks(c.env.DB, itemId, auth),
+  );
   return c.json({
     item_id: itemId,
     backlinks: links.backlinks,
@@ -983,7 +1183,10 @@ itemRoutes.post("/:id/query", requireAuth(), requireScopes("items:read"), async 
   if (!isFolderAllowed(auth, existing.folder_id)) {
     return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
   }
-  if (existing.encryption_mode === "e2ee_v1") {
+  if (
+    existing.encryption_mode === "e2ee_v1" ||
+    (isVaultExcludedAuth(auth) && (await isItemVaultIsolated(c.env.DB, existing)))
+  ) {
     return c.json(
       { error: "Forbidden", message: "Encrypted vault items cannot be queried server-side" },
       403,

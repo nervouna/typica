@@ -15,6 +15,7 @@ export type CreateTokenInput = {
   tokenType: TokenType;
   scopes: TokenScope[];
   folderScope: string[] | null;
+  resource?: string | null;
   expiresAt: number | null;
 };
 
@@ -25,6 +26,7 @@ export type CreatedTokenResult = {
   tokenType: TokenType;
   scopes: TokenScope[];
   folderScope: string[] | null;
+  resource: string | null;
   expiresAt: number | null;
   createdAt: number;
 };
@@ -35,6 +37,7 @@ export type PublicTokenRecord = {
   tokenType: TokenType;
   scopes: TokenScope[];
   folderScope: string[] | null;
+  resource: string | null;
   expiresAt: number | null;
   lastUsedAt: number | null;
   revokedAt: number | null;
@@ -48,6 +51,7 @@ type TokenRow = {
   token_type: string;
   scopes_json: string;
   folder_scope_json: string | null;
+  resource: string | null;
   expires_at: number | null;
   last_used_at: number | null;
   revoked_at: number | null;
@@ -137,10 +141,11 @@ export async function createToken(
   const rawToken = generateBearerToken();
   const tokenHash = await sha256Hex(rawToken);
   const createdAt = Date.now();
+  const resource = input.resource ?? null;
 
   await db
     .prepare(
-      "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, expires_at, last_used_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
+      "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, resource, expires_at, last_used_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
     )
     .bind(
       id,
@@ -149,6 +154,7 @@ export async function createToken(
       input.tokenType,
       JSON.stringify(uniqueScopes),
       folderScope === null ? null : JSON.stringify(folderScope),
+      resource,
       input.expiresAt,
       createdAt,
     )
@@ -161,6 +167,7 @@ export async function createToken(
     tokenType: input.tokenType,
     scopes: uniqueScopes,
     folderScope,
+    resource,
     expiresAt: input.expiresAt,
     createdAt,
   };
@@ -191,7 +198,7 @@ export async function authenticateBearerToken(
   const tokenHash = await sha256Hex(rawToken);
   const row = await db
     .prepare(
-      "SELECT id, name, token_hash, token_type, scopes_json, folder_scope_json, expires_at, revoked_at FROM auth_tokens WHERE token_hash = ?",
+      "SELECT id, name, token_hash, token_type, scopes_json, folder_scope_json, resource, expires_at, revoked_at FROM auth_tokens WHERE token_hash = ?",
     )
     .bind(tokenHash)
     .first<Omit<TokenRow, "last_used_at" | "created_at">>();
@@ -238,6 +245,7 @@ export async function authenticateBearerToken(
     tokenType,
     scopes,
     folderScope,
+    resource: row.resource ?? null,
     actor: buildActor(tokenType, row.name),
   };
 }
@@ -245,7 +253,7 @@ export async function authenticateBearerToken(
 export async function listTokens(db: D1Database): Promise<PublicTokenRecord[]> {
   const result = await db
     .prepare(
-      "SELECT id, name, token_type, scopes_json, folder_scope_json, expires_at, last_used_at, revoked_at, created_at FROM auth_tokens ORDER BY created_at DESC",
+      "SELECT id, name, token_type, scopes_json, folder_scope_json, resource, expires_at, last_used_at, revoked_at, created_at FROM auth_tokens ORDER BY created_at DESC",
     )
     .all<Omit<TokenRow, "token_hash">>();
 
@@ -262,6 +270,7 @@ export async function listTokens(db: D1Database): Promise<PublicTokenRecord[]> {
       tokenType: row.token_type as TokenType,
       scopes,
       folderScope,
+      resource: row.resource ?? null,
       expiresAt: row.expires_at,
       lastUsedAt: row.last_used_at,
       revokedAt: row.revoked_at,

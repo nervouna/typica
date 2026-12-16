@@ -18,6 +18,7 @@ export type AuthContext = {
   tokenType: TokenType;
   scopes: TokenScope[];
   folderScope: string[] | null;
+  resource?: string | null;
   actor: string;
 };
 
