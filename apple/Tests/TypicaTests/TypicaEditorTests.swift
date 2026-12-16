@@ -319,6 +319,22 @@ final class TypicaEditorTests: XCTestCase {
         )
         XCTAssertEqual(textView.keymapCoordinator.vimMode, .insert)
 
+        final class SilentCancelTextViewDelegate: NSObject, NSTextViewDelegate {
+            var handledSelectors: [Selector] = []
+
+            func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+                if commandSelector == #selector(NSResponder.cancelOperation(_:))
+                    || commandSelector == #selector(NSResponder.complete(_:)) {
+                    handledSelectors.append(commandSelector)
+                    return true
+                }
+                return false
+            }
+        }
+
+        let silentDelegate = SilentCancelTextViewDelegate()
+        textView.delegate = silentDelegate
+
         textView.setMarkedText(
             "nihao",
             selectedRange: NSRange(location: 5, length: 0),
@@ -341,7 +357,19 @@ final class TypicaEditorTests: XCTestCase {
             textView.keyDown(with: escEvent)
         }
         XCTAssertEqual(textView.keymapCoordinator.vimMode, .insert)
+        XCTAssertFalse(silentDelegate.handledSelectors.isEmpty)
+        textView.delegate = nil
         #endif
+    }
+
+    func testDefaultVimInputSourceCoordinatorUsesNoOpUnderXCTest() throws {
+        let coordinator = TypicaKeymapCoordinator(mode: .vim)
+        XCTAssertTrue(coordinator.inputSourceCoordinator.usesNoOpController)
+        _ = try coordinator.processKey(HardwareKeyInput(key: "i"), hasMarkedText: false)
+        XCTAssertEqual(coordinator.vimMode, .insert)
+        _ = try coordinator.processKey(HardwareKeyInput(key: "Escape"), hasMarkedText: false)
+        XCTAssertEqual(coordinator.vimMode, .normal)
+        XCTAssertNil(coordinator.inputSourceCoordinator.savedNonASCIIInputSourceID)
     }
 
     func testMacOSTisInputSourceCoordinatorSavesSwitchesAndRestoresOnVimTransitions() throws {
