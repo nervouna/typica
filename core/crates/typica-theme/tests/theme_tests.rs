@@ -77,6 +77,21 @@ fn theme_schema_and_serialized_preset_keys_align() {
             "missing typography token {k}"
         );
     }
+
+    let expected_presets: std::collections::BTreeSet<&str> =
+        schema["$defs"]["builtinPresetId"]["enum"]
+            .as_array()
+            .expect("builtinPresetId enum")
+            .iter()
+            .map(|v| v.as_str().expect("preset string"))
+            .collect();
+    let actual_presets: std::collections::BTreeSet<String> = typica_theme::builtin_presets()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let expected_owned: std::collections::BTreeSet<String> =
+        expected_presets.into_iter().map(str::to_owned).collect();
+    assert_eq!(actual_presets, expected_owned);
 }
 
 #[test]
