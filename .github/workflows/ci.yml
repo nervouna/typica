@@ -101,3 +101,23 @@ jobs:
           else
             echo "android/ not initialized yet"
           fi
+
+  linux-native:
+    name: Linux Native (GTK4 / Libadwaita)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK4, Libadwaita, and libsecret development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libsecret-1-dev
+      - name: Check formatting, clippy, and workspace tests
+        run: |
+          if [ -f linux/Cargo.toml ]; then
+            cd linux
+            cargo fmt --all -- --check
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace
+          else
+            echo "linux/ not initialized yet"
+          fi

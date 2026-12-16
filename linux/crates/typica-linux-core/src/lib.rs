@@ -1,11 +1,18 @@
+pub mod auth;
 pub mod error;
 pub mod ime;
 pub mod keymap;
 pub mod keyring;
 pub mod layout;
+pub mod markdown_tags;
 pub mod theme_css;
+pub mod viewers;
 pub mod workspace;
 
+pub use auth::{
+    AuthHttpClient, AuthOwnerInfo, AuthSessionResponse, EndpointValidator, PinRateLimitPolicy,
+    PinRateLimitState, VaultParamsResponse, VaultSetupOutput,
+};
 pub use error::LinuxCoreError;
 #[cfg(target_os = "linux")]
 pub use ime::LinuxImeSwitcher;
@@ -27,8 +34,19 @@ pub use keyring::{
 pub use layout::{
     AdaptiveLayoutState, DraftConflict, DraftResolution, DraftState, LayoutMode, SplitVisibility,
 };
+pub use markdown_tags::{
+    MAX_CJK_AUTO_SPACING_BOUNDARIES, MAX_DECORATOR_TAGS, MAX_LIVE_PREVIEW_BYTES,
+    MarkdownDecoratorPlan, MarkdownTagKind, MarkdownTagRun, cjk_latin_boundary_byte_ranges,
+};
 pub use theme_css::{
-    generate_gtk_css, generate_gtk_css_from_custom_json, generate_gtk_css_from_id,
+    ThemeStudioDraft, generate_gtk_css, generate_gtk_css_from_custom_json, generate_gtk_css_from_id,
+};
+pub use viewers::{
+    CsvTableData, FilePreviewKind, FileViewerModel, HtmlBlockKind, HtmlPreviewBlock, HtmlSanitizer,
+    HtmlViewerMode, HtmlViewerModel, ImageViewerModel, JsonTreeModel, JsonTreeNode, JsonValueKind,
+    JsonlColumnDescriptor, JsonlFilterOperator, JsonlTableModel, JsonlViewerMode, JsonlViewportRow,
+    LinkViewerMode, LinkViewerModel, MediaTranscriptSegment, MediaViewerModel, SanitizedHtmlResult,
+    StructuredViewerMode, XmlTreeModel, XmlTreeNode, XmlViewerMode, parse_csv_table,
 };
 pub use workspace::{
     ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxItemCreate, LinuxItemPatch,
