@@ -1145,7 +1145,13 @@ class TypicaWorkspaceState(
         return unlocked
     }
 
-    fun lockVault() {
+    fun lockVault(): Boolean {
+        val beforeLock = _uiState.value
+        if (beforeLock.editorDraft.isDirty && !beforeLock.editorDraft.isLocked) {
+            if (!saveCurrentDraft()) {
+                return false
+            }
+        }
         repository.lockVault()
         val isUnlockedNow = repository.isVaultUnlocked()
         val current = _uiState.value
@@ -1184,6 +1190,7 @@ class TypicaWorkspaceState(
                 lastError = null,
             )
         }
+        return true
     }
 
     fun configureSync(
@@ -1257,15 +1264,33 @@ class TypicaWorkspaceState(
                     kind = current.selectedKindFilter,
                     searchQuery = current.searchQuery,
                 )
+                val selectedId = current.selectedItemId
+                val refreshedDetail = selectedId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+                val refreshedDraft = if (
+                    selectedId != null &&
+                    !current.editorDraft.isDirty &&
+                    current.editorDraft.itemId == selectedId
+                ) {
+                    draftFromDetail(refreshedDetail)
+                } else {
+                    null
+                }
                 val snap = repository.loadColdStartSnapshot().snapshot
                 val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
                 val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
-                _uiState.update {
-                    it.copy(
+                _uiState.update { latest ->
+                    val canApplyRefreshedNote = refreshedDraft != null &&
+                        latest.selectedItemId == selectedId &&
+                        !latest.editorDraft.isDirty &&
+                        latest.editorDraft.itemId == selectedId
+                    latest.copy(
                         folders = snap.folders,
                         tags = snap.tags,
                         items = refreshedItems,
                         searchHits = refreshedHits,
+                        selectedItemId = if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                        selectedItemDetail = if (canApplyRefreshedNote) refreshedDetail else latest.selectedItemDetail,
+                        editorDraft = if (canApplyRefreshedNote) refreshedDraft else latest.editorDraft,
                         activeTheme = resolvedTheme,
                         customThemes = customThemes,
                         keymapMode = snap.keymapMode,

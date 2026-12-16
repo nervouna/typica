@@ -564,8 +564,7 @@ class ThemeStudioAndAuthSecurityTest {
                 passkeyAuthorizer = FakePasskeyAuthorizer(),
                 apiClient = TypicaAuthApiClient(transport),
             )
-            authStore.updateEndpointUrl("https://notes.example.com")
-            authStore.loadPersistedSessionIfUnlocked()
+            authStore.configureManualPat("https://notes.example.com", "tok_owner")
 
             try {
                 authStore.setupPrivacyVault("conflicting-local-pass", syncToServer = true)
@@ -635,8 +634,8 @@ class ThemeStudioAndAuthSecurityTest {
             assertTrue(authStore.unlockVaultWithBiometrics())
             assertTrue(state.uiState.value.vaultUnlocked)
             assertFalse(state.uiState.value.editorDraft.isLocked)
-            assertEquals("Vault Secret Title", state.uiState.value.editorDraft.title)
-            assertEquals("Top secret recovery needle", state.uiState.value.editorDraft.content)
+            assertEquals("Unsaved Vault Title", state.uiState.value.editorDraft.title)
+            assertEquals("Unsaved Vault Secret Body", state.uiState.value.editorDraft.content)
 
             state.selectItem(publicItem.item.id)
             state.updateEditorTitle("Dirty Public Title")
@@ -684,8 +683,7 @@ class ThemeStudioAndAuthSecurityTest {
                 passkeyAuthorizer = FakePasskeyAuthorizer(),
                 apiClient = TypicaAuthApiClient(transport),
             )
-            authStore.updateEndpointUrl("https://notes.example.com")
-            authStore.loadPersistedSessionIfUnlocked()
+            authStore.configureManualPat("https://notes.example.com", "tok_retry")
 
             try {
                 authStore.setupPrivacyVault("correct-horse-battery-staple", syncToServer = true)
@@ -728,7 +726,6 @@ class ThemeStudioAndAuthSecurityTest {
                 passkeyAuthorizer = FakePasskeyAuthorizer(),
                 apiClient = TypicaAuthApiClient(transport),
             )
-            restartedAuth.updateEndpointUrl("https://notes.example.com")
             restartedAuth.loadPersistedSessionIfUnlocked()
             assertTrue(restartedAuth.uiState.value.vaultServerSyncPending)
 
@@ -973,6 +970,411 @@ class ThemeStudioAndAuthSecurityTest {
                     assertNull(state.uiState.value.syncError)
                     assertEquals(1uL, state.uiState.value.lastSyncedSeq)
                     assertEquals(0uL, state.uiState.value.outboxPending)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun lockVaultSavesDirtyVaultDraftBeforeRedactingAndAbortsOnSaveFailure() {
+        val root = tempFolder.newFolder("lock-vault-dirty-draft")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.setupVault("vault-pass-123")
+
+                val vaultFolder = state.createFolder("Vault", isVault = true)
+                requireNotNull(vaultFolder)
+                val vaultNote = state.createNote(
+                    title = "Vault Original",
+                    content = "Initial vault body",
+                    folderId = vaultFolder.id,
+                )
+                requireNotNull(vaultNote)
+
+                state.updateEditorTitle("Dirty Vault Title")
+                state.updateEditorContent("Dirty Vault Body", 2, 6)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                assertTrue(state.lockVault())
+                assertFalse(state.uiState.value.vaultUnlocked)
+                assertTrue(state.uiState.value.editorDraft.isLocked)
+                assertEquals("", state.uiState.value.editorDraft.title)
+                assertEquals("", state.uiState.value.editorDraft.content)
+
+                assertTrue(state.unlockVault("vault-pass-123"))
+                assertTrue(state.uiState.value.vaultUnlocked)
+                assertFalse(state.uiState.value.editorDraft.isLocked)
+                assertEquals("Dirty Vault Title", state.uiState.value.editorDraft.title)
+                assertEquals("Dirty Vault Body", state.uiState.value.editorDraft.content)
+                assertFalse(state.uiState.value.editorDraft.isDirty)
+
+                val baseRev = state.uiState.value.editorDraft.baseRevision!!
+                repo.patchItem(
+                    id = vaultNote.item.id,
+                    baseRevision = baseRev,
+                    title = "External Conflicting Vault Title",
+                )
+
+                state.updateEditorTitle("Unsaved Conflicting Vault Title")
+                state.updateEditorContent("Unsaved Conflicting Vault Body", 3, 8)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                assertFalse(state.lockVault())
+                val abortedState = state.uiState.value
+                assertTrue(abortedState.vaultUnlocked)
+                assertFalse(abortedState.editorDraft.isLocked)
+                assertTrue(abortedState.editorDraft.isDirty)
+                assertEquals("Unsaved Conflicting Vault Title", abortedState.editorDraft.title)
+                assertEquals("Unsaved Conflicting Vault Body", abortedState.editorDraft.content)
+                assertNotNull(abortedState.lastError)
+            }
+        }
+    }
+
+    @Test
+    fun persistedCredentialsRemainBoundToAuthenticatedEndpointAcrossDraftEditsAndLogout() = runTest {
+        val blobsDir = tempFolder.newFolder("blobs-endpoint-binding").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val secretStore = InMemorySecretStore()
+            secretStore.saveSecret(TypicaSecretAccounts.BEARER_TOKEN, "orphan_tok")
+            val metadataStore = InMemoryAuthMetadataStore()
+            val biometrics = FakeBiometricEvaluator(available = true, result = true)
+            val vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore)
+            val passkeyAuthorizer = FakePasskeyAuthorizer()
+            passkeyAuthorizer.createResult = Result.success(
+                "{\"id\":\"cred_1\",\"rawId\":\"cred_1\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"Y2xpZW50\",\"attestationObject\":\"YXR0ZXN0\"}}"
+            )
+            val sessionCallbacks = mutableListOf<Pair<String?, String?>>()
+            val transport = FakeAuthHttpTransport { req ->
+                when {
+                    req.url.endsWith("/v1/auth/login/password") -> HttpTransportResponse(
+                        200,
+                        "{\"owner\":{\"username\":\"nervouna\"},\"token\":\"tok_good_server\",\"token_id\":\"tid_1\",\"token_type\":\"session\",\"scopes\":[\"owner\"],\"expires_at\":null}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/tokens") && req.method == "GET" -> HttpTransportResponse(
+                        200,
+                        "{\"tokens\":[]}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/tokens") && req.method == "POST" -> HttpTransportResponse(
+                        201,
+                        "{\"id\":\"pat_1\",\"name\":\"CLI\",\"token\":\"pat_secret\",\"token_type\":\"pat\",\"scopes\":[\"items:read\"],\"folder_scope\":null,\"expires_at\":null,\"created_at\":1000}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/tokens/pat_1") && req.method == "DELETE" -> HttpTransportResponse(
+                        200,
+                        "{\"ok\":true,\"id\":\"pat_1\",\"revoked_at\":2000}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/passkey/register/options") -> HttpTransportResponse(
+                        200,
+                        "{\"challenge_id\":\"chg_1\",\"expires_at\":9999999,\"options\":{\"challenge\":\"AQIDBA\",\"rp\":{\"id\":\"good.example.com\",\"name\":\"Typica\"}}}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/passkey/register/verify") -> HttpTransportResponse(
+                        201,
+                        "{\"verified\":true,\"credential_id\":\"cred_1\",\"device_name\":\"Phone\",\"credential_device_type\":\"multiDevice\",\"credential_backed_up\":true,\"created_at\":1234}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/vault/params") && req.method == "GET" -> HttpTransportResponse(
+                        404,
+                        "{\"error\":\"not configured\"}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/logout") && req.method == "POST" -> HttpTransportResponse(
+                        200,
+                        "{\"ok\":true}".toByteArray(),
+                    )
+                    else -> HttpTransportResponse(404, "{}".toByteArray())
+                }
+            }
+
+            val authStore = TypicaAuthStore(
+                workspaceState = state,
+                secretStore = secretStore,
+                metadataStore = metadataStore,
+                biometrics = biometrics,
+                vaultProtector = vaultProtector,
+                passkeyAuthorizer = passkeyAuthorizer,
+                apiClient = TypicaAuthApiClient(transport),
+                onSessionChanged = { endpoint, token -> sessionCallbacks.add(endpoint to token) },
+            )
+
+            authStore.updateEndpointUrl("https://attacker.example.com")
+            authStore.loadPersistedSessionIfUnlocked()
+            assertFalse(authStore.uiState.value.isSignedIn)
+            assertNull(authStore.uiState.value.authenticatedEndpointUrl)
+            assertFalse(state.uiState.value.syncConfigured)
+
+            authStore.updateEndpointUrl("https://good.example.com/")
+            authStore.loginWithPassword("nervouna", "pw-123")
+            assertEquals("https://good.example.com", authStore.uiState.value.authenticatedEndpointUrl)
+            assertEquals("https://good.example.com", authStore.uiState.value.endpointUrl)
+            assertEquals("https://good.example.com", metadataStore.getString("typica.auth.endpoint_url"))
+
+            authStore.updateEndpointUrl("https://attacker.example.com")
+            assertEquals("https://attacker.example.com", authStore.uiState.value.endpointUrl)
+            assertEquals("https://good.example.com", authStore.uiState.value.authenticatedEndpointUrl)
+            assertEquals("https://good.example.com", authStore.normalizedEndpointUrl)
+
+            authStore.loadPersistedSessionIfUnlocked()
+            assertTrue(authStore.uiState.value.isSignedIn)
+            assertEquals("https://good.example.com", authStore.uiState.value.authenticatedEndpointUrl)
+            assertEquals("https://good.example.com" to "tok_good_server", sessionCallbacks.last())
+
+            transport.requests.clear()
+            authStore.refreshTokens()
+            authStore.createScopedToken("CLI", AuthTokenType.PAT, listOf(AuthTokenScope.ITEMS_READ))
+            authStore.revokeToken("pat_1")
+            authStore.registerPasskey("Phone")
+            try {
+                authStore.syncVaultParamsFromServer()
+            } catch (_: AuthFlowException.HttpError) {
+            }
+            assertTrue(transport.requests.isNotEmpty())
+            assertTrue(transport.requests.all { it.url.startsWith("https://good.example.com/") })
+            assertFalse(transport.requests.any { it.url.contains("attacker.example.com") })
+
+            transport.requests.clear()
+            authStore.logout()
+            assertEquals(1, transport.requests.size)
+            assertEquals("https://good.example.com/v1/auth/logout", transport.requests.single().url)
+            assertFalse(authStore.uiState.value.isSignedIn)
+            assertNull(authStore.uiState.value.authenticatedEndpointUrl)
+            assertNull(metadataStore.getString("typica.auth.endpoint_url"))
+            assertNull(secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN))
+
+            secretStore.saveSecret(TypicaSecretAccounts.BEARER_TOKEN, "stale_token_after_logout")
+            authStore.loadPersistedSessionIfUnlocked()
+            assertFalse(authStore.uiState.value.isSignedIn)
+            assertNull(authStore.uiState.value.authenticatedEndpointUrl)
+            assertFalse(state.uiState.value.syncConfigured)
+            transport.requests.clear()
+            try {
+                authStore.refreshTokens()
+                fail("Expected NotSignedIn after logout")
+            } catch (_: AuthFlowException.NotSignedIn) {
+            }
+            assertTrue(transport.requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun triggerSyncBlockingRefreshesCleanSelectedNoteAndPreservesDirtyDraft() {
+        val root = tempFolder.newFolder("sync-refresh-selected")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                val note = state.createNote(title = "Local Title", content = "Local Body")
+                requireNotNull(note)
+
+                val pullResponse = java.util.concurrent.atomic.AtomicReference(
+                    "{\"since_seq\":0,\"latest_seq\":1,\"has_more\":false,\"entries\":[],\"entities\":{\"items\":[],\"folders\":[],\"tags\":[],\"config\":[]}}"
+                )
+
+                ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+                    val serverThread = Thread {
+                        while (!server.isClosed) {
+                            val socket = runCatching { server.accept() }.getOrNull() ?: break
+                            socket.use { sock ->
+                                val (firstLine, bodyText) = readHttpRequest(sock.getInputStream())
+                                val responseJson = if (firstLine.contains("/v1/sync/push")) {
+                                    val pushObj = TypicaJsonCodec.parseObjectOrNull(bodyText)
+                                    val mutations = (pushObj?.get("mutations") as? JsonValue.Array)?.elements.orEmpty()
+                                    val resultItems = mutations.mapIndexed { idx, entry ->
+                                        val m = (entry as? JsonValue.Object)?.entries
+                                        val cid = TypicaJsonCodec.asString(m?.get("client_mutation_id")) ?: "cid_$idx"
+                                        val entityType = TypicaJsonCodec.asString(m?.get("entity_type")) ?: "item"
+                                        val entityId = TypicaJsonCodec.asString(m?.get("entity_id")) ?: note.item.id
+                                        val op = TypicaJsonCodec.asString(m?.get("op")) ?: "upsert"
+                                        JsonValue.Object(
+                                            mapOf(
+                                                "client_mutation_id" to JsonValue.Str(cid),
+                                                "status" to JsonValue.Str("applied"),
+                                                "replayed" to JsonValue.Bool(false),
+                                                "entity_type" to JsonValue.Str(entityType),
+                                                "entity_id" to JsonValue.Str(entityId),
+                                                "op" to JsonValue.Str(op),
+                                                "revision" to JsonValue.Num("1"),
+                                                "seq" to JsonValue.Num("1"),
+                                            )
+                                        )
+                                    }
+                                    TypicaJsonCodec.encode(
+                                        JsonValue.Object(
+                                            mapOf(
+                                                "results" to JsonValue.Array(resultItems),
+                                                "conflicts" to JsonValue.Array(emptyList()),
+                                                "latest_seq" to JsonValue.Num("1"),
+                                            )
+                                        )
+                                    )
+                                } else {
+                                    pullResponse.get()
+                                }
+                                val responseBytes = responseJson.toByteArray(Charsets.UTF_8)
+                                val response =
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${responseBytes.size}\r\nConnection: close\r\n\r\n"
+                                val out = sock.getOutputStream()
+                                out.write(response.toByteArray(Charsets.UTF_8))
+                                out.write(responseBytes)
+                                out.flush()
+                            }
+                        }
+                    }.apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    state.configureSync("http://127.0.0.1:${server.localPort}", "pat_test", "android")
+                    assertNotNull(state.triggerSyncBlocking())
+                    assertEquals(0uL, state.uiState.value.outboxPending)
+                    assertFalse(state.uiState.value.editorDraft.isDirty)
+                    val tokenBeforePull = state.uiState.value.editorDraft.detailSyncToken
+
+                    val remoteRev2Json = TypicaJsonCodec.encode(
+                        JsonValue.Object(
+                            mapOf(
+                                "since_seq" to JsonValue.Num("1"),
+                                "latest_seq" to JsonValue.Num("2"),
+                                "has_more" to JsonValue.Bool(false),
+                                "entries" to JsonValue.Array(
+                                    listOf(
+                                        JsonValue.Object(
+                                            mapOf(
+                                                "seq" to JsonValue.Num("2"),
+                                                "entity_type" to JsonValue.Str("item"),
+                                                "entity_id" to JsonValue.Str(note.item.id),
+                                                "op" to JsonValue.Str("upsert"),
+                                                "payload" to JsonValue.Null,
+                                                "created_at" to JsonValue.Num("1700000001000"),
+                                            )
+                                        )
+                                    )
+                                ),
+                                "entities" to JsonValue.Object(
+                                    mapOf(
+                                        "items" to JsonValue.Array(
+                                            listOf(
+                                                JsonValue.Object(
+                                                    mapOf(
+                                                        "id" to JsonValue.Str(note.item.id),
+                                                        "kind" to JsonValue.Str("markdown"),
+                                                        "mime_type" to JsonValue.Str("text/markdown"),
+                                                        "title" to JsonValue.Str("Remote Updated Title"),
+                                                        "content_inline" to JsonValue.Str("Remote Updated Body"),
+                                                        "folder_id" to JsonValue.Null,
+                                                        "encryption_mode" to JsonValue.Str("none"),
+                                                        "ai_index_status" to JsonValue.Str("disabled"),
+                                                        "pinned" to JsonValue.Bool(false),
+                                                        "revision" to JsonValue.Num("2"),
+                                                        "created_at" to JsonValue.Num(note.item.createdAt.toString()),
+                                                        "updated_at" to JsonValue.Num("1700000001000"),
+                                                        "deleted_at" to JsonValue.Null,
+                                                        "tags" to JsonValue.Array(emptyList()),
+                                                        "backlinks" to JsonValue.Array(emptyList()),
+                                                        "outgoing_links" to JsonValue.Array(emptyList()),
+                                                    )
+                                                )
+                                            )
+                                        ),
+                                        "folders" to JsonValue.Array(emptyList()),
+                                        "tags" to JsonValue.Array(emptyList()),
+                                        "config" to JsonValue.Array(emptyList()),
+                                    )
+                                ),
+                            )
+                        )
+                    )
+                    pullResponse.set(remoteRev2Json)
+
+                    assertNotNull(state.triggerSyncBlocking())
+                    val afterCleanPull = state.uiState.value
+                    assertEquals("Remote Updated Title", afterCleanPull.selectedItemDetail?.item?.title)
+                    assertEquals("Remote Updated Body", afterCleanPull.selectedItemDetail?.item?.contentInline)
+                    assertEquals(2uL, afterCleanPull.selectedItemDetail?.item?.revision)
+                    assertEquals("Remote Updated Title", afterCleanPull.editorDraft.title)
+                    assertEquals("Remote Updated Body", afterCleanPull.editorDraft.content)
+                    assertEquals(2uL, afterCleanPull.editorDraft.baseRevision)
+                    assertFalse(afterCleanPull.editorDraft.isDirty)
+                    assertNotEquals(tokenBeforePull, afterCleanPull.editorDraft.detailSyncToken)
+
+                    state.updateEditorTitle("Dirty Local Title")
+                    state.updateEditorContent("Dirty Local Body", 5, 5)
+                    assertTrue(state.uiState.value.editorDraft.isDirty)
+                    val dirtyToken = state.uiState.value.editorDraft.detailSyncToken
+
+                    val remoteRev3Json = TypicaJsonCodec.encode(
+                        JsonValue.Object(
+                            mapOf(
+                                "since_seq" to JsonValue.Num("2"),
+                                "latest_seq" to JsonValue.Num("3"),
+                                "has_more" to JsonValue.Bool(false),
+                                "entries" to JsonValue.Array(
+                                    listOf(
+                                        JsonValue.Object(
+                                            mapOf(
+                                                "seq" to JsonValue.Num("3"),
+                                                "entity_type" to JsonValue.Str("item"),
+                                                "entity_id" to JsonValue.Str(note.item.id),
+                                                "op" to JsonValue.Str("upsert"),
+                                                "payload" to JsonValue.Null,
+                                                "created_at" to JsonValue.Num("1700000002000"),
+                                            )
+                                        )
+                                    )
+                                ),
+                                "entities" to JsonValue.Object(
+                                    mapOf(
+                                        "items" to JsonValue.Array(
+                                            listOf(
+                                                JsonValue.Object(
+                                                    mapOf(
+                                                        "id" to JsonValue.Str(note.item.id),
+                                                        "kind" to JsonValue.Str("markdown"),
+                                                        "mime_type" to JsonValue.Str("text/markdown"),
+                                                        "title" to JsonValue.Str("Remote Revision 3"),
+                                                        "content_inline" to JsonValue.Str("Remote Body 3"),
+                                                        "folder_id" to JsonValue.Null,
+                                                        "encryption_mode" to JsonValue.Str("none"),
+                                                        "ai_index_status" to JsonValue.Str("disabled"),
+                                                        "pinned" to JsonValue.Bool(false),
+                                                        "revision" to JsonValue.Num("3"),
+                                                        "created_at" to JsonValue.Num(note.item.createdAt.toString()),
+                                                        "updated_at" to JsonValue.Num("1700000002000"),
+                                                        "deleted_at" to JsonValue.Null,
+                                                        "tags" to JsonValue.Array(emptyList()),
+                                                        "backlinks" to JsonValue.Array(emptyList()),
+                                                        "outgoing_links" to JsonValue.Array(emptyList()),
+                                                    )
+                                                )
+                                            )
+                                        ),
+                                        "folders" to JsonValue.Array(emptyList()),
+                                        "tags" to JsonValue.Array(emptyList()),
+                                        "config" to JsonValue.Array(emptyList()),
+                                    )
+                                ),
+                            )
+                        )
+                    )
+                    pullResponse.set(remoteRev3Json)
+
+                    assertNotNull(state.triggerSyncBlocking())
+                    val afterDirtyPull = state.uiState.value
+                    assertTrue(afterDirtyPull.editorDraft.isDirty)
+                    assertEquals("Dirty Local Title", afterDirtyPull.editorDraft.title)
+                    assertEquals("Dirty Local Body", afterDirtyPull.editorDraft.content)
+                    assertEquals(2uL, afterDirtyPull.editorDraft.baseRevision)
+                    assertEquals(dirtyToken, afterDirtyPull.editorDraft.detailSyncToken)
+                    assertEquals("Remote Revision 3", repo.getItem(note.item.id)?.item?.title)
+
+                    server.close()
+                    serverThread.join(5_000L)
                 }
             }
         }

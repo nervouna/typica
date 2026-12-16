@@ -10,6 +10,7 @@ import java.net.URI
 
 data class AuthUiState(
     val endpointUrl: String = "",
+    val authenticatedEndpointUrl: String? = null,
     val signedInUsername: String? = null,
     val isSignedIn: Boolean = false,
     val tokens: List<AuthTokenRecord> = emptyList(),
@@ -37,21 +38,24 @@ class TypicaAuthStore(
     private val passkeyCoordinator = PasskeyCoordinator(apiClient = apiClient, authorizer = passkeyAuthorizer)
 
     private val _uiState = MutableStateFlow(
-        AuthUiState(
-            endpointUrl = metadataStore.getString(KEY_ENDPOINT_URL).orEmpty(),
-            signedInUsername = metadataStore.getString(KEY_USERNAME),
-            biometricAppUnlockEnabled = metadataStore.getBoolean(KEY_BIOMETRIC_APP_UNLOCK, true),
-            biometricVaultUnlockEnabled = metadataStore.getBoolean(KEY_BIOMETRIC_VAULT_UNLOCK, false),
-            canUseBiometrics = biometrics.canEvaluateBiometrics(),
-            vaultServerSyncPending = metadataStore.getBoolean(KEY_VAULT_SERVER_SYNC_PENDING, false),
-        )
+        run {
+            val persistedEndpoint = metadataStore.getString(KEY_ENDPOINT_URL)
+                ?.let { runCatching { TypicaAuthApiClient.normalizeEndpoint(it).toString() }.getOrNull() }
+            AuthUiState(
+                endpointUrl = persistedEndpoint.orEmpty(),
+                authenticatedEndpointUrl = persistedEndpoint,
+                signedInUsername = metadataStore.getString(KEY_USERNAME),
+                biometricAppUnlockEnabled = metadataStore.getBoolean(KEY_BIOMETRIC_APP_UNLOCK, true),
+                biometricVaultUnlockEnabled = metadataStore.getBoolean(KEY_BIOMETRIC_VAULT_UNLOCK, false),
+                canUseBiometrics = biometrics.canEvaluateBiometrics(),
+                vaultServerSyncPending = metadataStore.getBoolean(KEY_VAULT_SERVER_SYNC_PENDING, false),
+            )
+        }
     )
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
     val normalizedEndpointUrl: String
-        get() = runCatching {
-            TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl).toString()
-        }.getOrElse { _uiState.value.endpointUrl }
+        get() = persistedAuthenticatedEndpoint()?.toString().orEmpty()
 
     fun updateEndpointUrl(raw: String) {
         _uiState.update { it.copy(endpointUrl = raw) }
@@ -69,22 +73,27 @@ class TypicaAuthStore(
         if (workspaceState.uiState.value.isAppLocked) {
             return
         }
-        val endpoint = runCatching {
-            TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
-        }.getOrNull()
+        val endpoint = persistedAuthenticatedEndpoint()
         val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
         if (endpoint == null || token == null) {
-            _uiState.update { it.copy(isSignedIn = false) }
-            onSessionChanged?.invoke(endpoint?.toString(), null)
+            _uiState.update { it.copy(isSignedIn = false, authenticatedEndpointUrl = null) }
+            onSessionChanged?.invoke(null, null)
             return
         }
+        val endpointStr = endpoint.toString()
         workspaceState.configureSync(
-            baseUrl = endpoint.toString(),
+            baseUrl = endpointStr,
             bearerToken = token,
             deviceId = "android-client",
         )
-        _uiState.update { it.copy(isSignedIn = true, endpointUrl = endpoint.toString()) }
-        onSessionChanged?.invoke(endpoint.toString(), token)
+        _uiState.update {
+            it.copy(
+                isSignedIn = true,
+                authenticatedEndpointUrl = endpointStr,
+                endpointUrl = it.endpointUrl.ifBlank { endpointStr },
+            )
+        }
+        onSessionChanged?.invoke(endpointStr, token)
     }
 
     fun configureManualPat(endpoint: String, token: String) {
@@ -180,7 +189,7 @@ class TypicaAuthStore(
     }
 
     suspend fun registerPasskey(deviceName: String): PasskeyRegisterVerifyResponse {
-        val endpoint = TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
+        val endpoint = requireAuthenticatedEndpoint()
         val token = requireBearerToken()
         val resolvedDevice = deviceName.trim().ifEmpty { "Android Passkey" }
         setBusy(true)
@@ -232,17 +241,19 @@ class TypicaAuthStore(
     suspend fun logout() {
         setBusy(true)
         try {
-            val endpoint = runCatching { TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl) }.getOrNull()
+            val endpoint = persistedAuthenticatedEndpoint()
             val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
             if (endpoint != null && token != null) {
                 runCatching { apiClient.logout(endpoint, token) }
             }
             secretStore.deleteSecret(TypicaSecretAccounts.BEARER_TOKEN)
+            metadataStore.putString(KEY_ENDPOINT_URL, null)
             metadataStore.putString(KEY_USERNAME, null)
             workspaceState.clearSyncConfiguration()
             onSessionChanged?.invoke(null, null)
             _uiState.update {
                 it.copy(
+                    authenticatedEndpointUrl = null,
                     signedInUsername = null,
                     isSignedIn = false,
                     tokens = emptyList(),
@@ -257,7 +268,7 @@ class TypicaAuthStore(
     }
 
     suspend fun refreshTokens() {
-        val endpoint = TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
+        val endpoint = requireAuthenticatedEndpoint()
         val token = requireBearerToken()
         setBusy(true)
         try {
@@ -278,7 +289,7 @@ class TypicaAuthStore(
         folderScope: List<String>? = null,
         expiresInSeconds: Int? = null,
     ): CreatedTokenResponse {
-        val endpoint = TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
+        val endpoint = requireAuthenticatedEndpoint()
         val token = requireBearerToken()
         setBusy(true)
         return try {
@@ -308,7 +319,7 @@ class TypicaAuthStore(
     }
 
     suspend fun revokeToken(id: String) {
-        val endpoint = TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
+        val endpoint = requireAuthenticatedEndpoint()
         val token = requireBearerToken()
         setBusy(true)
         try {
@@ -400,9 +411,7 @@ class TypicaAuthStore(
         setBusy(true)
         return try {
             val syncCredentials: Pair<URI, String>? = if (syncToServer) {
-                val endpoint = runCatching {
-                    TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
-                }.getOrNull()
+                val endpoint = persistedAuthenticatedEndpoint()
                 val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
                 if (endpoint != null && token != null) {
                     val existing = apiClient.fetchVaultParams(endpoint, token)
@@ -463,7 +472,7 @@ class TypicaAuthStore(
         salt: String? = null,
         check: String? = null,
     ) {
-        val endpoint = TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
+        val endpoint = requireAuthenticatedEndpoint()
         val token = requireBearerToken()
         val pendingSetup = _uiState.value.pendingRecoverySetup
         val resolvedSalt = salt ?: pendingSetup?.vaultKdfSalt ?: metadataStore.getString(KEY_PENDING_VAULT_SALT)
@@ -496,7 +505,7 @@ class TypicaAuthStore(
     }
 
     suspend fun syncVaultParamsFromServer() {
-        val endpoint = TypicaAuthApiClient.normalizeEndpoint(_uiState.value.endpointUrl)
+        val endpoint = requireAuthenticatedEndpoint()
         val token = requireBearerToken()
         setBusy(true)
         try {
@@ -613,15 +622,24 @@ class TypicaAuthStore(
         }
     }
 
-    fun lockVault() {
+    fun lockVault(): Boolean {
+        if (!workspaceState.lockVault()) {
+            _uiState.update {
+                it.copy(
+                    errorMessage = workspaceState.uiState.value.lastError
+                        ?: "Failed to save unsaved edits before locking Privacy Vault.",
+                )
+            }
+            return false
+        }
         clearSensitiveTransientState()
-        workspaceState.lockVault()
         _uiState.update {
             it.copy(
                 statusMessage = "Privacy Vault locked and decrypted state redacted.",
                 errorMessage = null,
             )
         }
+        return true
     }
 
     fun clearSensitiveTransientState() {
@@ -651,10 +669,20 @@ class TypicaAuthStore(
         _uiState.update {
             it.copy(
                 endpointUrl = endpointStr,
+                authenticatedEndpointUrl = endpointStr,
                 signedInUsername = username,
                 isSignedIn = true,
             )
         }
+    }
+
+    private fun persistedAuthenticatedEndpoint(): URI? {
+        val raw = _uiState.value.authenticatedEndpointUrl ?: metadataStore.getString(KEY_ENDPOINT_URL)
+        return raw?.let { runCatching { TypicaAuthApiClient.normalizeEndpoint(it) }.getOrNull() }
+    }
+
+    private fun requireAuthenticatedEndpoint(): URI {
+        return persistedAuthenticatedEndpoint() ?: throw AuthFlowException.NotSignedIn()
     }
 
     private fun setVaultServerSyncPending(

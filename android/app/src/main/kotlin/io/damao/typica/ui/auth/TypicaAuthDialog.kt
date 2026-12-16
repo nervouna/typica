@@ -274,7 +274,11 @@ private fun AccountSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (authState.isSignedIn) "Sync Configured (${authState.endpointUrl})" else "Not signed in",
+                text = if (authState.isSignedIn) {
+                    "Sync Configured (${authState.authenticatedEndpointUrl ?: authState.endpointUrl})"
+                } else {
+                    "Not signed in"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (authState.isSignedIn) colors.success else colors.fgMuted,
             )
