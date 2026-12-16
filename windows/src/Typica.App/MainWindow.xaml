@@ -1,0 +1,283 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="Typica.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid
+        x:Name="RootGrid"
+        Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
+        CharacterReceived="OnRootCharacterReceived"
+        SizeChanged="OnRootSizeChanged">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Grid
+            Grid.Row="0"
+            Padding="12,8"
+            ColumnSpacing="8"
+            BorderThickness="0,0,0,1"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="ToggleSidebarButton" Content="Sidebar" Click="OnToggleSidebarClick" />
+                <TextBlock
+                    x:Name="ScopeHeaderText"
+                    Text="All Items"
+                    VerticalAlignment="Center"
+                    FontWeight="SemiBold" />
+            </StackPanel>
+
+            <TextBox
+                x:Name="SearchBox"
+                Grid.Column="1"
+                MaxWidth="420"
+                PlaceholderText="Search workspace (FTS5 / Vault)..."
+                TextChanged="OnSearchTextChanged" />
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                <Button x:Name="NewNoteButton" Content="New Note" Click="OnNewNoteClick" />
+                <Button x:Name="QuickCaptureButton" Content="Quick Capture" Click="OnQuickCaptureClick" />
+                <Button x:Name="NewFolderButton" Content="New Folder" Click="OnNewFolderClick" />
+                <Button x:Name="CommandPaletteButton" Content="Commands" Click="OnCommandPaletteClick" />
+                <Button x:Name="SyncButton" Content="Sync" Click="OnSyncClick" />
+                <Button x:Name="ToggleInspectorButton" Content="Inspector" Click="OnToggleInspectorClick" />
+            </StackPanel>
+        </Grid>
+
+        <Grid x:Name="WorkspaceContentGrid" Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="SidebarColumn" Width="240" />
+                <ColumnDefinition x:Name="ListColumn" Width="300" />
+                <ColumnDefinition x:Name="EditorColumn" Width="*" />
+                <ColumnDefinition x:Name="InspectorColumn" Width="280" />
+            </Grid.ColumnDefinitions>
+
+            <Grid
+                x:Name="SidebarPanel"
+                Grid.Column="0"
+                Padding="12"
+                RowSpacing="8"
+                BorderThickness="0,0,1,0"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Background="{ThemeResource LayerFillColorDefaultBrush}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Spacing="4">
+                    <Button
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Left"
+                        Content="All Notes"
+                        Click="OnSelectAllItemsClick" />
+                    <Button
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Left"
+                        Content="Pinned"
+                        Click="OnSelectPinnedClick" />
+                </StackPanel>
+
+                <ScrollViewer Grid.Row="1">
+                    <StackPanel Spacing="12">
+                        <StackPanel Spacing="4">
+                            <TextBlock
+                                Text="FOLDERS"
+                                FontSize="11"
+                                FontWeight="SemiBold"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ListView
+                                x:Name="FoldersListView"
+                                SelectionMode="Single"
+                                SelectionChanged="OnFolderSelectionChanged" />
+                        </StackPanel>
+
+                        <StackPanel Spacing="4">
+                            <TextBlock
+                                Text="TAGS"
+                                FontSize="11"
+                                FontWeight="SemiBold"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ListView
+                                x:Name="TagsListView"
+                                SelectionMode="Single"
+                                SelectionChanged="OnTagSelectionChanged" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <StackPanel Grid.Row="2" Spacing="2">
+                    <TextBlock
+                        x:Name="SyncStatusText"
+                        FontSize="12"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Text="Local ready" />
+                    <TextBlock
+                        x:Name="ColdStartText"
+                        FontSize="11"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        Text="Cold start: -- ms" />
+                </StackPanel>
+            </Grid>
+
+            <Grid
+                x:Name="ItemListPanel"
+                Grid.Column="1"
+                Padding="8"
+                RowSpacing="8"
+                BorderThickness="0,0,1,0"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <ComboBox
+                    x:Name="KindFilterCombo"
+                    Grid.Row="0"
+                    HorizontalAlignment="Stretch"
+                    SelectionChanged="OnKindFilterChanged" />
+
+                <ListView
+                    x:Name="ItemsListView"
+                    Grid.Row="1"
+                    SelectionMode="Single"
+                    SelectionChanged="OnItemSelectionChanged" />
+
+                <ListView
+                    x:Name="SearchHitsListView"
+                    Grid.Row="1"
+                    Visibility="Collapsed"
+                    SelectionMode="Single"
+                    SelectionChanged="OnSearchHitSelectionChanged" />
+            </Grid>
+
+            <Grid
+                x:Name="EditorPanel"
+                Grid.Column="2"
+                Padding="20,16"
+                RowSpacing="12">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <InfoBar
+                    x:Name="ConflictInfoBar"
+                    Grid.Row="0"
+                    IsOpen="False"
+                    IsClosable="False"
+                    Severity="Warning"
+                    Title="Revision conflict detected">
+                    <InfoBar.ActionButton>
+                        <Button Content="Keep My Draft" Click="OnKeepConflictDraftClick" />
+                    </InfoBar.ActionButton>
+                </InfoBar>
+
+                <Grid Grid.Row="1" ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBox
+                        x:Name="TitleTextBox"
+                        Grid.Column="0"
+                        FontSize="20"
+                        FontWeight="SemiBold"
+                        PlaceholderText="Item title"
+                        TextChanged="OnDraftChanged" />
+                    <Button x:Name="SaveButton" Grid.Column="1" Content="Save" Click="OnSaveClick" />
+                    <Button x:Name="PinButton" Grid.Column="2" Content="Pin" Click="OnPinClick" />
+                    <Button x:Name="DeleteButton" Grid.Column="3" Content="Delete" Click="OnDeleteClick" />
+                </Grid>
+
+                <TextBox
+                    x:Name="ContentTextBox"
+                    Grid.Row="2"
+                    AcceptsReturn="True"
+                    TextWrapping="Wrap"
+                    ScrollViewer.VerticalScrollBarVisibility="Auto"
+                    PlaceholderText="Start writing..."
+                    TextChanged="OnDraftChanged" />
+            </Grid>
+
+            <Grid
+                x:Name="InspectorPanel"
+                Grid.Column="3"
+                Padding="12"
+                RowSpacing="8"
+                BorderThickness="1,0,0,0"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Background="{ThemeResource LayerFillColorDefaultBrush}">
+                <ScrollViewer>
+                    <StackPanel Spacing="8">
+                        <TextBlock
+                            Text="INSPECTOR"
+                            FontSize="11"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock x:Name="InspectorKindText" Text="Kind: --" />
+                        <TextBlock x:Name="InspectorRevisionText" Text="Revision: --" />
+                        <TextBlock x:Name="InspectorTagsText" Text="Tags: --" TextWrapping="Wrap" />
+                        <TextBlock x:Name="InspectorBacklinksText" Text="Backlinks: 0" />
+                        <TextBlock x:Name="InspectorOutboxText" Text="Outbox pending: 0" />
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+        </Grid>
+
+        <Grid
+            x:Name="VaultLockedOverlay"
+            Grid.Row="1"
+            Visibility="Collapsed"
+            Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+            <Border
+                MaxWidth="420"
+                Padding="24"
+                CornerRadius="8"
+                BorderThickness="1"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                Background="{ThemeResource LayerFillColorDefaultBrush}"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center">
+                <StackPanel Spacing="12">
+                    <TextBlock
+                        Text="Vault Locked"
+                        FontSize="22"
+                        FontWeight="SemiBold" />
+                    <TextBlock
+                        Text="Workspace contents are hidden while the vault is locked. Enter your vault passphrase to unlock."
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <PasswordBox
+                        x:Name="VaultUnlockPasswordBox"
+                        PlaceholderText="Vault passphrase" />
+                    <TextBlock
+                        x:Name="VaultUnlockErrorText"
+                        Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                        TextWrapping="Wrap"
+                        Visibility="Collapsed" />
+                    <Button
+                        x:Name="VaultUnlockButton"
+                        Content="Unlock Vault"
+                        HorizontalAlignment="Right"
+                        Click="OnUnlockVaultClick" />
+                </StackPanel>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

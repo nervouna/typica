@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+Generated/
+src/Typica.Core/Generated/
+src/Typica.Core/Native/
+TestResults/
+*.user
+*.suo
