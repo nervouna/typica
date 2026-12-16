@@ -18,7 +18,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use typica_crypto::{
     DecryptedItemData, EncryptionMeta, VaultMasterKey, decrypt_conflict_copy_inline_item,
-    decrypt_inline_item, rekey_conflict_copy_inline_item,
+    decrypt_inline_item, encrypt_inline_item, rekey_conflict_copy_inline_item, unwrap_dek,
+    wrap_dek,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, EncryptionMode, Folder, FolderCreate,
@@ -1859,6 +1860,326 @@ impl Storage {
             }
         }
         Ok(rekeyed)
+    }
+
+    pub fn rotate_vault_key_and_credentials(
+        &self,
+        old_vmk: &VaultMasterKey,
+        new_vmk: &VaultMasterKey,
+        sync_state_entries: &[(&str, &str)],
+        actor: &str,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        for (key, _) in sync_state_entries {
+            if key.trim().is_empty() {
+                return Err(StorageError::Validation(
+                    "sync_state key must not be empty".to_owned(),
+                ));
+            }
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+
+        rekey_encrypted_revisions_tx(&tx, old_vmk, new_vmk)?;
+        let rekeyed_items = rekey_encrypted_items_tx(&tx, old_vmk, new_vmk, actor, now_ms)?;
+
+        for (key, value) in sync_state_entries {
+            tx.execute(
+                "INSERT INTO sync_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![key, value, now_ms],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(rekeyed_items)
+    }
+}
+
+struct RekeyRecordInput<'a> {
+    item_id: &'a str,
+    auth_item: Option<&'a Item>,
+    blob_sha256: Option<&'a str>,
+    content_inline: Option<&'a str>,
+    meta: EncryptionMeta,
+}
+
+enum RekeyedInlinePayload {
+    Skipped,
+    Updated {
+        next_content: Option<Option<String>>,
+        next_meta: serde_json::Value,
+    },
+}
+
+struct EncryptedRevisionRow {
+    id: String,
+    item_id: String,
+    content_inline: Option<String>,
+    blob_sha256: Option<String>,
+    encryption_meta_json: Option<String>,
+}
+
+fn rekey_encrypted_revisions_tx(
+    tx: &Transaction<'_>,
+    old_vmk: &VaultMasterKey,
+    new_vmk: &VaultMasterKey,
+) -> Result<(), StorageError> {
+    let revisions: Vec<EncryptedRevisionRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, item_id, content_inline, blob_sha256, encryption_meta_json
+             FROM item_revisions
+             WHERE encryption_mode = 'e2ee_v1'
+             ORDER BY item_id ASC, revision ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(EncryptedRevisionRow {
+                id: row.get(0)?,
+                item_id: row.get(1)?,
+                content_inline: row.get(2)?,
+                blob_sha256: row.get(3)?,
+                encryption_meta_json: row.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    for rev in revisions {
+        let Some(raw_meta) = rev.encryption_meta_json else {
+            continue;
+        };
+        let meta: EncryptionMeta = serde_json::from_str(&raw_meta)?;
+        let parent_item = if meta
+            .source_item_id
+            .as_deref()
+            .is_some_and(|src| src != rev.item_id)
+        {
+            let Some(parent) = fetch_item_conn(tx, &rev.item_id)? else {
+                continue;
+            };
+            Some(parent)
+        } else {
+            None
+        };
+        let RekeyedInlinePayload::Updated {
+            next_content,
+            next_meta,
+        } = rekey_encrypted_meta_tx(
+            tx,
+            old_vmk,
+            new_vmk,
+            RekeyRecordInput {
+                item_id: &rev.item_id,
+                auth_item: parent_item.as_ref(),
+                blob_sha256: rev.blob_sha256.as_deref(),
+                content_inline: rev.content_inline.as_deref(),
+                meta,
+            },
+        )?
+        else {
+            continue;
+        };
+        let next_meta_json = serde_json::to_string(&next_meta)?;
+        match next_content {
+            Some(content) => {
+                if let Some(ref text) = content
+                    && text.len() > typica_model::MAX_INLINE_CONTENT_BYTES
+                {
+                    return Err(StorageError::Model(
+                        typica_model::ModelError::InlineContentTooLarge {
+                            max_bytes: typica_model::MAX_INLINE_CONTENT_BYTES,
+                            actual_bytes: text.len(),
+                        },
+                    ));
+                }
+                tx.execute(
+                    "UPDATE item_revisions
+                     SET content_inline = ?1, encryption_meta_json = ?2
+                     WHERE id = ?3",
+                    params![content, next_meta_json, rev.id],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "UPDATE item_revisions
+                     SET encryption_meta_json = ?1
+                     WHERE id = ?2",
+                    params![next_meta_json, rev.id],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rekey_encrypted_items_tx(
+    tx: &Transaction<'_>,
+    old_vmk: &VaultMasterKey,
+    new_vmk: &VaultMasterKey,
+    actor: &str,
+    now_ms: i64,
+) -> Result<usize, StorageError> {
+    let encrypted_items: Vec<(Item, Option<String>)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, folder_id, kind, mime_type, title, content_inline, blob_sha256,
+                    byte_size, metadata_json, extracted_text, encryption_mode, encryption_meta_json,
+                    ai_index_status, revision, pinned, created_at, updated_at, deleted_at
+             FROM items
+             WHERE encryption_mode = 'e2ee_v1'
+             ORDER BY updated_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let raw_meta: Option<String> = row.get(11)?;
+            let item = row_to_item(row)?;
+            Ok((item, raw_meta))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    let mut rekeyed_items = 0usize;
+    for (mut item, raw_meta_opt) in encrypted_items {
+        let Some(raw_meta) = raw_meta_opt else {
+            continue;
+        };
+        let meta: EncryptionMeta = serde_json::from_str(&raw_meta)?;
+        let auth_item = item.clone();
+        let RekeyedInlinePayload::Updated {
+            next_content,
+            next_meta,
+        } = rekey_encrypted_meta_tx(
+            tx,
+            old_vmk,
+            new_vmk,
+            RekeyRecordInput {
+                item_id: &item.id,
+                auth_item: Some(&auth_item),
+                blob_sha256: item.blob_sha256.as_deref(),
+                content_inline: item.content_inline.as_deref(),
+                meta,
+            },
+        )?
+        else {
+            continue;
+        };
+
+        if let Some(content) = next_content {
+            item.content_inline = content;
+        }
+        item.encryption_meta = Some(next_meta);
+        item.validate_inline_size()?;
+        item.byte_size = compute_item_byte_size_tx(
+            tx,
+            item.blob_sha256.as_deref(),
+            item.content_inline.as_deref(),
+        )?;
+        item.updated_at = now_ms;
+
+        if item.deleted_at.is_none() {
+            let base_revision = item.revision;
+            item.revision = base_revision
+                .checked_add(1)
+                .ok_or_else(|| StorageError::Validation("item revision overflow".to_owned()))?;
+            insert_or_update_item_tx(tx, &item)?;
+            record_revision_tx(tx, &item, actor, now_ms)?;
+            sync_item_fts_tx(tx, &item.id)?;
+            let tag_names = fetch_item_tag_names_conn(tx, &item.id)?;
+            let mutation = PushMutation {
+                client_mutation_id: format!("vault-rekey-{}", generate_ulid()),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: Some(base_revision),
+                permanent: None,
+                data: Some(serde_json::json!({
+                    "id": item.id,
+                    "kind": item.kind,
+                    "title": item.title,
+                    "content_inline": item.content_inline,
+                    "blob_sha256": item.blob_sha256,
+                    "mime_type": item.mime_type,
+                    "metadata": item.metadata,
+                    "folder_id": item.folder_id,
+                    "encryption_mode": item.encryption_mode,
+                    "encryption_meta": item.encryption_meta,
+                    "ai_index_status": item.ai_index_status,
+                    "pinned": item.pinned,
+                    "tags": tag_names,
+                })),
+                payload: None,
+            };
+            enqueue_outbox_tx_with_retry(tx, &mutation, now_ms, now_ms)?;
+        } else {
+            insert_or_update_item_tx(tx, &item)?;
+            sync_item_fts_tx(tx, &item.id)?;
+        }
+        rekeyed_items += 1;
+    }
+
+    Ok(rekeyed_items)
+}
+
+fn rekey_encrypted_meta_tx(
+    tx: &Transaction<'_>,
+    old_vmk: &VaultMasterKey,
+    new_vmk: &VaultMasterKey,
+    input: RekeyRecordInput<'_>,
+) -> Result<RekeyedInlinePayload, StorageError> {
+    let mut meta = input.meta;
+    match meta.source_item_id.as_deref() {
+        Some(src) if src != input.item_id => {
+            let Some(item_for_auth) = input.auth_item else {
+                return Ok(RekeyedInlinePayload::Skipped);
+            };
+            if input.blob_sha256.is_some() {
+                return Ok(RekeyedInlinePayload::Skipped);
+            }
+            let source_item = fetch_item_conn(tx, src)?;
+            match authorize_conflict_source_item(source_item, item_for_auth, src, None) {
+                Ok(_) => {}
+                Err(StorageError::Unauthorized(_)) => return Ok(RekeyedInlinePayload::Skipped),
+                Err(err) => return Err(err),
+            }
+            let Ok(decrypted) = decrypt_conflict_copy_inline_item(
+                old_vmk,
+                input.item_id,
+                src,
+                input.content_inline,
+                &meta,
+            ) else {
+                return Ok(RekeyedInlinePayload::Skipped);
+            };
+            let reencrypted = encrypt_inline_item(
+                new_vmk,
+                &meta.key_id,
+                input.item_id,
+                &decrypted.title,
+                decrypted.content_inline.as_deref(),
+            )?;
+            Ok(RekeyedInlinePayload::Updated {
+                next_content: Some(reencrypted.content_inline),
+                next_meta: serde_json::to_value(&reencrypted.encryption_meta)?,
+            })
+        }
+        _ => {
+            let Ok(dek) = unwrap_dek(old_vmk, &meta.wrapped_dek, input.item_id) else {
+                return Ok(RekeyedInlinePayload::Skipped);
+            };
+            meta.wrapped_dek = wrap_dek(new_vmk, &dek, input.item_id)?;
+            meta.source_item_id = None;
+            Ok(RekeyedInlinePayload::Updated {
+                next_content: None,
+                next_meta: serde_json::to_value(&meta)?,
+            })
+        }
     }
 }
 

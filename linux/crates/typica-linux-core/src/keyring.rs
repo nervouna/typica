@@ -185,7 +185,7 @@ impl SecretKeyring for SecretServiceKeyring {
             .search_items(Self::attributes(&self.service, account))
             .map_err(|e| KeyringError::Backend(e.to_string()))?;
         let mut deleted = false;
-        for item in found.unlocked.into_iter().chain(found.locked.into_iter()) {
+        for item in found.unlocked.into_iter().chain(found.locked) {
             item.delete()
                 .map_err(|e| KeyringError::Backend(e.to_string()))?;
             deleted = true;

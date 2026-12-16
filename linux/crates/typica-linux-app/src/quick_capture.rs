@@ -3,15 +3,16 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use typica_model::ItemKind;
 
 pub fn present_quick_capture<F>(parent: &impl IsA<gtk4::Widget>, on_capture: F)
 where
-    F: Fn(String, String) + 'static,
+    F: Fn(String, ItemKind, String) + 'static,
 {
     let dialog = adw::Dialog::builder()
         .title("Quick Capture")
-        .content_width(480)
-        .content_height(320)
+        .content_width(500)
+        .content_height(360)
         .build();
     dialog.add_css_class("typica-quick-capture");
 
@@ -33,6 +34,19 @@ where
     let title_entry = gtk4::Entry::new();
     title_entry.set_placeholder_text(Some("Title"));
     body.append(&title_entry);
+
+    let kinds = [
+        ("Markdown", ItemKind::Markdown),
+        ("Plaintext", ItemKind::Plaintext),
+        ("JSON", ItemKind::Json),
+        ("JSONL", ItemKind::Jsonl),
+        ("XML", ItemKind::Xml),
+        ("HTML", ItemKind::Html),
+        ("Link", ItemKind::Link),
+    ];
+    let kind_labels: Vec<&str> = kinds.iter().map(|(l, _)| *l).collect();
+    let kind_dropdown = gtk4::DropDown::from_strings(&kind_labels);
+    body.append(&kind_dropdown);
 
     let scroller = gtk4::ScrolledWindow::builder()
         .vexpand(true)
@@ -58,6 +72,7 @@ where
     {
         let dialog_ref = dialog.clone();
         let title_ref = title_entry.clone();
+        let kind_ref = kind_dropdown;
         let buffer = text_view.buffer();
         save_btn.connect_clicked(move |_| {
             let title = title_ref.text().trim().to_string();
@@ -66,11 +81,15 @@ where
             } else {
                 title
             };
+            let selected_kind = kinds
+                .get(kind_ref.selected() as usize)
+                .map(|(_, k)| *k)
+                .unwrap_or(ItemKind::Markdown);
             let start = buffer.start_iter();
             let end = buffer.end_iter();
             let content = buffer.text(&start, &end, false).to_string();
             dialog_ref.close();
-            on_capture(resolved_title, content);
+            on_capture(resolved_title, selected_kind, content);
         });
     }
 
