@@ -494,6 +494,26 @@ blobRoutes.post(
       );
     }
 
+    const completedObj = await c.env.BLOBS.get(r2Key);
+    if (!completedObj) {
+      return c.json({ error: "Uploaded blob object not found in R2" }, 404);
+    }
+
+    const digestStream = new crypto.DigestStream("SHA-256");
+    await completedObj.body.pipeTo(digestStream);
+    const actualSha256 = bytesToHex(new Uint8Array(await digestStream.digest));
+    if (actualSha256 !== sha256) {
+      await c.env.BLOBS.delete(r2Key);
+      return c.json(
+        {
+          error: "SHA-256 mismatch",
+          expected: sha256,
+          actual: actualSha256,
+        },
+        422,
+      );
+    }
+
     await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
 
     const resolvedMimeType =
