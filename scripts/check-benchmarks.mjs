@@ -240,7 +240,7 @@ function runCoreBenchmark({ root, budgetMs, fileExists, commandExists, runStep }
     step,
     budgetMs,
     command,
-    requireMeasured: false,
+    requireMeasured: true,
     parseTestSummary: parseCargoTestSummary,
   });
 }
@@ -410,8 +410,11 @@ function runWindowsBenchmark({
     "Release",
     "--filter",
     "FullyQualifiedName~ColdStartBenchmarkTests",
+    "--logger",
+    "console;verbosity=detailed",
   ];
-  const command = "dotnet test windows/tests/Typica.Core.Tests/Typica.Core.Tests.csproj -c Release --filter FullyQualifiedName~ColdStartBenchmarkTests";
+  const command =
+    'dotnet test windows/tests/Typica.Core.Tests/Typica.Core.Tests.csproj -c Release --filter FullyQualifiedName~ColdStartBenchmarkTests --logger "console;verbosity=detailed"';
   const hasCoreTests = fileExists(windowsCoreTests);
   const ready = shouldRunWindowsCoreTests({
     hasCoreTests,
@@ -454,7 +457,7 @@ function runWindowsBenchmark({
     step,
     budgetMs,
     command,
-    requireMeasured: false,
+    requireMeasured: true,
     parseTestSummary: parseDotnetTestSummary,
   });
   result.durationMs += prepDuration;

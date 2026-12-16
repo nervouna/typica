@@ -74,7 +74,12 @@ test("test runner parsers verify executed test counts", () => {
   );
 
   assert.deepEqual(
-    parseDotnetTestSummary("Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2"),
+    parseDotnetTestSummary(
+      "  Passed ColdStartSnapshotHydratesUnder80MillisecondsWithZeroNetworkIo [12 ms]\n" +
+        "  Standard Output Messages:\n" +
+        "   MEASURED_COLD_START_MS=2.34\n\n" +
+        "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2, Duration: 18 ms"
+    ),
     { ok: true, passed: 2, failed: 0 }
   );
   assert.deepEqual(
@@ -113,7 +118,7 @@ test("runBenchmarks passes across all five platforms when measurements are under
           status: 0,
           stdout: isLinux
             ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=3.80\n"
-            : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            : "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=1.45\n",
           stderr: "",
           durationMs: 12,
         };
@@ -137,7 +142,11 @@ test("runBenchmarks passes across all five platforms when measurements are under
       if (cmd === "dotnet") {
         return {
           status: 0,
-          stdout: "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2\n",
+          stdout:
+            "  Passed ColdStartSnapshotHydratesUnder80MillisecondsWithZeroNetworkIo [3 ms]\n" +
+            "  Standard Output Messages:\n" +
+            "   MEASURED_COLD_START_MS=2.75\n\n" +
+            "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2, Duration: 42 ms\n",
           stderr: "",
           durationMs: 180,
         };
@@ -150,6 +159,7 @@ test("runBenchmarks passes across all five platforms when measurements are under
   assert.equal(summary.budgetMs, 80);
   assert.deepEqual(summary.summary, { passed: 5, failed: 0, skipped: 0 });
   assert.equal(summary.platforms.core.status, "passed");
+  assert.equal(summary.platforms.core.measuredMs, 1.45);
   assert.equal(summary.platforms.apple.status, "passed");
   assert.equal(summary.platforms.apple.measuredMs, 1.29);
   assert.equal(summary.platforms.android.status, "passed");
@@ -157,9 +167,16 @@ test("runBenchmarks passes across all five platforms when measurements are under
   assert.equal(summary.platforms.linux.status, "passed");
   assert.equal(summary.platforms.linux.measuredMs, 3.8);
   assert.equal(summary.platforms.windows.status, "passed");
+  assert.equal(summary.platforms.windows.measuredMs, 2.75);
   assert.ok(calls.some((c) => c.cmd === "sh" && c.args.includes("scripts/build-rust-ffi.sh")));
   assert.ok(calls.some((c) => c.cmd === "sh" && c.args.includes("--host-only")));
   assert.ok(calls.some((c) => c.cmd === "pwsh"));
+  const dotnetCall = calls.find((c) => c.cmd === "dotnet");
+  assert.ok(dotnetCall);
+  const loggerIdx = dotnetCall.args.indexOf("--logger");
+  assert.notEqual(loggerIdx, -1, `expected --logger flag in ${JSON.stringify(dotnetCall.args)}`);
+  assert.equal(dotnetCall.args[loggerIdx + 1], "console;verbosity=detailed");
+  assert.match(summary.platforms.windows.command, /--logger "console;verbosity=detailed"/);
 });
 
 test("runBenchmarks skips unavailable toolchains cleanly without failing", () => {
@@ -191,7 +208,7 @@ test("runBenchmarks skips unavailable toolchains cleanly without failing", () =>
         status: 0,
         stdout: cwd.endsWith("linux")
           ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=4.10\n"
-          : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+          : "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=1.10\n",
         stderr: "",
         durationMs: 25,
       };
@@ -236,7 +253,7 @@ test("runBenchmarks fails when measured latency meets or exceeds 80 ms", () => {
         status: 0,
         stdout: cwd.endsWith("linux")
           ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=5.20\n"
-          : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+          : "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=1.20\n",
         stderr: "",
         durationMs: 25,
       };
@@ -337,6 +354,45 @@ test("runBenchmarks fails when Linux or Android omits MEASURED_COLD_START_MS", (
   assert.match(summary.platforms.android.reason, /MEASURED_COLD_START_MS/);
 });
 
+test("runBenchmarks fails when Core or Windows omits MEASURED_COLD_START_MS", () => {
+  const root = "/repo";
+  const fakeFs = makeFakeFs([
+    "/repo/core/Cargo.toml",
+    "/repo/windows/tests/Typica.Core.Tests/Typica.Core.Tests.csproj",
+  ]);
+  const summary = runBenchmarks({
+    root,
+    platform: "win32",
+    platforms: ["core", "windows"],
+    env: {},
+    ...fakeFs,
+    commandExists: (cmd) => ["cargo", "dotnet", "powershell"].includes(cmd),
+    supportsMinDotnet: () => true,
+    runStep: (cmd) => {
+      if (cmd === "dotnet") {
+        return {
+          status: 0,
+          stdout: "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2\n",
+          stderr: "",
+          durationMs: 180,
+        };
+      }
+      return {
+        status: 0,
+        stdout: "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        stderr: "",
+        durationMs: 25,
+      };
+    },
+  });
+
+  assert.equal(summary.ok, false);
+  assert.equal(summary.platforms.core.status, "failed");
+  assert.match(summary.platforms.core.reason, /MEASURED_COLD_START_MS/);
+  assert.equal(summary.platforms.windows.status, "failed");
+  assert.match(summary.platforms.windows.reason, /MEASURED_COLD_START_MS/);
+});
+
 test("runBenchmarks passes --rerun-tasks to Android Gradle to prevent UP-TO-DATE caching", () => {
   const root = "/repo";
   const fakeFs = makeFakeFs([
@@ -427,7 +483,7 @@ test("runBenchmarks filters to requested platforms and fails if a requested plat
         status: 0,
         stdout: cwd.endsWith("linux")
           ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=4.20\n"
-          : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+          : "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=1.35\n",
         stderr: "",
         durationMs: 20,
       };
