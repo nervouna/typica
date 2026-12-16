@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 use typica_crypto::{
-    DecryptedItemData, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
-    verify_vault_key_check,
+    DecryptedItemData, RecoveryKey, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
+    unwrap_vmk_with_recovery_key, verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
@@ -19,6 +19,7 @@ use typica_storage::{ItemFilter, Storage, VaultSearchIndex};
 
 pub const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
 pub const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
+pub const SYNC_STATE_VAULT_WRAPPED_RECOVERY: &str = "vault_wrapped_vmk_by_recovery";
 pub const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
 pub const SYNC_STATE_DEFAULT_KEY_ID: &str = "vk_1";
 
@@ -233,6 +234,74 @@ pub fn into_decrypted_data(title: String, content_inline: Option<String>) -> Dec
     }
 }
 
+pub fn parse_recovery_key(raw: &str) -> Result<(RecoveryKey, &'static str), CliError> {
+    let trimmed = raw.trim();
+    let word_count = trimmed.split_whitespace().count();
+    if word_count > 1 {
+        let key = RecoveryKey::from_mnemonic(trimmed)?;
+        Ok((key, "mnemonic"))
+    } else {
+        let key = RecoveryKey::from_base32(trimmed)?;
+        Ok((key, "base32"))
+    }
+}
+
+pub fn unlock_vmk_with_passphrase(
+    storage: &Storage,
+    passphrase: &str,
+) -> Result<VaultMasterKey, CliError> {
+    let salt = storage
+        .get_sync_state(SYNC_STATE_VAULT_SALT)?
+        .ok_or_else(|| CliError::VaultLocked("vault is not configured locally".to_string()))?;
+    let check = storage
+        .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+        .ok_or_else(|| CliError::VaultLocked("vault key check is missing".to_string()))?;
+    let vmk = derive_vault_master_key(passphrase, &salt)?;
+    if !verify_vault_key_check(&vmk, &check)? {
+        return Err(CliError::Auth("invalid vault passphrase".to_string()));
+    }
+    Ok(vmk)
+}
+
+pub fn unlock_vmk_with_recovery_key(
+    storage: &Storage,
+    raw_recovery_key: &str,
+) -> Result<(VaultMasterKey, &'static str), CliError> {
+    let (recovery_key, format) = parse_recovery_key(raw_recovery_key)?;
+    let check = storage
+        .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+        .ok_or_else(|| CliError::VaultLocked("vault key check is missing".to_string()))?;
+    let wrapped = storage
+        .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+        .ok_or_else(|| {
+            CliError::VaultLocked("vault wrapped recovery key is missing locally".to_string())
+        })?;
+    let vmk = unwrap_vmk_with_recovery_key(&recovery_key, &wrapped)
+        .map_err(|_| CliError::Auth("invalid vault recovery key".to_string()))?;
+    if !verify_vault_key_check(&vmk, &check)? {
+        return Err(CliError::Auth("invalid vault recovery key".to_string()));
+    }
+    Ok((vmk, format))
+}
+
+pub fn unlock_vmk_with_credentials(
+    storage: &Storage,
+    passphrase: Option<&str>,
+    recovery_key: Option<&str>,
+) -> Result<VaultMasterKey, CliError> {
+    match (passphrase, recovery_key) {
+        (Some(_), Some(_)) => Err(CliError::Auth(
+            "specify only one of --vault-passphrase or --recovery-key".to_string(),
+        )),
+        (Some(pass), None) => unlock_vmk_with_passphrase(storage, pass),
+        (None, Some(rec)) => unlock_vmk_with_recovery_key(storage, rec).map(|(vmk, _)| vmk),
+        (None, None) => Err(CliError::Auth(
+            "vault unlock requires --vault-passphrase, --vault-passphrase-file, TYPICA_VAULT_PASSPHRASE, or --recovery-key"
+                .to_string(),
+        )),
+    }
+}
+
 pub fn unlock_vault_context(
     storage: &Storage,
     passphrase: &str,
@@ -245,16 +314,16 @@ pub fn unlock_vault_context_in_scope(
     passphrase: &str,
     allowed_folders: Option<&HashSet<String>>,
 ) -> Result<(VaultMasterKey, VaultSearchIndex), CliError> {
-    let salt = storage
-        .get_sync_state(SYNC_STATE_VAULT_SALT)?
-        .ok_or_else(|| CliError::VaultLocked("vault is not configured locally".to_string()))?;
-    let check = storage
-        .get_sync_state(SYNC_STATE_VAULT_CHECK)?
-        .ok_or_else(|| CliError::VaultLocked("vault key check is missing".to_string()))?;
-    let vmk = derive_vault_master_key(passphrase, &salt)?;
-    if !verify_vault_key_check(&vmk, &check)? {
-        return Err(CliError::Auth("invalid vault passphrase".to_string()));
-    }
+    unlock_vault_context_with_credentials(storage, Some(passphrase), None, allowed_folders)
+}
+
+pub fn unlock_vault_context_with_credentials(
+    storage: &Storage,
+    passphrase: Option<&str>,
+    recovery_key: Option<&str>,
+    allowed_folders: Option<&HashSet<String>>,
+) -> Result<(VaultMasterKey, VaultSearchIndex), CliError> {
+    let vmk = unlock_vmk_with_credentials(storage, passphrase, recovery_key)?;
     let index = VaultSearchIndex::unlock_from_storage_in_scope(storage, &vmk, allowed_folders)?;
     Ok((vmk, index))
 }

@@ -2978,3 +2978,344 @@ fn mcp_stdio_search_date_range_preserves_fractional_seconds() {
 
     mcp.close();
 }
+
+#[test]
+fn cli_vault_recovery_verify_export_import_and_rotate_local() {
+    let env = TestEnv::new();
+    let other_env = TestEnv::new();
+
+    let (ok, setup_json, err) = env.run_cli(&["auth", "vault-setup", "--passphrase", "PassOne!23"]);
+    assert!(ok, "vault-setup failed: {err}");
+    assert_eq!(setup_json["configured"], true);
+    assert!(setup_json["wrapped_vmk_by_recovery"].is_string());
+    let old_salt = setup_json["vault_kdf_salt"].as_str().unwrap().to_string();
+    let old_mnemonic = setup_json["recovery_key_mnemonic"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let old_base32 = setup_json["recovery_key_base32"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (ok, status_json, err) = env.run_cli(&["auth", "status"]);
+    assert!(ok, "status failed: {err}");
+    assert_eq!(status_json["vault_configured"], true);
+    assert_eq!(status_json["vault_recovery_available"], true);
+
+    let (ok, other_setup, err) =
+        other_env.run_cli(&["auth", "vault-setup", "--passphrase", "OtherPass!99"]);
+    assert!(ok, "other vault-setup failed: {err}");
+    let wrong_mnemonic = other_setup["recovery_key_mnemonic"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (ok, item_json, err) = env.run_cli(&[
+        "new",
+        "Secret Alpha",
+        "--encrypt",
+        "--vault-passphrase",
+        "PassOne!23",
+        "-c",
+        "secret-initial-body",
+    ]);
+    assert!(ok, "new --encrypt failed: {err}");
+    let item_id = item_json["id"].as_str().unwrap().to_string();
+
+    let (ok, v_mnem, err) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        &old_mnemonic,
+    ]);
+    assert!(ok, "verify mnemonic failed: {err}");
+    assert_eq!(v_mnem["valid"], true);
+    assert_eq!(v_mnem["format"], "mnemonic");
+
+    let (ok, v_b32, err) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        &old_base32,
+    ]);
+    assert!(ok, "verify base32 failed: {err}");
+    assert_eq!(v_b32["valid"], true);
+    assert_eq!(v_b32["format"], "base32");
+
+    let key_file = env.dir.path().join("rec.key");
+    std::fs::write(&key_file, format!("{old_mnemonic}\n")).unwrap();
+    let key_file_str = key_file.to_str().unwrap();
+    let (ok, v_file, err) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key-file",
+        key_file_str,
+    ]);
+    assert!(ok, "verify file failed: {err}");
+    assert_eq!(v_file["valid"], true);
+
+    let (ok, v_wrong, err) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        &wrong_mnemonic,
+    ]);
+    assert!(ok, "verify wrong key should exit 0 with valid=false: {err}");
+    assert_eq!(v_wrong["valid"], false);
+
+    let (ok_bad, _, _) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        "malformed-syntax",
+    ]);
+    assert!(!ok_bad);
+
+    let (ok, get_rec, err) = env.run_cli(&[
+        "get",
+        &item_id,
+        "--unlock-vault",
+        "--recovery-key",
+        &old_base32,
+    ]);
+    assert!(ok, "get with recovery key failed: {err}");
+    assert_eq!(get_rec["title"], "Secret Alpha");
+    assert_eq!(get_rec["content_inline"], "secret-initial-body");
+
+    let (ok, edit_rec, err) = env.run_cli(&[
+        "edit",
+        &item_id,
+        "--append",
+        "\nappended-via-recovery",
+        "--recovery-key",
+        &old_mnemonic,
+    ]);
+    assert!(ok, "edit with recovery key failed: {err}");
+    assert_eq!(edit_rec["revision"], 2);
+
+    let export_path = env.dir.path().join("recovery-bundle.json");
+    let export_path_str = export_path.to_str().unwrap();
+    let (ok, exp_json, err) =
+        env.run_cli(&["auth", "vault-recovery-export", "--out", export_path_str]);
+    assert!(ok, "export failed: {err}");
+    assert_eq!(exp_json["exported"], true);
+    assert_eq!(exp_json["version"], "e2ee_v1");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&export_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let (ok, rot_json, err) = env.run_cli(&[
+        "auth",
+        "vault-rotate",
+        "--recovery-key",
+        &old_mnemonic,
+        "--new-passphrase",
+        "PassTwo!45",
+    ]);
+    assert!(ok, "vault-rotate failed: {err}");
+    assert_eq!(rot_json["rotated"], true);
+    assert_eq!(rot_json["rekeyed_items"], 1);
+    let new_salt = rot_json["vault_kdf_salt"].as_str().unwrap().to_string();
+    let new_mnemonic = rot_json["recovery_key_mnemonic"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_salt, old_salt);
+    assert_ne!(new_mnemonic, old_mnemonic);
+
+    let (ok, old_after, err) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        &old_mnemonic,
+    ]);
+    assert!(ok, "old verify failed: {err}");
+    assert_eq!(old_after["valid"], false);
+
+    let (ok, new_after, err) = env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        &new_mnemonic,
+    ]);
+    assert!(ok, "new verify failed: {err}");
+    assert_eq!(new_after["valid"], true);
+
+    let (ok_old_get, _, _) = env.run_cli(&[
+        "get",
+        &item_id,
+        "--unlock-vault",
+        "--vault-passphrase",
+        "PassOne!23",
+    ]);
+    assert!(!ok_old_get);
+
+    let (ok, get_new, err) = env.run_cli(&[
+        "get",
+        &item_id,
+        "--unlock-vault",
+        "--recovery-key",
+        &new_mnemonic,
+    ]);
+    assert!(ok, "get with new recovery key failed: {err}");
+    assert!(
+        get_new["content_inline"]
+            .as_str()
+            .unwrap()
+            .contains("appended-via-recovery")
+    );
+
+    let rotated_bundle = env.dir.path().join("rotated-bundle.json");
+    let rotated_bundle_str = rotated_bundle.to_str().unwrap();
+    assert!(
+        env.run_cli(&["auth", "vault-recovery-export", "--out", rotated_bundle_str])
+            .0
+    );
+
+    let fresh_env = TestEnv::new();
+    let (ok, imp_json, err) = fresh_env.run_cli(&[
+        "auth",
+        "vault-recovery-import",
+        "--file",
+        rotated_bundle_str,
+    ]);
+    assert!(ok, "import on fresh env failed: {err}");
+    assert_eq!(imp_json["imported"], true);
+    let (ok, v_imp, err) = fresh_env.run_cli(&[
+        "auth",
+        "vault-verify-recovery",
+        "--recovery-key",
+        &new_mnemonic,
+    ]);
+    assert!(ok, "verify imported recovery failed: {err}");
+    assert_eq!(v_imp["valid"], true);
+
+    let (ok_mismatch, _, _) = other_env.run_cli(&[
+        "auth",
+        "vault-recovery-import",
+        "--file",
+        rotated_bundle_str,
+    ]);
+    assert!(!ok_mismatch);
+}
+
+#[test]
+fn cli_cache_stats_pin_evict_clear_and_get_output_and_slices() {
+    let env = TestEnv::new();
+    let file_a = env.dir.path().join("alpha.bin");
+    let file_b = env.dir.path().join("beta.bin");
+    let large_md = env.dir.path().join("large-note.md");
+
+    let bytes_a = vec![0x41u8; 300];
+    let bytes_b = vec![0x42u8; 300];
+    std::fs::write(&file_a, &bytes_a).unwrap();
+    std::fs::write(&file_b, &bytes_b).unwrap();
+
+    let mut lines = Vec::new();
+    for idx in 1..=5200 {
+        lines.push(format!(
+            "line-{idx:04}-payload-content-for-blob-backed-markdown-item"
+        ));
+    }
+    std::fs::write(&large_md, lines.join("\n")).unwrap();
+
+    let (ok, push_a, err) = env.run_cli(&[
+        "push",
+        file_a.to_str().unwrap(),
+        "--title",
+        "Alpha Bin",
+        "--local-only",
+    ]);
+    assert!(ok, "push alpha failed: {err}");
+    let id_a = push_a["id"].as_str().unwrap().to_string();
+    let sha_a = push_a["blob_sha256"].as_str().unwrap().to_string();
+
+    let (ok, push_b, err) = env.run_cli(&[
+        "push",
+        file_b.to_str().unwrap(),
+        "--title",
+        "Beta Bin",
+        "--local-only",
+    ]);
+    assert!(ok, "push beta failed: {err}");
+    let sha_b = push_b["blob_sha256"].as_str().unwrap().to_string();
+
+    let (ok, push_md, err) = env.run_cli(&[
+        "push",
+        large_md.to_str().unwrap(),
+        "--title",
+        "Large Note",
+        "--local-only",
+    ]);
+    assert!(ok, "push large md failed: {err}");
+    let id_md = push_md["id"].as_str().unwrap().to_string();
+    let sha_md = push_md["blob_sha256"].as_str().unwrap().to_string();
+
+    let (ok, stats1, err) = env.run_cli(&["cache", "stats"]);
+    assert!(ok, "cache stats failed: {err}");
+    assert_eq!(stats1["entry_count"], 3);
+    assert_eq!(stats1["pinned_count"], 0);
+
+    let (ok, pin_res, err) = env.run_cli(&["cache", "pin", &sha_a]);
+    assert!(ok, "cache pin failed: {err}");
+    assert_eq!(pin_res["pinned"], true);
+    assert_eq!(pin_res["found"], true);
+
+    let out_a = env.dir.path().join("out-alpha.bin");
+    let (ok, get_out, err) = env.run_cli(&["get", &id_a, "--output", out_a.to_str().unwrap()]);
+    assert!(ok, "get --output failed: {err}");
+    assert_eq!(get_out["bytes_written"], 300);
+    assert_eq!(get_out["sha256"], sha_a);
+    assert_eq!(std::fs::read(&out_a).unwrap(), bytes_a);
+
+    let (ok, get_lines, err) = env.run_cli(&["get", &id_md, "--lines", "2-3"]);
+    assert!(ok, "get --lines on blob failed: {err}");
+    let content_slice = get_lines["content"].as_str().unwrap();
+    assert!(content_slice.contains("line-0002"));
+    assert!(content_slice.contains("line-0003"));
+
+    let (ok, evict_res, err) = env.run_cli(&["cache", "evict", "--max-bytes", "350"]);
+    assert!(ok, "cache evict failed: {err}");
+    let evicted = evict_res["evicted_sha256s"].as_array().unwrap();
+    assert!(evicted.iter().any(|v| v.as_str() == Some(sha_md.as_str())));
+    assert!(evicted.iter().any(|v| v.as_str() == Some(sha_b.as_str())));
+    assert!(!evicted.iter().any(|v| v.as_str() == Some(sha_a.as_str())));
+
+    let (ok, stats2, err) = env.run_cli(&["cache", "stats"]);
+    assert!(ok, "cache stats2 failed: {err}");
+    assert_eq!(stats2["entry_count"], 1);
+    assert_eq!(stats2["pinned_count"], 1);
+
+    let (ok, unpin_res, err) = env.run_cli(&["cache", "pin", &sha_a, "--unpin"]);
+    assert!(ok, "cache unpin failed: {err}");
+    assert_eq!(unpin_res["pinned"], false);
+
+    let (ok_pin2, _, err) = env.run_cli(&["cache", "pin", &sha_a]);
+    assert!(ok_pin2, "re-pin failed: {err}");
+
+    let file_c = env.dir.path().join("gamma.bin");
+    std::fs::write(&file_c, vec![0x43u8; 200]).unwrap();
+    assert!(
+        env.run_cli(&["push", file_c.to_str().unwrap(), "--local-only"])
+            .0
+    );
+
+    let (ok, clear_unpinned, err) = env.run_cli(&["cache", "clear"]);
+    assert!(ok, "cache clear failed: {err}");
+    assert_eq!(clear_unpinned["cleared_count"], 1);
+    assert_eq!(clear_unpinned["remaining_bytes"], 300);
+
+    let (ok, clear_all, err) = env.run_cli(&["cache", "clear", "--all"]);
+    assert!(ok, "cache clear --all failed: {err}");
+    assert_eq!(clear_all["cleared_count"], 1);
+    assert_eq!(clear_all["remaining_bytes"], 0);
+}

@@ -19,7 +19,7 @@ use typica_storage::{DateFilterField, ItemFilter, LocalSearchQuery, Storage, Vau
 use crate::config::{
     CliError, decrypt_item_fields, encrypt_item_fields, enqueue_item_delete, enqueue_item_upsert,
     into_decrypted_data, is_vault_folder, list_all_items, new_uuid, now_ms, parse_item_kind,
-    resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context_in_scope,
+    resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context_with_credentials,
 };
 use crate::query::{DEFAULT_GET_MAX_CHARS, truncate_chars};
 
@@ -45,6 +45,7 @@ fn canonical_schema() -> &'static Value {
 pub struct McpServerConfig {
     pub unlock_vault: bool,
     pub vault_passphrase: Option<String>,
+    pub recovery_key: Option<String>,
     pub folder_scope: Option<String>,
 }
 
@@ -99,13 +100,12 @@ impl McpState {
     fn new(storage: Storage, cfg: McpServerConfig) -> Result<Self, CliError> {
         let allowed = resolve_allowed_folder_ids(&storage, cfg.folder_scope.as_deref())?;
         let (vmk, vault_index) = if cfg.unlock_vault {
-            let pass = cfg.vault_passphrase.as_deref().ok_or_else(|| {
-                CliError::Auth(
-                    "--unlock-vault requires --vault-passphrase, --vault-passphrase-file, or TYPICA_VAULT_PASSPHRASE"
-                        .to_string(),
-                )
-            })?;
-            let (k, idx) = unlock_vault_context_in_scope(&storage, pass, allowed.as_ref())?;
+            let (k, idx) = unlock_vault_context_with_credentials(
+                &storage,
+                cfg.vault_passphrase.as_deref(),
+                cfg.recovery_key.as_deref(),
+                allowed.as_ref(),
+            )?;
             (Some(k), Some(idx))
         } else {
             (None, None)
