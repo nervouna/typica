@@ -5,6 +5,17 @@ import { handleMcpJsonRpcRequest, type JsonRpcResponse } from "../mcp/server";
 
 export const mcpRoutes = new Hono<AppEnv>();
 
+mcpRoutes.use("*", async (c, next) => {
+  await next();
+  if (c.res.status === 401) {
+    const origin = new URL(c.req.url).origin;
+    c.header(
+      "WWW-Authenticate",
+      `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+    );
+  }
+});
+
 mcpRoutes.post("/", requireAuth(), async (c) => {
   const auth = c.get("auth");
   let payload: unknown;

@@ -409,7 +409,10 @@ test("Live Streamable HTTP MCP (/mcp) tools, resources, R2 slicing, and e2ee_v1 
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
     });
     assert.equal(unauthPost.status, 401);
-    assert.equal(unauthPost.headers.get("WWW-Authenticate"), "Bearer");
+    assert.equal(
+      unauthPost.headers.get("WWW-Authenticate"),
+      `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource"`
+    );
 
     const unauthGet = await fetch(`${baseUrl}/mcp`);
     assert.equal(unauthGet.status, 401);
