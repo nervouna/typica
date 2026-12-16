@@ -17,10 +17,11 @@ const C_STYLE_EXTS = new Set([
   ".java",
   ".c",
   ".h",
+  ".cs",
 ]);
-const HASH_EXTS = new Set([".py", ".sh", ".zsh", ".bash"]);
+const HASH_EXTS = new Set([".py", ".sh", ".zsh", ".bash", ".ps1", ".sln"]);
 const SQL_EXTS = new Set([".sql"]);
-const XML_EXTS = new Set([".xml"]);
+const XML_EXTS = new Set([".xml", ".xaml", ".csproj", ".appxmanifest", ".manifest"]);
 const SWIFT_PACKAGE_FILE_RE = /^Package(?:@swift-[0-9]+(?:\.[0-9]+)*)?\.swift$/;
 const SWIFT_TOOLS_VERSION_LINE_RE = /^\/\/\s*swift-tools-version:\s*\d+\.\d+(?:\.\d+)?$/;
 
@@ -71,6 +72,8 @@ function walkDir(dir) {
       entry.name === ".gradle" ||
       entry.name === ".build" ||
       entry.name === "build" ||
+      entry.name === "bin" ||
+      entry.name === "obj" ||
       entry.name === "Generated"
     ) {
       continue;
@@ -456,6 +459,70 @@ export function shouldRunAndroidGradle({
   return cmdExists("gradle") && supportsMinGradle();
 }
 
+function readDotnetSdkListOutput() {
+  try {
+    return execFileSync("dotnet", ["--list-sdks"], { encoding: "utf8" });
+  } catch {
+    return execFileSync("dotnet", ["--version"], { encoding: "utf8" });
+  }
+}
+
+export function supportsMinDotnetVersion(minMajor = 8, readSdks = readDotnetSdkListOutput) {
+  try {
+    const out = readSdks();
+    for (const line of String(out).split(/\r?\n/)) {
+      const match = line.trim().match(/^(\d+)\.(\d+)/);
+      if (match && Number(match[1]) >= minMajor) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function resolvePowerShellCommand(platform = process.platform, cmdExists = commandExists) {
+  if (cmdExists("pwsh")) {
+    return "pwsh";
+  }
+  if (platform === "win32" && cmdExists("powershell")) {
+    return "powershell";
+  }
+  return null;
+}
+
+export function shouldRunWindowsCoreTests({
+  hasCoreTests,
+  platform = process.platform,
+  commandExists: cmdExists = commandExists,
+  supportsMinDotnet = () => supportsMinDotnetVersion(8),
+}) {
+  if (!hasCoreTests) {
+    return false;
+  }
+  if (!cmdExists("dotnet") || !supportsMinDotnet() || !cmdExists("cargo")) {
+    return false;
+  }
+  return resolvePowerShellCommand(platform, cmdExists) !== null;
+}
+
+export function shouldRunWindowsSolution({
+  hasSolution,
+  platform = process.platform,
+  commandExists: cmdExists = commandExists,
+  supportsMinDotnet = () => supportsMinDotnetVersion(8),
+  windowsTargeting = platform === "win32",
+}) {
+  if (!hasSolution || !windowsTargeting) {
+    return false;
+  }
+  if (!cmdExists("dotnet") || !supportsMinDotnet() || !cmdExists("cargo")) {
+    return false;
+  }
+  return resolvePowerShellCommand(platform, cmdExists) !== null;
+}
+
 function runCommand(cmd, args, cwd) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
@@ -549,6 +616,60 @@ export function main() {
     runCommand(gradleCmd, ["--no-daemon", ":core-ffi:testDebugUnitTest", ":app:testDebugUnitTest"], androidDir);
   } else if (hasSettingsGradle) {
     console.log("Skipping android/ Gradle checks (Android SDK or compatible Gradle >= 8.9 not available)");
+  }
+
+  const windowsDir = path.join(ROOT, "windows");
+  const windowsBindgenManifest = path.join(windowsDir, "tools", "typica-cs-bindgen", "Cargo.toml");
+  if (fs.existsSync(windowsBindgenManifest) && commandExists("cargo")) {
+    runCommand("cargo", ["fmt", "--manifest-path", windowsBindgenManifest, "--", "--check"], ROOT);
+    runCommand(
+      "cargo",
+      [
+        "clippy",
+        "--manifest-path",
+        windowsBindgenManifest,
+        "--target-dir",
+        path.join(ROOT, "core", "target"),
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+      ],
+      ROOT
+    );
+  }
+
+  const windowsSolution = path.join(windowsDir, "Typica.sln");
+  const windowsCoreTests = path.join(windowsDir, "tests", "Typica.Core.Tests", "Typica.Core.Tests.csproj");
+  const windowsAppProj = path.join(windowsDir, "src", "Typica.App", "Typica.App.csproj");
+  const windowsFfiScript = path.join(windowsDir, "scripts", "build-rust-ffi.ps1");
+  const hasSolution = fs.existsSync(windowsSolution);
+  const hasCoreTests = fs.existsSync(windowsCoreTests);
+  const runCoreTests = shouldRunWindowsCoreTests({ hasCoreTests });
+  const runSolution = shouldRunWindowsSolution({ hasSolution });
+
+  if (runCoreTests || runSolution) {
+    const psCmd = resolvePowerShellCommand();
+    if (fs.existsSync(windowsFfiScript) && psCmd) {
+      const psArgs =
+        process.platform === "win32"
+          ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", windowsFfiScript, "-Configuration", "Release"]
+          : ["-NoProfile", "-File", windowsFfiScript, "-Configuration", "Release"];
+      runCommand(psCmd, psArgs, ROOT);
+    }
+    if (runCoreTests) {
+      runCommand("dotnet", ["test", windowsCoreTests, "-c", "Release"], ROOT);
+    }
+    if (runSolution) {
+      if (fs.existsSync(windowsAppProj)) {
+        runCommand("dotnet", ["build", windowsAppProj, "-c", "Release", "-p:Platform=x64"], ROOT);
+      }
+      runCommand("dotnet", ["build", windowsSolution, "-c", "Release", "-p:Platform=x64"], ROOT);
+    } else if (hasSolution) {
+      console.log("Skipping windows/ WinUI 3 solution build (Windows targeting not available)");
+    }
+  } else if (hasSolution || hasCoreTests) {
+    console.log("Skipping windows/ .NET checks (dotnet SDK >= 8, cargo, or PowerShell not available)");
   }
 
   console.log(`GATES PASSED (${files.length} files scanned)`);
