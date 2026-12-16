@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   findCStyleComments,
   findHashComments,
@@ -140,4 +143,13 @@ test("platform gating helpers distinguish GTK4 pkg-config and Android SDK/Gradle
     }),
     false
   );
+});
+
+test("android/app/build.gradle.kts restricts verifyAndroidJniLibs to APK/AAB packaging tasks", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const buildGradle = fs.readFileSync(path.join(repoRoot, "android", "app", "build.gradle.kts"), "utf8");
+  assert.match(buildGradle, /verifyAndroidJniLibs/);
+  assert.equal(/startsWith\(\s*"assemble"\s*\)/.test(buildGradle), false);
+  assert.equal(/startsWith\(\s*"bundle"\s*\)/.test(buildGradle), false);
+  assert.match(buildGradle, /"assembleDebug"[\s\S]*"assembleRelease"[\s\S]*"bundleDebug"[\s\S]*"bundleRelease"/);
 });
