@@ -174,7 +174,8 @@ public static class SharePayloadClassifier
         ArgumentNullException.ThrowIfNull(formats);
         var results = new List<ShareIngestionPayload>();
 
-        if (formats.WebLink is { } webLink)
+        var webLink = formats.WebLink;
+        if (webLink is not null)
         {
             results.Add(new ShareIngestionPayload.UrlPayload(webLink, formats.Title, formats.Description));
         }
@@ -300,7 +301,7 @@ public static class SharePayloadClassifier
                     break;
                 }
                 var tagBody = html.AsSpan(i + 1, close - i - 1).Trim();
-                if (tagBody.StartsWith('/'))
+                if (tagBody.Length > 0 && tagBody[0] == '/')
                 {
                     tagBody = tagBody[1..].TrimStart();
                 }
