@@ -1,13 +1,18 @@
 package io.damao.typica
 
+import androidx.work.ListenableWorker
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.share.EndpointValidator
 import io.damao.typica.share.HttpTransportResponse
+import io.damao.typica.share.RegistryBackedSyncCredentialSource
 import io.damao.typica.share.ShareBlobUploadCoordinator
 import io.damao.typica.share.ShareBlobUploadTransport
 import io.damao.typica.share.ShareIngestionCoordinator
 import io.damao.typica.share.ShareIngestionPayload
 import io.damao.typica.share.SharePayloadClassifier
+import io.damao.typica.share.ShareUploadAuthRegistry
+import io.damao.typica.share.ShareUploadRunner
+import io.damao.typica.share.SyncCredentialSource
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -200,6 +205,124 @@ class ShareIntentAndSyncTest {
                 ),
                 callOrder,
             )
+        }
+    }
+
+    @Test
+    fun shareUploadWorkerRetriesWhenEndpointOrCredentialsUnavailableWithPendingWorkAndRecoversPersistedEndpoint() = runBlocking {
+        val baseDir = tempFolder.newFolder("worker-retry")
+        val dbPath = File(baseDir, "typica.db").absolutePath
+        val blobsDir = File(baseDir, "blobs").absolutePath
+
+        val emptyCreds = object : SyncCredentialSource {
+            override fun getSyncEndpoint(): String? = null
+            override fun getBearerToken(): String? = null
+        }
+
+        val prevEndpointProvider = ShareUploadAuthRegistry.syncEndpointProvider
+        val prevTokenProvider = ShareUploadAuthRegistry.bearerTokenProvider
+        ShareUploadAuthRegistry.syncEndpointProvider = null
+        ShareUploadAuthRegistry.bearerTokenProvider = null
+        try {
+            TypicaRepository.open(dbPath, blobsDir).close()
+            val idleResult = ShareUploadRunner(
+                dbPath = dbPath,
+                blobsDir = blobsDir,
+                storageBaseDir = baseDir,
+                credentialSource = RegistryBackedSyncCredentialSource(emptyCreds),
+            ).run()
+            assertEquals(ListenableWorker.Result.success(), idleResult)
+
+            lateinit var stagedSha: String
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                val coordinator = ShareIngestionCoordinator(repo, baseDir)
+                val ingested = coordinator.ingest(
+                    ShareIngestionPayload.Audio(
+                        bytes = byteArrayOf(1, 2, 3, 4),
+                        filename = "memo.m4a",
+                        mimeType = "audio/m4a",
+                        notes = null,
+                    )
+                )
+                stagedSha = ingested.stagedBlob!!.sha256
+            }
+
+            val missingEndpointResult = ShareUploadRunner(
+                dbPath = dbPath,
+                blobsDir = blobsDir,
+                storageBaseDir = baseDir,
+                credentialSource = RegistryBackedSyncCredentialSource(emptyCreds),
+            ).run()
+            assertEquals(ListenableWorker.Result.retry(), missingEndpointResult)
+
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                repo.configureSync("https://api.typica.dev/", null)
+                assertEquals("https://api.typica.dev", repo.getPersistedSyncEndpoint())
+            }
+
+            val missingTokenWithPersistedEndpoint = ShareUploadRunner(
+                dbPath = dbPath,
+                blobsDir = blobsDir,
+                storageBaseDir = baseDir,
+                credentialSource = RegistryBackedSyncCredentialSource(emptyCreds),
+            ).run()
+            assertEquals(ListenableWorker.Result.retry(), missingTokenWithPersistedEndpoint)
+
+            val invalidEndpointResult = ShareUploadRunner(
+                dbPath = dbPath,
+                blobsDir = blobsDir,
+                storageBaseDir = baseDir,
+                credentialSource = RegistryBackedSyncCredentialSource(emptyCreds),
+                endpointOverride = "http://insecure.example.com",
+            ).run()
+            assertEquals(ListenableWorker.Result.failure(), invalidEndpointResult)
+
+            val tokenOnlyCreds = object : SyncCredentialSource {
+                override fun getSyncEndpoint(): String? = null
+                override fun getBearerToken(): String = "persisted-token"
+            }
+            val callOrder = mutableListOf<String>()
+            val mockTransport = object : ShareBlobUploadTransport {
+                override suspend fun send(
+                    method: String,
+                    url: String,
+                    headers: Map<String, String>,
+                    body: ByteArray?,
+                ): HttpTransportResponse {
+                    callOrder.add("$method $url")
+                    return when {
+                        url.endsWith("/v1/blobs/presign") -> HttpTransportResponse(
+                            statusCode = 200,
+                            body = "{\"exists\":false,\"upload_url\":\"https://r2.typica.dev/upload/$stagedSha\"}".toByteArray(),
+                        )
+                        url.contains("r2.typica.dev/upload") -> HttpTransportResponse(200, ByteArray(0))
+                        url.endsWith("/v1/blobs/commit") -> HttpTransportResponse(200, ByteArray(0))
+                        else -> HttpTransportResponse(500, ByteArray(0))
+                    }
+                }
+            }
+            var syncedEndpoint: String? = null
+            val recoveredResult = ShareUploadRunner(
+                dbPath = dbPath,
+                blobsDir = blobsDir,
+                storageBaseDir = baseDir,
+                credentialSource = RegistryBackedSyncCredentialSource(tokenOnlyCreds),
+                transport = mockTransport,
+                syncHandler = { _, endpoint, _ -> syncedEndpoint = endpoint },
+            ).run()
+            assertEquals(ListenableWorker.Result.success(), recoveredResult)
+            assertEquals("https://api.typica.dev", syncedEndpoint)
+            assertEquals(
+                listOf(
+                    "POST https://api.typica.dev/v1/blobs/presign",
+                    "PUT https://r2.typica.dev/upload/$stagedSha",
+                    "POST https://api.typica.dev/v1/blobs/commit",
+                ),
+                callOrder,
+            )
+        } finally {
+            ShareUploadAuthRegistry.syncEndpointProvider = prevEndpointProvider
+            ShareUploadAuthRegistry.bearerTokenProvider = prevTokenProvider
         }
     }
 }

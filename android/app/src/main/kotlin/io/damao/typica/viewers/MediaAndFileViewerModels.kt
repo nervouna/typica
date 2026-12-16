@@ -3,6 +3,9 @@ package io.damao.typica.viewers
 import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.share.EndpointValidator
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemKind
 import java.io.File
@@ -147,9 +150,20 @@ data class MediaTranscriptSegment(
     val text: String,
 )
 
+data class MediaLoadState(
+    val isLoaded: Boolean = false,
+    val playbackUriString: String? = null,
+    val isUsingLocalCache: Boolean = false,
+    val playbackError: String? = null,
+    val segments: List<MediaTranscriptSegment> = emptyList(),
+)
+
 class MediaViewerModel(
     val kind: FfiItemKind,
 ) {
+    private val _loadState = MutableStateFlow(MediaLoadState())
+    val loadState: StateFlow<MediaLoadState> = _loadState.asStateFlow()
+
     var sourceUrl: String? = null
     var playbackUriString: String? = null
     var isUsingLocalCache: Boolean = false
@@ -164,6 +178,7 @@ class MediaViewerModel(
         set(value) {
             field = value
             segments = parseTranscriptSegments(value)
+            publishLoadState(isLoaded = _loadState.value.isLoaded)
         }
     var notesText: String = ""
     var segments: List<MediaTranscriptSegment> = emptyList()
@@ -171,6 +186,16 @@ class MediaViewerModel(
 
     private val extraFields = linkedMapOf<String, JsonValue>()
     private var sourceUrlFieldKey: String = "url"
+
+    private fun publishLoadState(isLoaded: Boolean) {
+        _loadState.value = MediaLoadState(
+            isLoaded = isLoaded,
+            playbackUriString = playbackUriString,
+            isUsingLocalCache = isUsingLocalCache,
+            playbackError = playbackError,
+            segments = segments,
+        )
+    }
 
     fun load(
         item: FfiItem,
@@ -256,6 +281,7 @@ class MediaViewerModel(
         }
 
         segments = parseTranscriptSegments(transcriptText)
+        publishLoadState(isLoaded = true)
     }
 
     fun seek(seconds: Double) {

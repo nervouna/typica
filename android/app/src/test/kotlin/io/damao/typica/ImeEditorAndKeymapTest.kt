@@ -208,12 +208,69 @@ class ImeEditorAndKeymapTest {
         assertTrue(chordSave.consumed)
         assertTrue(chordSave.commands.contains("emacs.save_buffer"))
 
-        val initialBuffer = TextBufferState(text = "alpha\nbeta\ngamma", cursor = 7)
-        val afterKill = TextBufferCommandApplier.apply(initialBuffer, "emacs.kill_line")
-        assertEquals("alpha\nb\ngamma", afterKill.text)
-        assertEquals(7, afterKill.cursor)
+        var buffer = TextBufferState(text = "alpha\nbeta\ngamma", cursor = 7)
+        val emacsKill = bridge.processKey(HardwareKeyInput(key = "k", ctrl = true), hasActiveComposition = false)
+        assertTrue(emacsKill.consumed)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsKill.commands)
+        assertEquals("alpha\nb\ngamma", buffer.text)
+        assertEquals(7, buffer.cursor)
 
-        val afterBeginning = TextBufferCommandApplier.apply(afterKill, "emacs.beginning_of_line")
-        assertEquals(6, afterBeginning.cursor)
+        val emacsLineStart = bridge.processKey(HardwareKeyInput(key = "a", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsLineStart.commands)
+        assertEquals(6, buffer.cursor)
+
+        val emacsForward = bridge.processKey(HardwareKeyInput(key = "f", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsForward.commands)
+        assertEquals(7, buffer.cursor)
+
+        val emacsBackward = bridge.processKey(HardwareKeyInput(key = "b", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsBackward.commands)
+        assertEquals(6, buffer.cursor)
+
+        val emacsNextLine = bridge.processKey(HardwareKeyInput(key = "n", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsNextLine.commands)
+        assertEquals(8, buffer.cursor)
+
+        val emacsPrevLine = bridge.processKey(HardwareKeyInput(key = "p", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsPrevLine.commands)
+        assertEquals(6, buffer.cursor)
+
+        val emacsLineEnd = bridge.processKey(HardwareKeyInput(key = "e", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsLineEnd.commands)
+        assertEquals(7, buffer.cursor)
+
+        bridge.setMode(FfiKeymapMode.VIM)
+        var vimBuffer = TextBufferState(text = "one\ntwo\nthree", cursor = 4)
+        val vimRight = bridge.processKey(HardwareKeyInput(key = "l"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimRight.commands)
+        assertEquals(5, vimBuffer.cursor)
+
+        val vimLeft = bridge.processKey(HardwareKeyInput(key = "h"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimLeft.commands)
+        assertEquals(4, vimBuffer.cursor)
+
+        val vimEnd = bridge.processKey(HardwareKeyInput(key = "$"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimEnd.commands)
+        assertEquals(7, vimBuffer.cursor)
+
+        val vimStart = bridge.processKey(HardwareKeyInput(key = "0"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimStart.commands)
+        assertEquals(4, vimBuffer.cursor)
+
+        val vimDown = bridge.processKey(HardwareKeyInput(key = "j"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimDown.commands)
+        assertEquals(8, vimBuffer.cursor)
+
+        val vimUp = bridge.processKey(HardwareKeyInput(key = "k"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimUp.commands)
+        assertEquals(4, vimBuffer.cursor)
+
+        val deleteFirstD = bridge.processKey(HardwareKeyInput(key = "d"), hasActiveComposition = false)
+        assertTrue(deleteFirstD.consumed)
+        val deleteSecondD = bridge.processKey(HardwareKeyInput(key = "d"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, deleteSecondD.commands)
+        assertEquals("one\nthree", vimBuffer.text)
+        assertEquals(4, vimBuffer.cursor)
+        bridge.close()
     }
 }

@@ -173,23 +173,35 @@ data class TextBufferState(
 )
 
 object TextBufferCommandApplier {
+    fun applyAll(state: TextBufferState, commands: List<String>): TextBufferState {
+        return commands.fold(state) { acc, cmd -> apply(acc, cmd) }
+    }
+
     fun apply(state: TextBufferState, commandId: String): TextBufferState {
         val text = state.text
         val len = text.length
         val cursor = state.cursor.coerceIn(0, len)
         return when (commandId) {
-            "emacs.forward_char", "vim.move.right" -> state.copy(cursor = (cursor + 1).coerceAtMost(len))
-            "emacs.backward_char", "vim.move.left" -> state.copy(cursor = (cursor - 1).coerceAtLeast(0))
-            "emacs.beginning_of_line", "vim.move.line_start" -> {
+            "emacs.move_forward_char", "vim.move_right", "editor.move_right" ->
+                state.copy(cursor = (cursor + 1).coerceAtMost(len))
+            "emacs.move_backward_char", "vim.move_left", "editor.move_left" ->
+                state.copy(cursor = (cursor - 1).coerceAtLeast(0))
+            "emacs.move_line_start", "vim.move_line_start", "editor.move_line_start" -> {
                 val lineStart = text.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
                 state.copy(cursor = if (cursor == 0) 0 else lineStart)
             }
-            "emacs.end_of_line", "vim.move.line_end" -> {
+            "emacs.move_line_end", "vim.move_line_end", "editor.move_line_end" -> {
                 val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) len else it }
                 state.copy(cursor = lineEnd)
             }
-            "emacs.next_line", "vim.move.down" -> moveVertical(text, cursor, 1)
-            "emacs.previous_line", "vim.move.up" -> moveVertical(text, cursor, -1)
+            "emacs.move_next_line", "vim.move_down", "editor.move_down" ->
+                moveVertical(text, cursor, 1)
+            "emacs.move_prev_line", "vim.move_up", "editor.move_up" ->
+                moveVertical(text, cursor, -1)
+            "emacs.move_doc_start", "vim.move_doc_start", "editor.move_doc_start" ->
+                state.copy(cursor = 0)
+            "emacs.move_doc_end", "vim.move_doc_end", "editor.move_doc_end" ->
+                state.copy(cursor = len)
             "emacs.kill_line" -> {
                 val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) len else it }
                 val updated = if (lineEnd == cursor && cursor < len && text[cursor] == '\n') {

@@ -6,6 +6,8 @@ import io.damao.typica.viewers.FileViewerModel
 import io.damao.typica.viewers.HtmlSandboxPolicy
 import io.damao.typica.viewers.HtmlViewerModel
 import io.damao.typica.viewers.ImageViewerModel
+import io.damao.typica.viewers.JsonTreeBuilder
+import io.damao.typica.viewers.JsonTreeNode
 import io.damao.typica.viewers.JsonValueKind
 import io.damao.typica.viewers.JsonViewerModel
 import io.damao.typica.viewers.JsonlFilterOperator
@@ -51,10 +53,11 @@ class MultiFormatViewersTest {
         assertNotNull(pretty)
         assertTrue(pretty!!.contains("\n"))
 
-        model.toggleNode("$.items")
-        assertTrue("$.items" in model.expandedNodeIds)
+        val itemsNode = root.children.first { it.key == "items" }
+        model.toggleNode(itemsNode.id)
+        assertTrue(itemsNode.id in model.expandedNodeIds)
         model.collapseAll()
-        assertEquals(setOf("$"), model.expandedNodeIds)
+        assertEquals(setOf(JsonTreeBuilder.ROOT_NODE_ID), model.expandedNodeIds)
 
         model.load("{broken")
         assertFalse(model.isValid)
@@ -62,8 +65,53 @@ class MultiFormatViewersTest {
     }
 
     @Test
+    fun jsonViewerUsesUnambiguousNodeIdsAndIndependentExpansionForCollidingKeys() {
+        val scalarCollision = JsonViewerModel()
+        scalarCollision.load("{\"a.b\":1,\"a\":{\"b\":2}}")
+        assertTrue(scalarCollision.isValid)
+        val scalarRoot = scalarCollision.treeNodes.single()
+        val flatAb = scalarRoot.children.first { it.key == "a.b" }
+        val objA = scalarRoot.children.first { it.key == "a" }
+        val nestedB = objA.children.first { it.key == "b" }
+        assertTrue(flatAb.id != nestedB.id)
+
+        val expandableModel = JsonViewerModel()
+        expandableModel.load("{\"a.b\":{\"leaf\":1},\"a\":{\"b\":{\"leaf\":2}},\"a/b\":[10],\"a~1b\":{\"x\":3},\"a[0]\":4}")
+        assertTrue(expandableModel.isValid)
+
+        val allIds = mutableListOf<String>()
+        fun collectIds(node: JsonTreeNode) {
+            allIds.add(node.id)
+            node.children.forEach { collectIds(it) }
+        }
+        collectIds(expandableModel.treeNodes.single())
+        assertEquals(allIds.size, allIds.toSet().size)
+
+        val root = expandableModel.treeNodes.single()
+        val dottedKeyNode = root.children.first { it.key == "a.b" }
+        val nestedParentNode = root.children.first { it.key == "a" }
+        val nestedChildNode = nestedParentNode.children.first { it.key == "b" }
+        val slashNode = root.children.first { it.key == "a/b" }
+        val tildeOneNode = root.children.first { it.key == "a~1b" }
+        assertTrue(dottedKeyNode.id != nestedChildNode.id)
+        assertTrue(slashNode.id != tildeOneNode.id)
+
+        expandableModel.toggleNode(dottedKeyNode.id)
+        assertTrue(dottedKeyNode.id in expandableModel.expandedNodeIds)
+        assertFalse(nestedChildNode.id in expandableModel.expandedNodeIds)
+
+        expandableModel.toggleNode(nestedChildNode.id)
+        assertTrue(dottedKeyNode.id in expandableModel.expandedNodeIds)
+        assertTrue(nestedChildNode.id in expandableModel.expandedNodeIds)
+
+        expandableModel.toggleNode(dottedKeyNode.id)
+        assertFalse(dottedKeyNode.id in expandableModel.expandedNodeIds)
+        assertTrue(nestedChildNode.id in expandableModel.expandedNodeIds)
+    }
+
+    @Test
     fun jsonlViewerPaginatesFiltersAndStreamsLargeFilesViaRustByteIndex() {
-        val model = JsonlViewerModel(pageSize = 2uL)
+        val model = JsonlViewerModel(initialPageSize = 2uL)
         val inline = listOf(
             "{\"id\":1,\"user\":{\"name\":\"Alice\"},\"score\":90}",
             "{\"id\":2,\"user\":{\"name\":\"Bob\"},\"score\":70}",
@@ -88,7 +136,7 @@ class MultiFormatViewersTest {
 
         val jsonlFile = File(tempFolder.newFolder("jsonl"), "events.jsonl")
         jsonlFile.writeText((1..5).joinToString("\n") { idx -> "{\"seq\":$idx,\"label\":\"row-$idx\"}" })
-        val fileModel = JsonlViewerModel(pageSize = 2uL)
+        val fileModel = JsonlViewerModel(initialPageSize = 2uL)
         fileModel.loadFile(jsonlFile.absolutePath)
         assertTrue(fileModel.isFileBacked)
         assertEquals(5uL, fileModel.totalLines)
@@ -178,11 +226,16 @@ class MultiFormatViewersTest {
             )
 
             val media = MediaViewerModel(FfiItemKind.AUDIO)
+            assertFalse(media.loadState.value.isLoaded)
+            assertNull(media.loadState.value.playbackUriString)
             media.load(
                 item = audioItem.item,
                 cachedBlobBytes = repo.getCachedBlob(sha),
                 cacheDir = tempFolder.newFolder("media-cache"),
             )
+            assertTrue(media.loadState.value.isLoaded)
+            assertEquals(media.playbackUriString, media.loadState.value.playbackUriString)
+            assertTrue(media.loadState.value.isUsingLocalCache)
             assertTrue(media.isUsingLocalCache)
             assertNotNull(media.playbackUriString)
             assertTrue(media.playbackUriString!!.startsWith("file:"))

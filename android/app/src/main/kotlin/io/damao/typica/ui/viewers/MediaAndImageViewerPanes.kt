@@ -33,9 +33,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -78,12 +80,14 @@ fun ImageViewerPane(
     var caption by remember(item.id) { mutableStateOf("") }
     var altText by remember(item.id) { mutableStateOf("") }
     var ocrText by remember(item.id) { mutableStateOf("") }
+    var sourceUrl by remember(item.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(item.id, sourceText, cachedBlobBytes) {
         model.load(item, cachedBlobBytes, contentOverride = sourceText)
         caption = model.caption
         altText = model.altText
         ocrText = model.ocrText
+        sourceUrl = model.sourceUrl
     }
 
     val bitmap = remember(item.id, cachedBlobBytes) {
@@ -181,7 +185,7 @@ fun ImageViewerPane(
                 )
             } else {
                 Text(
-                    text = model.sourceUrl ?: "Image blob not cached locally (${item.mimeType})",
+                    text = sourceUrl ?: "Image blob not cached locally (${item.mimeType})",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fgMuted,
                     modifier = Modifier.padding(16.dp),
@@ -230,6 +234,7 @@ fun MediaViewerPane(
     val colors = LocalTypicaColors.current
     val context = LocalContext.current
     val model = remember(item.id) { MediaViewerModel(item.kind) }
+    val loadState by model.loadState.collectAsStateWithLifecycle()
     var transcript by remember(item.id) { mutableStateOf("") }
     var notes by remember(item.id) { mutableStateOf("") }
     var currentSeconds by remember(item.id) { mutableStateOf(0.0) }
@@ -251,9 +256,9 @@ fun MediaViewerPane(
         runtimeError = model.playbackError
     }
 
-    val playbackUri = model.playbackUriString
-    val exoPlayer = remember(item.id, playbackUri) {
-        if (playbackUri == null) {
+    val playbackUri = loadState.playbackUriString
+    val exoPlayer = remember(item.id, loadState.isLoaded, playbackUri) {
+        if (!loadState.isLoaded || playbackUri == null) {
             null
         } else {
             ExoPlayer.Builder(context).build().apply {
@@ -335,7 +340,7 @@ fun MediaViewerPane(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(
-                enabled = exoPlayer != null,
+                enabled = loadState.isLoaded && exoPlayer != null,
                 onClick = {
                     val p = exoPlayer ?: return@Button
                     if (p.isPlaying) p.pause() else p.play()
@@ -383,7 +388,7 @@ fun MediaViewerPane(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = if (model.isUsingLocalCache) "Source: Local R2 Cache" else "Source: ${playbackUri ?: "Unavailable"}",
+                text = if (loadState.isUsingLocalCache) "Source: Local R2 Cache" else "Source: ${playbackUri ?: "Unavailable"}",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.fgMuted,
             )
@@ -398,7 +403,7 @@ fun MediaViewerPane(
             }
         }
 
-        if (model.segments.isNotEmpty()) {
+        if (loadState.segments.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -406,7 +411,7 @@ fun MediaViewerPane(
                     .padding(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                model.segments.forEach { seg ->
+                loadState.segments.forEach { seg ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -467,6 +472,7 @@ fun FileViewerPane(
     val model = remember(item.id) { FileViewerModel() }
     var filename by remember(item.id) { mutableStateOf("") }
     var notes by remember(item.id) { mutableStateOf("") }
+    var loadVersion by remember(item.id) { mutableIntStateOf(0) }
 
     LaunchedEffect(item.id, sourceText, cachedBlobBytes) {
         model.load(
@@ -477,7 +483,15 @@ fun FileViewerPane(
         )
         filename = model.filename
         notes = model.notesText
+        loadVersion += 1
     }
+
+    val activePreviewKind = remember(loadVersion) { model.previewKind }
+    val activeMimeType = remember(loadVersion) { model.mimeType }
+    val activeByteSize = remember(loadVersion) { model.byteSize }
+    val activeCsvData = remember(loadVersion) { model.csvData }
+    val activeTextPreview = remember(loadVersion) { model.textPreview }
+    val activeLocalFile = remember(loadVersion) { model.localFile }
 
     fun syncSidecar() {
         model.filename = filename
@@ -490,7 +504,7 @@ fun FileViewerPane(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = "${model.previewKind.name} · ${model.mimeType} · ${model.byteSize} bytes",
+            text = "${activePreviewKind.name} · $activeMimeType · $activeByteSize bytes",
             style = MaterialTheme.typography.labelMedium,
             color = colors.fgMuted,
         )
@@ -505,9 +519,9 @@ fun FileViewerPane(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        when (model.previewKind) {
+        when (activePreviewKind) {
             FilePreviewKind.CSV -> {
-                val csv = model.csvData
+                val csv = activeCsvData
                 if (csv != null) {
                     LazyColumn(
                         modifier = Modifier
@@ -540,7 +554,7 @@ fun FileViewerPane(
             }
             FilePreviewKind.TEXT -> {
                 Text(
-                    text = model.textPreview.orEmpty(),
+                    text = activeTextPreview.orEmpty(),
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fgPrimary,
@@ -554,7 +568,7 @@ fun FileViewerPane(
             }
             FilePreviewKind.PDF, FilePreviewKind.BINARY -> {
                 Text(
-                    text = "Local file: ${model.localFile?.name ?: "Metadata only (blob pending cache)"}",
+                    text = "Local file: ${activeLocalFile?.name ?: "Metadata only (blob pending cache)"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fgSecondary,
                     modifier = Modifier

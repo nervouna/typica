@@ -32,6 +32,20 @@ data class JsonTreeNode(
 )
 
 object JsonTreeBuilder {
+    const val ROOT_NODE_ID = "$"
+
+    fun escapePointerSegment(key: String): String {
+        return key.replace("~", "~0").replace("/", "~1")
+    }
+
+    fun objectChildId(parentId: String, key: String): String {
+        return "$parentId/o:${escapePointerSegment(key)}"
+    }
+
+    fun arrayChildId(parentId: String, index: Int): String {
+        return "$parentId/a:$index"
+    }
+
     fun build(jsonText: String): List<JsonTreeNode> {
         val trimmed = jsonText.trim()
         if (trimmed.isEmpty()) {
@@ -39,7 +53,7 @@ object JsonTreeBuilder {
         }
         validateJson(trimmed)
         val parsed = TypicaJsonCodec.parse(trimmed)
-        return listOf(buildNode(key = "$", path = "$", value = parsed))
+        return listOf(buildNode(key = ROOT_NODE_ID, path = ROOT_NODE_ID, value = parsed))
     }
 
     private fun buildNode(key: String, path: String, value: JsonValue): JsonTreeNode {
@@ -47,7 +61,7 @@ object JsonTreeBuilder {
             is JsonValue.Object -> {
                 val sortedKeys = value.entries.keys.sorted()
                 val children = sortedKeys.map { childKey ->
-                    val childPath = if (path == "$") "$.$childKey" else "$path.$childKey"
+                    val childPath = objectChildId(path, childKey)
                     buildNode(childKey, childPath, value.entries[childKey]!!)
                 }
                 val suffix = if (children.size == 1) "key" else "keys"
@@ -61,7 +75,7 @@ object JsonTreeBuilder {
             }
             is JsonValue.Array -> {
                 val children = value.elements.mapIndexed { idx, element ->
-                    buildNode("[$idx]", "$path[$idx]", element)
+                    buildNode("[$idx]", arrayChildId(path, idx), element)
                 }
                 val suffix = if (children.size == 1) "item" else "items"
                 JsonTreeNode(
@@ -120,7 +134,7 @@ class JsonViewerModel {
         private set
     var treeNodes: List<JsonTreeNode> = emptyList()
         private set
-    var expandedNodeIds: Set<String> = setOf("$")
+    var expandedNodeIds: Set<String> = setOf(JsonTreeBuilder.ROOT_NODE_ID)
         private set
 
     fun load(text: String) {
@@ -138,7 +152,7 @@ class JsonViewerModel {
             isValid = true
             validationError = null
             if (expandedNodeIds.isEmpty()) {
-                expandedNodeIds = setOf("$")
+                expandedNodeIds = setOf(JsonTreeBuilder.ROOT_NODE_ID)
             }
             evaluateQuery(trimmed)
         } catch (err: Throwable) {
@@ -215,6 +229,6 @@ class JsonViewerModel {
     }
 
     fun collapseAll() {
-        expandedNodeIds = setOf("$")
+        expandedNodeIds = setOf(JsonTreeBuilder.ROOT_NODE_ID)
     }
 }

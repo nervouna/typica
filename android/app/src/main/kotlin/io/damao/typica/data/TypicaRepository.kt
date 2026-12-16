@@ -31,6 +31,7 @@ class TypicaRepository(
 ) : AutoCloseable {
 
     companion object {
+        const val SYNC_ENDPOINT_CONFIG_KEY = "sync.endpoint"
         val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
 
         fun open(
@@ -321,18 +322,7 @@ class TypicaRepository(
     }
 
     fun setActiveTheme(id: String): FfiResolvedTheme {
-        val encoded = buildString {
-            append('"')
-            for (ch in id) {
-                when (ch) {
-                    '"' -> append("\\\"")
-                    '\\' -> append("\\\\")
-                    else -> append(ch)
-                }
-            }
-            append('"')
-        }
-        workspace.setConfig("theme.active", encoded, null)
+        workspace.setConfig("theme.active", encodeJsonString(id), null)
         return resolveTheme(id)
     }
 
@@ -350,6 +340,13 @@ class TypicaRepository(
         return mode
     }
 
+    fun getPersistedSyncEndpoint(): String? {
+        val raw = workspace.getConfig(SYNC_ENDPOINT_CONFIG_KEY) ?: return null
+        val parsed = runCatching { TypicaJsonCodec.parse(raw) }.getOrNull()
+        val endpoint = TypicaJsonCodec.asString(parsed) ?: return null
+        return EndpointValidator.normalizedEndpointUrl(endpoint)?.toString()
+    }
+
     fun configureSync(
         baseUrl: String,
         bearerToken: String?,
@@ -357,13 +354,31 @@ class TypicaRepository(
     ) {
         val normalized = EndpointValidator.normalizedEndpointUrl(baseUrl)
             ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are not permitted for sync")
+        val normalizedStr = normalized.toString()
         workspace.configureSync(
             FfiSyncConfig(
-                baseUrl = normalized.toString(),
+                baseUrl = normalizedStr,
                 bearerToken = bearerToken,
                 deviceId = deviceId,
             )
         )
+        if (getPersistedSyncEndpoint() != normalizedStr) {
+            workspace.setConfig(SYNC_ENDPOINT_CONFIG_KEY, encodeJsonString(normalizedStr), null)
+        }
+    }
+
+    private fun encodeJsonString(value: String): String {
+        return buildString {
+            append('"')
+            for (ch in value) {
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    else -> append(ch)
+                }
+            }
+            append('"')
+        }
     }
 
     fun syncNow(): FfiSyncReport {
