@@ -121,3 +121,29 @@ jobs:
           else
             echo "linux/ not initialized yet"
           fi
+
+  windows-native:
+    name: Windows Native (WinUI 3 / .NET 8)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Check Windows bindgen formatting and clippy
+        shell: pwsh
+        run: |
+          cargo fmt --manifest-path windows/tools/typica-cs-bindgen/Cargo.toml -- --check
+          cargo clippy --manifest-path windows/tools/typica-cs-bindgen/Cargo.toml --target-dir core/target --all-targets -- -D warnings
+      - name: Build Rust FFI and generate C# bindings
+        shell: pwsh
+        run: ./windows/scripts/build-rust-ffi.ps1 -Configuration Release
+      - name: Test Typica.Core
+        shell: pwsh
+        run: dotnet test windows/tests/Typica.Core.Tests/Typica.Core.Tests.csproj -c Release
+      - name: Build Typica.App (WinUI 3)
+        shell: pwsh
+        run: dotnet build windows/src/Typica.App/Typica.App.csproj -c Release -p:Platform=x64
+      - name: Build Windows Solution
+        shell: pwsh
+        run: dotnet build windows/Typica.sln -c Release -p:Platform=x64

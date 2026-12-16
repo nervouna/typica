@@ -1,0 +1,177 @@
+using Typica.Core.Ffi;
+
+namespace Typica.Core;
+
+public static class CommandPaletteEngine
+{
+    private static readonly Dictionary<string, string> ShortcutHints = new(StringComparer.Ordinal)
+    {
+        ["nav.command_palette"] = "Ctrl+K",
+        ["emacs.execute_extended_command"] = "Alt+X",
+        ["nav.quick_open"] = "Ctrl+P",
+        ["nav.search"] = "Ctrl+Shift+F",
+        ["editor.find"] = "Ctrl+F",
+        ["nav.toggle_sidebar"] = "Ctrl+B",
+        ["nav.toggle_inspector"] = "Ctrl+Shift+I",
+        ["item.new"] = "Ctrl+N",
+        ["item.quick_capture"] = "Ctrl+Shift+N",
+        ["item.save"] = "Ctrl+S",
+        ["emacs.save_buffer"] = "Ctrl+X Ctrl+S",
+        ["item.pin_toggle"] = "Ctrl+Shift+P",
+        ["item.delete"] = "Del",
+        ["folder.new"] = "Ctrl+Shift+M",
+        ["sync.trigger"] = "Ctrl+Shift+S",
+        ["app.lock_vault"] = "Ctrl+Shift+L"
+    };
+
+    private static readonly PaletteCommandEntry[] DesktopCommands =
+    [
+        new PaletteCommandEntry("nav.command_palette", "Open Command Palette", "Navigation", "Ctrl+K"),
+        new PaletteCommandEntry("nav.toggle_sidebar", "Toggle Sidebar", "Navigation", "Ctrl+B"),
+        new PaletteCommandEntry("nav.toggle_inspector", "Toggle Inspector", "Navigation", "Ctrl+Shift+I"),
+        new PaletteCommandEntry("nav.search", "Search Workspace", "Navigation", "Ctrl+Shift+F"),
+        new PaletteCommandEntry("item.new", "New Note", "Items", "Ctrl+N"),
+        new PaletteCommandEntry("item.quick_capture", "Quick Capture", "Items", "Ctrl+Shift+N"),
+        new PaletteCommandEntry("item.save", "Save Current Item", "Items", "Ctrl+S"),
+        new PaletteCommandEntry("item.pin_toggle", "Toggle Pin on Selected Item", "Items", "Ctrl+Shift+P"),
+        new PaletteCommandEntry("item.delete", "Move Selected Item to Trash", "Items", "Del"),
+        new PaletteCommandEntry("folder.new", "New Folder", "Folders", "Ctrl+Shift+M"),
+        new PaletteCommandEntry("sync.trigger", "Sync Now", "Sync", "Ctrl+Shift+S"),
+        new PaletteCommandEntry("app.lock_vault", "Lock Vault", "Security", "Ctrl+Shift+L")
+    ];
+
+    public static IReadOnlyList<PaletteCommandEntry> BuildCatalog()
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var entries = new List<PaletteCommandEntry>();
+
+        foreach (var entry in DesktopCommands)
+        {
+            if (seen.Add(entry.Id))
+            {
+                entries.Add(entry);
+            }
+        }
+
+        try
+        {
+            foreach (var ffiCmd in TypicaWorkspaceBridge.ListKeymapCommands())
+            {
+                if (seen.Add(ffiCmd.Id))
+                {
+                    ShortcutHints.TryGetValue(ffiCmd.Id, out var hint);
+                    entries.Add(new PaletteCommandEntry(
+                        ffiCmd.Id,
+                        ffiCmd.Title,
+                        ffiCmd.Category,
+                        hint ?? string.Empty));
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return entries;
+    }
+
+    public static string NormalizeQuery(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = query.Trim();
+        if (trimmed.StartsWith(':') || trimmed.StartsWith('>'))
+        {
+            trimmed = trimmed[1..].TrimStart();
+        }
+        return trimmed;
+    }
+
+    public static IReadOnlyList<PaletteCommandEntry> Filter(
+        IReadOnlyList<PaletteCommandEntry> catalog,
+        string? query)
+    {
+        ArgumentNullException.ThrowIfNull(catalog);
+        var normalized = NormalizeQuery(query);
+        if (string.IsNullOrEmpty(normalized))
+        {
+            return catalog;
+        }
+
+        var scored = new List<(PaletteCommandEntry Entry, int Score)>();
+        foreach (var entry in catalog)
+        {
+            var titleScore = ScoreCandidate(entry.Title, normalized);
+            var idScore = ScoreCandidate(entry.Id, normalized);
+            var categoryScore = ScoreCandidate(entry.Category, normalized) - 20;
+            var best = Math.Max(titleScore, Math.Max(idScore, categoryScore));
+            if (best > int.MinValue / 2)
+            {
+                scored.Add((entry, best));
+            }
+        }
+
+        return scored
+            .OrderByDescending(x => x.Score)
+            .ThenBy(x => x.Entry.Title, StringComparer.OrdinalIgnoreCase)
+            .Select(x => x.Entry)
+            .ToList();
+    }
+
+    private static int ScoreCandidate(string candidate, string needle)
+    {
+        if (string.IsNullOrEmpty(candidate))
+        {
+            return int.MinValue / 2;
+        }
+
+        var c = candidate.ToLowerInvariant();
+        var n = needle.ToLowerInvariant();
+
+        if (c == n)
+        {
+            return 1000;
+        }
+        if (c.StartsWith(n, StringComparison.Ordinal))
+        {
+            return 850 - c.Length;
+        }
+
+        var words = c.Split([' ', '.', '_', '-', '/'], StringSplitOptions.RemoveEmptyEntries);
+        if (words.Any(w => w.StartsWith(n, StringComparison.Ordinal)))
+        {
+            return 700 - c.Length;
+        }
+
+        var idx = c.IndexOf(n, StringComparison.Ordinal);
+        if (idx >= 0)
+        {
+            return 500 - idx * 4 - c.Length;
+        }
+
+        var ni = 0;
+        var spanScore = 0;
+        var lastMatch = -1;
+        for (var ci = 0; ci < c.Length && ni < n.Length; ci++)
+        {
+            if (c[ci] == n[ni])
+            {
+                if (lastMatch == ci - 1)
+                {
+                    spanScore += 8;
+                }
+                else
+                {
+                    spanScore += 2;
+                }
+                lastMatch = ci;
+                ni++;
+            }
+        }
+
+        return ni == n.Length ? 100 + spanScore - c.Length : int.MinValue / 2;
+    }
+}

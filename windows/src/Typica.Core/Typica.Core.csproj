@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Typica.Core</RootNamespace>
+    <AssemblyName>Typica.Core</AssemblyName>
+    <_HadGeneratedFfiCs>false</_HadGeneratedFfiCs>
+    <_HadGeneratedFfiCs Condition="Exists('Generated\TypicaFfi.g.cs')">true</_HadGeneratedFfiCs>
+    <_HadNativeDll>false</_HadNativeDll>
+    <_HadNativeDll Condition="Exists('..\..\Generated\native\typica_ffi.dll')">true</_HadNativeDll>
+    <_HadNativeDylib>false</_HadNativeDylib>
+    <_HadNativeDylib Condition="Exists('..\..\Generated\native\libtypica_ffi.dylib')">true</_HadNativeDylib>
+    <_HadNativeSo>false</_HadNativeSo>
+    <_HadNativeSo Condition="Exists('..\..\Generated\native\libtypica_ffi.so')">true</_HadNativeSo>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\Generated\native\typica_ffi.dll"
+          Link="typica_ffi.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          Visible="false"
+          Condition="'$(_HadNativeDll)' == 'true'" />
+    <None Include="..\..\Generated\native\libtypica_ffi.dylib"
+          Link="libtypica_ffi.dylib"
+          CopyToOutputDirectory="PreserveNewest"
+          Visible="false"
+          Condition="'$(_HadNativeDylib)' == 'true'" />
+    <None Include="..\..\Generated\native\libtypica_ffi.so"
+          Link="libtypica_ffi.so"
+          CopyToOutputDirectory="PreserveNewest"
+          Visible="false"
+          Condition="'$(_HadNativeSo)' == 'true'" />
+  </ItemGroup>
+
+  <Target Name="EnsureRustFfiGenerated"
+          BeforeTargets="BeforeCompile;AssignTargetPaths"
+          Condition="'$(_HadGeneratedFfiCs)' != 'true' Or ('$(_HadNativeDll)' != 'true' And '$(_HadNativeDylib)' != 'true' And '$(_HadNativeSo)' != 'true')">
+    <Exec Command="where pwsh &gt;nul 2&gt;nul &amp;&amp; pwsh -NoProfile -ExecutionPolicy Bypass -File &quot;..\..\scripts\build-rust-ffi.ps1&quot; -Configuration &quot;$(Configuration)&quot; || powershell -NoProfile -ExecutionPolicy Bypass -File &quot;..\..\scripts\build-rust-ffi.ps1&quot; -Configuration &quot;$(Configuration)&quot;"
+          Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+    <Exec Command="pwsh -NoProfile -File &quot;../../scripts/build-rust-ffi.ps1&quot; -Configuration &quot;$(Configuration)&quot;"
+          Condition="!$([MSBuild]::IsOSPlatform('Windows'))" />
+    <ItemGroup>
+      <Compile Include="Generated\TypicaFfi.g.cs" Exclude="@(Compile)" />
+      <ContentWithTargetPath Include="..\..\Generated\native\typica_ffi.dll"
+                             TargetPath="typica_ffi.dll"
+                             CopyToOutputDirectory="PreserveNewest"
+                             Condition="'$(_HadNativeDll)' != 'true' And Exists('..\..\Generated\native\typica_ffi.dll')" />
+      <ContentWithTargetPath Include="..\..\Generated\native\libtypica_ffi.dylib"
+                             TargetPath="libtypica_ffi.dylib"
+                             CopyToOutputDirectory="PreserveNewest"
+                             Condition="'$(_HadNativeDylib)' != 'true' And Exists('..\..\Generated\native\libtypica_ffi.dylib')" />
+      <ContentWithTargetPath Include="..\..\Generated\native\libtypica_ffi.so"
+                             TargetPath="libtypica_ffi.so"
+                             CopyToOutputDirectory="PreserveNewest"
+                             Condition="'$(_HadNativeSo)' != 'true' And Exists('..\..\Generated\native\libtypica_ffi.so')" />
+    </ItemGroup>
+  </Target>
+</Project>
