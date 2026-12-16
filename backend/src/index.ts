@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { processAiQueueBatch } from "./ai/pipeline";
 import type { AppEnv } from "./auth/index";
 import { aiRoutes } from "./routes/ai";
@@ -31,7 +31,7 @@ app.onError((error, c) => {
   return c.json({ error: "Internal server error" }, 500);
 });
 
-app.get("/health", async (c) => {
+async function handleHealth(c: Context<AppEnv>) {
   try {
     const row = await c.env.DB.prepare("SELECT 1 AS ok").first<{ ok: number }>();
     if (!row || row.ok !== 1) {
@@ -47,7 +47,10 @@ app.get("/health", async (c) => {
     );
     return c.json({ status: "error", d1: "unavailable" }, 503);
   }
-});
+}
+
+app.get("/health", handleHealth);
+app.get("/v1/health", handleHealth);
 
 app.route("/v1/auth", authRoutes);
 app.route("/v1/folders", folderRoutes);

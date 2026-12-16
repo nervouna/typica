@@ -1,0 +1,116 @@
+name: Deploy Backend
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Deployment mode
+        required: true
+        default: dry-run
+        type: choice
+        options:
+          - dry-run
+          - deploy
+      health_url:
+        description: Health endpoint URL for post-deploy smoke check
+        required: false
+        default: https://typica.damao.io/v1/health
+        type: string
+
+concurrency:
+  group: deploy-backend-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-backend:
+    name: Verify & Deploy Cloudflare Backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Verify deploy configuration and run backend readiness tests
+        run: |
+          node backend/scripts/verify-deploy-config.mjs
+          node --test scripts/tests/backend-deploy-readiness.test.mjs
+      - name: Run backend typecheck, lint (wrangler dry-run), and tests
+        working-directory: backend
+        run: |
+          npm run typecheck
+          npm run lint
+          npm test
+      - name: Check Cloudflare deploy credentials
+        id: cf_creds
+        if: inputs.mode == 'deploy'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping remote D1 migrations and wrangler deploy because CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are not both configured."
+          fi
+      - name: Configure remote D1 database ID if provided
+        if: inputs.mode == 'deploy' && steps.cf_creds.outputs.configured == 'true'
+        env:
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        run: |
+          if [ -n "$CLOUDFLARE_D1_DATABASE_ID" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const p = "backend/wrangler.toml";
+              const next = fs.readFileSync(p, "utf8").replace(
+                /database_id = "00000000-0000-0000-0000-000000000000"/,
+                `database_id = "${process.env.CLOUDFLARE_D1_DATABASE_ID}"`
+              );
+              fs.writeFileSync(p, next);
+            '
+          fi
+      - name: Apply remote D1 migrations
+        if: inputs.mode == 'deploy' && steps.cf_creds.outputs.configured == 'true'
+        working-directory: backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx --no-install wrangler d1 migrations apply typica-db --remote --force
+      - name: Deploy Worker with Wrangler
+        if: inputs.mode == 'deploy' && steps.cf_creds.outputs.configured == 'true'
+        working-directory: backend
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_HIDE_BANNER: "true"
+        run: npx --no-install wrangler deploy
+      - name: Smoke check /v1/health
+        if: inputs.mode == 'deploy' && steps.cf_creds.outputs.configured == 'true'
+        env:
+          HEALTH_URL: ${{ inputs.health_url }}
+        run: |
+          URL="${HEALTH_URL:-https://typica.damao.io/v1/health}"
+          for attempt in 1 2 3 4 5; do
+            if BODY=$(curl -fsS --max-time 10 "$URL"); then
+              echo "Health response: $BODY"
+              node -e '
+                const body = JSON.parse(process.argv[1]);
+                if (body.status !== "ok" || body.d1 !== "ok") {
+                  process.exit(1);
+                }
+              ' "$BODY"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Health check failed after 5 attempts: $URL" >&2
+          exit 1
