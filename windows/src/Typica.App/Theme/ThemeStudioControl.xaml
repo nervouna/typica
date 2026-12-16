@@ -1,0 +1,238 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Typica.App.Theme.ThemeStudioControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid RowSpacing="12" MinWidth="720" MaxHeight="620">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <ComboBox
+                x:Name="PresetComboBox"
+                Grid.Column="0"
+                HorizontalAlignment="Stretch"
+                Header="Theme Preset / Custom"
+                SelectionChanged="OnPresetSelectionChanged" />
+            <Button
+                Grid.Column="1"
+                VerticalAlignment="Bottom"
+                Content="Apply Preset"
+                Click="OnApplyPresetClick" />
+            <Button
+                Grid.Column="2"
+                VerticalAlignment="Bottom"
+                Content="Reset Draft"
+                Click="OnResetDraftClick" />
+        </Grid>
+
+        <Grid Grid.Row="1" ColumnSpacing="16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="280" />
+            </Grid.ColumnDefinitions>
+
+            <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto">
+                <StackPanel Spacing="12" Padding="0,0,8,0">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="120" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox
+                            x:Name="ThemeIdTextBox"
+                            Grid.Column="0"
+                            Header="Theme ID"
+                            TextChanged="OnFieldTextChanged" />
+                        <TextBox
+                            x:Name="ThemeNameTextBox"
+                            Grid.Column="1"
+                            Header="Display Name"
+                            TextChanged="OnFieldTextChanged" />
+                        <ComboBox
+                            x:Name="AppearanceComboBox"
+                            Grid.Column="2"
+                            HorizontalAlignment="Stretch"
+                            Header="Appearance"
+                            SelectionChanged="OnAppearanceChanged">
+                            <ComboBoxItem Content="Light" Tag="light" />
+                            <ComboBoxItem Content="Dark" Tag="dark" />
+                        </ComboBox>
+                    </Grid>
+
+                    <TextBlock Text="Semantic Colors" FontWeight="SemiBold" />
+                    <Grid ColumnSpacing="8" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBox x:Name="BgPrimaryBox" Grid.Row="0" Grid.Column="0" Header="Bg Primary" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BgSecondaryBox" Grid.Row="0" Grid.Column="1" Header="Bg Secondary" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BgElevatedBox" Grid.Row="0" Grid.Column="2" Header="Bg Elevated" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="FgPrimaryBox" Grid.Row="1" Grid.Column="0" Header="Fg Primary" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="FgSecondaryBox" Grid.Row="1" Grid.Column="1" Header="Fg Secondary" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BorderBox" Grid.Row="1" Grid.Column="2" Header="Border" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="AccentBox" Grid.Row="2" Grid.Column="0" Header="Accent" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BorderFocusBox" Grid.Row="2" Grid.Column="1" Header="Border Focus" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="ErrorBox" Grid.Row="2" Grid.Column="2" Header="Error" TextChanged="OnFieldTextChanged" />
+                    </Grid>
+
+                    <TextBlock Text="Syntax Colors" FontWeight="SemiBold" />
+                    <Grid ColumnSpacing="8" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBox x:Name="SyntaxHeadingBox" Grid.Row="0" Grid.Column="0" Header="Heading" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="SyntaxKeywordBox" Grid.Row="0" Grid.Column="1" Header="Keyword" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="SyntaxStringBox" Grid.Row="0" Grid.Column="2" Header="String" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="SyntaxCommentBox" Grid.Row="1" Grid.Column="0" Header="Comment" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="SyntaxLinkBox" Grid.Row="1" Grid.Column="1" Header="Link" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="SyntaxCodeBgBox" Grid.Row="1" Grid.Column="2" Header="Code Bg" TextChanged="OnFieldTextChanged" />
+                    </Grid>
+
+                    <TextBlock Text="Typography" FontWeight="SemiBold" />
+                    <Grid ColumnSpacing="8" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBox x:Name="ProseFontBox" Grid.Row="0" Grid.Column="0" Header="Prose Font" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="UiFontBox" Grid.Row="0" Grid.Column="1" Header="UI Font" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="MonoFontBox" Grid.Row="1" Grid.Column="0" Header="Mono Font" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="CjkFontBox" Grid.Row="1" Grid.Column="1" Header="CJK Fallback Font" TextChanged="OnFieldTextChanged" />
+                        <NumberBox
+                            x:Name="FontSizeNumberBox"
+                            Grid.Row="2"
+                            Grid.Column="0"
+                            Header="Font Size (px)"
+                            Minimum="10"
+                            Maximum="48"
+                            SmallChange="1"
+                            SpinButtonPlacementMode="Inline"
+                            ValueChanged="OnTypographyNumberChanged" />
+                        <NumberBox
+                            x:Name="LineHeightNumberBox"
+                            Grid.Row="2"
+                            Grid.Column="1"
+                            Header="Line Height Multiple"
+                            Minimum="1.0"
+                            Maximum="3.0"
+                            SmallChange="0.05"
+                            SpinButtonPlacementMode="Inline"
+                            ValueChanged="OnTypographyNumberChanged" />
+                    </Grid>
+
+                    <Grid ColumnSpacing="8" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <NumberBox
+                            x:Name="ParagraphSpacingNumberBox"
+                            Grid.Column="0"
+                            Header="Paragraph Spacing"
+                            Minimum="0"
+                            Maximum="64"
+                            SmallChange="1"
+                            SpinButtonPlacementMode="Inline"
+                            ValueChanged="OnTypographyNumberChanged" />
+                        <NumberBox
+                            x:Name="LetterSpacingNumberBox"
+                            Grid.Column="1"
+                            Header="Letter Spacing"
+                            Minimum="-2"
+                            Maximum="10"
+                            SmallChange="0.1"
+                            SpinButtonPlacementMode="Inline"
+                            ValueChanged="OnTypographyNumberChanged" />
+                        <NumberBox
+                            x:Name="MaxLineWidthNumberBox"
+                            Grid.Column="2"
+                            Header="Max Line Width (ch)"
+                            Minimum="32"
+                            Maximum="200"
+                            SmallChange="2"
+                            SpinButtonPlacementMode="Inline"
+                            ValueChanged="OnTypographyNumberChanged" />
+                    </Grid>
+
+                    <ToggleSwitch
+                        x:Name="CjkAutoSpacingToggle"
+                        Header="CJK-Latin Auto Spacing"
+                        Toggled="OnToggleChanged" />
+                </StackPanel>
+            </ScrollViewer>
+
+            <Border
+                x:Name="PreviewSurfaceBorder"
+                Grid.Column="1"
+                Padding="14"
+                CornerRadius="8"
+                BorderThickness="1">
+                <StackPanel Spacing="10">
+                    <TextBlock x:Name="PreviewBadgeText" Text="LIVE PREVIEW" FontSize="11" FontWeight="SemiBold" />
+                    <TextBlock x:Name="PreviewHeadingText" Text="# Theme Studio Preview" TextWrapping="Wrap" FontWeight="Bold" />
+                    <TextBlock
+                        x:Name="PreviewBodyText"
+                        Text="Typica balances calm typography with CJK clarity — 中文与 English 排版混排对比效果预览。"
+                        TextWrapping="Wrap" />
+                    <Border x:Name="PreviewCodeBox" Padding="10" CornerRadius="6">
+                        <StackPanel Spacing="4">
+                            <TextBlock x:Name="PreviewCodeKeywordText" Text="let theme = resolve(&quot;typica&quot;);" />
+                            <TextBlock x:Name="PreviewCodeCommentText" Text="semantic + syntax tokens live" />
+                        </StackPanel>
+                    </Border>
+                    <Border x:Name="PreviewAccentPill" Padding="10,6" CornerRadius="4" HorizontalAlignment="Left">
+                        <TextBlock x:Name="PreviewAccentText" Text="Accent Action" FontWeight="SemiBold" />
+                    </Border>
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <Grid Grid.Row="2" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock
+                x:Name="StatusMessageText"
+                Grid.Column="0"
+                VerticalAlignment="Center"
+                TextWrapping="Wrap" />
+            <Button
+                Grid.Column="1"
+                Content="Save &amp; Apply Custom Theme"
+                Click="OnSaveCustomThemeClick" />
+        </Grid>
+    </Grid>
+</UserControl>

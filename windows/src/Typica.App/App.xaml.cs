@@ -22,24 +22,32 @@ public sealed partial class App : Application
         _bridge = TypicaWorkspaceBridge.Open(locations);
         _syncCoordinator = new SyncHubCoordinator(_bridge);
         _store = new WorkspaceStore(_bridge, _syncCoordinator);
-        _store.BootstrapColdStart(recentLimit: 100);
 
         var layout = new WorkspaceLayoutState(1320);
-        _window = new MainWindow(_bridge, _store, layout, _syncCoordinator);
+        _window = new MainWindow(_bridge, _store, layout, _syncCoordinator, locations.ConfigDirectory);
+        _window.AppUnlocked += OnWindowAppUnlocked;
         _window.Closed += OnWindowClosed;
         _window.Activate();
 
-        _window.DispatcherQueue.TryEnqueue(StartDeferredBackgroundSync);
+        if (!_window.IsAppLocked)
+        {
+            _window.DispatcherQueue.TryEnqueue(StartDeferredBackgroundSync);
+        }
+    }
+
+    private void OnWindowAppUnlocked(object? sender, EventArgs e)
+    {
+        _window?.DispatcherQueue.TryEnqueue(StartDeferredBackgroundSync);
     }
 
     private void StartDeferredBackgroundSync()
     {
-        if (_bridge is null || _store is null || _syncCoordinator is null)
+        if (_bridge is null || _store is null || _syncCoordinator is null || _window?.IsAppLocked == true)
         {
             return;
         }
 
-        var endpointRaw = TryReadStringConfig(_bridge, "sync.endpoint");
+        var endpointRaw = _window?.TrustedSyncEndpointUrl;
         if (string.IsNullOrWhiteSpace(endpointRaw))
         {
             return;
@@ -51,7 +59,7 @@ public sealed partial class App : Application
             return;
         }
 
-        var token = TryReadStringConfig(_bridge, "sync.bearer_token");
+        var token = _window?.ActiveBearerToken;
         var deviceId = TryReadStringConfig(_bridge, "sync.device_id");
         _store.ConfigureSync(new WorkspaceSyncConfiguration(normalized, token, deviceId));
         _ = _store.TriggerBackgroundSyncAsync();

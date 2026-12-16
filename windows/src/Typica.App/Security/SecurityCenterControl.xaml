@@ -1,0 +1,212 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Typica.App.Security.SecurityCenterControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid MinWidth="680" MaxHeight="560" RowSpacing="8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Pivot Grid.Row="0">
+            <PivotItem Header="Account &amp; Passkeys">
+                <ScrollViewer Padding="0,8,12,0">
+                    <StackPanel Spacing="10">
+                        <TextBlock x:Name="SessionStatusText" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <TextBox
+                            x:Name="EndpointTextBox"
+                            Header="Backend Endpoint (HTTPS or localhost)"
+                            PlaceholderText="https://notes.example.com" />
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="UsernameTextBox" Grid.Column="0" Header="Owner Username" />
+                            <PasswordBox x:Name="PasswordInputBox" Grid.Column="1" Header="Password" />
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button
+                                Style="{ThemeResource AccentButtonStyle}"
+                                Content="Sign In with Password"
+                                Click="OnPasswordLoginClick" />
+                            <Button
+                                Content="Sign In with Passkey"
+                                Click="OnPasskeyLoginClick" />
+                            <Button
+                                Content="Register Windows Hello Passkey"
+                                Click="OnRegisterPasskeyClick" />
+                            <Button
+                                Content="Sign Out"
+                                Click="OnLogoutClick" />
+                        </StackPanel>
+
+                        <TextBlock Text="Direct PAT Configuration" FontWeight="SemiBold" Margin="0,8,0,0" />
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <PasswordBox
+                                x:Name="ManualPatBox"
+                                Grid.Column="0"
+                                Header="Personal Access Token"
+                                PlaceholderText="Paste scoped or owner PAT" />
+                            <Button
+                                Grid.Column="1"
+                                VerticalAlignment="Bottom"
+                                Content="Save Token"
+                                Click="OnConfigureManualPatClick" />
+                        </Grid>
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+
+            <PivotItem Header="PAT &amp; MCP Tokens">
+                <ScrollViewer Padding="0,8,12,0">
+                    <StackPanel Spacing="10">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="120" />
+                                <ColumnDefinition Width="150" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TokenNameBox" Grid.Column="0" Header="Token Name" PlaceholderText="Claude Desktop MCP" />
+                            <ComboBox x:Name="TokenTypeCombo" Grid.Column="1" Header="Type" HorizontalAlignment="Stretch" SelectedIndex="1">
+                                <ComboBoxItem Content="PAT" Tag="pat" />
+                                <ComboBoxItem Content="MCP" Tag="mcp" />
+                            </ComboBox>
+                            <NumberBox
+                                x:Name="TokenExpiryHoursBox"
+                                Grid.Column="2"
+                                Header="Expiry (Hours)"
+                                Minimum="1"
+                                Maximum="8760"
+                                Value="720"
+                                SpinButtonPlacementMode="Inline" />
+                        </Grid>
+
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <CheckBox x:Name="ScopeItemsReadCheck" Content="items:read" IsChecked="True" />
+                            <CheckBox x:Name="ScopeItemsWriteCheck" Content="items:write" />
+                            <CheckBox x:Name="ScopeSearchCheck" Content="search" IsChecked="True" />
+                            <CheckBox x:Name="ScopeAiReadCheck" Content="ai:read" />
+                            <CheckBox x:Name="ScopeOwnerCheck" Content="owner" />
+                        </StackPanel>
+
+                        <TextBox
+                            x:Name="FolderScopeBox"
+                            Header="Folder Scope (comma-separated folder IDs, optional)"
+                            PlaceholderText="folder-inbox, folder-work" />
+
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button
+                                Style="{ThemeResource AccentButtonStyle}"
+                                Content="Create Scoped Token"
+                                Click="OnCreateScopedTokenClick" />
+                            <Button Content="Refresh List" Click="OnRefreshTokensClick" />
+                            <Button Content="Revoke Selected" Click="OnRevokeSelectedTokenClick" />
+                        </StackPanel>
+
+                        <TextBox
+                            x:Name="CreatedTokenSecretBox"
+                            Header="One-Time Created Token (copy now)"
+                            IsReadOnly="True" />
+
+                        <ListView x:Name="TokensListView" MaxHeight="180" SelectionMode="Single" />
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+
+            <PivotItem Header="Lock &amp; Privacy">
+                <ScrollViewer Padding="0,8,12,0">
+                    <StackPanel Spacing="10">
+                        <TextBlock x:Name="LockStatusText" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <PasswordBox x:Name="NewPinBox" Grid.Column="0" Header="Local PIN" PlaceholderText="4+ digits" />
+                            <PasswordBox x:Name="ConfirmPinBox" Grid.Column="1" Header="Confirm PIN" PlaceholderText="Re-enter PIN" />
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Style="{ThemeResource AccentButtonStyle}" Content="Set / Update Local PIN" Click="OnSetPinClick" />
+                            <Button Content="Lock Workspace Now" Click="OnLockWorkspaceClick" />
+                        </StackPanel>
+
+                        <ComboBox
+                            x:Name="IdleTimeoutCombo"
+                            Header="Auto-Lock Idle Timeout"
+                            SelectionChanged="OnIdleTimeoutChanged">
+                            <ComboBoxItem Content="Disabled" Tag="0" />
+                            <ComboBoxItem Content="1 minute" Tag="1" />
+                            <ComboBoxItem Content="5 minutes" Tag="5" />
+                            <ComboBoxItem Content="15 minutes" Tag="15" />
+                            <ComboBoxItem Content="30 minutes" Tag="30" />
+                        </ComboBox>
+
+                        <ToggleSwitch
+                            x:Name="ScreenCaptureExclusionToggle"
+                            Header="Exclude Window from Screen Capture (WDA_EXCLUDEFROMCAPTURE)"
+                            Toggled="OnScreenCaptureToggle" />
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+
+            <PivotItem Header="Privacy Vault (E2EE)">
+                <ScrollViewer Padding="0,8,12,0">
+                    <StackPanel Spacing="10">
+                        <TextBlock x:Name="VaultStatusText" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <PasswordBox
+                            x:Name="VaultPassphraseBox"
+                            Header="Vault Passphrase"
+                            PlaceholderText="Strong local passphrase" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Style="{ThemeResource AccentButtonStyle}" Content="Setup Vault" Click="OnSetupVaultClick" />
+                            <Button Content="Unlock with Passphrase" Click="OnUnlockVaultPassphraseClick" />
+                            <Button Content="Save Key to Windows Hello" Click="OnProtectVaultBiometricClick" />
+                            <Button Content="Lock Vault" Click="OnLockVaultClick" />
+                        </StackPanel>
+
+                        <TextBox
+                            x:Name="RecoveryKeyBox"
+                            Header="Recovery Key (24-word BIP-39 or Base32)"
+                            TextWrapping="Wrap"
+                            AcceptsReturn="False"
+                            PlaceholderText="Generated recovery key or paste to recover/unlock" />
+
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Content="Unlock with Recovery Key" Click="OnUnlockVaultRecoveryClick" />
+                        </StackPanel>
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <PasswordBox
+                                x:Name="RotatedVaultPassphraseBox"
+                                Grid.Column="0"
+                                Header="New Passphrase for Recovery &amp; Rekey"
+                                PlaceholderText="New vault passphrase" />
+                            <Button
+                                Grid.Column="1"
+                                VerticalAlignment="Bottom"
+                                Content="Recover &amp; Rekey Vault"
+                                Click="OnRotateVaultPassphraseClick" />
+                        </Grid>
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+        </Pivot>
+
+        <TextBlock
+            x:Name="SecurityFeedbackText"
+            Grid.Row="1"
+            TextWrapping="Wrap"
+            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+    </Grid>
+</UserControl>

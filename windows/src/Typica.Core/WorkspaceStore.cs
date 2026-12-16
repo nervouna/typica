@@ -429,6 +429,29 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         }
     }
 
+    public void RestoreDraftState(
+        string? itemId,
+        string title,
+        string content,
+        bool hasUnsavedChanges,
+        ConflictNotice? activeConflict = null)
+    {
+        if (IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(itemId) && SelectedItemDetail?.Item.Id != itemId)
+        {
+            SelectItem(itemId);
+        }
+
+        DraftTitle = title;
+        DraftContent = content;
+        HasUnsavedChanges = hasUnsavedChanges;
+        ActiveConflict = activeConflict;
+    }
+
     public bool SaveDraft()
     {
         if (SelectedItemDetail is null)
@@ -776,6 +799,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         VaultConfigured = snapshot.VaultConfigured;
         VaultUnlocked = snapshot.VaultUnlocked;
         PinConfigured = snapshot.PinConfigured;
+        IsVaultLockedScreenActive = snapshot.VaultConfigured && !snapshot.VaultUnlocked;
         OutboxPendingCount = snapshot.OutboxPending;
         LastSyncedSeq = snapshot.LastSyncedSeq;
         SyncStatus = snapshot.OutboxPending > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;

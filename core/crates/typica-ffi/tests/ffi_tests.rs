@@ -2396,3 +2396,212 @@ fn ffi_import_vault_params_locks_stale_vmk_and_guards_existing_e2ee_items() {
     let conflict = ws.import_vault_params(local_setup.vault_kdf_salt, local_setup.vault_key_check);
     assert!(matches!(conflict, Err(FfiError::Conflict { .. })));
 }
+
+#[test]
+fn ffi_vault_recovery_unlock_and_rotation_rekeys_persisted_items_and_revisions() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("vault-rotate.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let initial_setup = {
+        let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir.clone(), 8 * 1024 * 1024)
+            .expect("open workspace");
+        let setup = ws
+            .setup_vault("initial-pass-123".to_string())
+            .expect("setup vault");
+        let created = ws
+            .create_item(
+                FfiItemCreate {
+                    id: Some("e2ee-rotate-1".to_string()),
+                    kind: FfiItemKind::Markdown,
+                    title: "Initial Vault Title".to_string(),
+                    content_inline: Some("Initial Secret Body".to_string()),
+                    folder_id: None,
+                    tag_names: vec!["vault".to_string()],
+                    pinned: false,
+                    encrypt: true,
+                },
+                "windows".to_string(),
+            )
+            .expect("create e2ee item");
+        ws.patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: Some("Updated Vault Title".to_string()),
+                content_inline: Some("Updated Secret Body".to_string()),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: created.item.revision,
+            },
+            "windows".to_string(),
+        )
+        .expect("patch e2ee item");
+
+        ws.lock_vault();
+        assert!(!ws.is_vault_unlocked());
+
+        assert!(
+            ws.unlock_vault_with_recovery_key("abandon ability".to_string())
+                .is_err()
+        );
+        let wrong_rk = typica_crypto::RecoveryKey::generate()
+            .expect("rk")
+            .to_base32_grouped();
+        assert!(
+            !ws.unlock_vault_with_recovery_key(wrong_rk)
+                .expect("wrong rk returns false")
+        );
+        assert!(
+            ws.unlock_vault_with_recovery_key(setup.recovery_key_base32.clone())
+                .expect("unlock with base32 recovery key")
+        );
+        assert!(ws.is_vault_unlocked());
+
+        let rotated = ws
+            .recover_vault_with_recovery_key(
+                setup.recovery_key_mnemonic.clone(),
+                "rotated-pass-456".to_string(),
+            )
+            .expect("rotate vault credentials");
+        assert_ne!(rotated.recovery_key_base32, setup.recovery_key_base32);
+        assert!(ws.is_vault_unlocked());
+        (setup, rotated)
+    };
+
+    let (old_setup, new_setup) = initial_setup;
+    let storage = Storage::open(&db_path).expect("open storage");
+    assert_eq!(
+        storage
+            .get_sync_state("vault_kdf_salt")
+            .expect("salt")
+            .as_deref(),
+        Some(new_setup.vault_kdf_salt.as_str())
+    );
+    assert_eq!(
+        storage
+            .get_sync_state("vault_key_check")
+            .expect("check")
+            .as_deref(),
+        Some(new_setup.vault_key_check.as_str())
+    );
+    assert!(
+        storage
+            .get_sync_state("vault_wrapped_vmk_by_recovery")
+            .expect("wrapped")
+            .is_some()
+    );
+    drop(storage);
+
+    let reopened = TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("reopen");
+    assert!(
+        !reopened
+            .unlock_vault("initial-pass-123".to_string())
+            .expect("old pass check")
+    );
+    assert!(
+        !reopened
+            .unlock_vault_with_recovery_key(old_setup.recovery_key_mnemonic)
+            .expect("old rk check")
+    );
+    assert!(
+        reopened
+            .unlock_vault("rotated-pass-456".to_string())
+            .expect("new pass check")
+    );
+
+    let detail = reopened
+        .get_item("e2ee-rotate-1".to_string())
+        .expect("get item")
+        .expect("item exists");
+    assert_eq!(detail.item.title, "Updated Vault Title");
+    assert_eq!(
+        detail.item.content_inline.as_deref(),
+        Some("Updated Secret Body")
+    );
+
+    let restored = reopened
+        .restore_item_revision("e2ee-rotate-1".to_string(), 1, "windows".to_string())
+        .expect("restore rotated revision 1");
+    assert_eq!(restored.item.title, "Initial Vault Title");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("Initial Secret Body")
+    );
+
+    reopened.lock_vault();
+    assert!(
+        reopened
+            .unlock_vault_with_recovery_key(new_setup.recovery_key_mnemonic)
+            .expect("new rk unlock")
+    );
+    let hits = reopened
+        .search("Initial Secret Body".to_string(), None, None, 10, 0)
+        .expect("search rekeyed item");
+    assert_eq!(hits.len(), 1);
+}
+
+#[test]
+fn ffi_derive_vault_draft_key_matches_across_passphrase_and_recovery_unlock() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("vault-draft-key.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws = TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    assert!(matches!(
+        ws.derive_vault_draft_key(),
+        Err(FfiError::VaultLocked { .. })
+    ));
+
+    let setup = ws
+        .setup_vault("draft-key-pass-123".to_string())
+        .expect("setup vault");
+    let setup_key = ws.derive_vault_draft_key().expect("derive key after setup");
+    assert_eq!(setup_key.len(), 32);
+
+    ws.lock_vault();
+    assert!(matches!(
+        ws.derive_vault_draft_key(),
+        Err(FfiError::VaultLocked { .. })
+    ));
+
+    assert!(
+        ws.unlock_vault("draft-key-pass-123".to_string())
+            .expect("unlock with passphrase")
+    );
+    let pass_key = ws
+        .derive_vault_draft_key()
+        .expect("derive key after passphrase unlock");
+    assert_eq!(pass_key, setup_key);
+
+    ws.lock_vault();
+    assert!(
+        ws.unlock_vault_with_recovery_key(setup.recovery_key_mnemonic.clone())
+            .expect("unlock with mnemonic recovery key")
+    );
+    let mnemonic_key = ws
+        .derive_vault_draft_key()
+        .expect("derive key after mnemonic recovery unlock");
+    assert_eq!(mnemonic_key, setup_key);
+
+    ws.lock_vault();
+    assert!(
+        ws.unlock_vault_with_recovery_key(setup.recovery_key_base32)
+            .expect("unlock with base32 recovery key")
+    );
+    let base32_key = ws
+        .derive_vault_draft_key()
+        .expect("derive key after base32 recovery unlock");
+    assert_eq!(base32_key, setup_key);
+}
