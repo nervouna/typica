@@ -1,0 +1,143 @@
+using System.Text.Json;
+using Typica.Core.Editor;
+using Typica.Core.Ffi;
+using Xunit;
+
+namespace Typica.Core.Tests.Editor;
+
+public sealed class KeymapParityAndEditingTests
+{
+    private static string FindRepoFile(string relativePath)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(dir.FullName, relativePath);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+            dir = dir.Parent;
+        }
+        throw new FileNotFoundException($"Could not locate {relativePath} above {AppContext.BaseDirectory}");
+    }
+
+    [Fact]
+    public void KeymapCommandsAndModesMatchSpecsKeymapSchemaJson()
+    {
+        var schemaPath = FindRepoFile(Path.Combine("specs", "keymap-schema.json"));
+        using var doc = JsonDocument.Parse(File.ReadAllText(schemaPath));
+        var defs = doc.RootElement.GetProperty("$defs");
+
+        var schemaCommands = defs.GetProperty("commandId")
+            .GetProperty("enum")
+            .EnumerateArray()
+            .Select(e => e.GetString()!)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var bridgeCommands = TypicaWorkspaceBridge.ListKeymapCommands()
+            .Select(c => c.Id)
+            .ToHashSet(StringComparer.Ordinal);
+
+        Assert.Equal(schemaCommands, bridgeCommands);
+
+        var schemaKeymapModes = defs.GetProperty("keymapMode")
+            .GetProperty("enum")
+            .EnumerateArray()
+            .Select(e => e.GetString()!)
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+        var ffiKeymapModes = Enum.GetNames<FfiKeymapMode>()
+            .Select(n => n.ToLowerInvariant())
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(schemaKeymapModes, ffiKeymapModes);
+
+        var schemaVimModes = defs.GetProperty("vimMode")
+            .GetProperty("enum")
+            .EnumerateArray()
+            .Select(e => e.GetString()!)
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+        var ffiVimModes = Enum.GetNames<FfiVimMode>()
+            .Select(n => n == nameof(FfiVimMode.VisualLine) ? "visual_line" : n.ToLowerInvariant())
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(schemaVimModes, ffiVimModes);
+    }
+
+    [Fact]
+    public void DefaultVimAndEmacsModesExecuteFullMotionsOperatorsAndChords()
+    {
+        var workspaceCommands = new List<string>();
+        var executor = new TypicaEditingCommandExecutor(cmd => workspaceCommands.Add(cmd));
+        var buffer = new TestableTextBuffer("alpha (beta gamma)\nline two\nline three\nline four");
+        using var controller = new TypicaKeymapController(FfiKeymapMode.Default, new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+
+        executor.HandleKey(new KeyInputEvent("k", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("s", Ctrl: true), controller, buffer);
+        Assert.Contains("nav.quick_open", workspaceCommands);
+        Assert.Contains("item.save", workspaceCommands);
+
+        controller.SetMode(FfiKeymapMode.Emacs);
+        executor.HandleKey(new KeyInputEvent("space", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("e", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("w", Alt: true), controller, buffer);
+        Assert.Equal("alpha (beta gamma)", buffer.Clipboard);
+
+        executor.HandleKey(new KeyInputEvent("a", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("k", Ctrl: true), controller, buffer);
+        Assert.StartsWith("\nline two", buffer.BufferText, StringComparison.Ordinal);
+        executor.HandleKey(new KeyInputEvent("y", Ctrl: true), controller, buffer);
+        Assert.StartsWith("alpha (beta gamma)\n", buffer.BufferText, StringComparison.Ordinal);
+
+        var cx = executor.HandleKey(new KeyInputEvent("x", Ctrl: true), controller, buffer);
+        Assert.True(cx.Consumed);
+        Assert.NotNull(cx.PendingHint);
+        executor.HandleKey(new KeyInputEvent("s", Ctrl: true), controller, buffer);
+        Assert.Contains("emacs.save_buffer", workspaceCommands);
+
+        controller.SetMode(FfiKeymapMode.Vim);
+        buffer.Reset("one two three\n(inside parens)\nline3\nline4");
+        executor.HandleKey(new KeyInputEvent("w"), controller, buffer);
+        var dw = executor.HandleKey(new KeyInputEvent("d"), controller, buffer);
+        Assert.NotNull(dw.PendingHint);
+        executor.HandleKey(new KeyInputEvent("w"), controller, buffer);
+        Assert.Equal("one three\n(inside parens)\nline3\nline4", buffer.BufferText);
+
+        executor.HandleKey(new KeyInputEvent("."), controller, buffer);
+        Assert.Equal("one \n(inside parens)\nline3\nline4", buffer.BufferText);
+
+        executor.HandleKey(new KeyInputEvent("j"), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("f"), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("p"), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("c"), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("i"), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("("), controller, buffer);
+        Assert.Equal(FfiVimMode.Insert, controller.VimMode);
+        Assert.Equal("one \n()\nline3\nline4", buffer.BufferText);
+        executor.HandleKey(new KeyInputEvent("escape"), controller, buffer);
+        Assert.Equal(FfiVimMode.Normal, controller.VimMode);
+
+        executor.HandleKey(new KeyInputEvent("u"), controller, buffer);
+        Assert.Contains("(inside parens)", buffer.BufferText);
+
+        var overridesJson = """
+        {
+          "version": 1,
+          "imeAutoSwitch": true,
+          "presets": {
+            "default": {
+              "bindings": [
+                { "keys": "Ctrl+Shift+Y", "command": "editor.toggle_preview" }
+              ]
+            }
+          }
+        }
+        """;
+        controller.SetMode(FfiKeymapMode.Default);
+        controller.SetOverridesJson(overridesJson);
+        executor.HandleKey(new KeyInputEvent("y", Ctrl: true, Shift: true), controller, buffer);
+        Assert.Contains("editor.toggle_preview", workspaceCommands);
+    }
+}
