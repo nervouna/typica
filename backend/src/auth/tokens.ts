@@ -275,33 +275,27 @@ export async function revokeToken(
   db: D1Database,
   tokenId: string,
 ): Promise<{ found: boolean; revokedAt: number | null }> {
-  const existing = await db
-    .prepare("SELECT id, revoked_at FROM auth_tokens WHERE id = ?")
-    .bind(tokenId)
-    .first<{ id: string; revoked_at: number | null }>();
+  const now = Date.now();
+  const batchResults = await db.batch([
+    db
+      .prepare("UPDATE auth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?")
+      .bind(now, tokenId),
+    db
+      .prepare(
+        "UPDATE auth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id IN (SELECT sibling.access_token_id FROM oauth_refresh_tokens target JOIN oauth_refresh_tokens sibling ON sibling.family_id = target.family_id WHERE target.access_token_id = ? AND sibling.access_token_id IS NOT NULL)",
+      )
+      .bind(now, tokenId),
+    db
+      .prepare(
+        "UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id IN (SELECT family_id FROM oauth_refresh_tokens WHERE access_token_id = ?)",
+      )
+      .bind(now, tokenId),
+    db.prepare("SELECT revoked_at FROM auth_tokens WHERE id = ?").bind(tokenId),
+  ]);
 
-  if (!existing) {
+  const row = batchResults[3].results[0] as { revoked_at: number | null } | undefined;
+  if (!row) {
     return { found: false, revokedAt: null };
   }
-  if (existing.revoked_at !== null) {
-    return { found: true, revokedAt: existing.revoked_at };
-  }
-
-  const now = Date.now();
-  const updated = await db
-    .prepare(
-      "UPDATE auth_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING revoked_at",
-    )
-    .bind(now, tokenId)
-    .first<{ revoked_at: number }>();
-
-  if (!updated) {
-    const reloaded = await db
-      .prepare("SELECT revoked_at FROM auth_tokens WHERE id = ?")
-      .bind(tokenId)
-      .first<{ revoked_at: number | null }>();
-    return { found: true, revokedAt: reloaded?.revoked_at ?? now };
-  }
-
-  return { found: true, revokedAt: updated.revoked_at };
+  return { found: true, revokedAt: row.revoked_at };
 }

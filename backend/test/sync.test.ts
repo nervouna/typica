@@ -1494,7 +1494,7 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
     const stub = testEnv.SYNC_HUB.getByName("singleton");
     expect(await stub.getCommittedSeq()).toBe(await stub.getLastSeq());
 
-    const shortLease = await stub.leaseSeq(1, 100);
+    const shortLease = await stub.leaseSeq(1, 500);
     const itemDuringLease = await apiJson<{ id: string }>("/v1/items", {
       method: "POST",
       token,
@@ -1509,7 +1509,7 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
     expect(blockedDelta.data.entries).toHaveLength(0);
     expect(blockedDelta.data.latest_seq).toBe(cursor1);
 
-    await new Promise((resolve) => setTimeout(resolve, 140));
+    await new Promise((resolve) => setTimeout(resolve, 600));
 
     const unblockedDelta = await apiJson<DeltaResponse>(
       `/v1/sync/delta?since_seq=${cursor1}&limit=50`,

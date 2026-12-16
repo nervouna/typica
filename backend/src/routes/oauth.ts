@@ -114,22 +114,6 @@ type AuthCodeRow = {
   created_at: number;
 };
 
-type RefreshTokenRow = {
-  id: string;
-  token_hash: string;
-  family_id: string;
-  client_id: string;
-  auth_code_hash: string | null;
-  access_token_id: string | null;
-  scopes_json: string;
-  folder_scope_json: string | null;
-  resource: string | null;
-  expires_at: number;
-  rotated_at: number | null;
-  revoked_at: number | null;
-  created_at: number;
-};
-
 type ParsedParams = {
   single: Record<string, string | undefined>;
   multi: Record<string, string[]>;
@@ -751,7 +735,7 @@ async function issueOAuthTokenPair(
       ),
     db
       .prepare(
-        "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)",
+        "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, replaced_by_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)",
       )
       .bind(
         refreshId,
@@ -867,6 +851,38 @@ async function handleAuthorizationCodeGrant(
   });
 }
 
+async function revokeRefreshFamilyOnFailure(
+  db: D1Database,
+  refreshHash: string,
+  clientId: string,
+  now: number,
+): Promise<void> {
+  const existing = await db
+    .prepare(
+      "SELECT r.family_id, r.client_id, r.rotated_at, r.revoked_at, EXISTS (SELECT 1 FROM oauth_refresh_tokens f WHERE f.family_id = r.family_id AND f.revoked_at IS NOT NULL) AS family_revoked, EXISTS (SELECT 1 FROM auth_tokens tok WHERE tok.id = r.access_token_id AND tok.revoked_at IS NOT NULL) AS access_token_revoked FROM oauth_refresh_tokens r WHERE r.token_hash = ?",
+    )
+    .bind(refreshHash)
+    .first<{
+      family_id: string;
+      client_id: string;
+      rotated_at: number | null;
+      revoked_at: number | null;
+      family_revoked: number;
+      access_token_revoked: number;
+    }>();
+
+  if (
+    existing &&
+    (existing.rotated_at !== null ||
+      existing.client_id !== clientId ||
+      existing.revoked_at !== null ||
+      existing.family_revoked === 1 ||
+      existing.access_token_revoked === 1)
+  ) {
+    await revokeTokenFamily(db, existing.family_id, now);
+  }
+}
+
 async function handleRefreshTokenGrant(
   c: Context<AppEnv>,
   client: ParsedOAuthClient,
@@ -890,48 +906,21 @@ async function handleRefreshTokenGrant(
     }
   }
 
-  const now = Date.now();
+  const precheckNow = Date.now();
   const refreshHash = await sha256Hex(rawRefreshToken);
 
-  if (parsedRequestedScopes !== null) {
-    const precheck = await c.env.DB.prepare(
-      "SELECT scopes_json FROM oauth_refresh_tokens WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
-    )
-      .bind(refreshHash, client.clientId, now)
-      .first<{ scopes_json: string }>();
-    if (precheck) {
-      const precheckScopes = parseStoredScopes(precheck.scopes_json);
-      if (!precheckScopes) {
-        return oauthError(c, 400, "invalid_grant", "Stored refresh token scopes are invalid");
-      }
-      const grantedSet = new Set(precheckScopes);
-      if (parsedRequestedScopes.some((scope) => !grantedSet.has(scope))) {
-        return oauthError(c, 400, "invalid_scope", "Requested scope exceeds original grant");
-      }
-    }
-  }
-
-  const rotated = await c.env.DB.prepare(
-    "UPDATE oauth_refresh_tokens SET rotated_at = ? WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ? RETURNING id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, created_at",
+  const precheck = await c.env.DB.prepare(
+    "SELECT scopes_json FROM oauth_refresh_tokens WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens f WHERE f.family_id = oauth_refresh_tokens.family_id AND f.revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM auth_tokens tok WHERE tok.id = oauth_refresh_tokens.access_token_id AND tok.revoked_at IS NOT NULL)",
   )
-    .bind(now, refreshHash, client.clientId, now)
-    .first<RefreshTokenRow>();
+    .bind(refreshHash, client.clientId, precheckNow)
+    .first<{ scopes_json: string }>();
 
-  if (!rotated) {
-    const existing = await c.env.DB.prepare(
-      "SELECT family_id, client_id, rotated_at FROM oauth_refresh_tokens WHERE token_hash = ?",
-    )
-      .bind(refreshHash)
-      .first<{ family_id: string; client_id: string; rotated_at: number | null }>();
-
-    if (existing && (existing.rotated_at !== null || existing.client_id !== client.clientId)) {
-      await revokeTokenFamily(c.env.DB, existing.family_id, now);
-    }
-
+  if (!precheck) {
+    await revokeRefreshFamilyOnFailure(c.env.DB, refreshHash, client.clientId, precheckNow);
     return oauthError(c, 400, "invalid_grant", "Invalid, expired, or revoked refresh_token");
   }
 
-  const grantedScopes = parseStoredScopes(rotated.scopes_json);
+  const grantedScopes = parseStoredScopes(precheck.scopes_json);
   if (!grantedScopes) {
     return oauthError(c, 400, "invalid_grant", "Stored refresh token scopes are invalid");
   }
@@ -945,25 +934,62 @@ async function handleRefreshTokenGrant(
     nextScopes = parsedRequestedScopes;
   }
 
-  const folderScope = parseStoredFolderScope(rotated.folder_scope_json);
+  const accessTokenId = ulid();
+  const refreshId = ulid();
+  const rawAccessToken = generateBearerToken();
+  const rawRefreshTokenNext = `rt_${toBase64Url(generateRandomBytes(32))}`;
+  const [accessTokenHash, refreshTokenHash] = await Promise.all([
+    sha256Hex(rawAccessToken),
+    sha256Hex(rawRefreshTokenNext),
+  ]);
 
-  const issued = await issueOAuthTokenPair(c.env.DB, {
-    client,
-    scopes: nextScopes,
-    folderScope,
-    familyId: rotated.family_id,
-    authCodeHash: rotated.auth_code_hash,
-    resource: rotated.resource,
-    now,
-  });
+  const now = Date.now();
+  const accessExpiresAt = now + ACCESS_TOKEN_TTL_MS;
+  const refreshExpiresAt = now + REFRESH_TOKEN_TTL_MS;
+  const nextScopesJson = JSON.stringify(nextScopes);
+
+  const batchResults = await c.env.DB.batch([
+    c.env.DB.prepare(
+      "UPDATE oauth_refresh_tokens SET rotated_at = ?, replaced_by_id = ? WHERE token_hash = ? AND client_id = ? AND rotated_at IS NULL AND revoked_at IS NULL AND expires_at > ? AND NOT EXISTS (SELECT 1 FROM oauth_refresh_tokens f WHERE f.family_id = oauth_refresh_tokens.family_id AND f.revoked_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM auth_tokens tok WHERE tok.id = oauth_refresh_tokens.access_token_id AND tok.revoked_at IS NOT NULL)",
+    ).bind(now, refreshId, refreshHash, client.clientId, now),
+    c.env.DB.prepare(
+      "INSERT INTO auth_tokens (id, name, token_hash, token_type, scopes_json, folder_scope_json, expires_at, last_used_at, revoked_at, created_at) SELECT ?, ?, ?, 'mcp', ?, p.folder_scope_json, ?, NULL, NULL, ? FROM oauth_refresh_tokens p WHERE p.token_hash = ? AND p.replaced_by_id = ? AND p.revoked_at IS NULL",
+    ).bind(
+      accessTokenId,
+      client.clientName,
+      accessTokenHash,
+      nextScopesJson,
+      accessExpiresAt,
+      now,
+      refreshHash,
+      refreshId,
+    ),
+    c.env.DB.prepare(
+      "INSERT INTO oauth_refresh_tokens (id, token_hash, family_id, client_id, auth_code_hash, access_token_id, scopes_json, folder_scope_json, resource, expires_at, rotated_at, revoked_at, replaced_by_id, created_at) SELECT ?, ?, p.family_id, p.client_id, p.auth_code_hash, ?, ?, p.folder_scope_json, p.resource, ?, NULL, NULL, NULL, ? FROM oauth_refresh_tokens p WHERE p.token_hash = ? AND p.replaced_by_id = ? AND p.revoked_at IS NULL",
+    ).bind(
+      refreshId,
+      refreshTokenHash,
+      accessTokenId,
+      nextScopesJson,
+      refreshExpiresAt,
+      now,
+      refreshHash,
+      refreshId,
+    ),
+  ]);
+
+  if ((batchResults[0].meta.changes ?? 0) !== 1) {
+    await revokeRefreshFamilyOnFailure(c.env.DB, refreshHash, client.clientId, now);
+    return oauthError(c, 400, "invalid_grant", "Invalid, expired, or revoked refresh_token");
+  }
 
   setNoStoreHeaders(c);
   return c.json({
-    access_token: issued.accessToken,
+    access_token: rawAccessToken,
     token_type: "Bearer",
-    expires_in: issued.expiresIn,
-    refresh_token: issued.refreshToken,
-    scope: issued.scope,
+    expires_in: ACCESS_TOKEN_TTL_SECONDS,
+    refresh_token: rawRefreshTokenNext,
+    scope: nextScopes.join(" "),
   });
 }
 

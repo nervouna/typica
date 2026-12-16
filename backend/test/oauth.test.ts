@@ -119,6 +119,38 @@ async function mcpRpc(token: string, method: string, params?: Record<string, unk
   };
 }
 
+async function issuePublicOAuthTokens(
+  ownerToken: string,
+  clientId: string,
+  redirectUri: string,
+  scope = "items:read items:write search",
+) {
+  const pkce = await generatePkcePair();
+  const authRes = await postForm(
+    `${BASE_URL}/oauth/authorize`,
+    {
+      response_type: "code",
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_challenge: pkce.challenge,
+      code_challenge_method: "S256",
+      scope,
+    },
+    { Authorization: `Bearer ${ownerToken}` },
+  );
+  expect(authRes.status).toBe(302);
+  const code = new URL(authRes.headers.get("Location")!).searchParams.get("code")!;
+  const tokenRes = await postForm(`${BASE_URL}/oauth/token`, {
+    grant_type: "authorization_code",
+    client_id: clientId,
+    code,
+    redirect_uri: redirectUri,
+    code_verifier: pkce.verifier,
+  });
+  expect(tokenRes.status).toBe(200);
+  return tokenRes.json<{ access_token: string; refresh_token: string; scope: string }>();
+}
+
 beforeAll(async () => {
   await applyD1Migrations(testEnv.DB, testEnv.TEST_MIGRATIONS);
 });
@@ -887,5 +919,192 @@ describe("OAuth 2.1 Authorization, PKCE S256, Rotation, Revocation, and Isolatio
     });
     expect(lockedAttempt.status).toBe(429);
     expect(lockedAttempt.headers.get("Retry-After")).toBeTruthy();
+  });
+
+  it("propagates owner DELETE /v1/auth/tokens/:id and access token revocation to the linked OAuth family", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const redirectUri = "http://127.0.0.1:43001/cb";
+    const reg = await registerOAuthClient({
+      client_name: "OwnerRevokeClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read search",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    const directTokens = await issuePublicOAuthTokens(ownerToken, clientId, redirectUri, "items:read search");
+    const listRes1 = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(listRes1.status).toBe(200);
+    const list1 = await listRes1.json<{ tokens: Array<{ id: string; name: string; token_type: string; revoked_at: number | null }> }>();
+    const directRecord = list1.tokens.find((t) => t.token_type === "mcp" && t.name === "OwnerRevokeClient" && t.revoked_at === null)!;
+    expect(directRecord).toBeDefined();
+
+    const deleteDirectRes = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens/${directRecord.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(deleteDirectRes.status).toBe(200);
+
+    expect((await mcpRpc(directTokens.access_token, "tools/list")).status).toBe(401);
+    const refreshAfterOwnerDelete = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: directTokens.refresh_token,
+    });
+    expect(refreshAfterOwnerDelete.status).toBe(400);
+    expect((await refreshAfterOwnerDelete.json<{ error: string }>()).error).toBe("invalid_grant");
+
+    const rotatedGrant1 = await issuePublicOAuthTokens(ownerToken, clientId, redirectUri, "items:read search");
+    const listRes2 = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    const list2 = await listRes2.json<{ tokens: Array<{ id: string; token_type: string; revoked_at: number | null }> }>();
+    const ancestorRecord = list2.tokens.find((t) => t.token_type === "mcp" && t.revoked_at === null)!;
+    expect(ancestorRecord).toBeDefined();
+
+    const rotateRes = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: rotatedGrant1.refresh_token,
+    });
+    expect(rotateRes.status).toBe(200);
+    const rotatedGrant2 = await rotateRes.json<{ access_token: string; refresh_token: string }>();
+
+    const deleteAncestorRes = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens/${ancestorRecord.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(deleteAncestorRes.status).toBe(200);
+
+    expect((await mcpRpc(rotatedGrant2.access_token, "tools/list")).status).toBe(401);
+    const refreshChildAfterAncestorDelete = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: rotatedGrant2.refresh_token,
+    });
+    expect(refreshChildAfterAncestorDelete.status).toBe(400);
+    expect((await refreshChildAfterAncestorDelete.json<{ error: string }>()).error).toBe("invalid_grant");
+
+    const accessRevokeTokens = await issuePublicOAuthTokens(ownerToken, clientId, redirectUri, "items:read search");
+    const oauthRevokeAccessRes = await postForm(`${BASE_URL}/oauth/revoke`, {
+      client_id: clientId,
+      token: accessRevokeTokens.access_token,
+      token_type_hint: "access_token",
+    });
+    expect(oauthRevokeAccessRes.status).toBe(200);
+
+    const refreshAfterAccessRevoke = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "refresh_token",
+      client_id: clientId,
+      refresh_token: accessRevokeTokens.refresh_token,
+    });
+    expect(refreshAfterAccessRevoke.status).toBe(400);
+    expect((await refreshAfterAccessRevoke.json<{ error: string }>()).error).toBe("invalid_grant");
+
+    const activeRefreshRows = await testEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM oauth_refresh_tokens WHERE client_id = ? AND revoked_at IS NULL",
+    )
+      .bind(clientId)
+      .first<{ cnt: number }>();
+    expect(activeRefreshRows?.cnt).toBe(0);
+  });
+
+  it("handles concurrent refresh_token rotation and concurrent owner revocation atomically with zero surviving tokens", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const redirectUri = "http://127.0.0.1:43002/cb";
+    const reg = await registerOAuthClient({
+      client_name: "ConcurrentRefreshClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read search",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    const tokens1 = await issuePublicOAuthTokens(ownerToken, clientId, redirectUri, "items:read search");
+
+    const [resA, resB] = await Promise.all([
+      postForm(`${BASE_URL}/oauth/token`, {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: tokens1.refresh_token,
+      }),
+      postForm(`${BASE_URL}/oauth/token`, {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: tokens1.refresh_token,
+      }),
+    ]);
+
+    const responses = [resA, resB];
+    const successes = responses.filter((r) => r.status === 200);
+    const failures = responses.filter((r) => r.status === 400);
+    expect(successes.length).toBeLessThanOrEqual(1);
+    expect(failures.length).toBeGreaterThanOrEqual(1);
+    expect(successes.length + failures.length).toBe(2);
+
+    for (const failed of failures) {
+      const errBody = await failed.json<{ error: string }>();
+      expect(errBody.error).toBe("invalid_grant");
+    }
+
+    for (const ok of successes) {
+      const issued = await ok.json<{ access_token: string; refresh_token: string }>();
+      expect((await mcpRpc(issued.access_token, "tools/list")).status).toBe(401);
+      const followUpRefresh = await postForm(`${BASE_URL}/oauth/token`, {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: issued.refresh_token,
+      });
+      expect(followUpRefresh.status).toBe(400);
+    }
+
+    expect((await mcpRpc(tokens1.access_token, "tools/list")).status).toBe(401);
+
+    const raceTokens = await issuePublicOAuthTokens(ownerToken, clientId, redirectUri, "items:read search");
+    const listRes = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    const listBody = await listRes.json<{ tokens: Array<{ id: string; token_type: string; revoked_at: number | null }> }>();
+    const activeTokenRow = listBody.tokens.find((t) => t.token_type === "mcp" && t.revoked_at === null)!;
+    expect(activeTokenRow).toBeDefined();
+
+    const [raceRefresh, raceDelete] = await Promise.all([
+      postForm(`${BASE_URL}/oauth/token`, {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: raceTokens.refresh_token,
+      }),
+      exports.default.fetch(`${BASE_URL}/v1/auth/tokens/${activeTokenRow.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      }),
+    ]);
+
+    expect(raceDelete.status).toBe(200);
+    expect([200, 400]).toContain(raceRefresh.status);
+    if (raceRefresh.status === 200) {
+      const racedIssued = await raceRefresh.json<{ access_token: string; refresh_token: string }>();
+      expect((await mcpRpc(racedIssued.access_token, "tools/list")).status).toBe(401);
+      const retryRaced = await postForm(`${BASE_URL}/oauth/token`, {
+        grant_type: "refresh_token",
+        client_id: clientId,
+        refresh_token: racedIssued.refresh_token,
+      });
+      expect(retryRaced.status).toBe(400);
+    }
+
+    const activeRefreshCount = await testEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM oauth_refresh_tokens WHERE client_id = ? AND revoked_at IS NULL",
+    )
+      .bind(clientId)
+      .first<{ cnt: number }>();
+    expect(activeRefreshCount?.cnt).toBe(0);
+
+    const activeMcpTokenCount = await testEnv.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM auth_tokens WHERE token_type = 'mcp' AND revoked_at IS NULL",
+    ).first<{ cnt: number }>();
+    expect(activeMcpTokenCount?.cnt).toBe(0);
   });
 });

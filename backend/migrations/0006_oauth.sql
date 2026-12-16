@@ -42,6 +42,7 @@ CREATE TABLE oauth_refresh_tokens (
   expires_at INTEGER NOT NULL,
   rotated_at INTEGER,
   revoked_at INTEGER,
+  replaced_by_id TEXT,
   created_at INTEGER NOT NULL
 );
 
