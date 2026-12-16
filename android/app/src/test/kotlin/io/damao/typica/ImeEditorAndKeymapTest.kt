@@ -8,6 +8,7 @@ import io.damao.typica.editor.MarkdownDecorationMapper
 import io.damao.typica.editor.MarkdownSpanRole
 import io.damao.typica.editor.TextBufferCommandApplier
 import io.damao.typica.editor.TextBufferState
+import io.damao.typica.ui.editor.KeymapInvocationDispatcher
 import io.damao.typica.ui.theme.toTypicaColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -271,6 +272,74 @@ class ImeEditorAndKeymapTest {
         vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, deleteSecondD.commands)
         assertEquals("one\nthree", vimBuffer.text)
         assertEquals(4, vimBuffer.cursor)
+        bridge.close()
+    }
+
+    @Test
+    fun keymapInvocationDispatcherHonorsInvocationsAndCounts() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        val fallbackCommands = mutableListOf<String>()
+        var buffer = TextBufferState(
+            text = "alpha\nbeta\ngamma\ndelta\nepsilon",
+            cursor = 1,
+        )
+
+        fun sendKeys(vararg keys: HardwareKeyInput) {
+            for (key in keys) {
+                val res = bridge.processKey(key, hasActiveComposition = false)
+                buffer = KeymapInvocationDispatcher.dispatch(
+                    initialState = buffer,
+                    result = res,
+                    onExecuteCommand = { fallbackCommands.add(it) },
+                )
+            }
+        }
+
+        sendKeys(HardwareKeyInput("3"), HardwareKeyInput("j"))
+        assertEquals(18, buffer.cursor)
+        assertTrue(fallbackCommands.isEmpty())
+
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("k"))
+        assertEquals(7, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("d"), HardwareKeyInput("d"))
+        assertEquals("alpha\ndelta\nepsilon", buffer.text)
+        assertEquals(6, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("3"), HardwareKeyInput("l"))
+        assertEquals(9, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("x"))
+        assertEquals("alpha\ndel\nepsilon", buffer.text)
+        assertEquals(9, buffer.cursor)
+
+        buffer = TextBufferState(text = "one two three four", cursor = 0)
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("d"), HardwareKeyInput("w"))
+        assertEquals("three four", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("5"), HardwareKeyInput("k"))
+        assertEquals(0, buffer.cursor)
+        assertTrue(fallbackCommands.isEmpty())
+
+        sendKeys(HardwareKeyInput("i"))
+        assertEquals(listOf("vim.enter_insert"), fallbackCommands)
+
+        bridge.setMode(FfiKeymapMode.EMACS)
+        fallbackCommands.clear()
+        buffer = TextBufferState(text = "abcdef", cursor = 0)
+        sendKeys(
+            HardwareKeyInput("u", ctrl = true),
+            HardwareKeyInput("f", ctrl = true),
+        )
+        assertEquals(4, buffer.cursor)
+
+        sendKeys(
+            HardwareKeyInput("x", ctrl = true),
+            HardwareKeyInput("s", ctrl = true),
+        )
+        assertEquals(listOf("emacs.save_buffer"), fallbackCommands)
+
         bridge.close()
     }
 }
