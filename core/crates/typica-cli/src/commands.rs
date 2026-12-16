@@ -7,8 +7,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_item_blob, derive_vault_master_key,
-    hash_pin, setup_vault_credentials, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
+    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_item_blob, hash_pin,
+    setup_vault_credentials, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
     verify_vault_key_check,
 };
 use typica_model::{
@@ -833,6 +833,7 @@ async fn cmd_get(
     let needs_text_body = args.jsonpath.is_some()
         || args.xpath.is_some()
         || args.lines.is_some()
+        || args.fields.is_some()
         || args.filter.is_some();
     if needs_text_body
         && dec.content_inline.is_none()
@@ -2344,6 +2345,9 @@ async fn cmd_auth(
             )?;
 
             if sync_remote {
+                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
+                verify_remote_vault_params_match_local(&client, &base, &storage, &old_vmk).await?;
+
                 let engine = build_sync_engine(
                     storage.clone(),
                     blobs_dir,
@@ -2351,20 +2355,27 @@ async fn cmd_auth(
                     token.as_deref(),
                     256,
                 )?;
-                let pre_vmk = unlock_vmk_with_credentials(
-                    &storage,
-                    old_passphrase.as_deref(),
-                    resolved_recovery.as_deref(),
-                )?;
-                engine.set_vault_master_key(Some(pre_vmk));
+                engine.set_vault_master_key(Some(old_vmk.clone()));
                 let pre_sync = engine.sync_now().await?;
-                if pre_sync.push.failed_count > 0 {
+                let pre_pending = storage.count_outbox_pending()?;
+                if pre_sync.push.conflict_count > 0
+                    || pre_sync.push.failed_count > 0
+                    || pre_sync.push.retried_count > 0
+                    || pre_pending > 0
+                {
                     return Err(CliError::Conflict(format!(
-                        "pre-rotation sync encountered {} failed mutations",
-                        pre_sync.push.failed_count
+                        "pre-rotation sync did not complete cleanly (conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); resolve and run `typica sync` before rotating",
+                        pre_sync.push.conflict_count,
+                        pre_sync.push.failed_count,
+                        pre_sync.push.retried_count,
+                        pre_pending
                     )));
                 }
+
+                verify_remote_vault_params_match_local(&client, &base, &storage, &old_vmk).await?;
             }
+
+            storage.verify_vault_rekeyable(&old_vmk)?;
 
             let params = if interactive_kdf {
                 KdfParams::interactive()
@@ -2374,7 +2385,6 @@ async fn cmd_auth(
             let bundle = setup_vault_credentials(&new_passphrase, params)?;
             let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
             let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
-            let engine_new_vmk = derive_vault_master_key(&new_passphrase, &bundle.vault_kdf_salt)?;
 
             if sync_remote {
                 let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
@@ -2416,12 +2426,25 @@ async fn cmd_auth(
                     token.as_deref(),
                     256,
                 )?;
-                engine.set_vault_master_key(Some(engine_new_vmk));
-                let push_rep = engine.push_now().await?;
-                if push_rep.conflict_count > 0 || push_rep.failed_count > 0 {
+                engine.set_vault_master_key(Some(bundle.vmk.clone()));
+                let push_rep = engine.push_now().await.map_err(|err| {
+                    CliError::Conflict(format!(
+                        "local vault rotation succeeded, but post-rotation push failed ({err}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation"
+                    ))
+                })?;
+                let post_pending = storage.count_outbox_pending()?;
+                if push_rep.conflict_count > 0
+                    || push_rep.failed_count > 0
+                    || push_rep.retried_count > 0
+                    || post_pending > 0
+                {
                     return Err(CliError::Conflict(format!(
-                        "post-rotation push encountered {} conflicts and {} failures",
-                        push_rep.conflict_count, push_rep.failed_count
+                        "local vault rotation succeeded, but remote rotation is incomplete (applied: {}, conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation",
+                        push_rep.applied_count,
+                        push_rep.conflict_count,
+                        push_rep.failed_count,
+                        push_rep.retried_count,
+                        post_pending
                     )));
                 }
                 pushed_acked = push_rep.applied_count;
@@ -2452,4 +2475,44 @@ async fn cmd_auth(
             Ok(json!({ "valid": valid }))
         }
     }
+}
+
+async fn verify_remote_vault_params_match_local(
+    client: &reqwest::Client,
+    base: &str,
+    storage: &Storage,
+    old_vmk: &VaultMasterKey,
+) -> Result<(), CliError> {
+    let resp = client
+        .get(format!("{base}/v1/auth/vault/params"))
+        .send()
+        .await?;
+    let payload = parse_json_response(resp).await?;
+    match payload["configured"].as_bool() {
+        Some(false) => return Ok(()),
+        Some(true) => {}
+        None => {
+            return Err(CliError::Conflict(
+                "unexpected response from /v1/auth/vault/params".to_string(),
+            ));
+        }
+    }
+    let remote_salt = payload["vault_kdf_salt"].as_str().ok_or_else(|| {
+        CliError::Conflict("remote vault parameters are missing vault_kdf_salt".to_string())
+    })?;
+    let remote_check = payload["vault_key_check"].as_str().ok_or_else(|| {
+        CliError::Conflict("remote vault parameters are missing vault_key_check".to_string())
+    })?;
+    let local_salt = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?;
+    let local_check = storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?;
+    if local_salt.as_deref() != Some(remote_salt)
+        || local_check.as_deref() != Some(remote_check)
+        || !verify_vault_key_check(old_vmk, remote_check)?
+    {
+        return Err(CliError::Conflict(
+            "remote vault parameters do not match local vault credentials; run `typica auth vault-sync` and `typica sync` before rotating"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }

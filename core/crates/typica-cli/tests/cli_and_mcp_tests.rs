@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -182,6 +182,7 @@ struct MockServerState {
     tokens: Vec<Value>,
     vault_params: Option<Value>,
     last_seq: i64,
+    push_override_statuses: VecDeque<u16>,
 }
 
 fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
@@ -280,6 +281,8 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                         201 => "Created",
                         404 => "Not Found",
                         409 => "Conflict",
+                        429 => "Too Many Requests",
+                        503 => "Service Unavailable",
                         _ => "Bad Request",
                     };
                     let raw = format!(
@@ -385,6 +388,12 @@ fn handle_mock_request(
             ),
         },
         ("POST", "/v1/sync/push") => {
+            if let Some(status) = guard.push_override_statuses.pop_front() {
+                return (
+                    status,
+                    json!({ "error": format!("simulated status {status}") }),
+                );
+            }
             let v: Value = serde_json::from_str(body).unwrap_or_default();
             let mutations = v["mutations"].as_array().cloned().unwrap_or_default();
             let mut results = Vec::new();
@@ -3318,4 +3327,363 @@ fn cli_cache_stats_pin_evict_clear_and_get_output_and_slices() {
     assert!(ok, "cache clear --all failed: {err}");
     assert_eq!(clear_all["cleared_count"], 1);
     assert_eq!(clear_all["remaining_bytes"], 0);
+}
+
+#[test]
+fn cli_get_fields_resolves_blob_backed_jsonl() {
+    let env = TestEnv::new();
+    let jsonl_path = env.dir.path().join("records.jsonl");
+    let mut rows = Vec::new();
+    let pad = "x".repeat(256);
+    for idx in 1..=1200 {
+        rows.push(
+            json!({
+                "id": idx,
+                "name": format!("row-{idx:04}"),
+                "extra": pad
+            })
+            .to_string(),
+        );
+    }
+    std::fs::write(&jsonl_path, rows.join("\n")).unwrap();
+
+    let (ok, pushed, err) = env.run_cli(&[
+        "push",
+        jsonl_path.to_str().unwrap(),
+        "--title",
+        "Large JSONL",
+        "--local-only",
+    ]);
+    assert!(ok, "push large jsonl failed: {err}");
+    assert!(pushed["blob_sha256"].is_string());
+    assert!(pushed["content_inline"].is_null());
+    let item_id = pushed["id"].as_str().unwrap().to_string();
+
+    let (ok, sliced, err) = env.run_cli(&["get", &item_id, "--fields", "name"]);
+    assert!(ok, "get --fields on blob-backed jsonl failed: {err}");
+    assert_eq!(sliced["slice_kind"], "jsonl");
+    assert_eq!(sliced["total_lines"], 1200);
+    let recs = sliced["records"].as_array().unwrap();
+    assert!(!recs.is_empty());
+    assert_eq!(recs[0]["name"], "row-0001");
+    assert!(recs[0].get("extra").is_none());
+    assert!(recs[0].get("id").is_none());
+}
+
+#[test]
+fn cli_vault_rotate_rejects_stale_remote_params_and_unwrappable_local_items() {
+    let (url, state, _srv) = spawn_mock_server();
+    let profile_a = TestEnv::new();
+    let profile_b = TestEnv::new();
+
+    assert!(
+        profile_a
+            .run_cli(&[
+                "auth",
+                "login",
+                "--server",
+                &url,
+                "--username",
+                "owner",
+                "--password",
+                "pw",
+            ])
+            .0
+    );
+    assert!(
+        profile_b
+            .run_cli(&[
+                "auth",
+                "login",
+                "--server",
+                &url,
+                "--username",
+                "owner",
+                "--password",
+                "pw",
+            ])
+            .0
+    );
+
+    let (ok, setup_a, err) = profile_a.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "PassOne!23",
+        "--sync-remote",
+    ]);
+    assert!(ok, "profile_a vault-setup failed: {err}");
+    let salt_1 = setup_a["vault_kdf_salt"].as_str().unwrap().to_string();
+    let check_1 = setup_a["vault_key_check"].as_str().unwrap().to_string();
+
+    let (ok, sync_b, err) = profile_b.run_cli(&["auth", "vault-sync"]);
+    assert!(ok, "profile_b vault-sync failed: {err}");
+    assert_eq!(sync_b["vault_kdf_salt"], salt_1);
+
+    let (ok, item_a, err) = profile_a.run_cli(&[
+        "new",
+        "Secret A",
+        "--encrypt",
+        "--vault-passphrase",
+        "PassOne!23",
+        "-c",
+        "secret-body-a",
+    ]);
+    assert!(ok, "new --encrypt failed: {err}");
+    assert!(item_a["id"].is_string());
+    assert!(profile_a.run_cli(&["sync"]).0);
+
+    let (ok, rot_a, err) = profile_a.run_cli(&[
+        "auth",
+        "vault-rotate",
+        "--old-passphrase",
+        "PassOne!23",
+        "--new-passphrase",
+        "PassTwo!45",
+        "--sync-remote",
+    ]);
+    assert!(ok, "profile_a vault-rotate failed: {err}");
+    let salt_2 = rot_a["vault_kdf_salt"].as_str().unwrap().to_string();
+    let check_2 = rot_a["vault_key_check"].as_str().unwrap().to_string();
+
+    let setup_calls_before = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p == "/v1/auth/vault/setup")
+        .count();
+
+    let (ok_b, _, err_b) = profile_b.run_cli(&[
+        "auth",
+        "vault-rotate",
+        "--old-passphrase",
+        "PassOne!23",
+        "--new-passphrase",
+        "PassThree!67",
+        "--sync-remote",
+    ]);
+    assert!(!ok_b, "stale profile_b rotation must be rejected");
+    assert!(
+        err_b.contains("vault-sync"),
+        "expected stale-vault guidance in error, got: {err_b}"
+    );
+
+    let setup_calls_after = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p == "/v1/auth/vault/setup")
+        .count();
+    assert_eq!(
+        setup_calls_after, setup_calls_before,
+        "stale profile must not call PUT /v1/auth/vault/setup"
+    );
+
+    let remote_params = state.lock().unwrap().vault_params.clone().unwrap();
+    assert_eq!(remote_params["vault_kdf_salt"], salt_2);
+    assert_eq!(remote_params["vault_key_check"], check_2);
+
+    let storage_b = Storage::open(profile_b.db_path()).unwrap();
+    assert_eq!(
+        storage_b
+            .get_sync_state("vault_kdf_salt")
+            .unwrap()
+            .as_deref(),
+        Some(salt_1.as_str())
+    );
+    assert_eq!(
+        storage_b
+            .get_sync_state("vault_key_check")
+            .unwrap()
+            .as_deref(),
+        Some(check_1.as_str())
+    );
+    drop(storage_b);
+
+    let profile_c = TestEnv::new();
+    let (url_c, state_c, _srv_c) = spawn_mock_server();
+    assert!(
+        profile_c
+            .run_cli(&[
+                "auth",
+                "login",
+                "--server",
+                &url_c,
+                "--username",
+                "owner",
+                "--password",
+                "pw",
+            ])
+            .0
+    );
+    let (ok_c, setup_c, err_c) = profile_c.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "PassOne!23",
+        "--sync-remote",
+    ]);
+    assert!(ok_c, "profile_c setup failed: {err_c}");
+    let salt_c1 = setup_c["vault_kdf_salt"].as_str().unwrap().to_string();
+
+    let foreign = setup_vault_credentials("ForeignPass!99", KdfParams::interactive()).unwrap();
+    let foreign_enc = encrypt_inline_item(
+        &foreign.vmk,
+        "vk_1",
+        "foreign-item-1",
+        "Foreign Title",
+        Some("Foreign Body"),
+    )
+    .unwrap();
+    let storage_c = Storage::open(profile_c.db_path()).unwrap();
+    storage_c
+        .create_item(
+            ItemCreate {
+                id: Some("foreign-item-1".to_string()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: Some("text/markdown".to_string()),
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: foreign_enc.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&foreign_enc.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1000,
+        )
+        .unwrap();
+    drop(storage_c);
+
+    let (ok_rot_c, _, err_rot_c) = profile_c.run_cli(&[
+        "auth",
+        "vault-rotate",
+        "--old-passphrase",
+        "PassOne!23",
+        "--new-passphrase",
+        "PassTwo!45",
+        "--sync-remote",
+    ]);
+    assert!(
+        !ok_rot_c,
+        "rotation with unwrappable local item must fail before PUT /v1/auth/vault/setup"
+    );
+    assert!(err_rot_c.contains("foreign-item-1"), "got: {err_rot_c}");
+
+    let c_setup_puts = state_c
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p == "/v1/auth/vault/setup")
+        .count();
+    assert_eq!(c_setup_puts, 1);
+    assert_eq!(
+        state_c.lock().unwrap().vault_params.as_ref().unwrap()["vault_kdf_salt"],
+        salt_c1
+    );
+    let storage_c_after = Storage::open(profile_c.db_path()).unwrap();
+    assert_eq!(
+        storage_c_after
+            .get_sync_state("vault_kdf_salt")
+            .unwrap()
+            .as_deref(),
+        Some(salt_c1.as_str())
+    );
+}
+
+#[test]
+fn cli_vault_rotate_treats_transient_push_retry_as_incomplete_and_recovers_via_sync() {
+    for transient_status in [503_u16, 429_u16] {
+        let (url, state, _srv) = spawn_mock_server();
+        let env = TestEnv::new();
+
+        assert!(
+            env.run_cli(&[
+                "auth",
+                "login",
+                "--server",
+                &url,
+                "--username",
+                "owner",
+                "--password",
+                "pw",
+            ])
+            .0
+        );
+        let (ok, _, err) = env.run_cli(&[
+            "auth",
+            "vault-setup",
+            "--passphrase",
+            "PassOne!23",
+            "--sync-remote",
+        ]);
+        assert!(ok, "vault-setup failed: {err}");
+
+        let (ok, item_res, err) = env.run_cli(&[
+            "new",
+            "Secret Transient",
+            "--encrypt",
+            "--vault-passphrase",
+            "PassOne!23",
+            "-c",
+            "secret-transient-body",
+        ]);
+        assert!(ok, "new --encrypt failed: {err}");
+        let item_id = item_res["id"].as_str().unwrap().to_string();
+        assert!(env.run_cli(&["sync"]).0);
+        let pre_wrapped = state.lock().unwrap().items[&item_id]["encryption_meta"]["wrapped_dek"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        state
+            .lock()
+            .unwrap()
+            .push_override_statuses
+            .push_back(transient_status);
+
+        let (ok_rot, out_rot, err_rot) = env.run_cli(&[
+            "auth",
+            "vault-rotate",
+            "--old-passphrase",
+            "PassOne!23",
+            "--new-passphrase",
+            "PassTwo!45",
+            "--sync-remote",
+        ]);
+        assert!(
+            !ok_rot,
+            "vault-rotate must fail when post-rotation push hits HTTP {transient_status}; out={out_rot}"
+        );
+        assert!(
+            err_rot.contains("typica sync") && err_rot.contains("retried: 1"),
+            "expected recoverable incomplete-rotation error, got: {err_rot}"
+        );
+
+        let storage = Storage::open(env.db_path()).unwrap();
+        assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+        drop(storage);
+
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let (ok_sync, sync_res, err_sync) =
+            env.run_cli(&["sync", "--unlock-vault", "--vault-passphrase", "PassTwo!45"]);
+        assert!(ok_sync, "recovery sync failed: {err_sync}");
+        assert_eq!(sync_res["pushed_acked"], 1);
+        assert_eq!(sync_res["outbox_pending"], 0);
+
+        let post_wrapped = state.lock().unwrap().items[&item_id]["encryption_meta"]["wrapped_dek"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(post_wrapped, pre_wrapped);
+    }
 }

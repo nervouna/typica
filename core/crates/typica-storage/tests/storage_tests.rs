@@ -2471,3 +2471,69 @@ fn rotate_vault_key_and_credentials_is_atomic_on_sql_failure() {
         "Deleted Secret"
     );
 }
+
+#[test]
+fn verify_vault_rekeyable_and_rotate_reject_unwrappable_items() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("rotate-unwrappable.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    let bundle_a = setup_vault_credentials("pass-a-123", KdfParams::interactive()).unwrap();
+    let bundle_b = setup_vault_credentials("pass-b-456", KdfParams::interactive()).unwrap();
+    let bundle_c = setup_vault_credentials("pass-c-789", KdfParams::interactive()).unwrap();
+
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle_a.vault_kdf_salt, 10)
+        .unwrap();
+    storage
+        .set_sync_state("vault_key_check", &bundle_a.vault_key_check, 10)
+        .unwrap();
+
+    let item_id = "01JFOREIGNITEM00000000001";
+    let enc_b =
+        encrypt_inline_item(&bundle_b.vmk, "vk_1", item_id, "Foreign", Some("Body")).unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(item_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: enc_b.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc_b.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            20,
+        )
+        .unwrap();
+
+    let verify_err = storage.verify_vault_rekeyable(&bundle_a.vmk).unwrap_err();
+    assert!(matches!(verify_err, StorageError::Conflict(_)));
+
+    let rotate_err = storage
+        .rotate_vault_key_and_credentials(
+            &bundle_a.vmk,
+            &bundle_c.vmk,
+            &[
+                ("vault_kdf_salt", &bundle_c.vault_kdf_salt),
+                ("vault_key_check", &bundle_c.vault_key_check),
+            ],
+            "owner",
+            30,
+        )
+        .unwrap_err();
+    assert!(matches!(rotate_err, StorageError::Conflict(_)));
+    assert_eq!(
+        storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
+        Some(bundle_a.vault_kdf_salt.as_str())
+    );
+}

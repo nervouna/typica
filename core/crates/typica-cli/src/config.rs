@@ -59,6 +59,7 @@ impl From<typica_storage::StorageError> for CliError {
     fn from(err: typica_storage::StorageError) -> Self {
         match err {
             typica_storage::StorageError::Unauthorized(msg) => Self::Auth(msg),
+            typica_storage::StorageError::Conflict(msg) => Self::Conflict(msg),
             other => Self::Storage(other),
         }
     }
