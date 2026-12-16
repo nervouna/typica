@@ -62,6 +62,8 @@ jobs:
         run: cd core && cargo build -p typica-cli
       - name: Run live backend-to-CLI E2E suite
         run: node --test scripts/tests/e2e-sync-mcp.test.mjs
+      - name: Run live HTTP MCP, shares, PATs, and revisions/graph E2E suite
+        run: node --test scripts/tests/e2e-http-mcp-shares.test.mjs
 
   apple-native:
     name: Apple Native (macOS)
