@@ -1166,6 +1166,8 @@ export function validateReleaseWorkflow(repoRoot) {
     { pattern: /keytool\s+-genkeypair/, message: "release.yml must generate an ephemeral keystore when ANDROID_KEYSTORE_BASE64 is absent" },
     { pattern: /apksigner/, message: "release.yml must locate apksigner for Android release APKs" },
     { pattern: /(?:apksigner|"\$APKSIGNER")\s+sign\b/, message: "release.yml must sign Android release APKs with apksigner" },
+    { pattern: /--v4-signing-enabled\s+false/, message: "release.yml must pass --v4-signing-enabled false to apksigner sign" },
+    { pattern: /rm\s+-f[^\n]*\.idsig/, message: "release.yml must clean up any apksigner .idsig sidecar files" },
     { pattern: /(?:apksigner|"\$APKSIGNER")\s+verify\b/, message: "release.yml must verify signed Android release APKs with apksigner" },
     { pattern: /windows\/scripts\/build-rust-ffi\.ps1\s+-Configuration\s+Release/, message: "release.yml must build Windows Rust FFI in Release configuration" },
     { pattern: /Typica\.App\.csproj\s+-c\s+Release\s+-p:Platform=x64/, message: "release.yml must build WinUI 3 x64 Release package" },
@@ -1196,6 +1198,10 @@ export function validateReleaseWorkflow(repoRoot) {
     {
       pattern: /publish-release:[\s\S]*?actions\/checkout/,
       message: "release.yml publish-release job must not run actions/checkout",
+    },
+    {
+      pattern: /(?:"\$APKSIGNER"|apksigner)\s+sign(?:[^\n]*\\\r?\n)*[^\n]*--out\s+"?\$OUT_APK"?/,
+      message: "release.yml must stage apksigner output outside dist/ instead of --out $OUT_APK",
     },
   ];
 

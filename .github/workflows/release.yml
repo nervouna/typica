@@ -299,6 +299,8 @@ jobs:
           fi
           ZIPALIGN="$(find "$SDK_ROOT/build-tools" -name zipalign -type f | sort -V | tail -n 1)"
           ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
+          SIGNED_APK="$RUNNER_TEMP/app-release-signed.apk"
+          rm -f "$ALIGNED_APK" "$SIGNED_APK" "${SIGNED_APK}.idsig" "${OUT_APK}.idsig"
           if [ -n "$ZIPALIGN" ]; then
             "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
           else
@@ -312,11 +314,12 @@ jobs:
             RELEASE_KEYSTORE="$RUNNER_TEMP/release.keystore"
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RELEASE_KEYSTORE"
             "$APKSIGNER" sign \
+              --v4-signing-enabled false \
               --ks "$RELEASE_KEYSTORE" \
               --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
               --key-pass "env:ANDROID_KEY_PASSWORD" \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
-              --out "$OUT_APK" \
+              --out "$SIGNED_APK" \
               "$ALIGNED_APK"
             rm -f "$RELEASE_KEYSTORE"
           elif [ "$SHOULD_PUBLISH" = "true" ]; then
@@ -337,15 +340,18 @@ jobs:
               -validity 365 \
               -dname "CN=Typica CI, O=Typica, C=US"
             "$APKSIGNER" sign \
+              --v4-signing-enabled false \
               --ks "$EPHEMERAL_KEYSTORE" \
               --ks-type PKCS12 \
               --ks-pass "pass:$EPHEMERAL_PASS" \
               --key-pass "pass:$EPHEMERAL_PASS" \
               --ks-key-alias typica-release \
-              --out "$OUT_APK" \
+              --out "$SIGNED_APK" \
               "$ALIGNED_APK"
             rm -f "$EPHEMERAL_KEYSTORE"
           fi
+          rm -f "${SIGNED_APK}.idsig" "${OUT_APK}.idsig"
+          mv "$SIGNED_APK" "$OUT_APK"
           "$APKSIGNER" verify --verbose "$OUT_APK"
           (cd dist && sha256sum "typica-android-${VERSION}.apk" > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
           node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "android-apk"
