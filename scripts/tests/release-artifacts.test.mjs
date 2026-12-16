@@ -29,7 +29,8 @@ function createTarBuffer(entries) {
       throw new Error(`tar entry name too long for test helper: ${entry.name}`);
     }
     nameBytes.copy(header, 0);
-    header.write("0000755\0", 100, 8, "ascii");
+    const modeOctal = (entry.mode ?? 0o755).toString(8).padStart(7, "0");
+    header.write(`${modeOctal}\0`, 100, 8, "ascii");
     header.write("0000000\0", 108, 8, "ascii");
     header.write("0000000\0", 116, 8, "ascii");
     header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
@@ -225,10 +226,32 @@ function writeChecksums(dir, fileNames) {
   fs.writeFileSync(path.join(dir, "SHA256SUMS.txt"), `${lines.join("\n")}\n`, "utf8");
 }
 
+function makeMockCliScript(version = "0.1.0", { serverName = "typica", helpText = "Typica personal knowledge & media CLI", exitCode = 0 } = {}) {
+  const safeHelp = helpText.replace(/'/g, "'\"'\"'");
+  return Buffer.from(
+    [
+      "#!/bin/sh",
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "--help" ]; then',
+      `    printf '%s\\nUsage: typica [OPTIONS] <COMMAND>\\n' '${safeHelp}'`,
+      `    exit ${exitCode}`,
+      "  fi",
+      "done",
+      "while IFS= read -r line; do",
+      '  [ -z "$line" ] && continue',
+      `  printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"${serverName}","version":"${version}"}}}\\n'`,
+      "done",
+      `exit ${exitCode}`,
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+}
+
 function buildCompleteDistDir(dir, version = "0.1.0", overrides = {}) {
   const artifacts = {
     "typica-cli-macos-arm64.tar.gz": createTarGzBuffer([
-      { name: "typica", data: Buffer.from("macos-cli-bin") },
+      { name: "typica", data: makeMockCliScript(version) },
       {
         name: "release-manifest.json",
         data: manifestJson("cli-macos", version, "typica-cli", "arm64", ["typica"]),
@@ -245,7 +268,7 @@ function buildCompleteDistDir(dir, version = "0.1.0", overrides = {}) {
       },
     ]),
     "typica-cli-linux-x86_64.tar.gz": createTarGzBuffer([
-      { name: "typica", data: Buffer.from("linux-cli-bin") },
+      { name: "typica", data: makeMockCliScript(version) },
       {
         name: "release-manifest.json",
         data: manifestJson("cli-linux", version, "typica-cli", "x86_64", ["typica"]),
@@ -324,7 +347,7 @@ test("verifyReleaseArtifacts supports single-target local packaging and rejects 
   const dir = makeTempDir("typica-rel-partial-");
   try {
     const buf = createTarGzBuffer([
-      { name: "typica", data: Buffer.from("cli-bin") },
+      { name: "typica", data: makeMockCliScript("0.1.0") },
       {
         name: "release-manifest.json",
         data: manifestJson("cli-macos", "0.1.0", "typica-cli", "arm64", ["typica"]),
@@ -627,6 +650,26 @@ test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and 
       mutate: (yml) => yml.replace("persist-credentials: false", "fetch-depth: 1"),
       expectedText: "persist-credentials",
     },
+    {
+      name: "missing chmod +x on staged macOS CLI binary",
+      mutate: (yml) => yml.replace("chmod +x stage/cli/typica\n", ""),
+      expectedText: "chmod +x",
+    },
+    {
+      name: "missing Info.plist bundle identifier",
+      mutate: (yml) => yml.replace("io.damao.typica", "io.example.other"),
+      expectedText: "io.damao.typica",
+    },
+    {
+      name: "missing macOS package verification step",
+      mutate: (yml) => yml.replace('--targets "cli-macos,apple-macos"', '--targets "apple-macos"'),
+      expectedText: "cli-macos,apple-macos",
+    },
+    {
+      name: "missing Linux package verification step",
+      mutate: (yml) => yml.replace('--targets "cli-linux,linux-app"', '--targets "linux-app"'),
+      expectedText: "cli-linux,linux-app",
+    },
   ];
 
   for (const item of mutations) {
@@ -645,5 +688,331 @@ test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and 
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  }
+});
+
+test("verifyReleaseArtifacts executes live CLI --help and mcp --stdio initialize smoke on host-matching archive", { skip: process.platform === "win32" }, () => {
+  const isMac = process.platform === "darwin";
+  const hostTarget = isMac ? "cli-macos" : "cli-linux";
+  const hostArch = isMac
+    ? (process.arch === "arm64" ? "arm64" : "x86_64")
+    : (process.arch === "arm64" ? "aarch64" : "x86_64");
+  const fileName = isMac ? `typica-cli-macos-${hostArch}.tar.gz` : `typica-cli-linux-${hostArch}.tar.gz`;
+
+  const dirOk = makeTempDir("typica-rel-smoke-ok-");
+  try {
+    const markerPath = path.join(dirOk, "smoke-invoked.log");
+    const script = Buffer.from(
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> '${markerPath}'`,
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "--help" ]; then',
+        '    echo "Typica personal knowledge & media CLI"',
+        "    exit 0",
+        "  fi",
+        "done",
+        "while IFS= read -r line; do",
+        '  [ -z "$line" ] && continue',
+        '  printf \'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"typica","version":"0.1.0"}}}\\n\'',
+        "done",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(dirOk, fileName),
+      createTarGzBuffer([
+        { name: "typica", data: script, mode: 0o755 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson(hostTarget, "0.1.0", "typica-cli", hostArch, ["typica"]),
+        },
+      ]),
+    );
+    writeChecksums(dirOk, [fileName]);
+    const res = verifyReleaseArtifacts({
+      dir: dirOk,
+      version: "0.1.0",
+      targets: [hostTarget],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, true, res.errors.join("\n"));
+    assert.ok(res.smokedTargets.includes(hostTarget), `expected smokedTargets to include ${hostTarget}`);
+    const log = fs.readFileSync(markerPath, "utf8");
+    assert.match(log, /--help/);
+    assert.match(log, /mcp --stdio/);
+  } finally {
+    fs.rmSync(dirOk, { recursive: true, force: true });
+  }
+
+  const dirBadServer = makeTempDir("typica-rel-smoke-bad-");
+  try {
+    fs.writeFileSync(
+      path.join(dirBadServer, fileName),
+      createTarGzBuffer([
+        { name: "typica", data: makeMockCliScript("0.1.0", { serverName: "wrong-server" }), mode: 0o755 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson(hostTarget, "0.1.0", "typica-cli", hostArch, ["typica"]),
+        },
+      ]),
+    );
+    writeChecksums(dirBadServer, [fileName]);
+    const res = verifyReleaseArtifacts({
+      dir: dirBadServer,
+      version: "0.1.0",
+      targets: [hostTarget],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("serverInfo")), res.errors.join("\n"));
+  } finally {
+    fs.rmSync(dirBadServer, { recursive: true, force: true });
+  }
+
+  const dirBadHelp = makeTempDir("typica-rel-smoke-help-");
+  try {
+    fs.writeFileSync(
+      path.join(dirBadHelp, fileName),
+      createTarGzBuffer([
+        { name: "typica", data: makeMockCliScript("0.1.0", { exitCode: 2 }), mode: 0o755 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson(hostTarget, "0.1.0", "typica-cli", hostArch, ["typica"]),
+        },
+      ]),
+    );
+    writeChecksums(dirBadHelp, [fileName]);
+    const res = verifyReleaseArtifacts({
+      dir: dirBadHelp,
+      version: "0.1.0",
+      targets: [hostTarget],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("--help") || e.includes("smoke")), res.errors.join("\n"));
+  } finally {
+    fs.rmSync(dirBadHelp, { recursive: true, force: true });
+  }
+});
+
+test("verifyReleaseArtifacts skips live smoke on non-host OS/arch CLI archives", () => {
+  const dir = makeTempDir("typica-rel-cross-");
+  try {
+    const fileName = "typica-cli-linux-x86_64.tar.gz";
+    fs.writeFileSync(
+      path.join(dir, fileName),
+      createTarGzBuffer([
+        { name: "typica", data: Buffer.from("non-host-elf-placeholder"), mode: 0o755 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson("cli-linux", "0.1.0", "typica-cli", "x86_64", ["typica"]),
+        },
+      ]),
+    );
+    writeChecksums(dir, [fileName]);
+    const res = verifyReleaseArtifacts({
+      dir,
+      version: "0.1.0",
+      targets: ["cli-linux"],
+      platform: "darwin",
+      hostArch: "arm64",
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, true, res.errors.join("\n"));
+    assert.deepEqual(res.smokedTargets, []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verifyReleaseArtifacts rejects non-executable binaries, missing release-manifest.json, bad Info.plist, and path traversal", () => {
+  const dirNonExec = makeTempDir("typica-rel-nonexec-");
+  try {
+    buildCompleteDistDir(dirNonExec, "0.1.0", {
+      "typica-cli-macos-arm64.tar.gz": createTarGzBuffer([
+        { name: "typica", data: makeMockCliScript("0.1.0"), mode: 0o644 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson("cli-macos", "0.1.0", "typica-cli", "arm64", ["typica"]),
+        },
+      ]),
+      "typica-apple-macos-arm64.tar.gz": createTarGzBuffer([
+        { name: "Typica.app/Contents/MacOS/TypicaApp", data: Buffer.from("macos-app-bin"), mode: 0o644 },
+        { name: "Typica.app/Contents/Info.plist", data: buildApplePlist("0.1.0") },
+        {
+          name: "release-manifest.json",
+          data: manifestJson("apple-macos", "0.1.0", "Typica", "arm64", [
+            "Typica.app/Contents/MacOS/TypicaApp",
+          ]),
+        },
+      ]),
+      "typica-linux-x86_64.tar.gz": createTarGzBuffer([
+        { name: "typica-linux-app", data: Buffer.from("linux-gtk-bin"), mode: 0o644 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson("linux-app", "0.1.0", "typica-linux-app", "x86_64", [
+            "typica-linux-app",
+          ]),
+        },
+      ]),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirNonExec,
+      version: "0.1.0",
+      requireAll: true,
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("non-executable") && e.includes("typica")));
+    assert.ok(res.errors.some((e) => e.includes("non-executable") && e.includes("TypicaApp")));
+    assert.ok(res.errors.some((e) => e.includes("non-executable") && e.includes("typica-linux-app")));
+  } finally {
+    fs.rmSync(dirNonExec, { recursive: true, force: true });
+  }
+
+  const dirNoManifest = makeTempDir("typica-rel-nomanifest-");
+  try {
+    buildCompleteDistDir(dirNoManifest, "0.1.0", {
+      "typica-cli-linux-x86_64.tar.gz": createTarGzBuffer([
+        { name: "typica", data: makeMockCliScript("0.1.0"), mode: 0o755 },
+      ]),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirNoManifest,
+      version: "0.1.0",
+      targets: ["cli-linux"],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("release-manifest.json")));
+  } finally {
+    fs.rmSync(dirNoManifest, { recursive: true, force: true });
+  }
+
+  const dirBadPlist = makeTempDir("typica-rel-badplist-");
+  try {
+    const badPlist = buildApplePlist("0.1.0").replace("io.damao.typica", "com.evil.spoof");
+    buildCompleteDistDir(dirBadPlist, "0.1.0", {
+      "typica-apple-macos-arm64.tar.gz": createTarGzBuffer([
+        { name: "Typica.app/Contents/MacOS/TypicaApp", data: Buffer.from("macos-app-bin"), mode: 0o755 },
+        { name: "Typica.app/Contents/Info.plist", data: badPlist },
+        {
+          name: "release-manifest.json",
+          data: manifestJson("apple-macos", "0.1.0", "Typica", "arm64", [
+            "Typica.app/Contents/MacOS/TypicaApp",
+          ]),
+        },
+      ]),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirBadPlist,
+      version: "0.1.0",
+      targets: ["apple-macos"],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("CFBundleIdentifier")));
+  } finally {
+    fs.rmSync(dirBadPlist, { recursive: true, force: true });
+  }
+
+  const dirTraversal = makeTempDir("typica-rel-traversal-");
+  try {
+    buildCompleteDistDir(dirTraversal, "0.1.0", {
+      "typica-cli-linux-x86_64.tar.gz": createTarGzBuffer([
+        { name: "../escaped", data: Buffer.from("bad"), mode: 0o755 },
+        { name: "typica", data: makeMockCliScript("0.1.0"), mode: 0o755 },
+        {
+          name: "release-manifest.json",
+          data: manifestJson("cli-linux", "0.1.0", "typica-cli", "x86_64", ["typica"]),
+        },
+      ]),
+    });
+    const res = verifyReleaseArtifacts({
+      dir: dirTraversal,
+      version: "0.1.0",
+      targets: ["cli-linux"],
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(res.ok, false);
+    assert.ok(res.errors.some((e) => e.includes("unsafe")));
+  } finally {
+    fs.rmSync(dirTraversal, { recursive: true, force: true });
+  }
+});
+
+test("verifyReleaseArtifacts validates extracted staging directories with live CLI smoke and rejects missing manifests or non-executable binaries", { skip: process.platform === "win32" }, () => {
+  const isMac = process.platform === "darwin";
+  const hostTarget = isMac ? "cli-macos" : "cli-linux";
+  const hostArch = isMac
+    ? (process.arch === "arm64" ? "arm64" : "x86_64")
+    : (process.arch === "arm64" ? "aarch64" : "x86_64");
+
+  const stageCli = makeTempDir("typica-stage-cli-");
+  try {
+    fs.writeFileSync(path.join(stageCli, "typica"), makeMockCliScript("0.1.0"), { mode: 0o755 });
+    fs.writeFileSync(
+      path.join(stageCli, "release-manifest.json"),
+      manifestJson(hostTarget, "0.1.0", "typica-cli", hostArch, ["typica"]),
+    );
+
+    const okViaStage = verifyReleaseArtifacts({
+      stageDir: stageCli,
+      version: "0.1.0",
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(okViaStage.ok, true, okViaStage.errors.join("\n"));
+    assert.ok(okViaStage.smokedTargets.includes(hostTarget));
+
+    const okViaDir = verifyReleaseArtifacts({
+      dir: stageCli,
+      version: "0.1.0",
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(okViaDir.ok, true, okViaDir.errors.join("\n"));
+    assert.ok(okViaDir.smokedTargets.includes(hostTarget));
+
+    fs.chmodSync(path.join(stageCli, "typica"), 0o644);
+    const nonExec = verifyReleaseArtifacts({
+      stageDir: stageCli,
+      version: "0.1.0",
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(nonExec.ok, false);
+    assert.ok(nonExec.errors.some((e) => e.includes("non-executable")));
+
+    fs.chmodSync(path.join(stageCli, "typica"), 0o755);
+    fs.unlinkSync(path.join(stageCli, "release-manifest.json"));
+    const noManifest = verifyReleaseArtifacts({
+      stageDir: stageCli,
+      version: "0.1.0",
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(noManifest.ok, false);
+    assert.ok(noManifest.errors.some((e) => e.includes("release-manifest.json")));
+  } finally {
+    fs.rmSync(stageCli, { recursive: true, force: true });
+  }
+
+  const stageApple = makeTempDir("typica-stage-apple-");
+  try {
+    const macOsDir = path.join(stageApple, "Typica.app", "Contents", "MacOS");
+    fs.mkdirSync(macOsDir, { recursive: true });
+    fs.writeFileSync(path.join(macOsDir, "TypicaApp"), Buffer.from("macos-app-bin"), { mode: 0o755 });
+    fs.writeFileSync(path.join(stageApple, "Typica.app", "Contents", "Info.plist"), buildApplePlist("0.1.0"));
+    fs.writeFileSync(
+      path.join(stageApple, "release-manifest.json"),
+      manifestJson("apple-macos", "0.1.0", "Typica", "arm64", ["Typica.app/Contents/MacOS/TypicaApp"]),
+    );
+    const okApple = verifyReleaseArtifacts({
+      stageDir: stageApple,
+      version: "0.1.0",
+      repoRoot: REPO_ROOT,
+    });
+    assert.equal(okApple.ok, true, okApple.errors.join("\n"));
+  } finally {
+    fs.rmSync(stageApple, { recursive: true, force: true });
   }
 });

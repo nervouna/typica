@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
@@ -106,6 +108,33 @@ function baseSemver(version) {
   return normalized.slice(0, end);
 }
 
+const HOST_CLI_ARCH_MAP = {
+  darwin: { target: "cli-macos", arches: { arm64: ["arm64"], x64: ["x86_64"] } },
+  linux: { target: "cli-linux", arches: { x64: ["x86_64"], arm64: ["aarch64", "arm64"] } },
+  win32: { target: "cli-windows", arches: { x64: ["x64"], arm64: ["arm64"] } },
+};
+
+function isUnsafeArchivePath(rawName) {
+  if (!rawName || rawName.includes("\0")) {
+    return true;
+  }
+  const slashNormalized = rawName.replace(/\\/g, "/");
+  if (slashNormalized.startsWith("/") || /^[A-Za-z]:/.test(slashNormalized)) {
+    return true;
+  }
+  const parts = slashNormalized.split("/").filter((p) => p.length > 0 && p !== ".");
+  return parts.some((p) => p === "..");
+}
+
+function matchesHostCli(target, arch, platform = process.platform, hostArch = process.arch) {
+  const hostSpec = HOST_CLI_ARCH_MAP[platform];
+  if (!hostSpec || hostSpec.target !== target) {
+    return false;
+  }
+  const allowedArches = hostSpec.arches[hostArch] ?? [];
+  return allowedArches.includes(arch);
+}
+
 function normalizeEntryName(name) {
   return name.replace(/\\/g, "/").replace(/^\.\//, "");
 }
@@ -187,6 +216,11 @@ export function parseTarGz(filePath) {
     }
 
     const namePart = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    const modeRaw = header.subarray(100, 108).toString("ascii").replace(/\0.*$/, "").trim();
+    const mode = modeRaw === "" ? 0 : Number.parseInt(modeRaw, 8);
+    if (!Number.isFinite(mode) || mode < 0) {
+      throw new Error(`Invalid tar entry mode at offset ${offset}`);
+    }
     const prefixPart = header.subarray(345, 500).toString("utf8").replace(/\0.*$/, "");
     const sizeRaw = header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim();
     const size = sizeRaw === "" ? 0 : Number.parseInt(sizeRaw, 8);
@@ -221,6 +255,9 @@ export function parseTarGz(filePath) {
 
     const combinedName = paxPath ?? (prefixPart ? `${prefixPart}/${namePart}` : namePart);
     paxPath = null;
+    if (combinedName && isUnsafeArchivePath(combinedName)) {
+      throw new Error(`unsafe archive entry path: ${combinedName}`);
+    }
     const normalizedName = normalizeEntryName(combinedName);
     if (!normalizedName || typeflag === "5" || typeflag === "g") {
       continue;
@@ -229,6 +266,7 @@ export function parseTarGz(filePath) {
       entries.set(normalizedName, {
         name: normalizedName,
         size,
+        mode,
         readData: () => Buffer.from(payload),
       });
     }
@@ -286,6 +324,9 @@ function parseZipBuffer(buf) {
     const commentLen = buf.readUInt16LE(pos + 32);
     const localHeaderOffset = buf.readUInt32LE(pos + 42);
     const rawName = buf.toString("utf8", pos + 46, pos + 46 + nameLen);
+    if (rawName && isUnsafeArchivePath(rawName)) {
+      throw new Error(`unsafe archive entry path: ${rawName}`);
+    }
     const normalizedName = normalizeEntryName(rawName);
     pos += 46 + nameLen + extraLen + commentLen;
 
@@ -448,12 +489,206 @@ function extractPlistString(plistXml, key) {
   return match ? match[1].trim() : null;
 }
 
-function verifySingleArtifact(dir, fileName, expectedVersion) {
+function verifyApplePlist(plistText, expectedVersion, sourceLabel) {
+  const errors = [];
+  const bundleId = extractPlistString(plistText, "CFBundleIdentifier");
+  const bundleExe = extractPlistString(plistText, "CFBundleExecutable");
+  const shortVer = extractPlistString(plistText, "CFBundleShortVersionString");
+  const pkgType = extractPlistString(plistText, "CFBundlePackageType");
+  const bundleVer = extractPlistString(plistText, "CFBundleVersion");
+  if (bundleId !== "io.damao.typica") {
+    errors.push(`Info.plist CFBundleIdentifier mismatch in ${sourceLabel}: expected io.damao.typica, got ${bundleId}`);
+  }
+  if (bundleExe !== "TypicaApp") {
+    errors.push(`Info.plist CFBundleExecutable mismatch in ${sourceLabel}: expected TypicaApp, got ${bundleExe}`);
+  }
+  if (shortVer !== expectedVersion) {
+    errors.push(
+      `Info.plist CFBundleShortVersionString mismatch in ${sourceLabel}: expected ${expectedVersion}, got ${shortVer}`,
+    );
+  }
+  if (pkgType !== null && pkgType !== "APPL") {
+    errors.push(`Info.plist CFBundlePackageType mismatch in ${sourceLabel}: expected APPL, got ${pkgType}`);
+  }
+  if (bundleVer !== null && bundleVer !== expectedVersion) {
+    errors.push(`Info.plist CFBundleVersion mismatch in ${sourceLabel}: expected ${expectedVersion}, got ${bundleVer}`);
+  }
+  return errors;
+}
+
+function verifyReleaseManifest(rawText, rule, expectedArch, expectedVersion, sourceLabel) {
+  const errors = [];
+  let manifest;
+  try {
+    manifest = JSON.parse(rawText);
+  } catch (err) {
+    return { manifest: null, errors: [`invalid release-manifest.json in ${sourceLabel}: ${err.message}`] };
+  }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return { manifest: null, errors: [`invalid release-manifest.json in ${sourceLabel}: expected JSON object`] };
+  }
+  if (manifest.target !== rule.target) {
+    errors.push(`manifest target mismatch in ${sourceLabel}: expected ${rule.target}, got ${manifest.target}`);
+  }
+  if (normalizeVersion(manifest.version) !== expectedVersion) {
+    errors.push(
+      `version mismatch in ${sourceLabel} release-manifest.json: expected ${expectedVersion}, got ${manifest.version}`,
+    );
+  }
+  if (manifest.package !== rule.expectedPackage) {
+    errors.push(
+      `manifest package mismatch in ${sourceLabel}: expected ${rule.expectedPackage}, got ${manifest.package}`,
+    );
+  }
+  if (expectedArch && manifest.arch !== expectedArch) {
+    errors.push(`manifest arch mismatch in ${sourceLabel}: expected ${expectedArch}, got ${manifest.arch}`);
+  }
+  if (!expectedArch && (typeof manifest.arch !== "string" || manifest.arch.length === 0)) {
+    errors.push(`manifest arch missing in ${sourceLabel}`);
+  }
+  const listedBinaries = Array.isArray(manifest.binaries) ? manifest.binaries : [];
+  for (const reqBin of rule.requiredBinaries) {
+    if (!listedBinaries.includes(reqBin)) {
+      errors.push(`release-manifest.json in ${sourceLabel} missing binary declaration ${reqBin}`);
+    }
+  }
+  return { manifest, errors };
+}
+
+function extractEntriesToDir(entries, destDir) {
+  for (const [name, entry] of entries.entries()) {
+    if (isUnsafeArchivePath(name)) {
+      throw new Error(`unsafe archive entry path: ${name}`);
+    }
+    const targetPath = path.join(destDir, ...name.split("/"));
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, entry.readData());
+    if (typeof entry.mode === "number") {
+      fs.chmodSync(targetPath, entry.mode & 0o777);
+    }
+  }
+}
+
+function runCliSmokeProbe(binPath, expectedVersion, label) {
+  const errors = [];
+  const probeHome = fs.mkdtempSync(path.join(os.tmpdir(), "typica-cli-smoke-env-"));
+  try {
+    const configDir = path.join(probeHome, "config");
+    const dbPath = path.join(probeHome, "typica.db");
+    const blobsDir = path.join(probeHome, "blobs");
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(blobsDir, { recursive: true });
+    const env = {
+      ...process.env,
+      HOME: probeHome,
+      XDG_CONFIG_HOME: configDir,
+      TYPICA_CONFIG_DIR: configDir,
+      TYPICA_DB: dbPath,
+      TYPICA_BLOBS_DIR: blobsDir,
+    };
+
+    let helpOut = "";
+    try {
+      helpOut = execFileSync(binPath, ["--help"], {
+        cwd: probeHome,
+        env,
+        encoding: "utf8",
+        timeout: 15000,
+      });
+    } catch (err) {
+      const detail = err.stderr ? `${err.message}: ${String(err.stderr).trim()}` : err.message;
+      errors.push(`CLI smoke --help failed for ${label}: ${detail}`);
+      return errors;
+    }
+    if (!helpOut || !/typica/i.test(helpOut)) {
+      errors.push(`CLI smoke --help returned unexpected output for ${label}`);
+      return errors;
+    }
+
+    const initReq = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "typica-release-smoke", version: expectedVersion },
+      },
+    };
+    let mcpOut = "";
+    try {
+      mcpOut = execFileSync(
+        binPath,
+        ["--config-dir", configDir, "--db", dbPath, "--blobs-dir", blobsDir, "mcp", "--stdio"],
+        {
+          cwd: probeHome,
+          env,
+          input: `${JSON.stringify(initReq)}\n`,
+          encoding: "utf8",
+          timeout: 15000,
+        },
+      );
+    } catch (err) {
+      const detail = err.stderr ? `${err.message}: ${String(err.stderr).trim()}` : err.message;
+      errors.push(`CLI smoke mcp --stdio initialize failed for ${label}: ${detail}`);
+      return errors;
+    }
+
+    let initResp = null;
+    for (const rawLine of mcpOut.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) {
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && parsed.id === 1) {
+          initResp = parsed;
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+    if (!initResp || initResp.jsonrpc !== "2.0" || initResp.error || !initResp.result) {
+      errors.push(`CLI smoke mcp --stdio initialize returned invalid JSON-RPC response for ${label}`);
+      return errors;
+    }
+    const serverInfo = initResp.result.serverInfo;
+    if (!serverInfo || typeof serverInfo !== "object") {
+      errors.push(`CLI smoke mcp --stdio initialize missing serverInfo for ${label}`);
+      return errors;
+    }
+    if (serverInfo.name !== "typica") {
+      errors.push(
+        `CLI smoke mcp --stdio serverInfo.name mismatch for ${label}: expected typica, got ${serverInfo.name}`,
+      );
+    }
+    if (typeof serverInfo.version !== "string" || serverInfo.version.length === 0) {
+      errors.push(`CLI smoke mcp --stdio serverInfo.version missing for ${label}`);
+    } else if (baseSemver(serverInfo.version) !== baseSemver(expectedVersion)) {
+      errors.push(
+        `CLI smoke mcp --stdio serverInfo.version mismatch for ${label}: expected ${baseSemver(expectedVersion)}, got ${serverInfo.version}`,
+      );
+    }
+  } finally {
+    fs.rmSync(probeHome, { recursive: true, force: true });
+  }
+  return errors;
+}
+
+function verifySingleArtifact(
+  dir,
+  fileName,
+  expectedVersion,
+  { smoke = true, checksumValid = true, platform = process.platform, hostArch = process.arch } = {},
+) {
   const errors = [];
   const classified = classifyArtifact(fileName);
   if (!classified) {
     return {
       target: null,
+      smoked: false,
       errors: [`unrecognized release artifact: ${fileName}`],
     };
   }
@@ -472,6 +707,7 @@ function verifySingleArtifact(dir, fileName, expectedVersion) {
   } catch (err) {
     return {
       target: rule.target,
+      smoked: false,
       errors: [`corrupt archive ${fileName}: ${err.message}`],
     };
   }
@@ -479,6 +715,12 @@ function verifySingleArtifact(dir, fileName, expectedVersion) {
   for (const reqFile of rule.requiredFiles) {
     if (!entries.has(reqFile)) {
       errors.push(`missing required entry ${reqFile} in ${fileName}`);
+    } else if (rule.format === "zip") {
+      try {
+        entries.get(reqFile).readData();
+      } catch (err) {
+        errors.push(`corrupt entry ${reqFile} in ${fileName}: ${err.message}`);
+      }
     }
   }
 
@@ -486,6 +728,11 @@ function verifySingleArtifact(dir, fileName, expectedVersion) {
     const entry = entries.get(binPath);
     if (entry && entry.size <= 0) {
       errors.push(`empty binary ${binPath} in ${fileName}`);
+    }
+    if (entry && rule.format === "targz" && (entry.mode & 0o111) === 0) {
+      errors.push(
+        `non-executable binary ${binPath} in ${fileName} (mode 0${(entry.mode & 0o777).toString(8)})`,
+      );
     }
   }
 
@@ -504,79 +751,187 @@ function verifySingleArtifact(dir, fileName, expectedVersion) {
 
   if (rule.target === "apple-macos" && entries.has("Typica.app/Contents/Info.plist")) {
     const plistText = entries.get("Typica.app/Contents/Info.plist").readData().toString("utf8");
-    const bundleId = extractPlistString(plistText, "CFBundleIdentifier");
-    const bundleExe = extractPlistString(plistText, "CFBundleExecutable");
-    const shortVer = extractPlistString(plistText, "CFBundleShortVersionString");
-    if (bundleId !== "io.damao.typica") {
-      errors.push(`Info.plist CFBundleIdentifier mismatch in ${fileName}: expected io.damao.typica, got ${bundleId}`);
-    }
-    if (bundleExe !== "TypicaApp") {
-      errors.push(`Info.plist CFBundleExecutable mismatch in ${fileName}: expected TypicaApp, got ${bundleExe}`);
-    }
-    if (shortVer !== expectedVersion) {
-      errors.push(
-        `Info.plist CFBundleShortVersionString mismatch in ${fileName}: expected ${expectedVersion}, got ${shortVer}`,
-      );
-    }
+    errors.push(...verifyApplePlist(plistText, expectedVersion, fileName));
   }
 
+  let manifest = null;
   if (entries.has("release-manifest.json")) {
-    let manifest;
-    try {
-      manifest = JSON.parse(entries.get("release-manifest.json").readData().toString("utf8"));
-    } catch (err) {
-      errors.push(`invalid release-manifest.json in ${fileName}: ${err.message}`);
-      manifest = null;
-    }
+    const manifestRes = verifyReleaseManifest(
+      entries.get("release-manifest.json").readData().toString("utf8"),
+      rule,
+      match[1] ?? null,
+      expectedVersion,
+      fileName,
+    );
+    manifest = manifestRes.manifest;
+    errors.push(...manifestRes.errors);
+  }
 
-    if (manifest && typeof manifest === "object") {
-      if (manifest.target !== rule.target) {
-        errors.push(`manifest target mismatch in ${fileName}: expected ${rule.target}, got ${manifest.target}`);
+  let smoked = false;
+  const archiveArch = match[1] ?? manifest?.arch ?? null;
+  if (
+    smoke &&
+    checksumValid &&
+    errors.length === 0 &&
+    matchesHostCli(rule.target, archiveArch, platform, hostArch)
+  ) {
+    const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), "typica-smoke-extract-"));
+    try {
+      extractEntriesToDir(entries, extractDir);
+      const binPath = path.join(extractDir, ...rule.requiredBinaries[0].split("/"));
+      const smokeErrors = runCliSmokeProbe(binPath, expectedVersion, fileName);
+      errors.push(...smokeErrors);
+      if (smokeErrors.length === 0) {
+        smoked = true;
       }
-      if (normalizeVersion(manifest.version) !== expectedVersion) {
-        errors.push(
-          `version mismatch in ${fileName} release-manifest.json: expected ${expectedVersion}, got ${manifest.version}`,
-        );
-      }
-      if (manifest.package !== rule.expectedPackage) {
-        errors.push(
-          `manifest package mismatch in ${fileName}: expected ${rule.expectedPackage}, got ${manifest.package}`,
-        );
-      }
-      if (match[1] && manifest.arch !== match[1]) {
-        errors.push(`manifest arch mismatch in ${fileName}: expected ${match[1]}, got ${manifest.arch}`);
-      }
-      const listedBinaries = Array.isArray(manifest.binaries) ? manifest.binaries : [];
-      for (const reqBin of rule.requiredBinaries) {
-        if (!listedBinaries.includes(reqBin)) {
-          errors.push(`release-manifest.json in ${fileName} missing binary declaration ${reqBin}`);
-        }
-      }
+    } catch (err) {
+      errors.push(`failed to extract ${fileName} for live smoke: ${err.message}`);
+    } finally {
+      fs.rmSync(extractDir, { recursive: true, force: true });
     }
   }
 
   return {
     target: rule.target,
+    smoked,
     errors,
   };
 }
 
+function verifyStagingDirectory(
+  stageDir,
+  expectedVersion,
+  { smoke = true, platform = process.platform, hostArch = process.arch } = {},
+) {
+  const errors = [];
+  if (!stageDir || !fs.existsSync(stageDir) || !fs.statSync(stageDir).isDirectory()) {
+    return {
+      target: null,
+      smoked: false,
+      errors: [`staging directory does not exist: ${stageDir}`],
+    };
+  }
+
+  const manifestPath = path.join(stageDir, "release-manifest.json");
+  if (!fs.existsSync(manifestPath) || !fs.statSync(manifestPath).isFile()) {
+    return {
+      target: null,
+      smoked: false,
+      errors: [`missing release-manifest.json in staging directory ${stageDir}`],
+    };
+  }
+
+  let rawManifestText;
+  let parsedTarget = null;
+  try {
+    rawManifestText = fs.readFileSync(manifestPath, "utf8");
+    const parsed = JSON.parse(rawManifestText);
+    parsedTarget = parsed?.target ?? null;
+  } catch (err) {
+    return {
+      target: null,
+      smoked: false,
+      errors: [`invalid release-manifest.json in ${stageDir}: ${err.message}`],
+    };
+  }
+
+  const rule = ARTIFACT_RULES.find((r) => r.target === parsedTarget);
+  if (!rule) {
+    return {
+      target: null,
+      smoked: false,
+      errors: [`unknown manifest target in ${stageDir}/release-manifest.json: ${parsedTarget}`],
+    };
+  }
+
+  const manifestRes = verifyReleaseManifest(rawManifestText, rule, null, expectedVersion, stageDir);
+  errors.push(...manifestRes.errors);
+
+  for (const reqFile of rule.requiredFiles) {
+    const fullReq = path.join(stageDir, ...reqFile.split("/"));
+    if (!fs.existsSync(fullReq) || !fs.statSync(fullReq).isFile()) {
+      errors.push(`missing required file ${reqFile} in staging directory ${stageDir}`);
+    }
+  }
+
+  for (const binRel of rule.requiredBinaries) {
+    const fullBin = path.join(stageDir, ...binRel.split("/"));
+    if (!fs.existsSync(fullBin) || !fs.statSync(fullBin).isFile()) {
+      continue;
+    }
+    const stat = fs.statSync(fullBin);
+    if (stat.size <= 0) {
+      errors.push(`empty binary ${binRel} in staging directory ${stageDir}`);
+    }
+    if (
+      process.platform !== "win32" &&
+      rule.format === "targz" &&
+      (stat.mode & 0o111) === 0
+    ) {
+      errors.push(
+        `non-executable binary ${binRel} in staging directory ${stageDir} (mode 0${(stat.mode & 0o777).toString(8)})`,
+      );
+    }
+  }
+
+  if (rule.target === "apple-macos") {
+    const plistPath = path.join(stageDir, "Typica.app", "Contents", "Info.plist");
+    if (fs.existsSync(plistPath) && fs.statSync(plistPath).isFile()) {
+      errors.push(...verifyApplePlist(fs.readFileSync(plistPath, "utf8"), expectedVersion, stageDir));
+    }
+  }
+
+  let smoked = false;
+  const arch = manifestRes.manifest?.arch ?? null;
+  if (smoke && errors.length === 0 && matchesHostCli(rule.target, arch, platform, hostArch)) {
+    const binPath = path.join(stageDir, ...rule.requiredBinaries[0].split("/"));
+    const smokeErrors = runCliSmokeProbe(binPath, expectedVersion, stageDir);
+    errors.push(...smokeErrors);
+    if (smokeErrors.length === 0) {
+      smoked = true;
+    }
+  }
+
+  return {
+    target: rule.target,
+    smoked,
+    errors,
+  };
+}
+
+function isStagingDirectoryCandidate(dir) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  const fileNames = new Set(entries.filter((e) => e.isFile()).map((e) => e.name));
+  const dirNames = new Set(entries.filter((e) => e.isDirectory()).map((e) => e.name));
+  const hasArchive = Array.from(fileNames).some(
+    (name) => name.endsWith(".tar.gz") || name.endsWith(".zip") || name.endsWith(".apk"),
+  );
+  if (fileNames.has("SHA256SUMS.txt") || hasArchive) {
+    return false;
+  }
+  if (fileNames.has("release-manifest.json") || dirNames.has("Typica.app")) {
+    return true;
+  }
+  return (
+    fileNames.has("typica") ||
+    fileNames.has("typica.exe") ||
+    fileNames.has("typica-linux-app") ||
+    fileNames.has("Typica.App.exe")
+  );
+}
+
 export function verifyReleaseArtifacts({
   dir,
+  stageDir,
   version,
   targets = [],
   requireAll = false,
+  smoke = true,
+  platform = process.platform,
+  hostArch = process.arch,
   repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
 }) {
   const errors = [];
-  if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
-    return {
-      ok: false,
-      errors: [`release artifact directory does not exist: ${dir}`],
-      verifiedTargets: [],
-      version: null,
-    };
-  }
 
   let repoVersions;
   try {
@@ -586,6 +941,7 @@ export function verifyReleaseArtifacts({
       ok: false,
       errors: [err.message],
       verifiedTargets: [],
+      smokedTargets: [],
       version: null,
     };
   }
@@ -611,6 +967,83 @@ export function verifyReleaseArtifacts({
     );
   }
 
+  const presentTargets = new Set();
+  const smokedTargets = new Set();
+
+  if (stageDir) {
+    const stageResult = verifyStagingDirectory(stageDir, expectedVersion, {
+      smoke,
+      platform,
+      hostArch,
+    });
+    if (stageResult.target) {
+      presentTargets.add(stageResult.target);
+    }
+    if (stageResult.smoked && stageResult.target) {
+      smokedTargets.add(stageResult.target);
+    }
+    errors.push(...stageResult.errors);
+
+    if (!dir) {
+      const requiredTargets = requireAll ? ALL_RELEASE_TARGETS : targets;
+      for (const target of requiredTargets) {
+        if (!ALL_RELEASE_TARGETS.includes(target)) {
+          errors.push(`unknown required target: ${target}`);
+        } else if (!presentTargets.has(target)) {
+          errors.push(`missing required target artifact: ${target}`);
+        }
+      }
+      return {
+        ok: errors.length === 0,
+        errors,
+        verifiedTargets: Array.from(presentTargets).sort(),
+        smokedTargets: Array.from(smokedTargets).sort(),
+        version: expectedVersion,
+      };
+    }
+  }
+
+  if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    return {
+      ok: false,
+      errors: [...errors, `release artifact directory does not exist: ${dir}`],
+      verifiedTargets: Array.from(presentTargets).sort(),
+      smokedTargets: Array.from(smokedTargets).sort(),
+      version: expectedVersion || null,
+    };
+  }
+
+  if (!stageDir && isStagingDirectoryCandidate(dir)) {
+    const stageResult = verifyStagingDirectory(dir, expectedVersion, {
+      smoke,
+      platform,
+      hostArch,
+    });
+    if (stageResult.target) {
+      presentTargets.add(stageResult.target);
+    }
+    if (stageResult.smoked && stageResult.target) {
+      smokedTargets.add(stageResult.target);
+    }
+    errors.push(...stageResult.errors);
+
+    const requiredTargets = requireAll ? ALL_RELEASE_TARGETS : targets;
+    for (const target of requiredTargets) {
+      if (!ALL_RELEASE_TARGETS.includes(target)) {
+        errors.push(`unknown required target: ${target}`);
+      } else if (!presentTargets.has(target)) {
+        errors.push(`missing required target artifact: ${target}`);
+      }
+    }
+    return {
+      ok: errors.length === 0,
+      errors,
+      verifiedTargets: Array.from(presentTargets).sort(),
+      smokedTargets: Array.from(smokedTargets).sort(),
+      version: expectedVersion,
+    };
+  }
+
   const sumsPath = path.join(dir, "SHA256SUMS.txt");
   const diskFiles = fs
     .readdirSync(dir, { withFileTypes: true })
@@ -618,9 +1051,13 @@ export function verifyReleaseArtifacts({
     .map((entry) => entry.name)
     .sort();
   const artifactFiles = diskFiles.filter((name) => name !== "SHA256SUMS.txt");
+  const checksumFailedFiles = new Set();
 
   if (!fs.existsSync(sumsPath)) {
     errors.push("missing SHA256SUMS.txt in release directory");
+    for (const fileName of artifactFiles) {
+      checksumFailedFiles.add(fileName);
+    }
   } else {
     const parsedSums = parseChecksumsFile(fs.readFileSync(sumsPath, "utf8"));
     errors.push(...parsedSums.errors);
@@ -629,17 +1066,20 @@ export function verifyReleaseArtifacts({
       const targetPath = path.join(dir, fileName);
       if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) {
         errors.push(`missing file listed in SHA256SUMS.txt: ${fileName}`);
+        checksumFailedFiles.add(fileName);
         continue;
       }
       const actualHash = sha256File(targetPath);
       if (actualHash !== expectedHash) {
         errors.push(`checksum mismatch for ${fileName}: expected ${expectedHash}, got ${actualHash}`);
+        checksumFailedFiles.add(fileName);
       }
     }
 
     for (const fileName of artifactFiles) {
       if (!parsedSums.entries.has(fileName)) {
         errors.push(`artifact missing from SHA256SUMS.txt: ${fileName}`);
+        checksumFailedFiles.add(fileName);
       }
     }
   }
@@ -648,11 +1088,18 @@ export function verifyReleaseArtifacts({
     errors.push(`no release artifacts found in ${dir}`);
   }
 
-  const presentTargets = new Set();
   for (const fileName of artifactFiles) {
-    const result = verifySingleArtifact(dir, fileName, expectedVersion);
+    const result = verifySingleArtifact(dir, fileName, expectedVersion, {
+      smoke,
+      checksumValid: !checksumFailedFiles.has(fileName),
+      platform,
+      hostArch,
+    });
     if (result.target) {
       presentTargets.add(result.target);
+    }
+    if (result.smoked && result.target) {
+      smokedTargets.add(result.target);
     }
     errors.push(...result.errors);
   }
@@ -672,6 +1119,7 @@ export function verifyReleaseArtifacts({
     ok: errors.length === 0,
     errors,
     verifiedTargets: Array.from(presentTargets).sort(),
+    smokedTargets: Array.from(smokedTargets).sort(),
     version: expectedVersion,
   };
 }
@@ -697,9 +1145,18 @@ export function validateReleaseWorkflow(repoRoot) {
     { pattern: /ubuntu-latest/, message: "release.yml must build Linux/Android artifacts on ubuntu-latest" },
     { pattern: /windows-latest/, message: "release.yml must build Windows artifacts on windows-latest" },
     { pattern: /cargo build --manifest-path core\/Cargo\.toml --release -p typica-cli/, message: "release.yml must build typica-cli in release mode" },
+    { pattern: /package-macos:[\s\S]*?chmod \+x stage\/cli\/typica[\s\S]*?package-linux:/, message: "release.yml package-macos must chmod +x stage/cli/typica" },
     { pattern: /apple\/scripts\/build-rust-ffi\.sh/, message: "release.yml must build Apple Rust FFI" },
     { pattern: /swift build\b[\s\S]*?-c release/, message: "release.yml must build Apple client in release mode" },
+    { pattern: /chmod \+x stage\/apple\/Typica\.app\/Contents\/MacOS\/TypicaApp/, message: "release.yml must chmod +x TypicaApp" },
+    { pattern: /<key>CFBundleIdentifier<\/key>\s*\n\s*<string>io\.damao\.typica<\/string>/, message: "release.yml must set Info.plist CFBundleIdentifier to io.damao.typica" },
+    { pattern: /scripts\/verify-release-artifacts\.mjs --dir dist --version "\$VERSION" --targets "cli-macos,apple-macos"/, message: "release.yml package-macos must verify cli-macos,apple-macos" },
     { pattern: /cargo build --manifest-path linux\/Cargo\.toml --release -p typica-linux-app/, message: "release.yml must build typica-linux-app in release mode" },
+    { pattern: /package-linux:[\s\S]*?chmod \+x stage\/cli\/typica[\s\S]*?package-android:/, message: "release.yml package-linux must chmod +x stage/cli/typica" },
+    { pattern: /chmod \+x stage\/linux\/typica-linux-app/, message: "release.yml must chmod +x typica-linux-app" },
+    { pattern: /scripts\/verify-release-artifacts\.mjs --dir dist --version "\$VERSION" --targets "cli-linux,linux-app"/, message: "release.yml package-linux must verify cli-linux,linux-app" },
+    { pattern: /scripts\/verify-release-artifacts\.mjs --dir dist --version "\$VERSION" --targets "android-apk"/, message: "release.yml package-android must verify android-apk" },
+    { pattern: /scripts\/verify-release-artifacts\.mjs --dir dist --version "\$env:VERSION" --targets "cli-windows,windows-app"/, message: "release.yml package-windows must verify cli-windows,windows-app" },
     { pattern: /cargo install cargo-ndk --version 4\.1\.2 --locked/, message: "release.yml must pin cargo-ndk to version 4.1.2 with --locked" },
     { pattern: /android\/scripts\/build-rust-ffi\.sh/, message: "release.yml must build Android multi-ABI Rust FFI" },
     { pattern: /:app:assembleRelease/, message: "release.yml must assemble Android release APK" },
@@ -774,16 +1231,21 @@ export function validateReleaseWorkflow(repoRoot) {
 
 function parseCliArgs(argv) {
   const args = {
-    dir: "dist",
+    dir: "",
+    stageDir: "",
     version: "",
     targets: [],
     requireAll: false,
+    smoke: true,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--dir" || arg === "--dist") {
       args.dir = argv[i + 1] ?? "";
+      i += 1;
+    } else if (arg === "--stage-dir" || arg === "--staging-dir") {
+      args.stageDir = argv[i + 1] ?? "";
       i += 1;
     } else if (arg === "--version") {
       args.version = argv[i + 1] ?? "";
@@ -797,14 +1259,19 @@ function parseCliArgs(argv) {
       i += 1;
     } else if (arg === "--require-all") {
       args.requireAll = true;
+    } else if (arg === "--no-smoke") {
+      args.smoke = false;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "usage: node scripts/verify-release-artifacts.mjs [--dir <dist>] [--version <semver>] [--targets <a,b>] [--require-all]",
+        "usage: node scripts/verify-release-artifacts.mjs [--dir <dist>] [--stage-dir <stage>] [--version <semver>] [--targets <a,b>] [--require-all] [--no-smoke]",
       );
       process.exit(0);
     } else {
       throw new Error(`unknown argument: ${arg}`);
     }
+  }
+  if (!args.dir && !args.stageDir) {
+    args.dir = "dist";
   }
   return args;
 }
@@ -812,12 +1279,15 @@ function parseCliArgs(argv) {
 export function main() {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const args = parseCliArgs(process.argv.slice(2));
-  const resolvedDir = path.resolve(process.cwd(), args.dir);
+  const resolvedDir = args.dir ? path.resolve(process.cwd(), args.dir) : undefined;
+  const resolvedStageDir = args.stageDir ? path.resolve(process.cwd(), args.stageDir) : undefined;
   const result = verifyReleaseArtifacts({
     dir: resolvedDir,
+    stageDir: resolvedStageDir,
     version: args.version || undefined,
     targets: args.targets,
     requireAll: args.requireAll,
+    smoke: args.smoke,
     repoRoot,
   });
 
@@ -828,8 +1298,9 @@ export function main() {
     process.exit(1);
   }
 
+  const smokedText = result.smokedTargets.length > 0 ? result.smokedTargets.join(",") : "none";
   console.log(
-    `RELEASE ARTIFACTS OK (version=${result.version}, targets=${result.verifiedTargets.join(",")})`,
+    `RELEASE ARTIFACTS OK (version=${result.version}, targets=${result.verifiedTargets.join(",")}, smoked=${smokedText})`,
   );
 }
 
