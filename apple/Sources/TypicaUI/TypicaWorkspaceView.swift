@@ -12,6 +12,7 @@ public struct TypicaWorkspaceView: View {
     @State private var quickCaptureText: String = ""
     @State private var newFolderName: String = ""
     @State private var isCreatingFolder: Bool = false
+    @State private var shareModel = PublicShareSheetModel()
     private let shareFlushCoordinator: ShareBlobFlushCoordinator
     @FocusState private var isDetailEditorFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -94,6 +95,9 @@ public struct TypicaWorkspaceView: View {
                     .onChange(of: store.selectedItemDetail) { _, newDetail in
                         layout.reconcile(with: newDetail)
                     }
+                    .onChange(of: store.selectedItemId) { _, _ in
+                        shareModel.resetForItemChange()
+                    }
                     .onChange(of: store.vaultUnlocked) { _, unlocked in
                         if !unlocked && store.selectedItemDetail == nil {
                             layout.redactLockedDraft()
@@ -129,6 +133,27 @@ public struct TypicaWorkspaceView: View {
                 }
                 .sheet(isPresented: $layout.isAuthPresented) {
                     TypicaAuthView(workspaceStore: store, authStore: authStore)
+                }
+                .sheet(isPresented: $layout.isShareSheetPresented) {
+                    if let detail = store.selectedItemDetail {
+                        PublicShareSheetView(
+                            item: detail.item,
+                            theme: store.activeTheme,
+                            authStore: authStore,
+                            model: shareModel,
+                            layout: layout,
+                            shareFlushCoordinator: shareFlushCoordinator,
+                            onOpenAuth: {
+                                layout.isAuthPresented = true
+                            }
+                        )
+                    } else {
+                        ContentUnavailableView(
+                            "No Item Selected",
+                            systemImage: "square.and.arrow.up",
+                            description: Text("Select an item before managing public share links.")
+                        )
+                    }
                 }
                 .background(
                     Button("") {
@@ -613,6 +638,13 @@ public struct TypicaWorkspaceView: View {
                 .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
 
                 Button {
+                    dispatcher.execute(commandId: "item.share")
+                } label: {
+                    Label("Share", systemImage: "square.and.arrow.up")
+                }
+                .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
+
+                Button {
                     dispatcher.execute(commandId: "nav.toggle_inspector")
                 } label: {
                     Label("Inspector", systemImage: "sidebar.right")
@@ -655,6 +687,79 @@ public struct TypicaWorkspaceView: View {
                                 selectItem(link.item.id)
                             }
                         }
+                    }
+                }
+                Section("Public Share") {
+                    if detail.item.encryptionMode == .e2eeV1 {
+                        Label(
+                            "Encrypted Privacy Vault items (e2ee_v1) cannot be publicly shared.",
+                            systemImage: "lock.shield"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                    } else if !authStore.isSignedIn {
+                        Text("Sign in or configure a bearer token to manage public share links.")
+                            .font(.caption)
+                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        Button("Open Auth & Sync Settings") {
+                            layout.isAuthPresented = true
+                        }
+                    } else {
+                        if let errorMessage = shareModel.errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                        } else if let statusMessage = shareModel.statusMessage {
+                            Text(statusMessage)
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.success))
+                        }
+                        if shareModel.activeShares.isEmpty {
+                            Text("No active share links loaded.")
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        } else {
+                            ForEach(shareModel.activeShares) { share in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(shareModel.resolvedURLString(for: share, authStore: authStore))
+                                        .font(.caption.monospaced())
+                                        .textSelection(.enabled)
+                                    HStack(spacing: 8) {
+                                        Button("Copy") {
+                                            shareModel.copyShareLink(share, authStore: authStore)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .font(.caption)
+                                        Button("Revoke", role: .destructive) {
+                                            Task {
+                                                await shareModel.revokeShare(slug: share.slug, authStore: authStore)
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .font(.caption)
+                                    }
+                                }
+                            }
+                        }
+                        HStack {
+                            Button("Manage Share Links...") {
+                                dispatcher.execute(commandId: "item.share")
+                            }
+                            Spacer()
+                            Button {
+                                Task {
+                                    await shareModel.loadShares(for: detail.item, authStore: authStore)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                .task(id: "\(detail.item.id)-\(authStore.isSignedIn)-\(layout.isInspectorPresented)") {
+                    if layout.isInspectorPresented && authStore.isSignedIn && detail.item.encryptionMode != .e2eeV1 && !detail.item.decryptionLocked {
+                        await shareModel.loadShares(for: detail.item, authStore: authStore)
                     }
                 }
             } else {

@@ -40,6 +40,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
     public var isAuthPresented: Bool = false
+    public var isShareSheetPresented: Bool = false
     public var commandPaletteQuery: String = ""
     public var isSearchFocused: Bool = false
     public var lastDispatchedCommandId: String?
@@ -69,6 +70,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             isInspectorPresented = false
             isSettingsPresented = false
             isAuthPresented = false
+            isShareSheetPresented = false
             return
         }
         selectedFolderId = store.selectedFolderId
@@ -269,6 +271,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         isInspectorPresented = false
         isSettingsPresented = false
         isAuthPresented = false
+        isShareSheetPresented = false
     }
 
     public func toggleSidebar() {
