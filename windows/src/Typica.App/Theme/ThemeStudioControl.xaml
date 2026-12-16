@@ -85,13 +85,13 @@
                         </Grid.RowDefinitions>
                         <TextBox x:Name="BgPrimaryBox" Grid.Row="0" Grid.Column="0" Header="Bg Primary" TextChanged="OnFieldTextChanged" />
                         <TextBox x:Name="BgSecondaryBox" Grid.Row="0" Grid.Column="1" Header="Bg Secondary" TextChanged="OnFieldTextChanged" />
-                        <TextBox x:Name="BgSurfaceBox" Grid.Row="0" Grid.Column="2" Header="Bg Surface" TextChanged="OnFieldTextChanged" />
-                        <TextBox x:Name="TextPrimaryBox" Grid.Row="1" Grid.Column="0" Header="Text Primary" TextChanged="OnFieldTextChanged" />
-                        <TextBox x:Name="TextSecondaryBox" Grid.Row="1" Grid.Column="1" Header="Text Secondary" TextChanged="OnFieldTextChanged" />
-                        <TextBox x:Name="BorderDefaultBox" Grid.Row="1" Grid.Column="2" Header="Border Default" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BgElevatedBox" Grid.Row="0" Grid.Column="2" Header="Bg Elevated" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="FgPrimaryBox" Grid.Row="1" Grid.Column="0" Header="Fg Primary" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="FgSecondaryBox" Grid.Row="1" Grid.Column="1" Header="Fg Secondary" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BorderBox" Grid.Row="1" Grid.Column="2" Header="Border" TextChanged="OnFieldTextChanged" />
                         <TextBox x:Name="AccentBox" Grid.Row="2" Grid.Column="0" Header="Accent" TextChanged="OnFieldTextChanged" />
-                        <TextBox x:Name="AccentHoverBox" Grid.Row="2" Grid.Column="1" Header="Accent Hover" TextChanged="OnFieldTextChanged" />
-                        <TextBox x:Name="DangerBox" Grid.Row="2" Grid.Column="2" Header="Danger" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="BorderFocusBox" Grid.Row="2" Grid.Column="1" Header="Border Focus" TextChanged="OnFieldTextChanged" />
+                        <TextBox x:Name="ErrorBox" Grid.Row="2" Grid.Column="2" Header="Error" TextChanged="OnFieldTextChanged" />
                     </Grid>
 
                     <TextBlock Text="Syntax Colors" FontWeight="SemiBold" />

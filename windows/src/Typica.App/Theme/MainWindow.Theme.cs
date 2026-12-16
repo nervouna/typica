@@ -1,4 +1,5 @@
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Typica.App.Theme;
 using Typica.Core.Ffi;
 using Typica.Core.Theme;
@@ -37,11 +38,16 @@ public sealed partial class MainWindow
             return;
         }
         WinUiThemeResourceManager.ApplyToWindow(this, RootGrid, theme);
+        ContentTextBox.FontSize = theme.Typography.FontSize;
+        ContentTextBox.FontFamily = new FontFamily(
+            CustomThemeDraft.ResolveWindowsFontFamilyName(theme.Typography.ProseFont, "Segoe UI Variable Text"));
+        TitleTextBox.FontFamily = new FontFamily(
+            CustomThemeDraft.ResolveWindowsFontFamilyName(theme.Typography.UiFont, "Segoe UI Variable Text"));
     }
 
     public async Task OpenThemeStudioAsync()
     {
-        if (_dialogOpen || _isClosed)
+        if (_dialogOpen || _isClosed || RootGrid.XamlRoot is null)
         {
             return;
         }
@@ -58,7 +64,7 @@ public sealed partial class MainWindow
                 Title = "Theme Studio",
                 Content = control,
                 CloseButtonText = "Done",
-                XamlRoot = Content.XamlRoot
+                XamlRoot = RootGrid.XamlRoot
             };
 
             await dialog.ShowAsync();

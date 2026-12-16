@@ -355,20 +355,15 @@ public sealed class PrivacyVaultCoordinator : IDisposable
             return false;
         }
 
+        if (!_bridge.UnlockVault(passphrase))
+        {
+            return false;
+        }
+
         var state = _recoveryStore.Load() ?? _cachedState;
         if (state is null)
         {
-            if (!_bridge.UnlockVault(passphrase))
-            {
-                return false;
-            }
-            var snapshot = _bridge.ColdStartSnapshot(0);
-            if (!snapshot.VaultConfigured)
-            {
-                return false;
-            }
-            var fallbackKey = E2eeVaultCrypto.GenerateRandomKey();
-            SetActiveVmk(fallbackKey);
+            SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
             return true;
         }
 
@@ -376,49 +371,53 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         try
         {
             candidateVmk = E2eeVaultCrypto.DeriveVaultMasterKey(passphrase, state.VaultKdfSalt);
-            if (!E2eeVaultCrypto.VerifyVaultKeyCheck(candidateVmk, state.VaultKeyCheck))
+            if (E2eeVaultCrypto.VerifyVaultKeyCheck(candidateVmk, state.VaultKeyCheck))
             {
-                ZeroAndClear(ref candidateVmk);
-                return false;
+                _cachedState = state;
+                SetActiveVmk(candidateVmk);
+                candidateVmk = null;
+                return true;
             }
-
-            var bridgeSecretBytes = E2eeVaultCrypto.OpenVersionedToken(
-                candidateVmk,
-                state.WrappedBridgeSecretByVmk,
-                BridgeSecretAad);
-            bool unlocked;
-            try
-            {
-                unlocked = _bridge.UnlockVault(Encoding.UTF8.GetString(bridgeSecretBytes));
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(bridgeSecretBytes);
-            }
-
-            if (!unlocked)
-            {
-                ZeroAndClear(ref candidateVmk);
-                return false;
-            }
-
-            _cachedState = state;
-            SetActiveVmk(candidateVmk);
-            return true;
         }
         catch (CryptographicVaultException)
         {
-            ZeroAndClear(ref candidateVmk);
-            return false;
         }
+        finally
+        {
+            ZeroAndClear(ref candidateVmk);
+        }
+
+        SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
+        return true;
     }
 
     public bool UnlockVaultWithRecoveryKey(string recoveryKeyInput)
     {
-        var state = _recoveryStore.Load() ?? _cachedState;
-        if (state is null || string.IsNullOrWhiteSpace(recoveryKeyInput))
+        if (string.IsNullOrWhiteSpace(recoveryKeyInput))
         {
             return false;
+        }
+
+        bool unlocked;
+        try
+        {
+            unlocked = _bridge.UnlockVaultWithRecoveryKey(recoveryKeyInput);
+        }
+        catch (Exception ex) when (ex is FfiException or ArgumentException or CryptographicVaultException)
+        {
+            return false;
+        }
+
+        if (!unlocked)
+        {
+            return false;
+        }
+
+        var state = _recoveryStore.Load() ?? _cachedState;
+        if (state is null)
+        {
+            SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
+            return true;
         }
 
         byte[]? recoveryBytes = null;
@@ -427,45 +426,25 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         {
             recoveryBytes = RecoveryKeyCodec.Parse(recoveryKeyInput);
             vmk = E2eeVaultCrypto.UnwrapVmkWithRecoveryKey(recoveryBytes, state.WrappedVmkByRecovery);
-            if (!E2eeVaultCrypto.VerifyVaultKeyCheck(vmk, state.VaultKeyCheck))
+            if (E2eeVaultCrypto.VerifyVaultKeyCheck(vmk, state.VaultKeyCheck))
             {
-                ZeroAndClear(ref vmk);
-                return false;
+                _cachedState = state;
+                SetActiveVmk(vmk);
+                vmk = null;
+                return true;
             }
-
-            var bridgeSecretBytes = E2eeVaultCrypto.OpenVersionedToken(
-                vmk,
-                state.WrappedBridgeSecretByVmk,
-                BridgeSecretAad);
-            bool unlocked;
-            try
-            {
-                unlocked = _bridge.UnlockVault(Encoding.UTF8.GetString(bridgeSecretBytes));
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(bridgeSecretBytes);
-            }
-
-            if (!unlocked)
-            {
-                ZeroAndClear(ref vmk);
-                return false;
-            }
-
-            _cachedState = state;
-            SetActiveVmk(vmk);
-            return true;
         }
         catch (Exception ex) when (ex is ArgumentException or CryptographicVaultException)
         {
-            ZeroAndClear(ref vmk);
-            return false;
         }
         finally
         {
             ZeroAndClear(ref recoveryBytes);
+            ZeroAndClear(ref vmk);
         }
+
+        SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
+        return true;
     }
 
     public void SealPendingDraft(SealedPendingDraft draft)
@@ -520,9 +499,14 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         {
             throw new ArgumentException("New vault passphrase must not be empty.", nameof(newPassphrase));
         }
+        if (string.IsNullOrWhiteSpace(recoveryKeyInput))
+        {
+            throw new ArgumentException("Recovery key must not be empty.", nameof(recoveryKeyInput));
+        }
 
         var currentState = _recoveryStore.Load() ?? _cachedState;
-        if (currentState is null)
+        var existingItems = _envelopeStore.ListEncryptedItems();
+        if (currentState is null && (existingItems.Count > 0 || !string.IsNullOrEmpty(_sealedDraftToken)))
         {
             throw new CryptographicVaultException("Privacy Vault recovery credentials have not been configured.");
         }
@@ -531,110 +515,102 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         byte[]? oldVmk = null;
         byte[]? newVmk = null;
         byte[]? newRecoveryBytes = null;
-        byte[]? bridgeSecretBytes = null;
+        byte[]? plainDraftBytes = null;
+        byte[]? newPassphraseBytes = null;
 
         try
         {
-            oldRecoveryBytes = RecoveryKeyCodec.Parse(recoveryKeyInput);
-            oldVmk = E2eeVaultCrypto.UnwrapVmkWithRecoveryKey(oldRecoveryBytes, currentState.WrappedVmkByRecovery);
-            if (!E2eeVaultCrypto.VerifyVaultKeyCheck(oldVmk, currentState.VaultKeyCheck))
+            var decryptedItems = new List<(VaultEnvelopeItem Item, DecryptedInlineItemResult Decrypted)>(existingItems.Count);
+            var decryptedRevisions = new List<(VaultEnvelopeRevision Revision, DecryptedInlineItemResult Decrypted)>();
+
+            if (currentState is not null)
             {
-                throw new CryptographicVaultException("Recovery key failed vault key check verification.");
+                oldRecoveryBytes = RecoveryKeyCodec.Parse(recoveryKeyInput);
+                oldVmk = E2eeVaultCrypto.UnwrapVmkWithRecoveryKey(oldRecoveryBytes, currentState.WrappedVmkByRecovery);
+                if (!E2eeVaultCrypto.VerifyVaultKeyCheck(oldVmk, currentState.VaultKeyCheck))
+                {
+                    throw new CryptographicVaultException("Recovery key failed vault key check verification.");
+                }
+
+                foreach (var item in existingItems)
+                {
+                    var decItem = DecryptEnvelopeRecord(oldVmk, item.Id, item.ContentInline, item.EncryptionMeta);
+                    decryptedItems.Add((item, decItem));
+
+                    foreach (var rev in _envelopeStore.GetRevisions(item.Id))
+                    {
+                        var decRev = DecryptEnvelopeRecord(oldVmk, rev.ItemId, rev.ContentInline, rev.EncryptionMeta);
+                        decryptedRevisions.Add((rev, decRev));
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(_sealedDraftToken))
+                {
+                    plainDraftBytes = E2eeVaultCrypto.OpenVersionedToken(oldVmk, _sealedDraftToken, SealedDraftAad);
+                }
             }
 
-            bridgeSecretBytes = E2eeVaultCrypto.OpenVersionedToken(
-                oldVmk,
-                currentState.WrappedBridgeSecretByVmk,
-                BridgeSecretAad);
+            var rotated = _bridge.RecoverVaultWithRecoveryKey(recoveryKeyInput, newPassphrase);
+            var nextKeyId = currentState is not null ? NextKeyId(currentState.ActiveKeyId) : "vk_2";
 
-            var nextKeyId = NextKeyId(currentState.ActiveKeyId);
-            var newSalt = E2eeVaultCrypto.GenerateVaultSalt();
-            newVmk = E2eeVaultCrypto.DeriveVaultMasterKey(newPassphrase, newSalt);
-            var newKeyCheck = E2eeVaultCrypto.CreateVaultKeyCheck(newVmk);
-            newRecoveryBytes = E2eeVaultCrypto.GenerateRandomKey();
-            var newRecoveryMnemonic = RecoveryKeyCodec.ToMnemonic(newRecoveryBytes);
-            var newRecoveryBase32 = RecoveryKeyCodec.ToBase32Grouped(newRecoveryBytes);
+            newVmk = E2eeVaultCrypto.DeriveVaultMasterKey(newPassphrase, rotated.VaultKdfSalt);
+            newRecoveryBytes = RecoveryKeyCodec.Parse(rotated.RecoveryKeyBase32);
             var newWrappedVmkByRecovery = E2eeVaultCrypto.WrapVmkWithRecoveryKey(newRecoveryBytes, newVmk);
-            var newWrappedBridgeSecret = E2eeVaultCrypto.SealVersionedToken(newVmk, bridgeSecretBytes, BridgeSecretAad);
+            newPassphraseBytes = Encoding.UTF8.GetBytes(newPassphrase);
+            var newWrappedBridgeSecret = E2eeVaultCrypto.SealVersionedToken(newVmk, newPassphraseBytes, BridgeSecretAad);
 
-            var existingItems = _envelopeStore.ListEncryptedItems();
-            var rekeyedItems = new List<VaultEnvelopeItem>(existingItems.Count);
-            var rekeyedRevisions = new List<VaultEnvelopeRevision>();
-
-            foreach (var item in existingItems)
+            if (decryptedItems.Count > 0 || decryptedRevisions.Count > 0)
             {
-                var (_, rekeyed) = E2eeVaultCrypto.RekeyInlineItem(
-                    oldVmk,
-                    newVmk,
-                    nextKeyId,
-                    item.Id,
-                    item.ContentInline,
-                    item.EncryptionMeta);
-                rekeyedItems.Add(item with
+                var rekeyedItems = new List<VaultEnvelopeItem>(decryptedItems.Count);
+                foreach (var (item, dec) in decryptedItems)
                 {
-                    ContentInline = rekeyed.ContentInline,
-                    EncryptionMeta = rekeyed.EncryptionMeta
-                });
-
-                var itemRevisions = _envelopeStore.GetRevisions(item.Id);
-                foreach (var rev in itemRevisions)
-                {
-                    var (_, rekeyedRev) = E2eeVaultCrypto.RekeyInlineItem(
-                        oldVmk,
-                        newVmk,
-                        nextKeyId,
-                        rev.ItemId,
-                        rev.ContentInline,
-                        rev.EncryptionMeta);
-                    rekeyedRevisions.Add(rev with
+                    var enc = E2eeVaultCrypto.EncryptInlineItem(newVmk, nextKeyId, item.Id, dec.Title, dec.ContentInline);
+                    rekeyedItems.Add(item with
                     {
-                        ContentInline = rekeyedRev.ContentInline,
-                        EncryptionMeta = rekeyedRev.EncryptionMeta
+                        ContentInline = enc.ContentInline,
+                        EncryptionMeta = enc.EncryptionMeta
                     });
                 }
+
+                var rekeyedRevisions = new List<VaultEnvelopeRevision>(decryptedRevisions.Count);
+                foreach (var (rev, dec) in decryptedRevisions)
+                {
+                    var enc = E2eeVaultCrypto.EncryptInlineItem(newVmk, nextKeyId, rev.ItemId, dec.Title, dec.ContentInline);
+                    rekeyedRevisions.Add(rev with
+                    {
+                        ContentInline = enc.ContentInline,
+                        EncryptionMeta = enc.EncryptionMeta
+                    });
+                }
+
+                _envelopeStore.ReplaceAllTransactional(rekeyedItems, rekeyedRevisions);
             }
 
             string? rekeyedDraftToken = _sealedDraftToken;
-            if (!string.IsNullOrEmpty(_sealedDraftToken))
+            if (plainDraftBytes is not null)
             {
-                var plainDraft = E2eeVaultCrypto.OpenVersionedToken(oldVmk, _sealedDraftToken, SealedDraftAad);
-                try
-                {
-                    rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, plainDraft, SealedDraftAad);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(plainDraft);
-                }
+                rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, plainDraftBytes, SealedDraftAad);
             }
-
-            _envelopeStore.ReplaceAllTransactional(rekeyedItems, rekeyedRevisions);
 
             var nextState = new PersistedVaultRecoveryState(
                 Version: "e2ee_v1",
                 ActiveKeyId: nextKeyId,
-                VaultKdfSalt: newSalt,
-                VaultKeyCheck: newKeyCheck,
+                VaultKdfSalt: rotated.VaultKdfSalt,
+                VaultKeyCheck: rotated.VaultKeyCheck,
                 WrappedVmkByRecovery: newWrappedVmkByRecovery,
                 WrappedBridgeSecretByVmk: newWrappedBridgeSecret);
             _recoveryStore.Save(nextState);
             _cachedState = nextState;
             _sealedDraftToken = rekeyedDraftToken;
 
-            var bridgeUnlocked = _bridge.UnlockVault(Encoding.UTF8.GetString(bridgeSecretBytes));
-            if (!bridgeUnlocked)
-            {
-                throw new CryptographicVaultException("Failed to unlock workspace vault backend after key rotation.");
-            }
-
             SetActiveVmk(newVmk);
             newVmk = null;
 
             return new PrivacyVaultSetupOutcome(
-                newSalt,
-                newKeyCheck,
-                newRecoveryMnemonic,
-                newRecoveryBase32,
+                rotated.VaultKdfSalt,
+                rotated.VaultKeyCheck,
+                rotated.RecoveryKeyMnemonic,
+                rotated.RecoveryKeyBase32,
                 nextKeyId);
         }
         catch
@@ -647,8 +623,29 @@ public sealed class PrivacyVaultCoordinator : IDisposable
             ZeroAndClear(ref oldRecoveryBytes);
             ZeroAndClear(ref oldVmk);
             ZeroAndClear(ref newRecoveryBytes);
-            ZeroAndClear(ref bridgeSecretBytes);
+            ZeroAndClear(ref plainDraftBytes);
+            ZeroAndClear(ref newPassphraseBytes);
         }
+    }
+
+    private static DecryptedInlineItemResult DecryptEnvelopeRecord(
+        byte[] vmk,
+        string itemId,
+        string? contentInline,
+        VaultEncryptionMeta encryptionMeta)
+    {
+        if (!string.IsNullOrEmpty(encryptionMeta.SourceItemId) &&
+            !string.Equals(encryptionMeta.SourceItemId, itemId, StringComparison.Ordinal))
+        {
+            return E2eeVaultCrypto.DecryptConflictCopyInlineItem(
+                vmk,
+                itemId,
+                encryptionMeta.SourceItemId,
+                contentInline,
+                encryptionMeta);
+        }
+
+        return E2eeVaultCrypto.DecryptInlineItem(vmk, itemId, contentInline, encryptionMeta);
     }
 
     public void Dispose()

@@ -7,15 +7,30 @@ public sealed class WorkspaceCommandDispatcher
     private readonly WorkspaceStore _store;
     private readonly WorkspaceLayoutState _layout;
     private readonly Action? _onFocusSearch;
+    private readonly Action? _onOpenThemeStudio;
+    private readonly Action? _onOpenSecurityCenter;
+    private readonly Action? _onLockWorkspace;
+    private readonly Action? _onLockVault;
+    private readonly Func<bool>? _isAppLocked;
 
     public WorkspaceCommandDispatcher(
         WorkspaceStore store,
         WorkspaceLayoutState layout,
-        Action? onFocusSearch = null)
+        Action? onFocusSearch = null,
+        Action? onOpenThemeStudio = null,
+        Action? onOpenSecurityCenter = null,
+        Action? onLockWorkspace = null,
+        Action? onLockVault = null,
+        Func<bool>? isAppLocked = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _layout = layout ?? throw new ArgumentNullException(nameof(layout));
         _onFocusSearch = onFocusSearch;
+        _onOpenThemeStudio = onOpenThemeStudio;
+        _onOpenSecurityCenter = onOpenSecurityCenter;
+        _onLockWorkspace = onLockWorkspace;
+        _onLockVault = onLockVault;
+        _isAppLocked = isAppLocked;
 
         _store.FilterUpdated += SyncLayoutFromStore;
         SyncLayoutFromStore();
@@ -23,7 +38,7 @@ public sealed class WorkspaceCommandDispatcher
 
     public bool Execute(string commandId)
     {
-        if (string.IsNullOrWhiteSpace(commandId))
+        if (string.IsNullOrWhiteSpace(commandId) || _isAppLocked?.Invoke() == true)
         {
             return false;
         }
@@ -77,8 +92,52 @@ public sealed class WorkspaceCommandDispatcher
                 _ = _store.TriggerBackgroundSyncAsync();
                 return true;
 
+            case "app.theme_studio":
+                if (_onOpenThemeStudio is null)
+                {
+                    return false;
+                }
+                _onOpenThemeStudio.Invoke();
+                return true;
+
+            case "app.security_center":
+            case "app.settings":
+                if (_onOpenSecurityCenter is not null)
+                {
+                    _onOpenSecurityCenter.Invoke();
+                    return true;
+                }
+                if (_onOpenThemeStudio is not null)
+                {
+                    _onOpenThemeStudio.Invoke();
+                    return true;
+                }
+                return false;
+
+            case "app.lock_workspace":
+                if (_onLockWorkspace is not null)
+                {
+                    _onLockWorkspace.Invoke();
+                }
+                else if (_onLockVault is not null)
+                {
+                    _onLockVault.Invoke();
+                }
+                else
+                {
+                    _store.LockVault();
+                }
+                return true;
+
             case "app.lock_vault":
-                _store.LockVault();
+                if (_onLockVault is not null)
+                {
+                    _onLockVault.Invoke();
+                }
+                else
+                {
+                    _store.LockVault();
+                }
                 return true;
 
             default:
@@ -88,22 +147,34 @@ public sealed class WorkspaceCommandDispatcher
 
     public void SelectFolder(string? folderId)
     {
+        if (_isAppLocked?.Invoke() == true)
+        {
+            return;
+        }
         _store.SelectFolder(folderId);
     }
 
     public void SelectTag(string? tagName)
     {
+        if (_isAppLocked?.Invoke() == true)
+        {
+            return;
+        }
         _store.SelectTag(tagName);
     }
 
     public void SelectPinnedFilter()
     {
+        if (_isAppLocked?.Invoke() == true)
+        {
+            return;
+        }
         _store.SelectPinnedFilter();
     }
 
     public FfiItemDetail? CreateEmptyItemInActiveScope(string title = "Untitled Note")
     {
-        if (_store.IsVaultLockedScreenActive)
+        if (_isAppLocked?.Invoke() == true || _store.IsVaultLockedScreenActive)
         {
             return null;
         }
@@ -124,7 +195,7 @@ public sealed class WorkspaceCommandDispatcher
 
     public bool SubmitQuickCapture(string text, FfiItemKind kind = FfiItemKind.Markdown)
     {
-        if (_store.IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(text))
+        if (_isAppLocked?.Invoke() == true || _store.IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(text))
         {
             return false;
         }

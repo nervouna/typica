@@ -66,13 +66,13 @@ public sealed partial class ThemeStudioControl : UserControl
 
             BgPrimaryBox.Text = draft.Semantic.BgPrimary;
             BgSecondaryBox.Text = draft.Semantic.BgSecondary;
-            BgSurfaceBox.Text = draft.Semantic.BgSurface;
-            TextPrimaryBox.Text = draft.Semantic.TextPrimary;
-            TextSecondaryBox.Text = draft.Semantic.TextSecondary;
-            BorderDefaultBox.Text = draft.Semantic.BorderDefault;
+            BgElevatedBox.Text = draft.Semantic.BgElevated;
+            FgPrimaryBox.Text = draft.Semantic.FgPrimary;
+            FgSecondaryBox.Text = draft.Semantic.FgSecondary;
+            BorderBox.Text = draft.Semantic.Border;
             AccentBox.Text = draft.Semantic.Accent;
-            AccentHoverBox.Text = draft.Semantic.AccentHover;
-            DangerBox.Text = draft.Semantic.Danger;
+            BorderFocusBox.Text = draft.Semantic.BorderFocus;
+            ErrorBox.Text = draft.Semantic.Error;
 
             SyntaxHeadingBox.Text = draft.Syntax.Heading;
             SyntaxKeywordBox.Text = draft.Syntax.Keyword;
@@ -110,13 +110,13 @@ public sealed partial class ThemeStudioControl : UserControl
 
             draft.Semantic.BgPrimary = BgPrimaryBox.Text;
             draft.Semantic.BgSecondary = BgSecondaryBox.Text;
-            draft.Semantic.BgSurface = BgSurfaceBox.Text;
-            draft.Semantic.TextPrimary = TextPrimaryBox.Text;
-            draft.Semantic.TextSecondary = TextSecondaryBox.Text;
-            draft.Semantic.BorderDefault = BorderDefaultBox.Text;
+            draft.Semantic.BgElevated = BgElevatedBox.Text;
+            draft.Semantic.FgPrimary = FgPrimaryBox.Text;
+            draft.Semantic.FgSecondary = FgSecondaryBox.Text;
+            draft.Semantic.Border = BorderBox.Text;
             draft.Semantic.Accent = AccentBox.Text;
-            draft.Semantic.AccentHover = AccentHoverBox.Text;
-            draft.Semantic.Danger = DangerBox.Text;
+            draft.Semantic.BorderFocus = BorderFocusBox.Text;
+            draft.Semantic.Error = ErrorBox.Text;
 
             draft.Syntax.Heading = SyntaxHeadingBox.Text;
             draft.Syntax.Keyword = SyntaxKeywordBox.Text;
@@ -150,8 +150,8 @@ public sealed partial class ThemeStudioControl : UserControl
             {
                 draft.Typography.MaxLineWidthChars = (uint)Math.Clamp(
                     Math.Round(MaxLineWidthNumberBox.Value),
-                    ThemeSchemaCatalog.MaxLineWidthMin,
-                    ThemeSchemaCatalog.MaxLineWidthMax);
+                    ThemeSchemaCatalog.MinMaxLineWidthChars,
+                    ThemeSchemaCatalog.MaxMaxLineWidthChars);
             }
             draft.Typography.CjkLatinAutoSpacing = CjkAutoSpacingToggle.IsOn;
         });
@@ -167,28 +167,22 @@ public sealed partial class ThemeStudioControl : UserControl
         var typo = theme.Typography;
 
         PreviewSurfaceBorder.Background = WinUiThemeResourceManager.CreateBrush(tokens.BgPrimary, Color.FromArgb(255, 255, 255, 255));
-        PreviewSurfaceBorder.BorderBrush = WinUiThemeResourceManager.CreateBrush(tokens.BorderDefault, Color.FromArgb(255, 228, 228, 231));
-        PreviewBadgeText.Foreground = WinUiThemeResourceManager.CreateBrush(tokens.TextMuted, Color.FromArgb(255, 113, 113, 122));
+        PreviewSurfaceBorder.BorderBrush = WinUiThemeResourceManager.CreateBrush(tokens.Border, Color.FromArgb(255, 228, 228, 231));
+        PreviewBadgeText.Foreground = WinUiThemeResourceManager.CreateBrush(tokens.FgMuted, Color.FromArgb(255, 113, 113, 122));
         PreviewHeadingText.Foreground = WinUiThemeResourceManager.CreateBrush(syntax.Heading, Color.FromArgb(255, 24, 24, 27));
-        PreviewBodyText.Foreground = WinUiThemeResourceManager.CreateBrush(tokens.TextPrimary, Color.FromArgb(255, 24, 24, 27));
+        PreviewBodyText.Foreground = WinUiThemeResourceManager.CreateBrush(tokens.FgPrimary, Color.FromArgb(255, 24, 24, 27));
         PreviewBodyText.FontSize = typo.FontSize;
-        if (!string.IsNullOrWhiteSpace(typo.ProseFont))
-        {
-            PreviewBodyText.FontFamily = new FontFamily(typo.ProseFont);
-        }
+        PreviewBodyText.FontFamily = new FontFamily(CustomThemeDraft.ResolveWindowsFontFamilyName(typo.ProseFont, "Segoe UI Variable Text"));
 
         PreviewCodeBox.Background = WinUiThemeResourceManager.CreateBrush(syntax.CodeBg, Color.FromArgb(255, 244, 244, 245));
         PreviewCodeKeywordText.Foreground = WinUiThemeResourceManager.CreateBrush(syntax.Keyword, Color.FromArgb(255, 37, 99, 235));
         PreviewCodeCommentText.Foreground = WinUiThemeResourceManager.CreateBrush(syntax.Comment, Color.FromArgb(255, 113, 113, 122));
-        if (!string.IsNullOrWhiteSpace(typo.MonoFont))
-        {
-            var mono = new FontFamily(typo.MonoFont);
-            PreviewCodeKeywordText.FontFamily = mono;
-            PreviewCodeCommentText.FontFamily = mono;
-        }
+        var mono = new FontFamily(CustomThemeDraft.ResolveWindowsFontFamilyName(typo.MonoFont, "Cascadia Mono"));
+        PreviewCodeKeywordText.FontFamily = mono;
+        PreviewCodeCommentText.FontFamily = mono;
 
         PreviewAccentPill.Background = WinUiThemeResourceManager.CreateBrush(tokens.Accent, Color.FromArgb(255, 37, 99, 235));
-        PreviewAccentText.Foreground = WinUiThemeResourceManager.CreateBrush(tokens.TextInverse, Color.FromArgb(255, 255, 255, 255));
+        PreviewAccentText.Foreground = WinUiThemeResourceManager.CreateBrush(tokens.AccentFg, Color.FromArgb(255, 255, 255, 255));
 
         StatusMessageText.Text = _service.ValidationError ?? $"Previewing {theme.Name} ({theme.Id})";
     }

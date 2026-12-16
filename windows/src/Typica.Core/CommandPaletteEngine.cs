@@ -21,6 +21,10 @@ public static class CommandPaletteEngine
         ["item.delete"] = "Del",
         ["folder.new"] = "Ctrl+Shift+M",
         ["sync.trigger"] = "Ctrl+Shift+S",
+        ["app.theme_studio"] = "Ctrl+Shift+T",
+        ["app.security_center"] = "Ctrl+Shift+U",
+        ["app.settings"] = "Ctrl+,",
+        ["app.lock_workspace"] = "Ctrl+Shift+L",
         ["app.lock_vault"] = "Ctrl+Shift+L"
     };
 
@@ -37,7 +41,10 @@ public static class CommandPaletteEngine
         new PaletteCommandEntry("item.delete", "Move Selected Item to Trash", "Items", "Del"),
         new PaletteCommandEntry("folder.new", "New Folder", "Folders", "Ctrl+Shift+M"),
         new PaletteCommandEntry("sync.trigger", "Sync Now", "Sync", "Ctrl+Shift+S"),
-        new PaletteCommandEntry("app.lock_vault", "Lock Vault", "Security", "Ctrl+Shift+L")
+        new PaletteCommandEntry("app.theme_studio", "Open Theme Studio", "Appearance", "Ctrl+Shift+T"),
+        new PaletteCommandEntry("app.security_center", "Open Security Center", "Security", "Ctrl+Shift+U"),
+        new PaletteCommandEntry("app.lock_workspace", "Lock Workspace", "Security", "Ctrl+Shift+L"),
+        new PaletteCommandEntry("app.lock_vault", "Lock Privacy Vault", "Security", "Ctrl+Shift+L")
     ];
 
     public static IReadOnlyList<PaletteCommandEntry> BuildCatalog()

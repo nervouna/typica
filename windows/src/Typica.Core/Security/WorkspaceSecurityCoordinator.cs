@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Typica.Core.Ffi;
 using Typica.Core.Theme;
 
@@ -161,7 +162,8 @@ public sealed class IdleLockMonitor
 
 public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisposable
 {
-    private const string EndpointConfigKey = "sync.endpoint_url";
+    public const string EndpointConfigKey = "sync.endpoint";
+    public const string DeviceIdConfigKey = "sync.device_id";
 
     private readonly TypicaWorkspaceBridge _bridge;
     private readonly WorkspaceStore? _workspaceStore;
@@ -184,6 +186,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private string _draftContent = string.Empty;
     private bool _hasUnsavedChanges;
     private ConflictNotice? _activeConflict;
+    private SealedPendingDraft? _pendingOrdinaryDraft;
     private uint _lastColdStartLimit = 100;
 
     public WorkspaceSecurityCoordinator(
@@ -234,6 +237,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public bool IsSignedIn => !IsAppLocked && !string.IsNullOrWhiteSpace(_activeBearerToken);
     public string? EndpointUrl => _endpointUrl;
+    public string? ActiveBearerToken => IsAppLocked ? null : _activeBearerToken;
     public string? LastCreatedRawToken => _lastCreatedRawToken;
     public IReadOnlyList<AuthTokenRecord> Tokens => _tokens;
 
@@ -419,6 +423,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _activeBearerToken = null;
         StartupGate.Lock(reason);
         _privacyShield.ApplyLockedShield();
+        _privacyVault.LockVault();
 
         if (_workspaceStore is not null)
         {
@@ -428,6 +433,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
         RaiseSessionChanged();
         RaiseLockAndHydrationChanged();
+        RaiseVaultChanged();
+        RaiseDraftChanged();
     }
 
     public bool VerifyPinAndUnlock(string pin)
@@ -513,6 +520,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         SealDirtyDraftIfNeeded();
         _privacyVault.LockVault();
         _workspaceStore?.LockVault();
+        ClearDraftMirrors();
         RaiseVaultChanged();
         RaiseDraftChanged();
     }
@@ -542,6 +550,10 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     public PrivacyVaultSetupOutcome RecoverAndRotateVaultPassphrase(string recoveryKey, string newPassphrase)
     {
         var outcome = _privacyVault.RecoverAndRotateVaultPassphrase(recoveryKey, newPassphrase);
+        if (_biometricProtector.HasProtectedVaultPassphrase())
+        {
+            _biometricProtector.ClearProtectedVaultPassphrase();
+        }
         RestoreSealedDraftAndRefreshWorkspace();
         RaiseVaultChanged();
         return outcome;
@@ -568,6 +580,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             if (!snapshot.VaultConfigured || _privacyVault.IsVaultUnlocked)
             {
                 _workspaceStore.BootstrapColdStart(_lastColdStartLimit);
+                SyncDraftMirrorsFromStore();
             }
             else
             {
@@ -575,7 +588,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             }
         }
 
-        RestoreSealedDraftIfUnlocked();
+        RestorePendingDraftsAfterUnlock();
         _idleMonitor.RecordActivity();
         RaiseSessionChanged();
         RaiseLockAndHydrationChanged();
@@ -592,6 +605,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         if (!IsAppLocked && _privacyVault.IsVaultUnlocked)
         {
             _workspaceStore.BootstrapColdStart(_lastColdStartLimit);
+            SyncDraftMirrorsFromStore();
             StartupGate.UpdateHydratedAfterRestore(_bridge.ColdStartSnapshot(_lastColdStartLimit));
         }
     }
@@ -601,14 +615,15 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         if (_workspaceStore is not null && !IsAppLocked)
         {
             _workspaceStore.BootstrapColdStart(_lastColdStartLimit);
+            SyncDraftMirrorsFromStore();
             StartupGate.UpdateHydratedAfterRestore(_bridge.ColdStartSnapshot(_lastColdStartLimit));
         }
-        RestoreSealedDraftIfUnlocked();
+        RestorePendingDraftsAfterUnlock();
     }
 
     private void SealDirtyDraftIfNeeded()
     {
-        if (!_privacyVault.IsVaultUnlocked)
+        if (IsAppLocked)
         {
             return;
         }
@@ -625,10 +640,24 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         }
 
         var selectedItem = _workspaceStore?.SelectedItemDetail?.Item;
-        if (selectedItem is not null &&
-            selectedItem.EncryptionMode != FfiEncryptionMode.E2eeV1 &&
-            conflict is null)
+        if (selectedItem?.EncryptionMode == FfiEncryptionMode.E2eeV1)
         {
+            if (!_privacyVault.IsVaultUnlocked)
+            {
+                return;
+            }
+
+            _draftTitle = title;
+            _draftContent = content;
+            _hasUnsavedChanges = unsaved;
+            _activeConflict = conflict;
+
+            _privacyVault.SealPendingDraft(new SealedPendingDraft(
+                itemId,
+                title,
+                content,
+                unsaved,
+                conflict));
             return;
         }
 
@@ -636,41 +665,50 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _draftContent = content;
         _hasUnsavedChanges = unsaved;
         _activeConflict = conflict;
-
-        _privacyVault.SealPendingDraft(new SealedPendingDraft(
+        _pendingOrdinaryDraft = new SealedPendingDraft(
             itemId,
             title,
             content,
             unsaved,
-            conflict));
+            conflict);
     }
 
-    private void RestoreSealedDraftIfUnlocked()
+    private void RestorePendingDraftsAfterUnlock()
     {
-        if (!_privacyVault.IsVaultUnlocked || !_privacyVault.HasSealedPendingDraft)
+        if (IsAppLocked || _workspaceStore?.IsVaultLockedScreenActive == true)
         {
             return;
         }
 
-        var restored = _privacyVault.ConsumeUnsealedPendingDraft();
-        if (restored is null)
+        if (_privacyVault.IsVaultUnlocked && _privacyVault.HasSealedPendingDraft)
         {
-            return;
+            var restored = _privacyVault.ConsumeUnsealedPendingDraft();
+            if (restored is not null)
+            {
+                ApplyRestoredDraft(restored);
+            }
         }
 
+        if (_pendingOrdinaryDraft is { } ordinaryDraft)
+        {
+            _pendingOrdinaryDraft = null;
+            ApplyRestoredDraft(ordinaryDraft);
+        }
+    }
+
+    private void ApplyRestoredDraft(SealedPendingDraft restored)
+    {
         _draftTitle = restored.Title;
         _draftContent = restored.Content;
         _hasUnsavedChanges = restored.HasUnsavedChanges;
         _activeConflict = restored.ActiveConflict;
 
-        if (_workspaceStore is not null)
-        {
-            if (!string.IsNullOrEmpty(restored.ItemId))
-            {
-                _workspaceStore.SelectItem(restored.ItemId);
-            }
-            _workspaceStore.UpdateDraft(restored.Title, restored.Content);
-        }
+        _workspaceStore?.RestoreDraftState(
+            restored.ItemId,
+            restored.Title,
+            restored.Content,
+            restored.HasUnsavedChanges,
+            restored.ActiveConflict);
 
         RaiseDraftChanged();
     }
@@ -700,7 +738,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _endpointUrl = normalizedEndpoint;
         _activeBearerToken = token;
         _secretStore.SaveString(SecretAccountKeys.BearerToken, token);
-        _bridge.ConfigureSync(new WorkspaceSyncConfiguration(normalizedEndpoint, token, null, null));
+        _bridge.SetConfig(EndpointConfigKey, JsonSerializer.Serialize(normalizedEndpoint));
+        ConfigureSyncSession(normalizedEndpoint, token);
         RaiseSessionChanged();
     }
 
@@ -715,17 +754,49 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         {
             _endpointUrl = ReadPersistedEndpoint();
         }
+        if (!string.IsNullOrWhiteSpace(_endpointUrl) && !string.IsNullOrWhiteSpace(_activeBearerToken))
+        {
+            ConfigureSyncSession(_endpointUrl, _activeBearerToken);
+        }
+    }
+
+    private void ConfigureSyncSession(string normalizedEndpoint, string token)
+    {
+        var deviceId = ReadPersistedStringConfig(DeviceIdConfigKey);
+        var config = new WorkspaceSyncConfiguration(normalizedEndpoint, token, deviceId);
+        if (_workspaceStore is not null)
+        {
+            _workspaceStore.ConfigureSync(config);
+        }
+        else
+        {
+            _bridge.ConfigureSync(config);
+        }
     }
 
     private string? ReadPersistedEndpoint()
     {
-        var raw = _bridge.GetConfig(EndpointConfigKey);
+        var candidate = ReadPersistedStringConfig(EndpointConfigKey);
+        return EndpointValidator.TryNormalize(candidate);
+    }
+
+    private string? ReadPersistedStringConfig(string key)
+    {
+        var raw = _bridge.GetConfig(key);
         if (string.IsNullOrWhiteSpace(raw))
         {
             return null;
         }
-        var trimmed = raw.Trim().Trim('"');
-        return EndpointValidator.TryNormalize(trimmed, out var normalized, out _) ? normalized : null;
+        try
+        {
+            var decoded = JsonSerializer.Deserialize<string>(raw);
+            return string.IsNullOrWhiteSpace(decoded) ? null : decoded.Trim();
+        }
+        catch (JsonException)
+        {
+            var fallback = raw.Trim().Trim('"');
+            return string.IsNullOrWhiteSpace(fallback) ? null : fallback;
+        }
     }
 
     private (string Endpoint, string BearerToken) RequireSignedInCredentials()

@@ -396,4 +396,51 @@ public sealed class WorkspaceStoreTests : IDisposable
         Assert.Equal(77UL, inlineStore.LastSyncedSeq);
         Assert.Contains(inlineStore.Items, i => i.Title == "Remote Synced Note");
     }
+
+    [Fact]
+    public void CommandDispatcherExposesThemeAndSecurityCommandsAndRespectsAppLock()
+    {
+        var themeOpened = 0;
+        var securityOpened = 0;
+        var workspaceLocked = 0;
+        var vaultLocked = 0;
+        var appLocked = false;
+
+        var dispatcher = new WorkspaceCommandDispatcher(
+            _store,
+            _layout,
+            onFocusSearch: null,
+            onOpenThemeStudio: () => themeOpened++,
+            onOpenSecurityCenter: () => securityOpened++,
+            onLockWorkspace: () => workspaceLocked++,
+            onLockVault: () => vaultLocked++,
+            isAppLocked: () => appLocked);
+
+        var catalog = CommandPaletteEngine.BuildCatalog();
+        Assert.Contains(catalog, c => c.Id == "app.theme_studio");
+        Assert.Contains(catalog, c => c.Id == "app.security_center");
+        Assert.Contains(catalog, c => c.Id == "app.lock_workspace");
+        Assert.Contains(catalog, c => c.Id == "app.lock_vault");
+
+        Assert.True(dispatcher.Execute("app.theme_studio"));
+        Assert.Equal(1, themeOpened);
+        Assert.True(dispatcher.Execute("app.security_center"));
+        Assert.Equal(1, securityOpened);
+        Assert.True(dispatcher.Execute("app.settings"));
+        Assert.Equal(2, securityOpened);
+        Assert.True(dispatcher.Execute("app.lock_workspace"));
+        Assert.Equal(1, workspaceLocked);
+        Assert.True(dispatcher.Execute("app.lock_vault"));
+        Assert.Equal(1, vaultLocked);
+
+        appLocked = true;
+        Assert.False(dispatcher.Execute("app.theme_studio"));
+        Assert.False(dispatcher.Execute("app.security_center"));
+        Assert.False(dispatcher.Execute("nav.command_palette"));
+        Assert.False(dispatcher.Execute("item.new"));
+        Assert.Null(dispatcher.CreateEmptyItemInActiveScope());
+        Assert.False(dispatcher.SubmitQuickCapture("Blocked while locked"));
+        Assert.Equal(1, themeOpened);
+        Assert.Equal(2, securityOpened);
+    }
 }

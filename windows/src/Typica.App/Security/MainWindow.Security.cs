@@ -1,5 +1,7 @@
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Typica.App.Security;
 using Typica.Core;
 using Typica.Core.Security;
@@ -15,6 +17,11 @@ public sealed partial class MainWindow
     private DispatcherQueueTimer? _securityTimer;
     private string? _lockStatusMessage;
 
+    public event EventHandler? AppUnlocked;
+
+    public bool IsAppLocked => _securityCoordinator?.IsAppLocked == true;
+    public string? ActiveBearerToken => _securityCoordinator?.ActiveBearerToken;
+
     public WorkspaceSecurityCoordinator EnsureSecurityCoordinator(string? configDirectory = null)
     {
         if (_securityCoordinator is not null)
@@ -22,12 +29,7 @@ public sealed partial class MainWindow
             return _securityCoordinator;
         }
 
-        var localDir = string.IsNullOrWhiteSpace(configDirectory)
-            ? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Typica",
-                _bridge.WorkspaceIdentifier)
-            : Path.GetFullPath(configDirectory);
+        var localDir = ResolveSecurityConfigDirectory(configDirectory);
 
         EnsureLockOverlayAttached();
         var hwndProvider = new Func<IntPtr>(() => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this));
@@ -57,13 +59,41 @@ public sealed partial class MainWindow
             envelopeStore: new InMemoryVaultEnvelopeStore(),
             privacyShield: _windowPrivacyShield);
 
-        _securityCoordinator.PropertyChanged += (_, _) =>
+        _securityCoordinator.PropertyChanged += (_, e) =>
         {
-            DispatchToUiThread(RefreshLockOverlayVisuals);
+            DispatchToUiThread(() =>
+            {
+                RefreshLockOverlayVisuals();
+                if (e.PropertyName is nameof(WorkspaceSecurityCoordinator.IsAppLocked)
+                    or nameof(WorkspaceSecurityCoordinator.IsVaultUnlocked)
+                    or nameof(WorkspaceSecurityCoordinator.ActiveTheme))
+                {
+                    RefreshAllViews();
+                    if (e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsAppLocked)
+                        && !_securityCoordinator.IsAppLocked)
+                    {
+                        AppUnlocked?.Invoke(this, EventArgs.Empty);
+                    }
+                }
+            });
         };
 
-        RootGrid.PointerPressed += (_, _) => _securityCoordinator?.RecordUserActivity();
-        RootGrid.KeyDown += (_, _) => _securityCoordinator?.RecordUserActivity();
+        RootGrid.AddHandler(
+            UIElement.PointerPressedEvent,
+            new PointerEventHandler((_, _) => _securityCoordinator?.RecordUserActivity()),
+            handledEventsToo: true);
+        RootGrid.AddHandler(
+            UIElement.KeyDownEvent,
+            new KeyEventHandler((_, _) => _securityCoordinator?.RecordUserActivity()),
+            handledEventsToo: true);
+
+        Activated += (_, _) =>
+        {
+            if (!_isClosed && _securityCoordinator?.IsAppLocked == true)
+            {
+                _windowPrivacyShield?.ApplyLockedShield();
+            }
+        };
 
         _securityTimer = DispatcherQueue.CreateTimer();
         _securityTimer.Interval = TimeSpan.FromSeconds(1);
@@ -73,9 +103,10 @@ public sealed partial class MainWindow
             {
                 return;
             }
-            if (_securityCoordinator.EvaluateIdleTimeout() || _securityCoordinator.IsAppLocked)
+            if (_securityCoordinator.EvaluateIdleTimeout())
             {
                 RefreshLockOverlayVisuals();
+                RefreshAllViews();
             }
         };
         _securityTimer.Start();
@@ -94,11 +125,12 @@ public sealed partial class MainWindow
         var coordinator = EnsureSecurityCoordinator(configDirectory);
         coordinator.BootstrapColdStartGated();
         RefreshLockOverlayVisuals();
+        RefreshAllViews();
     }
 
     public async Task OpenSecurityCenterAsync()
     {
-        if (_dialogOpen || _isClosed)
+        if (_dialogOpen || _isClosed || RootGrid.XamlRoot is null)
         {
             return;
         }
@@ -113,14 +145,33 @@ public sealed partial class MainWindow
                 Title = "Security Center",
                 Content = control,
                 CloseButtonText = "Close",
-                XamlRoot = Content.XamlRoot
+                XamlRoot = RootGrid.XamlRoot
             };
             await dialog.ShowAsync();
         }
         finally
         {
             _dialogOpen = false;
+            RefreshLockOverlayVisuals();
+            RefreshAllViews();
         }
+    }
+
+    private string ResolveSecurityConfigDirectory(string? configDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(configDirectory))
+        {
+            return Path.GetFullPath(configDirectory);
+        }
+        if (!_bridge.WorkspaceIdentifier.StartsWith("memory:", StringComparison.Ordinal))
+        {
+            var dbDir = Path.GetDirectoryName(_bridge.WorkspaceIdentifier);
+            if (!string.IsNullOrWhiteSpace(dbDir))
+            {
+                return Path.Combine(dbDir, "config");
+            }
+        }
+        return TypicaWorkspaceBridge.DefaultStorageLocations().ConfigDirectory;
     }
 
     private void EnsureLockOverlayAttached()

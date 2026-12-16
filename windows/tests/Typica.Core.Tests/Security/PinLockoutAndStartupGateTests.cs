@@ -242,6 +242,90 @@ public sealed class PinLockoutAndStartupGateTests : IDisposable
         Assert.True(shield.IsBlurred);
     }
 
+    [Fact]
+    public async Task OrdinaryDirtyAndConflictingDraftsArePreservedAcrossManualAndIdleLock()
+    {
+        var clockNow = new DateTimeOffset(2026, 3, 1, 10, 0, 0, TimeSpan.Zero);
+        using var bridge = TypicaWorkspaceBridge.Open(_locations);
+        var store = new WorkspaceStore(bridge);
+        var hello = new StubWindowsHelloProvider(
+            WindowsHelloAvailability.Available,
+            WindowsHelloVerificationStatus.Verified);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            bridge,
+            workspaceStore: store,
+            windowsHelloProvider: hello,
+            pinRateLimitStore: new FilePinRateLimitStore(_locations.ConfigDirectory),
+            utcNow: () => clockNow);
+
+        coordinator.SetLocalPin("2468");
+        store.BootstrapColdStart();
+
+        var created = store.CreateItem(
+            title: "Ordinary Title",
+            content: "Initial ordinary body",
+            kind: FfiItemKind.Markdown,
+            encrypt: false);
+        Assert.NotNull(created);
+
+        store.UpdateDraft("Edited Ordinary Title", "Unsaved ordinary body");
+        Assert.True(store.HasUnsavedChanges);
+
+        coordinator.LockWorkspace(LockReason.UserInitiated);
+        Assert.True(coordinator.IsAppLocked);
+        Assert.True(store.IsVaultLockedScreenActive);
+        Assert.Equal(string.Empty, store.DraftTitle);
+        Assert.Equal(string.Empty, store.DraftContent);
+        Assert.Equal(string.Empty, coordinator.DraftTitle);
+        Assert.Equal(string.Empty, coordinator.DraftContent);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(coordinator.VerifyPinAndUnlock("2468"));
+        Assert.False(coordinator.IsAppLocked);
+        Assert.False(store.IsVaultLockedScreenActive);
+        Assert.Equal(created.Item.Id, store.SelectedItemDetail?.Item.Id);
+        Assert.Equal("Edited Ordinary Title", store.DraftTitle);
+        Assert.Equal("Unsaved ordinary body", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+        Assert.Equal("Edited Ordinary Title", coordinator.DraftTitle);
+        Assert.Equal("Unsaved ordinary body", coordinator.DraftContent);
+        Assert.True(coordinator.HasUnsavedChanges);
+
+        bridge.PatchItem(created.Item.Id, new FfiItemPatch(
+            Title: "Remote Ordinary Title",
+            ContentInline: "Remote ordinary payload",
+            ClearContent: false,
+            FolderId: null,
+            ClearFolder: false,
+            Pinned: null,
+            Archived: null,
+            TagNames: null,
+            BaseRevision: created.Item.Revision));
+
+        store.UpdateDraft("Conflicting Ordinary Title", "Conflicting ordinary body");
+        Assert.False(store.SaveDraft());
+        Assert.NotNull(store.ActiveConflict);
+
+        coordinator.ConfigureIdleLockTimeout(TimeSpan.FromMinutes(2));
+        clockNow = clockNow.AddMinutes(3);
+        Assert.True(coordinator.EvaluateIdleTimeout());
+        Assert.True(coordinator.IsAppLocked);
+        Assert.Equal(string.Empty, store.DraftTitle);
+        Assert.Null(store.ActiveConflict);
+
+        Assert.True(await coordinator.UnlockWithWindowsHelloAsync());
+        Assert.False(coordinator.IsAppLocked);
+        Assert.Equal("Conflicting Ordinary Title", store.DraftTitle);
+        Assert.Equal("Conflicting ordinary body", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+        Assert.NotNull(store.ActiveConflict);
+        Assert.NotNull(coordinator.ActiveConflict);
+
+        Assert.True(store.ResolveConflictKeepLocalDraft());
+        Assert.Null(store.ActiveConflict);
+        Assert.Equal("Conflicting ordinary body", bridge.GetItem(created.Item.Id)?.Item.ContentInline);
+    }
+
     private sealed class RecordingPrivacyShield : IWindowPrivacyShield
     {
         public bool IsCloaked { get; private set; }

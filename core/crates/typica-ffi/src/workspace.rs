@@ -8,8 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    DecryptedItemData, KdfParams, VaultMasterKey, derive_vault_master_key, encrypt_inline_item,
-    hash_pin, setup_vault_credentials, verify_pin, verify_vault_key_check,
+    DecryptedItemData, KdfParams, RecoveryKey, VaultMasterKey, derive_vault_master_key,
+    encrypt_inline_item, hash_pin, setup_vault_credentials, unwrap_vmk_with_recovery_key,
+    verify_pin, verify_vault_key_check,
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
@@ -35,6 +36,7 @@ use crate::types::{
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
 const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
 const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
+const SYNC_STATE_VAULT_WRAPPED_RECOVERY: &str = "vault_wrapped_vmk_by_recovery";
 const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
 const DEFAULT_VAULT_KEY_ID: &str = "vk_1";
 
@@ -484,6 +486,20 @@ impl TypicaWorkspace {
 
     fn refresh_vault_index_if_unlocked(&self) -> Result<(), FfiError> {
         self.install_vault_index(None)
+    }
+
+    fn parse_recovery_key(raw: &str) -> Result<RecoveryKey, FfiError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "recovery key must not be empty".to_string(),
+            });
+        }
+        if trimmed.split_whitespace().count() == 24 {
+            Ok(RecoveryKey::from_mnemonic(trimmed)?)
+        } else {
+            Ok(RecoveryKey::from_base32(trimmed)?)
+        }
     }
 
     fn create_item_inner(
@@ -1244,6 +1260,11 @@ impl TypicaWorkspace {
             .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
+        self.storage.set_sync_state(
+            SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+            &bundle.wrapped_vmk_by_recovery,
+            ts,
+        )?;
         self.install_vault_index(Some(bundle.vmk))?;
 
         Ok(FfiVaultSetupResult {
@@ -1318,6 +1339,88 @@ impl TypicaWorkspace {
         }
         self.install_vault_index(Some(vmk))?;
         Ok(true)
+    }
+
+    pub fn unlock_vault_with_recovery_key(&self, recovery_input: String) -> Result<bool, FfiError> {
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: "vault is not configured".to_string(),
+            })?;
+        let wrapped = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: "vault recovery payload is missing".to_string(),
+            })?;
+        let rk = Self::parse_recovery_key(&recovery_input)?;
+        let Ok(vmk) = unwrap_vmk_with_recovery_key(&rk, &wrapped) else {
+            return Ok(false);
+        };
+        if !verify_vault_key_check(&vmk, &check)? {
+            return Ok(false);
+        }
+        self.install_vault_index(Some(vmk))?;
+        Ok(true)
+    }
+
+    pub fn recover_vault_with_recovery_key(
+        &self,
+        recovery_input: String,
+        new_passphrase: String,
+    ) -> Result<FfiVaultSetupResult, FfiError> {
+        if new_passphrase.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "new vault passphrase must not be empty".to_string(),
+            });
+        }
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: "vault is not configured".to_string(),
+            })?;
+        let wrapped = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: "vault recovery payload is missing".to_string(),
+            })?;
+        let rk = Self::parse_recovery_key(&recovery_input)?;
+        let old_vmk = unwrap_vmk_with_recovery_key(&rk, &wrapped)?;
+        if !verify_vault_key_check(&old_vmk, &check)? {
+            return Err(FfiError::Auth {
+                message: "recovery key does not match configured vault".to_string(),
+            });
+        }
+
+        let new_bundle = setup_vault_credentials(&new_passphrase, KdfParams::interactive())?;
+        let recovery_key_mnemonic = new_bundle.recovery_key.to_mnemonic()?;
+        let recovery_key_base32 = new_bundle.recovery_key.to_base32_grouped();
+        let ts = now_ms();
+        self.storage.rotate_vault_key_and_credentials(
+            &old_vmk,
+            &new_bundle.vmk,
+            &[
+                (SYNC_STATE_VAULT_SALT, &new_bundle.vault_kdf_salt),
+                (SYNC_STATE_VAULT_CHECK, &new_bundle.vault_key_check),
+                (
+                    SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                    &new_bundle.wrapped_vmk_by_recovery,
+                ),
+            ],
+            "owner",
+            ts,
+        )?;
+        self.install_vault_index(Some(new_bundle.vmk))?;
+
+        Ok(FfiVaultSetupResult {
+            vault_kdf_salt: new_bundle.vault_kdf_salt,
+            vault_key_check: new_bundle.vault_key_check,
+            recovery_key_mnemonic,
+            recovery_key_base32,
+        })
     }
 
     pub fn lock_vault(&self) {

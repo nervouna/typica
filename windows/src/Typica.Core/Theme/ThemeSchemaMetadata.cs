@@ -5,6 +5,7 @@ namespace Typica.Core.Theme;
 public static partial class ThemeSchemaCatalog
 {
     public const int SchemaVersion = 1;
+    public const string DefaultPresetId = "light";
     public const string ActiveThemeConfigKey = "theme.active";
     public const string CustomThemeIndexConfigKey = "theme.custom.index";
     public const string CustomThemeConfigPrefix = "theme.custom.";

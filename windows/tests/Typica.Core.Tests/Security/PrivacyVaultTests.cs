@@ -295,4 +295,78 @@ public sealed class PrivacyVaultTests : IDisposable
         Assert.True(coordinator.UnlockVaultWithPassphrase("draft-seal-pass-2"));
         Assert.NotEmpty(rotated.RecoveryKeyBase32);
     }
+
+    [Fact]
+    public void PersistedRustVaultRotationRekeysSqliteItemsRevisionsAndInvalidatesOldCredentials()
+    {
+        string itemId;
+        PrivacyVaultSetupOutcome initialSetup;
+        PrivacyVaultSetupOutcome rotatedSetup;
+
+        using (var bridge = TypicaWorkspaceBridge.Open(_locations))
+        {
+            var store = new WorkspaceStore(bridge);
+            var coordinator = new WorkspaceSecurityCoordinator(bridge, workspaceStore: store);
+            initialSetup = coordinator.SetupVault("persist-old-pass-1");
+
+            var created = bridge.CreateItem(new FfiItemCreate(
+                Id: null,
+                Kind: FfiItemKind.Markdown,
+                Title: "Persisted Vault Title v1",
+                ContentInline: "Persisted Vault Body v1",
+                FolderId: null,
+                TagNames: ["vault"],
+                Pinned: false,
+                Encrypt: true));
+            itemId = created.Item.Id;
+
+            bridge.PatchItem(itemId, new FfiItemPatch(
+                Title: "Persisted Vault Title v2",
+                ContentInline: "Persisted Vault Body v2",
+                ClearContent: false,
+                FolderId: null,
+                ClearFolder: false,
+                Pinned: null,
+                Archived: null,
+                TagNames: null,
+                BaseRevision: created.Item.Revision));
+
+            coordinator.LockVault();
+            Assert.False(bridge.IsVaultUnlocked());
+
+            rotatedSetup = coordinator.RecoverAndRotateVaultPassphrase(
+                initialSetup.RecoveryKeyMnemonic,
+                "persist-new-pass-2");
+            Assert.True(coordinator.IsVaultUnlocked);
+            Assert.True(bridge.IsVaultUnlocked());
+        }
+
+        using var reopenedBridge = TypicaWorkspaceBridge.Open(_locations);
+        var reopenedStore = new WorkspaceStore(reopenedBridge);
+        var reopenedCoordinator = new WorkspaceSecurityCoordinator(
+            reopenedBridge,
+            workspaceStore: reopenedStore);
+
+        Assert.False(reopenedBridge.UnlockVault("persist-old-pass-1"));
+        Assert.False(reopenedBridge.UnlockVaultWithRecoveryKey(initialSetup.RecoveryKeyMnemonic));
+        Assert.False(reopenedCoordinator.UnlockVaultWithPassphrase("persist-old-pass-1"));
+        Assert.False(reopenedCoordinator.UnlockVaultWithRecoveryKey(initialSetup.RecoveryKeyBase32));
+
+        Assert.True(reopenedCoordinator.UnlockVaultWithPassphrase("persist-new-pass-2"));
+        Assert.True(reopenedCoordinator.IsVaultUnlocked);
+
+        var detail = reopenedBridge.GetItem(itemId);
+        Assert.NotNull(detail);
+        Assert.Equal("Persisted Vault Title v2", detail.Item.Title);
+        Assert.Equal("Persisted Vault Body v2", detail.Item.ContentInline);
+
+        var restored = reopenedBridge.RestoreItemRevision(itemId, 1);
+        Assert.Equal("Persisted Vault Title v1", restored.Item.Title);
+        Assert.Equal("Persisted Vault Body v1", restored.Item.ContentInline);
+
+        reopenedCoordinator.LockVault();
+        Assert.False(reopenedCoordinator.IsVaultUnlocked);
+        Assert.True(reopenedCoordinator.UnlockVaultWithRecoveryKey(rotatedSetup.RecoveryKeyBase32));
+        Assert.True(reopenedCoordinator.IsVaultUnlocked);
+    }
 }

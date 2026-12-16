@@ -947,7 +947,7 @@ public static class E2eeVaultCrypto
         int tOut,
         int mKib,
         int tCost,
-        int versionType,
+        int argon2Type,
         byte[] pwd,
         byte[] salt,
         byte[] secret,
@@ -978,7 +978,7 @@ public static class E2eeVaultCrypto
         WriteU32(mKib);
         WriteU32(tCost);
         WriteU32(0x13);
-        WriteU32(versionType);
+        WriteU32(argon2Type);
         WriteBytesWithLen(pwd);
         WriteBytesWithLen(salt);
         WriteBytesWithLen(secret);

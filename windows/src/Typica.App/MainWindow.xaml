@@ -49,6 +49,9 @@
                 <Button x:Name="NewFolderButton" Content="New Folder" Click="OnNewFolderClick" />
                 <Button x:Name="CommandPaletteButton" Content="Commands" Click="OnCommandPaletteClick" />
                 <Button x:Name="SyncButton" Content="Sync" Click="OnSyncClick" />
+                <Button x:Name="ThemeStudioButton" Content="Theme" Click="OnThemeStudioClick" />
+                <Button x:Name="SecurityCenterButton" Content="Security" Click="OnSecurityCenterClick" />
+                <Button x:Name="LockWorkspaceButton" Content="Lock" Click="OnLockWorkspaceClick" />
                 <Button x:Name="ToggleInspectorButton" Content="Inspector" Click="OnToggleInspectorClick" />
             </StackPanel>
         </Grid>

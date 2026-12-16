@@ -311,6 +311,150 @@ public sealed class AuthAndWebAuthnTests : IDisposable
         Assert.Empty(coordinator.Tokens);
     }
 
+    [Fact]
+    public async Task SignInFlowsPersistSyncEndpointAndReconfigureSyncAcrossRestart()
+    {
+        var rawChallenge = Encoding.UTF8.GetBytes("challenge-32-bytes-for-restart!!");
+        var challengeB64 = Base64UrlCodec.Encode(rawChallenge);
+        var rawUserId = Encoding.UTF8.GetBytes("typica-owner-restart");
+        var rawCredId = Encoding.UTF8.GetBytes("win-hello-cred-restart");
+        var credIdB64 = Base64UrlCodec.Encode(rawCredId);
+
+        var transport = new MockAuthTransport(req =>
+        {
+            var result = req.RequestUri!.AbsolutePath switch
+            {
+                "/v1/auth/login/password" => (
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new
+                    {
+                        owner = new { username = "nervouna" },
+                        token = "pw-restart-token",
+                        token_id = "tok-pw",
+                        token_type = "session",
+                        scopes = new[] { "owner" },
+                        expires_at = (long?)null
+                    }),
+                    new Dictionary<string, string>()),
+                "/v1/auth/passkey/login/options" => (
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new
+                    {
+                        challenge_id = "chal-restart-1",
+                        expires_at = 1700000300000L,
+                        options = new
+                        {
+                            challenge = challengeB64,
+                            rpId = "notes.example.com",
+                            allowCredentials = new[] { new { id = credIdB64 } }
+                        }
+                    }),
+                    new Dictionary<string, string>()),
+                "/v1/auth/passkey/login/verify" => (
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new
+                    {
+                        verified = true,
+                        owner = new { username = "nervouna" },
+                        credential_id = credIdB64,
+                        token = "pk-restart-token",
+                        token_id = "tok-pk",
+                        token_type = "session",
+                        scopes = new[] { "owner" },
+                        expires_at = (long?)null
+                    }),
+                    new Dictionary<string, string>()),
+                _ => (HttpStatusCode.NotFound, "{}", new Dictionary<string, string>())
+            };
+            return Task.FromResult<(HttpStatusCode, string, IReadOnlyDictionary<string, string>)>(result);
+        });
+
+        var webAuthn = new FakeWebAuthnProvider(
+            available: true,
+            onMakeCredential: _ => throw new InvalidOperationException(),
+            onGetAssertion: _ => new PasskeyAssertionCredential(
+                rawCredId,
+                Encoding.UTF8.GetBytes("{\"type\":\"webauthn.get\"}"),
+                Encoding.UTF8.GetBytes("auth-data"),
+                Encoding.UTF8.GetBytes("sig-bytes"),
+                rawUserId));
+
+        var dbPath = Path.Combine(_tempRoot, "restart-sync.db");
+        var blobsDir = Path.Combine(_tempRoot, "restart-blobs");
+        var secretStore = new InMemorySecretStore();
+
+        using (var bridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir))
+        {
+            await using var syncHub = new SyncHubCoordinator(bridge);
+            var store = new WorkspaceStore(bridge, syncHub);
+            var coordinator = new WorkspaceSecurityCoordinator(
+                bridge,
+                workspaceStore: store,
+                secretStore: secretStore,
+                authClient: new TypicaAuthApiClient(transport),
+                webAuthnProvider: webAuthn);
+
+            coordinator.ConfigureManualPat("https://pat.example.com/", "pat-restart-token");
+            Assert.Equal("\"https://pat.example.com\"", bridge.GetConfig("sync.endpoint"));
+            Assert.Equal("pat-restart-token", secretStore.ReadString(SecretAccountKeys.BearerToken));
+            Assert.Equal("https://pat.example.com", syncHub.CurrentConfiguration?.BaseUrl);
+            Assert.Equal("pat-restart-token", syncHub.CurrentConfiguration?.BearerToken);
+
+            await coordinator.LoginWithPasswordAsync("https://pw.example.com/", "nervouna", "pw12345678");
+            Assert.Equal("\"https://pw.example.com\"", bridge.GetConfig("sync.endpoint"));
+            Assert.Equal("pw-restart-token", secretStore.ReadString(SecretAccountKeys.BearerToken));
+            Assert.Equal("https://pw.example.com", syncHub.CurrentConfiguration?.BaseUrl);
+            Assert.Equal("pw-restart-token", syncHub.CurrentConfiguration?.BearerToken);
+
+            await coordinator.LoginWithPasskeyAsync("https://notes.example.com/");
+            Assert.Equal("\"https://notes.example.com\"", bridge.GetConfig("sync.endpoint"));
+            Assert.Equal("pk-restart-token", secretStore.ReadString(SecretAccountKeys.BearerToken));
+            Assert.Equal("https://notes.example.com", syncHub.CurrentConfiguration?.BaseUrl);
+            Assert.Equal("pk-restart-token", syncHub.CurrentConfiguration?.BearerToken);
+        }
+
+        using (var reopenedBridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir))
+        {
+            await using var reopenedSyncHub = new SyncHubCoordinator(reopenedBridge);
+            var reopenedStore = new WorkspaceStore(reopenedBridge, reopenedSyncHub);
+            var reopenedCoordinator = new WorkspaceSecurityCoordinator(
+                reopenedBridge,
+                workspaceStore: reopenedStore,
+                secretStore: secretStore);
+
+            reopenedCoordinator.BootstrapColdStartGated();
+            Assert.True(reopenedCoordinator.IsSignedIn);
+            Assert.Equal("https://notes.example.com", reopenedCoordinator.EndpointUrl);
+            Assert.Equal("pk-restart-token", reopenedCoordinator.ActiveBearerToken);
+            Assert.Equal("https://notes.example.com", reopenedSyncHub.CurrentConfiguration?.BaseUrl);
+            Assert.Equal("pk-restart-token", reopenedSyncHub.CurrentConfiguration?.BearerToken);
+
+            reopenedCoordinator.SetLocalPin("4242");
+        }
+
+        using var lockedBridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir);
+        await using var lockedSyncHub = new SyncHubCoordinator(lockedBridge);
+        var lockedStore = new WorkspaceStore(lockedBridge, lockedSyncHub);
+        var lockedCoordinator = new WorkspaceSecurityCoordinator(
+            lockedBridge,
+            workspaceStore: lockedStore,
+            secretStore: secretStore);
+
+        lockedCoordinator.BootstrapColdStartGated();
+        Assert.True(lockedCoordinator.IsAppLocked);
+        Assert.False(lockedCoordinator.IsSignedIn);
+        Assert.Null(lockedCoordinator.ActiveBearerToken);
+        Assert.Null(lockedSyncHub.CurrentConfiguration);
+
+        Assert.True(lockedCoordinator.VerifyPinAndUnlock("4242"));
+        Assert.False(lockedCoordinator.IsAppLocked);
+        Assert.True(lockedCoordinator.IsSignedIn);
+        Assert.Equal("https://notes.example.com", lockedCoordinator.EndpointUrl);
+        Assert.Equal("pk-restart-token", lockedCoordinator.ActiveBearerToken);
+        Assert.Equal("https://notes.example.com", lockedSyncHub.CurrentConfiguration?.BaseUrl);
+        Assert.Equal("pk-restart-token", lockedSyncHub.CurrentConfiguration?.BearerToken);
+    }
+
     private sealed class MockAuthTransport(
         Func<HttpRequestMessage, Task<(HttpStatusCode Status, string Body, IReadOnlyDictionary<string, string> Headers)>> handler)
         : IAuthHttpTransport
