@@ -74,16 +74,46 @@ test("test runner parsers verify executed test counts", () => {
   );
 
   assert.deepEqual(
-    parseDotnetTestSummary(
-      "  Passed ColdStartSnapshotHydratesUnder80MillisecondsWithZeroNetworkIo [12 ms]\n" +
-        "  Standard Output Messages:\n" +
-        "   MEASURED_COLD_START_MS=2.34\n\n" +
-        "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2, Duration: 18 ms"
-    ),
+    parseDotnetTestSummary("Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2, Duration: 18 ms"),
     { ok: true, passed: 2, failed: 0 }
   );
   assert.deepEqual(
     parseDotnetTestSummary("Passed!  - Failed:     0, Passed:     0, Skipped:     0, Total:     0"),
+    { ok: false, passed: 0, failed: 0 }
+  );
+  assert.deepEqual(
+    parseDotnetTestSummary(
+      "  Passed ColdStartSnapshotHydratesUnder80MillisecondsWithZeroNetworkIo [12 ms]\n" +
+        "  Standard Output Messages:\n" +
+        "   MEASURED_COLD_START_MS=2.34\n\n" +
+        "Test Run Successful.\n" +
+        "Total tests: 2\n" +
+        "     Passed: 2\n" +
+        " Total time: 0.4200 Seconds\n"
+    ),
+    { ok: true, passed: 2, failed: 0 }
+  );
+  assert.deepEqual(
+    parseDotnetTestSummary(
+      "Test Run Failed.\n" +
+        "Total tests: 2\n" +
+        "     Passed: 1\n" +
+        "     Failed: 1\n" +
+        " Total time: 0.5100 Seconds\n"
+    ),
+    { ok: false, passed: 1, failed: 1 }
+  );
+  assert.deepEqual(
+    parseDotnetTestSummary(
+      "Test Run Failed.\n" +
+        "Total tests: 2\n" +
+        "     Failed: 2\n" +
+        " Total time: 0.5100 Seconds\n"
+    ),
+    { ok: false, passed: 0, failed: 2 }
+  );
+  assert.deepEqual(
+    parseDotnetTestSummary("Total tests: 0\n Total time: 0.1200 Seconds\n"),
     { ok: false, passed: 0, failed: 0 }
   );
 });
@@ -146,7 +176,10 @@ test("runBenchmarks passes across all five platforms when measurements are under
             "  Passed ColdStartSnapshotHydratesUnder80MillisecondsWithZeroNetworkIo [3 ms]\n" +
             "  Standard Output Messages:\n" +
             "   MEASURED_COLD_START_MS=2.75\n\n" +
-            "Passed!  - Failed:     0, Passed:     2, Skipped:     0, Total:     2, Duration: 42 ms\n",
+            "Test Run Successful.\n" +
+            "Total tests: 2\n" +
+            "     Passed: 2\n" +
+            " Total time: 0.4200 Seconds\n",
           stderr: "",
           durationMs: 180,
         };
