@@ -2176,4 +2176,404 @@ describe("OAuth 2.1 Authorization, PKCE S256, Rotation, Revocation, and Isolatio
       ).status,
     ).toBe(403);
   });
+
+  it("emits redacted moved_out deletes for unscoped and folder-scoped OAuth/MCP tokens on vault folder moves and in-place e2ee_v1 transitions", async () => {
+    const ownerToken = await setupOwnerAndToken();
+
+    const normalFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Normal Sync Folder", is_vault: false }),
+    });
+    expect(normalFolderRes.status).toBe(201);
+    const normalFolder = await normalFolderRes.json<{ id: string }>();
+
+    const otherFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Other Normal Folder", is_vault: false }),
+    });
+    expect(otherFolderRes.status).toBe(201);
+    const otherFolder = await otherFolderRes.json<{ id: string }>();
+
+    const vaultFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Vault Destination", is_vault: true }),
+    });
+    expect(vaultFolderRes.status).toBe(201);
+    const vaultFolder = await vaultFolderRes.json<{ id: string }>();
+
+    const createItem = async (payload: Record<string, unknown>) => {
+      const res = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(201);
+      return res.json<{ id: string; revision: number }>();
+    };
+
+    const folderItem = await createItem({
+      folder_id: normalFolder.id,
+      kind: "markdown",
+      title: "Folder Item Moving To Vault",
+      content_inline: "Folder item plaintext",
+    });
+    const rootItem = await createItem({
+      folder_id: null,
+      kind: "markdown",
+      title: "Root Item Moving To Vault",
+      content_inline: "Root item plaintext",
+    });
+    const inPlaceItem = await createItem({
+      folder_id: normalFolder.id,
+      kind: "markdown",
+      title: "In-Place Plaintext Note",
+      content_inline: "Soon to be encrypted in place",
+    });
+    const vaultBornItem = await createItem({
+      folder_id: normalFolder.id,
+      kind: "markdown",
+      title: "[Encrypted]",
+      content_inline: "vault-born-ciphertext",
+      encryption_mode: "e2ee_v1",
+      encryption_meta: { nonce: "vb-nonce", wrapped_dek: "vb-dek", key_id: "k1" },
+    });
+
+    const redirectUri = "http://127.0.0.1:43014/cb";
+    const reg = await registerOAuthClient({
+      client_name: "UnscopedDeltaClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    const unscopedOAuthTokens = await issuePublicOAuthTokens(
+      ownerToken,
+      clientId,
+      redirectUri,
+      "items:read",
+    );
+    const unscopedOAuthToken = unscopedOAuthTokens.access_token;
+
+    const pkceScoped = await generatePkcePair();
+    const scopedAuthRes = await postForm(
+      `${BASE_URL}/oauth/authorize`,
+      {
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: pkceScoped.challenge,
+        code_challenge_method: "S256",
+        scope: "items:read",
+        folder_scope: [normalFolder.id],
+      },
+      { Authorization: `Bearer ${ownerToken}` },
+    );
+    expect(scopedAuthRes.status).toBe(302);
+    const scopedCode = new URL(scopedAuthRes.headers.get("Location")!).searchParams.get("code")!;
+    const scopedTokenRes = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: clientId,
+      code: scopedCode,
+      redirect_uri: redirectUri,
+      code_verifier: pkceScoped.verifier,
+    });
+    expect(scopedTokenRes.status).toBe(200);
+    const scopedOAuthToken = (await scopedTokenRes.json<{ access_token: string }>()).access_token;
+
+    const directMcpTokenRes = await exports.default.fetch(`${BASE_URL}/v1/auth/tokens`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "Unscoped Direct MCP Sync Token",
+        token_type: "mcp",
+        scopes: ["items:read"],
+      }),
+    });
+    expect(directMcpTokenRes.status).toBe(201);
+    const directMcpToken = (await directMcpTokenRes.json<{ token: string }>()).token;
+
+    const initialUnscopedRes = await exports.default.fetch(
+      `${BASE_URL}/v1/sync/delta?since_seq=0`,
+      { headers: { Authorization: `Bearer ${unscopedOAuthToken}` } },
+    );
+    expect(initialUnscopedRes.status).toBe(200);
+    const initialUnscoped = await initialUnscopedRes.json<{
+      latest_seq: number;
+      entities: { items: Array<{ id: string }> };
+    }>();
+    expect(initialUnscoped.entities.items.map((i) => i.id).sort()).toEqual(
+      [folderItem.id, rootItem.id, inPlaceItem.id].sort(),
+    );
+
+    const initialMcpRes = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0`, {
+      headers: { Authorization: `Bearer ${directMcpToken}` },
+    });
+    expect(initialMcpRes.status).toBe(200);
+    const initialMcp = await initialMcpRes.json<{
+      latest_seq: number;
+      entities: { items: Array<{ id: string }> };
+    }>();
+    expect(initialMcp.latest_seq).toBe(initialUnscoped.latest_seq);
+
+    const initialScopedRes = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0`, {
+      headers: { Authorization: `Bearer ${scopedOAuthToken}` },
+    });
+    expect(initialScopedRes.status).toBe(200);
+    const initialScoped = await initialScopedRes.json<{
+      latest_seq: number;
+      entities: { items: Array<{ id: string }> };
+    }>();
+    expect(initialScoped.entities.items.map((i) => i.id).sort()).toEqual(
+      [folderItem.id, inPlaceItem.id].sort(),
+    );
+
+    const moveFolderItemRes = await exports.default.fetch(`${BASE_URL}/v1/items/${folderItem.id}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        base_revision: folderItem.revision,
+        folder_id: vaultFolder.id,
+      }),
+    });
+    expect(moveFolderItemRes.status).toBe(200);
+
+    const pushMoveRootRes = await exports.default.fetch(`${BASE_URL}/v1/sync/push`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        mutations: [
+          {
+            client_mutation_id: "mut-move-root-to-vault",
+            entity_type: "item",
+            entity_id: rootItem.id,
+            op: "upsert",
+            base_revision: rootItem.revision,
+            data: {
+              folder_id: vaultFolder.id,
+            },
+          },
+        ],
+      }),
+    });
+    expect(pushMoveRootRes.status).toBe(200);
+
+    const encryptInPlaceRes = await exports.default.fetch(`${BASE_URL}/v1/items/${inPlaceItem.id}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        base_revision: inPlaceItem.revision,
+        title: "[Encrypted]",
+        content_inline: "in-place-e2ee-ciphertext",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: { nonce: "ip-nonce", wrapped_dek: "ip-dek", key_id: "k1" },
+      }),
+    });
+    expect(encryptInPlaceRes.status).toBe(200);
+
+    const secondInPlaceEditRes = await exports.default.fetch(
+      `${BASE_URL}/v1/items/${inPlaceItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          base_revision: 2,
+          content_inline: "in-place-e2ee-ciphertext-v3",
+          encryption_meta: { nonce: "ip-nonce-3", wrapped_dek: "ip-dek-3", key_id: "k1" },
+        }),
+      },
+    );
+    expect(secondInPlaceEditRes.status).toBe(200);
+
+    const secondFolderVaultEditRes = await exports.default.fetch(
+      `${BASE_URL}/v1/items/${folderItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          base_revision: 2,
+          content_inline: "post-vault-edit-secret",
+        }),
+      },
+    );
+    expect(secondFolderVaultEditRes.status).toBe(200);
+
+    const vaultBornMoveRes = await exports.default.fetch(
+      `${BASE_URL}/v1/items/${vaultBornItem.id}`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${ownerToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          base_revision: vaultBornItem.revision,
+          folder_id: otherFolder.id,
+          content_inline: "vault-born-ciphertext-v2",
+        }),
+      },
+    );
+    expect(vaultBornMoveRes.status).toBe(200);
+
+    for (const token of [unscopedOAuthToken, directMcpToken]) {
+      const deltaRes = await exports.default.fetch(
+        `${BASE_URL}/v1/sync/delta?since_seq=${initialUnscoped.latest_seq}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(deltaRes.status).toBe(200);
+      const rawText = await deltaRes.text();
+      expect(rawText).not.toContain("in-place-e2ee-ciphertext");
+      expect(rawText).not.toContain("post-vault-edit-secret");
+      expect(rawText).not.toContain("vault-born-ciphertext");
+      expect(rawText).not.toContain("ip-nonce");
+      expect(rawText).not.toContain("ip-dek");
+      expect(rawText).not.toContain("vb-nonce");
+      expect(rawText).not.toContain(vaultFolder.id);
+      expect(rawText).not.toContain(vaultBornItem.id);
+
+      const delta = JSON.parse(rawText) as {
+        latest_seq: number;
+        entries: Array<{
+          seq: number;
+          entity_type: string;
+          entity_id: string;
+          op: string;
+          payload: Record<string, unknown> | null;
+          created_at: number;
+        }>;
+        entities: {
+          items: Array<{ id: string }>;
+          folders: Array<{ id: string }>;
+        };
+      };
+      expect(delta.latest_seq).toBeGreaterThan(initialUnscoped.latest_seq);
+      expect(delta.entries).toHaveLength(3);
+      expect(delta.entries.map((e) => e.entity_id)).toEqual([
+        folderItem.id,
+        rootItem.id,
+        inPlaceItem.id,
+      ]);
+      for (const entry of delta.entries) {
+        expect(entry.entity_type).toBe("item");
+        expect(entry.op).toBe("delete");
+        expect(entry.payload).toEqual({ moved_out: true });
+        expect(Object.keys(entry.payload ?? {})).toEqual(["moved_out"]);
+        expect(typeof entry.created_at).toBe("number");
+      }
+      expect(delta.entities.items).toHaveLength(0);
+      expect(delta.entities.folders).toHaveLength(0);
+
+      const followUpRes = await exports.default.fetch(
+        `${BASE_URL}/v1/sync/delta?since_seq=${delta.latest_seq}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      expect(followUpRes.status).toBe(200);
+      const followUp = await followUpRes.json<{
+        entries: unknown[];
+        entities: { items: unknown[] };
+      }>();
+      expect(followUp.entries).toHaveLength(0);
+      expect(followUp.entities.items).toHaveLength(0);
+    }
+
+    const pagedIds: string[] = [];
+    let pageCursor = initialUnscoped.latest_seq;
+    for (let i = 0; i < 5; i += 1) {
+      const pageRes = await exports.default.fetch(
+        `${BASE_URL}/v1/sync/delta?since_seq=${pageCursor}&limit=1`,
+        { headers: { Authorization: `Bearer ${unscopedOAuthToken}` } },
+      );
+      expect(pageRes.status).toBe(200);
+      const page = await pageRes.json<{
+        latest_seq: number;
+        has_more: boolean;
+        entries: Array<{ entity_id: string; op: string; payload: Record<string, unknown> | null }>;
+        entities: { items: unknown[] };
+      }>();
+      expect(page.entities.items).toHaveLength(0);
+      for (const entry of page.entries) {
+        expect(entry.op).toBe("delete");
+        expect(entry.payload).toEqual({ moved_out: true });
+        pagedIds.push(entry.entity_id);
+      }
+      pageCursor = page.latest_seq;
+      if (!page.has_more) {
+        break;
+      }
+    }
+    expect(pagedIds).toEqual([folderItem.id, rootItem.id, inPlaceItem.id]);
+
+    for (const querySuffix of ["", `&folder_id=${encodeURIComponent(normalFolder.id)}`]) {
+      const scopedDeltaRes = await exports.default.fetch(
+        `${BASE_URL}/v1/sync/delta?since_seq=${initialScoped.latest_seq}${querySuffix}`,
+        { headers: { Authorization: `Bearer ${scopedOAuthToken}` } },
+      );
+      expect(scopedDeltaRes.status).toBe(200);
+      const rawScopedText = await scopedDeltaRes.text();
+      expect(rawScopedText).not.toContain("in-place-e2ee-ciphertext");
+      expect(rawScopedText).not.toContain("post-vault-edit-secret");
+      expect(rawScopedText).not.toContain("vault-born-ciphertext");
+      expect(rawScopedText).not.toContain("ip-nonce");
+      expect(rawScopedText).not.toContain("ip-dek");
+      expect(rawScopedText).not.toContain(vaultFolder.id);
+      expect(rawScopedText).not.toContain(vaultBornItem.id);
+
+      const scopedDelta = JSON.parse(rawScopedText) as {
+        latest_seq: number;
+        entries: Array<{
+          entity_type: string;
+          entity_id: string;
+          op: string;
+          payload: Record<string, unknown> | null;
+        }>;
+        entities: { items: unknown[]; folders: unknown[] };
+      };
+      expect(scopedDelta.latest_seq).toBeGreaterThan(initialScoped.latest_seq);
+      expect(scopedDelta.entries).toHaveLength(2);
+      expect(scopedDelta.entries.map((e) => e.entity_id)).toEqual([
+        folderItem.id,
+        inPlaceItem.id,
+      ]);
+      for (const entry of scopedDelta.entries) {
+        expect(entry.entity_type).toBe("item");
+        expect(entry.op).toBe("delete");
+        expect(entry.payload).toEqual({ moved_out: true });
+      }
+      expect(scopedDelta.entities.items).toHaveLength(0);
+      expect(scopedDelta.entities.folders).toHaveLength(0);
+    }
+  });
 });
