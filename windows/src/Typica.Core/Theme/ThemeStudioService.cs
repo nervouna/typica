@@ -197,6 +197,16 @@ public sealed class ThemeStudioService : INotifyPropertyChanged
         RefreshLivePreview();
     }
 
+    public void ResetDraftFromActive()
+    {
+        var active = ActiveTheme;
+        Draft = CustomThemeDraft.FromResolved(active);
+        PreviewTheme = active;
+        RawThemeJson = SafeSerialize(Draft);
+        ValidationError = null;
+        StatusMessage = $"Reset draft from {active.Name}";
+    }
+
     public FfiResolvedTheme ImportCustomThemeJson(string json)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(json);

@@ -222,6 +222,31 @@ public sealed class ThemeSchemaParityTests : IDisposable
     }
 
     [Fact]
+    public void ResetDraftFromActiveRestoresDraftPreviewJsonAndClearsValidationError()
+    {
+        var studio = new ThemeStudioService(_bridge);
+        studio.SelectPreset("dark");
+
+        studio.UpdateDraft(draft =>
+        {
+            draft.Name = "Invalid Draft";
+            draft.Semantic.BgPrimary = "not-a-hex-color";
+        });
+        Assert.NotNull(studio.ValidationError);
+
+        studio.ResetDraftFromActive();
+
+        Assert.Null(studio.ValidationError);
+        Assert.Equal("dark", studio.PreviewTheme.Id);
+        Assert.Equal("dark-custom", studio.Draft.Id);
+        Assert.Equal("dark", studio.Draft.Base);
+        Assert.Equal(studio.ActiveTheme.Tokens.BgPrimary, studio.Draft.Semantic.BgPrimary);
+        Assert.NotEmpty(studio.RawThemeJson);
+        Assert.NotNull(studio.StatusMessage);
+        Assert.Contains(studio.ActiveTheme.Name, studio.StatusMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ThemeConfigSyncClientPutsAndGetsOverValidatedEndpoint()
     {
         var requests = new List<(string Method, string Url, string? Auth, string Body)>();
