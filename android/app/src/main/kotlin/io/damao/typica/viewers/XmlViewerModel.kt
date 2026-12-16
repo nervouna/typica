@@ -3,10 +3,11 @@ package io.damao.typica.viewers
 import org.w3c.dom.Element
 import org.w3c.dom.Node
 import org.xml.sax.InputSource
+import org.xml.sax.SAXException
 import uniffi.typica_ffi.queryXmlNodes
 import java.io.StringReader
-import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.parsers.ParserConfigurationException
 
 enum class XmlViewerMode(val title: String) {
     TREE("Tree"),
@@ -31,25 +32,98 @@ data class XmlQueryResultNode(
 )
 
 object XmlTreeBuilder {
-    fun build(xmlText: String): XmlTreeNode {
+    fun build(
+        xmlText: String,
+        factory: DocumentBuilderFactory = DocumentBuilderFactory.newInstance(),
+    ): XmlTreeNode {
         val trimmed = xmlText.trim()
         if (trimmed.isEmpty()) {
             throw IllegalArgumentException("Empty XML document")
         }
+        rejectForbiddenDeclarations(trimmed)
         queryXmlNodes(trimmed, "/*")
 
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = false
-            isExpandEntityReferences = false
-            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setFeature("http://xml.org/sax/features/external-general-entities", false)
-            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        }
+        configureSecureFactory(factory)
         val builder = factory.newDocumentBuilder()
+        builder.setEntityResolver { _, _ ->
+            throw SAXException("External XML entities are disallowed")
+        }
         val doc = builder.parse(InputSource(StringReader(trimmed)))
         val root = doc.documentElement ?: throw IllegalArgumentException("Missing XML root element")
         return convertElement(root, "", 0)
+    }
+
+    internal fun configureSecureFactory(factory: DocumentBuilderFactory) {
+        factory.isNamespaceAware = false
+        factory.isValidating = false
+        factory.isExpandEntityReferences = false
+        runCatching { factory.isXIncludeAware = false }
+        val optionalFeatures = listOf(
+            "http://apache.org/xml/features/disallow-doctype-decl" to true,
+            "http://xml.org/sax/features/external-general-entities" to false,
+            "http://xml.org/sax/features/external-parameter-entities" to false,
+            "http://apache.org/xml/features/nonvalidating/load-external-dtd" to false,
+        )
+        for ((feature, enabled) in optionalFeatures) {
+            try {
+                factory.setFeature(feature, enabled)
+            } catch (_: ParserConfigurationException) {
+            }
+        }
+    }
+
+    internal fun rejectForbiddenDeclarations(xml: String) {
+        var i = 0
+        val len = xml.length
+        while (i < len) {
+            when {
+                xml.startsWith("<!--", i) -> {
+                    val end = xml.indexOf("-->", i + 4)
+                    i = if (end < 0) len else end + 3
+                }
+                xml.startsWith("<![CDATA[", i) -> {
+                    val end = xml.indexOf("]]>", i + 9)
+                    i = if (end < 0) len else end + 3
+                }
+                xml[i] == '<' -> {
+                    if (matchesDeclarationKeyword(xml, i, "<!DOCTYPE")) {
+                        throw IllegalArgumentException("DOCTYPE declarations are disallowed in XML")
+                    }
+                    if (matchesDeclarationKeyword(xml, i, "<!ENTITY")) {
+                        throw IllegalArgumentException("ENTITY declarations are disallowed in XML")
+                    }
+                    i += 1
+                    var quote: Char? = null
+                    while (i < len) {
+                        val ch = xml[i]
+                        if (quote != null) {
+                            if (ch == quote) {
+                                quote = null
+                            }
+                        } else if (ch == '"' || ch == '\'') {
+                            quote = ch
+                        } else if (ch == '>') {
+                            i += 1
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                else -> i += 1
+            }
+        }
+    }
+
+    private fun matchesDeclarationKeyword(xml: String, index: Int, keyword: String): Boolean {
+        if (!xml.regionMatches(index, keyword, 0, keyword.length, ignoreCase = true)) {
+            return false
+        }
+        val nextIndex = index + keyword.length
+        if (nextIndex >= xml.length) {
+            return true
+        }
+        val next = xml[nextIndex]
+        return next.isWhitespace() || next == '[' || next == '>' || next == '%'
     }
 
     private fun convertElement(element: Element, parentPath: String, siblingIndex: Int): XmlTreeNode {

@@ -14,6 +14,7 @@ import io.damao.typica.viewers.JsonlFilterOperator
 import io.damao.typica.viewers.JsonlViewerModel
 import io.damao.typica.viewers.LinkViewerModel
 import io.damao.typica.viewers.MediaViewerModel
+import io.damao.typica.viewers.XmlTreeBuilder
 import io.damao.typica.viewers.XmlViewerModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,6 +26,10 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import uniffi.typica_ffi.FfiItemKind
 import java.io.File
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilder
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.parsers.ParserConfigurationException
 
 class MultiFormatViewersTest {
 
@@ -167,6 +172,75 @@ class MultiFormatViewersTest {
         val svgHtml = model.svgPreviewDocument(svg)
         assertTrue(svgHtml.contains("Content-Security-Policy"))
         assertTrue(svgHtml.contains("<circle"))
+    }
+
+    @Test
+    fun xmlTreeBuilderHardensParserWithoutFeatureSecureProcessingAndRejectsDoctypeEntities() {
+        val delegate = DocumentBuilderFactory.newInstance()
+        val seenFeatures = mutableListOf<String>()
+        val androidLikeFactory = object : DocumentBuilderFactory() {
+            override fun newDocumentBuilder(): DocumentBuilder = delegate.newDocumentBuilder()
+            override fun setNamespaceAware(awareness: Boolean) {
+                super.setNamespaceAware(awareness)
+                delegate.isNamespaceAware = awareness
+            }
+            override fun setValidating(validating: Boolean) {
+                super.setValidating(validating)
+                delegate.isValidating = validating
+            }
+            override fun setExpandEntityReferences(expandEntityRef: Boolean) {
+                super.setExpandEntityReferences(expandEntityRef)
+                delegate.isExpandEntityReferences = expandEntityRef
+            }
+            override fun setAttribute(name: String?, value: Any?) {
+                delegate.setAttribute(name, value)
+            }
+            override fun getAttribute(name: String?): Any = delegate.getAttribute(name)
+            override fun setFeature(name: String?, value: Boolean) {
+                if (name != null) {
+                    seenFeatures.add(name)
+                }
+                if (name == XMLConstants.FEATURE_SECURE_PROCESSING) {
+                    throw ParserConfigurationException(name)
+                }
+                if (name != "http://xml.org/sax/features/namespaces" &&
+                    name != "http://xml.org/sax/features/validation"
+                ) {
+                    throw ParserConfigurationException(name ?: "unsupported")
+                }
+                delegate.setFeature(name, value)
+            }
+            override fun getFeature(name: String?): Boolean = delegate.getFeature(name)
+        }
+
+        val parsed = XmlTreeBuilder.build(
+            "<workspace id=\"1\"><note>Safe &amp; sound</note></workspace>",
+            factory = androidLikeFactory,
+        )
+        assertEquals("workspace", parsed.tag)
+        assertEquals("Safe & sound", parsed.children.single().text)
+        assertFalse(seenFeatures.contains(XMLConstants.FEATURE_SECURE_PROCESSING))
+
+        var xxeRejected = false
+        try {
+            XmlTreeBuilder.build(
+                "<!DOCTYPE note [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><note>&xxe;</note>",
+                factory = androidLikeFactory,
+            )
+        } catch (_: IllegalArgumentException) {
+            xxeRejected = true
+        }
+        assertTrue(xxeRejected)
+
+        val model = XmlViewerModel()
+        model.load("<!DOCTYPE note SYSTEM \"https://example.com/note.dtd\"><note>x</note>")
+        assertNull(model.rootNode)
+        assertNotNull(model.parseError)
+
+        model.load("<root><!-- <!DOCTYPE ignored> --><data><![CDATA[<!DOCTYPE literal>]]></data></root>")
+        assertNull(model.parseError)
+        assertEquals("root", model.rootNode?.tag)
+        assertEquals("<!DOCTYPE literal>", model.rootNode?.children?.single()?.text)
     }
 
     @Test
