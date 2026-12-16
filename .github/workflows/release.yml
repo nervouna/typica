@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   prepare:
@@ -35,6 +35,8 @@ jobs:
       should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -88,6 +90,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -168,6 +172,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -229,6 +235,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -256,32 +264,24 @@ jobs:
           echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
           rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
           if ! command -v cargo-ndk >/dev/null 2>&1; then
-            cargo install cargo-ndk --locked
+            cargo install cargo-ndk --version 4.1.2 --locked
           fi
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
       - name: Build Rust FFI and assemble Android release APK
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
-              echo "error: ANDROID_KEYSTORE_BASE64 is set but signing password/alias secrets are missing" >&2
-              exit 1
-            fi
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
-            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
-          fi
           sh android/scripts/build-rust-ffi.sh
           cd android
           gradle --no-daemon :app:assembleRelease
       - name: Sign, stage Android APK, and verify
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           rm -rf dist
           mkdir -p dist
@@ -292,18 +292,37 @@ jobs:
             exit 1
           fi
           OUT_APK="dist/typica-android-${VERSION}.apk"
-          SIGNED_APK="android/app/build/outputs/apk/release/app-release.apk"
           UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
-          if [ -f "$SIGNED_APK" ]; then
-            cp "$SIGNED_APK" "$OUT_APK"
-          elif [ -f "$UNSIGNED_APK" ]; then
-            ZIPALIGN="$(find "$SDK_ROOT/build-tools" -name zipalign -type f | sort -V | tail -n 1)"
-            ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
-            if [ -n "$ZIPALIGN" ]; then
-              "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-            else
-              cp "$UNSIGNED_APK" "$ALIGNED_APK"
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            echo "error: release APK not found at $UNSIGNED_APK" >&2
+            exit 1
+          fi
+          ZIPALIGN="$(find "$SDK_ROOT/build-tools" -name zipalign -type f | sort -V | tail -n 1)"
+          ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
+          if [ -n "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          else
+            cp "$UNSIGNED_APK" "$ALIGNED_APK"
+          fi
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "error: ANDROID_KEYSTORE_BASE64 is set but signing password/alias secrets are missing" >&2
+              exit 1
             fi
+            RELEASE_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RELEASE_KEYSTORE"
+            "$APKSIGNER" sign \
+              --ks "$RELEASE_KEYSTORE" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            rm -f "$RELEASE_KEYSTORE"
+          elif [ "$SHOULD_PUBLISH" = "true" ]; then
+            echo "error: ANDROID_KEYSTORE_BASE64 and signing secrets are required when publishing a release" >&2
+            exit 1
+          else
             EPHEMERAL_KEYSTORE="$RUNNER_TEMP/ephemeral-release.p12"
             EPHEMERAL_PASS="typica-ci-ephemeral"
             rm -f "$EPHEMERAL_KEYSTORE"
@@ -325,9 +344,7 @@ jobs:
               --ks-key-alias typica-release \
               --out "$OUT_APK" \
               "$ALIGNED_APK"
-          else
-            echo "error: no release APK found under android/app/build/outputs/apk/release" >&2
-            exit 1
+            rm -f "$EPHEMERAL_KEYSTORE"
           fi
           "$APKSIGNER" verify --verbose "$OUT_APK"
           (cd dist && sha256sum "typica-android-${VERSION}.apk" > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
@@ -344,6 +361,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -420,12 +439,14 @@ jobs:
           path: dist/typica-*.zip
           if-no-files-found: error
 
-  verify-and-publish:
-    name: Verify Bundle & Publish Release
+  verify-bundle:
+    name: Verify Release Bundle
     needs: [prepare, package-macos, package-linux, package-android, package-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
@@ -446,10 +467,23 @@ jobs:
           name: typica-release-bundle
           path: dist/*
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, verify-bundle]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: typica-release-bundle
+          path: dist
       - name: Publish GitHub Release
-        if: needs.prepare.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |

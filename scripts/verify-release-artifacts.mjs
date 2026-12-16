@@ -688,6 +688,7 @@ export function validateReleaseWorkflow(repoRoot) {
 
   const yml = fs.readFileSync(workflowPath, "utf8");
   const requiredPatterns = [
+    { pattern: /^permissions:\s*\n\s*contents:\s*read\b/m, message: "release.yml must set top-level permissions to contents: read" },
     { pattern: /tags:\s*\n\s*-\s*["']?v\*["']?/, message: "release.yml must trigger on v* tags" },
     { pattern: /workflow_dispatch:/, message: "release.yml must support workflow_dispatch" },
     { pattern: /publish:\s*[\s\S]*?type:\s*boolean/, message: "release.yml workflow_dispatch must define boolean publish input" },
@@ -699,8 +700,11 @@ export function validateReleaseWorkflow(repoRoot) {
     { pattern: /apple\/scripts\/build-rust-ffi\.sh/, message: "release.yml must build Apple Rust FFI" },
     { pattern: /swift build\b[\s\S]*?-c release/, message: "release.yml must build Apple client in release mode" },
     { pattern: /cargo build --manifest-path linux\/Cargo\.toml --release -p typica-linux-app/, message: "release.yml must build typica-linux-app in release mode" },
+    { pattern: /cargo install cargo-ndk --version 4\.1\.2 --locked/, message: "release.yml must pin cargo-ndk to version 4.1.2 with --locked" },
     { pattern: /android\/scripts\/build-rust-ffi\.sh/, message: "release.yml must build Android multi-ABI Rust FFI" },
     { pattern: /:app:assembleRelease/, message: "release.yml must assemble Android release APK" },
+    { pattern: /SHOULD_PUBLISH:\s*\$\{\{\s*needs\.prepare\.outputs\.should_publish\s*\}\}/, message: "release.yml must pass SHOULD_PUBLISH to Android signing step" },
+    { pattern: /\[\s*"\$SHOULD_PUBLISH"\s*=\s*"true"\s*\]/, message: "release.yml must require persistent Android keystore when SHOULD_PUBLISH is true" },
     { pattern: /ANDROID_KEYSTORE_BASE64/, message: "release.yml must support ANDROID_KEYSTORE_BASE64 signing secret" },
     { pattern: /keytool\s+-genkeypair/, message: "release.yml must generate an ephemeral keystore when ANDROID_KEYSTORE_BASE64 is absent" },
     { pattern: /apksigner/, message: "release.yml must locate apksigner for Android release APKs" },
@@ -710,7 +714,8 @@ export function validateReleaseWorkflow(repoRoot) {
     { pattern: /Typica\.App\.csproj\s+-c\s+Release\s+-p:Platform=x64/, message: "release.yml must build WinUI 3 x64 Release package" },
     { pattern: /SHA256SUMS\.txt/, message: "release.yml must generate SHA256SUMS.txt" },
     { pattern: /find\s+\.\s+-maxdepth\s+1\s+-type\s+f\s+!\s+-name\s+['"]?SHA256SUMS\.txt['"]?/, message: "release.yml must exclude SHA256SUMS.txt from checksum inputs" },
-    { pattern: /scripts\/verify-release-artifacts\.mjs[\s\S]*?--require-all/, message: "release.yml must run verify-release-artifacts.mjs --require-all" },
+    { pattern: /verify-bundle:[\s\S]*?scripts\/verify-release-artifacts\.mjs[\s\S]*?--require-all/, message: "release.yml verify-bundle must run verify-release-artifacts.mjs --require-all" },
+    { pattern: /publish-release:[\s\S]*?needs:\s*\[prepare,\s*verify-bundle\][\s\S]*?permissions:\s*\n\s*contents:\s*write/, message: "release.yml must isolate contents: write to publish-release job depending on verify-bundle" },
     { pattern: /gh release create/, message: "release.yml must publish GitHub release on tag/publish runs" },
   ];
 
@@ -727,6 +732,14 @@ export function validateReleaseWorkflow(repoRoot) {
       pattern: /cp\s+[^\n]*app-release-unsigned\.apk[^\n]*dist\//,
       message: "release.yml must not copy app-release-unsigned.apk directly to dist/",
     },
+    {
+      pattern: /- name: Build Rust FFI and assemble Android release APK[\s\S]*?ANDROID_KEYSTORE_[\s\S]*?- name: Sign, stage Android APK, and verify/,
+      message: "release.yml must not expose ANDROID_KEYSTORE_* secrets to Android build tooling",
+    },
+    {
+      pattern: /publish-release:[\s\S]*?actions\/checkout/,
+      message: "release.yml publish-release job must not run actions/checkout",
+    },
   ];
 
   for (const check of requiredPatterns) {
@@ -738,6 +751,19 @@ export function validateReleaseWorkflow(repoRoot) {
     if (check.pattern.test(yml)) {
       errors.push(check.message);
     }
+  }
+
+  const checkoutCount = (yml.match(/uses:\s*actions\/checkout@v4/g) ?? []).length;
+  const persistDisabledCount = (
+    yml.match(/uses:\s*actions\/checkout@v4\s*\n\s*with:\s*\n\s*persist-credentials:\s*false/g) ?? []
+  ).length;
+  if (checkoutCount === 0 || checkoutCount !== persistDisabledCount) {
+    errors.push("release.yml must set persist-credentials: false on every actions/checkout@v4 step");
+  }
+
+  const writePermCount = (yml.match(/contents:\s*write/g) ?? []).length;
+  if (writePermCount !== 1) {
+    errors.push("release.yml must grant contents: write only in publish-release");
   }
 
   return {

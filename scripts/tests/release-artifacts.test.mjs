@@ -596,4 +596,54 @@ test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and 
   } finally {
     fs.rmSync(dirUnsigned, { recursive: true, force: true });
   }
+
+  const mutations = [
+    {
+      name: "unpinned cargo-ndk",
+      mutate: (yml) => yml.replace("cargo install cargo-ndk --version 4.1.2 --locked", "cargo install cargo-ndk --locked"),
+      expectedText: "cargo-ndk",
+    },
+    {
+      name: "secrets in Android build step",
+      mutate: (yml) =>
+        yml.replace(
+          "- name: Build Rust FFI and assemble Android release APK\n",
+          "- name: Build Rust FFI and assemble Android release APK\n        env:\n          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}\n",
+        ),
+      expectedText: "ANDROID_KEYSTORE_*",
+    },
+    {
+      name: "missing SHOULD_PUBLISH guard",
+      mutate: (yml) => yml.replace('elif [ "$SHOULD_PUBLISH" = "true" ]; then', "elif false; then"),
+      expectedText: "SHOULD_PUBLISH",
+    },
+    {
+      name: "top-level contents: write",
+      mutate: (yml) => yml.replace("permissions:\n  contents: read", "permissions:\n  contents: write"),
+      expectedText: "contents: read",
+    },
+    {
+      name: "missing persist-credentials: false",
+      mutate: (yml) => yml.replace("persist-credentials: false", "fetch-depth: 1"),
+      expectedText: "persist-credentials",
+    },
+  ];
+
+  for (const item of mutations) {
+    const tmp = makeTempDir("typica-wf-sec-");
+    try {
+      fs.mkdirSync(path.join(tmp, ".github", "workflows"), { recursive: true });
+      const mutated = item.mutate(originalYml);
+      assert.notEqual(mutated, originalYml, `mutation did not change workflow: ${item.name}`);
+      fs.writeFileSync(path.join(tmp, ".github", "workflows", "release.yml"), mutated, "utf8");
+      const res = validateReleaseWorkflow(tmp);
+      assert.equal(res.ok, false, `expected failure for ${item.name}`);
+      assert.ok(
+        res.errors.some((e) => e.includes(item.expectedText)),
+        `expected error mentioning ${item.expectedText} for ${item.name}, got: ${res.errors.join("; ")}`,
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
 });
