@@ -7,15 +7,17 @@ namespace Typica.Core;
 public sealed class SyncHubCoordinator : IAsyncDisposable
 {
     private readonly TypicaWorkspaceBridge _bridge;
+    private readonly Func<FfiSyncReport> _syncAction;
     private readonly SemaphoreSlim _syncGate = new(1, 1);
     private WorkspaceSyncConfiguration? _configuration;
     private CancellationTokenSource? _wsCts;
     private Task? _wsLoopTask;
     private bool _disposed;
 
-    public SyncHubCoordinator(TypicaWorkspaceBridge bridge)
+    public SyncHubCoordinator(TypicaWorkspaceBridge bridge, Func<FfiSyncReport>? syncAction = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
+        _syncAction = syncAction ?? bridge.SyncNow;
     }
 
     public WorkspaceSyncConfiguration? CurrentConfiguration => _configuration;
@@ -44,7 +46,7 @@ public sealed class SyncHubCoordinator : IAsyncDisposable
         await _syncGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var report = await Task.Run(() => _bridge.SyncNow(), cancellationToken).ConfigureAwait(false);
+            var report = await Task.Run(_syncAction, cancellationToken).ConfigureAwait(false);
             SyncCompleted?.Invoke(report);
             return report;
         }

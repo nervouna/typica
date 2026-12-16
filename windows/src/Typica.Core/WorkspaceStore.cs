@@ -11,7 +11,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     public const int DefaultDisplayLimit = 200;
 
     private readonly TypicaWorkspaceBridge _bridge;
-    private readonly SyncHubCoordinator? _syncCoordinator;
+    private SyncHubCoordinator? _syncCoordinator;
+    private Action<Action>? _uiDispatcher;
 
     private FfiItemDetail? _selectedItemDetail;
     private FfiResolvedTheme? _activeTheme;
@@ -38,10 +39,43 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     private string? _syncStatusMessage;
     private IReadOnlyList<FfiItemRevision> _selectedRevisions = [];
 
-    public WorkspaceStore(TypicaWorkspaceBridge bridge, SyncHubCoordinator? syncCoordinator = null)
+    public WorkspaceStore(
+        TypicaWorkspaceBridge bridge,
+        SyncHubCoordinator? syncCoordinator = null,
+        Action<Action>? uiDispatcher = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
+        _uiDispatcher = uiDispatcher;
+        if (syncCoordinator is not null)
+        {
+            AttachSyncCoordinator(syncCoordinator, uiDispatcher);
+        }
+    }
+
+    public void AttachSyncCoordinator(SyncHubCoordinator? syncCoordinator, Action<Action>? uiDispatcher = null)
+    {
+        if (_syncCoordinator is not null)
+        {
+            _syncCoordinator.SyncCompleted -= OnCoordinatorSyncCompleted;
+            _syncCoordinator.SyncFailed -= OnCoordinatorSyncFailed;
+        }
+
         _syncCoordinator = syncCoordinator;
+        if (uiDispatcher is not null)
+        {
+            _uiDispatcher = uiDispatcher;
+        }
+
+        if (_syncCoordinator is not null)
+        {
+            _syncCoordinator.SyncCompleted += OnCoordinatorSyncCompleted;
+            _syncCoordinator.SyncFailed += OnCoordinatorSyncFailed;
+        }
+    }
+
+    public void SetUiDispatcher(Action<Action>? uiDispatcher)
+    {
+        _uiDispatcher = uiDispatcher;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -299,21 +333,32 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     public void PerformSearch(string query)
     {
-        SearchQuery = query ?? string.Empty;
+        var nextQuery = query ?? string.Empty;
+        var queryChanged = !string.Equals(_searchQuery, nextQuery, StringComparison.Ordinal);
+        _searchQuery = nextQuery;
         try
         {
-            RefreshSearchHitsIfActive();
+            var hits = QuerySearchHits(nextQuery);
             LastError = null;
+            ReplaceCollection(SearchHits, hits);
+            OnPropertyChanged(nameof(SearchHits));
         }
         catch (Exception ex)
         {
+            SearchHits.Clear();
             LastError = ex.Message;
+            OnPropertyChanged(nameof(SearchHits));
+        }
+
+        if (queryChanged)
+        {
+            OnPropertyChanged(nameof(SearchQuery));
         }
     }
 
     public void SelectItem(string? itemId)
     {
-        if (string.IsNullOrWhiteSpace(itemId))
+        if (IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(itemId))
         {
             SelectedItemDetail = null;
             SelectedRevisions = [];
@@ -569,23 +614,23 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         SyncStatusMessage = "Syncing...";
         try
         {
-            var report = await _syncCoordinator.TriggerSyncAsync(cancellationToken);
-            OutboxPendingCount = report.OutboxPending;
-            LastSyncedSeq = report.LastSyncedSeq;
-            SyncStatus = SyncStatusState.Synced;
-            SyncStatusMessage = report.OutboxPending > 0
-                ? $"Synced ({report.OutboxPending} pending)"
-                : $"Synced #{report.LastSyncedSeq}";
-
-            RefreshFromStorage();
-            LastError = null;
-            return report;
+            return await _syncCoordinator.TriggerSyncAsync(cancellationToken);
         }
-        catch (Exception ex)
+        catch (OperationCanceledException)
         {
-            SyncStatus = SyncStatusState.Error;
-            SyncStatusMessage = ex.Message;
-            LastError = ex.Message;
+            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
+            SyncStatusMessage = OutboxPendingCount > 0
+                ? $"{OutboxPendingCount} local change(s)"
+                : "Local ready";
+            return null;
+        }
+        catch (ObjectDisposedException ex)
+        {
+            ApplySyncFailed(ex);
+            return null;
+        }
+        catch
+        {
             return null;
         }
     }
@@ -594,13 +639,30 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     {
         try
         {
+            if (IsVaultLockedScreenActive)
+            {
+                ReloadFolders();
+                ReloadTags();
+                Items.Clear();
+                SearchHits.Clear();
+                OnPropertyChanged(nameof(Items));
+                OnPropertyChanged(nameof(SearchHits));
+                OutboxPendingCount = _bridge.OutboxPendingCount();
+                LastError = null;
+                return;
+            }
+
             ReloadMetadataAndItems();
             if (SelectedItemDetail is not null && !HasUnsavedChanges)
             {
                 var refreshed = _bridge.GetItem(SelectedItemDetail.Item.Id);
-                if (refreshed is not null)
+                if (refreshed is not null && refreshed.Item.DeletedAt is null)
                 {
                     ApplySelectedDetail(refreshed, forceResetDraft: true);
+                }
+                else
+                {
+                    ApplySelectedDetail(null, forceResetDraft: true);
                 }
             }
             LastError = null;
@@ -614,6 +676,24 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     public void LockVault()
     {
         _bridge.LockVault();
+        if (!VaultConfigured || !PinConfigured)
+        {
+            var snapshot = _bridge.ColdStartSnapshot(1);
+            VaultConfigured = snapshot.VaultConfigured;
+            PinConfigured = snapshot.PinConfigured;
+        }
+
+        SelectedItemDetail = null;
+        SelectedRevisions = [];
+        DraftTitle = string.Empty;
+        DraftContent = string.Empty;
+        HasUnsavedChanges = false;
+        ActiveConflict = null;
+        Items.Clear();
+        SearchHits.Clear();
+        OnPropertyChanged(nameof(Items));
+        OnPropertyChanged(nameof(SearchHits));
+
         VaultUnlocked = false;
         IsVaultLockedScreenActive = VaultConfigured || PinConfigured;
     }
@@ -626,14 +706,19 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
             VaultUnlocked = ok;
             if (ok)
             {
+                VaultConfigured = true;
                 IsVaultLockedScreenActive = false;
                 ReloadMetadataAndItems();
                 if (SelectedItemDetail is not null && !HasUnsavedChanges)
                 {
                     ApplySelectedDetail(_bridge.GetItem(SelectedItemDetail.Item.Id), forceResetDraft: true);
                 }
+                LastError = null;
             }
-            LastError = null;
+            else
+            {
+                LastError = "Invalid vault passphrase.";
+            }
             return ok;
         }
         catch (Exception ex)
@@ -641,6 +726,47 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
             LastError = ex.Message;
             return false;
         }
+    }
+
+    private void OnCoordinatorSyncCompleted(FfiSyncReport report)
+    {
+        DispatchToUi(() => ApplySyncCompleted(report));
+    }
+
+    private void OnCoordinatorSyncFailed(Exception ex)
+    {
+        DispatchToUi(() => ApplySyncFailed(ex));
+    }
+
+    private void DispatchToUi(Action action)
+    {
+        var dispatcher = _uiDispatcher;
+        if (dispatcher is not null)
+        {
+            dispatcher(action);
+            return;
+        }
+        action();
+    }
+
+    private void ApplySyncCompleted(FfiSyncReport report)
+    {
+        OutboxPendingCount = report.OutboxPending;
+        LastSyncedSeq = report.LastSyncedSeq;
+        SyncStatus = SyncStatusState.Synced;
+        SyncStatusMessage = report.OutboxPending > 0
+            ? $"Synced ({report.OutboxPending} pending)"
+            : $"Synced #{report.LastSyncedSeq}";
+
+        RefreshFromStorage();
+        LastError = null;
+    }
+
+    private void ApplySyncFailed(Exception ex)
+    {
+        SyncStatus = SyncStatusState.Error;
+        SyncStatusMessage = ex.Message;
+        LastError = ex.Message;
     }
 
     private void ApplyColdStartSnapshot(FfiColdStartSnapshot snapshot)
@@ -711,6 +837,13 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     private void ReloadFilteredItems()
     {
+        if (IsVaultLockedScreenActive)
+        {
+            Items.Clear();
+            OnPropertyChanged(nameof(Items));
+            return;
+        }
+
         if (!string.IsNullOrWhiteSpace(SelectedTagName))
         {
             var tagged = _bridge.ListItemsByTag(
@@ -741,15 +874,20 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     private void RefreshSearchHitsIfActive()
     {
-        var trimmed = SearchQuery.Trim();
-        if (string.IsNullOrEmpty(trimmed))
+        var hits = QuerySearchHits(SearchQuery);
+        ReplaceCollection(SearchHits, hits);
+        OnPropertyChanged(nameof(SearchHits));
+    }
+
+    private IReadOnlyList<FfiSearchHit> QuerySearchHits(string query)
+    {
+        var trimmed = query.Trim();
+        if (string.IsNullOrEmpty(trimmed) || IsVaultLockedScreenActive)
         {
-            SearchHits.Clear();
-            return;
+            return [];
         }
 
-        var hits = _bridge.Search(trimmed, SelectedKindFilter, SelectedFolderId, 100, 0);
-        ReplaceCollection(SearchHits, hits);
+        return _bridge.Search(trimmed, SelectedKindFilter, SelectedFolderId, 100, 0);
     }
 
     private void ApplySelectedDetail(FfiItemDetail? detail, bool forceResetDraft)

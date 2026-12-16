@@ -21,6 +21,7 @@ public sealed partial class MainWindow : Window
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
     private bool _dialogOpen;
+    private bool _isClosed;
 
     public MainWindow(
         TypicaWorkspaceBridge bridge,
@@ -42,9 +43,11 @@ public sealed partial class MainWindow : Window
         PopulateKindFilters();
         RegisterKeyboardAccelerators();
 
+        _store.SetUiDispatcher(DispatchToUiThread);
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.FilterUpdated += OnStoreFilterUpdated;
         _layout.PropertyChanged += OnLayoutPropertyChanged;
+        Closed += OnWindowClosed;
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -140,6 +143,32 @@ public sealed partial class MainWindow : Window
         RefreshAllViews();
     }
 
+    private void DispatchToUiThread(Action action)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            action();
+            return;
+        }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isClosed)
+            {
+                action();
+            }
+        });
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        _isClosed = true;
+        _store.SetUiDispatcher(null);
+    }
+
     private void HandleStorePropertyChanged(string? propertyName)
     {
         if (propertyName is nameof(WorkspaceStore.DraftTitle) or nameof(WorkspaceStore.DraftContent))
@@ -149,13 +178,15 @@ public sealed partial class MainWindow : Window
                 _isSyncingUi = true;
                 try
                 {
-                    if (!string.Equals(TitleTextBox.Text, _store.DraftTitle, StringComparison.Ordinal))
+                    var nextTitle = _store.IsVaultLockedScreenActive ? string.Empty : _store.DraftTitle;
+                    var nextContent = _store.IsVaultLockedScreenActive ? string.Empty : _store.DraftContent;
+                    if (!string.Equals(TitleTextBox.Text, nextTitle, StringComparison.Ordinal))
                     {
-                        TitleTextBox.Text = _store.DraftTitle;
+                        TitleTextBox.Text = nextTitle;
                     }
-                    if (!string.Equals(ContentTextBox.Text, _store.DraftContent, StringComparison.Ordinal))
+                    if (!string.Equals(ContentTextBox.Text, nextContent, StringComparison.Ordinal))
                     {
-                        ContentTextBox.Text = _store.DraftContent;
+                        ContentTextBox.Text = nextContent;
                     }
                 }
                 finally
@@ -169,6 +200,12 @@ public sealed partial class MainWindow : Window
         if (propertyName == nameof(WorkspaceStore.HasUnsavedChanges))
         {
             SaveButton.Content = _store.HasUnsavedChanges ? "Save*" : "Save";
+            return;
+        }
+
+        if (propertyName is nameof(WorkspaceStore.SearchHits) or nameof(WorkspaceStore.SearchQuery))
+        {
+            RefreshSearchListSafe();
             return;
         }
 
@@ -232,6 +269,21 @@ public sealed partial class MainWindow : Window
         _isSyncingUi = true;
         try
         {
+            var isLocked = _store.IsVaultLockedScreenActive;
+            VaultLockedOverlay.Visibility = isLocked ? Visibility.Visible : Visibility.Collapsed;
+            WorkspaceContentGrid.Visibility = isLocked ? Visibility.Collapsed : Visibility.Visible;
+            SearchBox.IsEnabled = !isLocked;
+            NewNoteButton.IsEnabled = !isLocked;
+            QuickCaptureButton.IsEnabled = !isLocked;
+            NewFolderButton.IsEnabled = !isLocked;
+
+            if (!isLocked)
+            {
+                VaultUnlockPasswordBox.Password = string.Empty;
+                VaultUnlockErrorText.Text = string.Empty;
+                VaultUnlockErrorText.Visibility = Visibility.Collapsed;
+            }
+
             RefreshSidebarCollections();
             RefreshItemLists();
             RefreshEditorAndInspector();
@@ -246,12 +298,17 @@ public sealed partial class MainWindow : Window
     private void RefreshSidebarCollections()
     {
         FoldersListView.Items.Clear();
+        TagsListView.Items.Clear();
+        if (_store.IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
         foreach (var folder in _store.Folders)
         {
             FoldersListView.Items.Add(new FolderRow(folder));
         }
 
-        TagsListView.Items.Clear();
         foreach (var tag in _store.Tags)
         {
             TagsListView.Items.Add(new TagRow(tag));
@@ -260,21 +317,21 @@ public sealed partial class MainWindow : Window
 
     private void RefreshItemLists()
     {
-        var isSearching = !string.IsNullOrWhiteSpace(_store.SearchQuery);
-        ItemsListView.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
-        SearchHitsListView.Visibility = isSearching ? Visibility.Visible : Visibility.Collapsed;
-
         ItemsListView.Items.Clear();
+        if (_store.IsVaultLockedScreenActive)
+        {
+            SearchHitsListView.Items.Clear();
+            ItemsListView.Visibility = Visibility.Collapsed;
+            SearchHitsListView.Visibility = Visibility.Collapsed;
+            return;
+        }
+
         foreach (var item in _store.Items)
         {
             ItemsListView.Items.Add(new ItemRow(item));
         }
 
-        SearchHitsListView.Items.Clear();
-        foreach (var hit in _store.SearchHits)
-        {
-            SearchHitsListView.Items.Add(new SearchHitRow(hit));
-        }
+        RefreshSearchList();
 
         if (_store.SelectedItemDetail is { } detail)
         {
@@ -289,8 +346,62 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void RefreshSearchListSafe()
+    {
+        _isSyncingUi = true;
+        try
+        {
+            RefreshSearchList();
+        }
+        finally
+        {
+            _isSyncingUi = false;
+        }
+    }
+
+    private void RefreshSearchList()
+    {
+        if (_store.IsVaultLockedScreenActive)
+        {
+            SearchHitsListView.Items.Clear();
+            ItemsListView.Visibility = Visibility.Collapsed;
+            SearchHitsListView.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var isSearching = !string.IsNullOrWhiteSpace(_store.SearchQuery);
+        ItemsListView.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
+        SearchHitsListView.Visibility = isSearching ? Visibility.Visible : Visibility.Collapsed;
+
+        SearchHitsListView.Items.Clear();
+        foreach (var hit in _store.SearchHits)
+        {
+            SearchHitsListView.Items.Add(new SearchHitRow(hit));
+        }
+    }
+
     private void RefreshEditorAndInspector()
     {
+        if (_store.IsVaultLockedScreenActive)
+        {
+            TitleTextBox.Text = string.Empty;
+            ContentTextBox.Text = string.Empty;
+            TitleTextBox.IsEnabled = false;
+            ContentTextBox.IsEnabled = false;
+            SaveButton.IsEnabled = false;
+            SaveButton.Content = "Save";
+            PinButton.IsEnabled = false;
+            PinButton.Content = "Pin";
+            DeleteButton.IsEnabled = false;
+            InspectorKindText.Text = "Kind: --";
+            InspectorRevisionText.Text = "Revision: --";
+            InspectorTagsText.Text = "Tags: --";
+            InspectorBacklinksText.Text = "Backlinks: 0";
+            InspectorOutboxText.Text = "Outbox pending: --";
+            ConflictInfoBar.IsOpen = false;
+            return;
+        }
+
         if (!string.Equals(TitleTextBox.Text, _store.DraftTitle, StringComparison.Ordinal))
         {
             TitleTextBox.Text = _store.DraftTitle;
@@ -343,13 +454,20 @@ public sealed partial class MainWindow : Window
 
     private void RefreshStatusChrome()
     {
-        ScopeHeaderText.Text = _store.FilterMode switch
+        if (_store.IsVaultLockedScreenActive)
         {
-            SidebarFilterMode.Pinned => "Pinned",
-            SidebarFilterMode.Tag => $"#{_store.SelectedTagName}",
-            SidebarFilterMode.Folder => _store.Folders.FirstOrDefault(f => f.Id == _store.SelectedFolderId)?.Name ?? "Folder",
-            _ => "All Items"
-        };
+            ScopeHeaderText.Text = "Vault Locked";
+        }
+        else
+        {
+            ScopeHeaderText.Text = _store.FilterMode switch
+            {
+                SidebarFilterMode.Pinned => "Pinned",
+                SidebarFilterMode.Tag => $"#{_store.SelectedTagName}",
+                SidebarFilterMode.Folder => _store.Folders.FirstOrDefault(f => f.Id == _store.SelectedFolderId)?.Name ?? "Folder",
+                _ => "All Items"
+            };
+        }
 
         SyncStatusText.Text = _store.SyncStatusMessage ?? "Local ready";
         ColdStartText.Text = _store.LastColdStartMetrics is { } m
@@ -389,6 +507,29 @@ public sealed partial class MainWindow : Window
 
     private void OnKeepConflictDraftClick(object sender, RoutedEventArgs e) =>
         _store.ResolveConflictKeepLocalDraft();
+
+    private void OnUnlockVaultClick(object sender, RoutedEventArgs e)
+    {
+        var passphrase = VaultUnlockPasswordBox.Password;
+        if (string.IsNullOrEmpty(passphrase))
+        {
+            VaultUnlockErrorText.Text = "Enter your vault passphrase.";
+            VaultUnlockErrorText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (_store.UnlockVault(passphrase))
+        {
+            VaultUnlockPasswordBox.Password = string.Empty;
+            VaultUnlockErrorText.Text = string.Empty;
+            VaultUnlockErrorText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            VaultUnlockErrorText.Text = _store.LastError ?? "Invalid vault passphrase.";
+            VaultUnlockErrorText.Visibility = Visibility.Visible;
+        }
+    }
 
     private void OnSelectAllItemsClick(object sender, RoutedEventArgs e)
     {
@@ -490,8 +631,11 @@ public sealed partial class MainWindow : Window
     {
         if (_dialogOpen || RootGrid.XamlRoot is null)
         {
+            _layout.CloseCommandPalette();
             return;
         }
+
+        string? selectedCommandId = null;
         _dialogOpen = true;
         try
         {
@@ -539,15 +683,18 @@ public sealed partial class MainWindow : Window
             var result = await dialog.ShowAsync();
             if (result == ContentDialogResult.Primary && commandList.SelectedItem is CommandRow selected)
             {
-                _layout.CloseCommandPalette();
-                _dispatcher.Execute(selected.Entry.Id);
-                return;
+                selectedCommandId = selected.Entry.Id;
             }
-            _layout.CloseCommandPalette();
         }
         finally
         {
+            _layout.CloseCommandPalette();
             _dialogOpen = false;
+        }
+
+        if (selectedCommandId is not null)
+        {
+            DispatcherQueue.TryEnqueue(() => _dispatcher.Execute(selectedCommandId));
         }
     }
 
@@ -555,6 +702,7 @@ public sealed partial class MainWindow : Window
     {
         if (_dialogOpen || RootGrid.XamlRoot is null)
         {
+            _layout.CloseQuickCapture();
             return;
         }
         _dialogOpen = true;
@@ -597,10 +745,10 @@ public sealed partial class MainWindow : Window
             {
                 _dispatcher.SubmitQuickCapture(inputBox.Text, selectedKind.Kind);
             }
-            _layout.CloseQuickCapture();
         }
         finally
         {
+            _layout.CloseQuickCapture();
             _dialogOpen = false;
         }
     }
@@ -609,6 +757,7 @@ public sealed partial class MainWindow : Window
     {
         if (_dialogOpen || RootGrid.XamlRoot is null)
         {
+            _layout.CloseNewFolderDialog();
             return;
         }
         _dialogOpen = true;
@@ -633,10 +782,10 @@ public sealed partial class MainWindow : Window
             {
                 _store.CreateFolder(nameBox.Text);
             }
-            _layout.CloseNewFolderDialog();
         }
         finally
         {
+            _layout.CloseNewFolderDialog();
             _dialogOpen = false;
         }
     }
