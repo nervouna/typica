@@ -2,6 +2,14 @@ name = "typica-backend"
 main = "src/index.ts"
 compatibility_date = "2026-08-15"
 compatibility_flags = ["nodejs_compat"]
+routes = [
+  { pattern = "typica.damao.io", custom_domain = true }
+]
+
+[vars]
+WEBAUTHN_RP_ID = "typica.damao.io"
+WEBAUTHN_ORIGIN = "https://typica.damao.io"
+WEBAUTHN_RP_NAME = "Typica"
 
 [observability]
 enabled = true

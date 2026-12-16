@@ -157,6 +157,16 @@ describe("GET /health", () => {
       d1: "ok",
     });
   });
+
+  it("returns 200 ok on /v1/health as well", async () => {
+    const response = await exports.default.fetch("https://example.com/v1/health");
+    expect(response.status).toBe(200);
+    const body = await response.json<{ status: string; d1: string }>();
+    expect(body).toEqual({
+      status: "ok",
+      d1: "ok",
+    });
+  });
 });
 
 describe("Stub exports", () => {

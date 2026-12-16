@@ -2,4 +2,5 @@ SESSION_SECRET=replace-with-random-hex-secret
 BOOTSTRAP_SECRET=replace-with-random-hex-secret
 WEBAUTHN_RP_ID=localhost
 WEBAUTHN_ORIGIN=http://localhost:8787
+WEBAUTHN_RP_NAME=Typica
 BYOK_AI_API_KEY=
