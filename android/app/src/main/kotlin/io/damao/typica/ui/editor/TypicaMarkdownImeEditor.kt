@@ -357,12 +357,16 @@ internal object KeymapInvocationDispatcher {
                         if (next == targetEnd) break
                         targetEnd = next
                     }
-                    while (targetEnd > cursor) {
-                        val ch = text[targetEnd - 1]
-                        if (ch == ' ' || ch == '\t' || ch == '\n') {
-                            targetEnd -= 1
-                        } else {
-                            break
+                    val startsOnNonWhitespace = cursor < text.length &&
+                        text[cursor].let { ch -> ch != ' ' && ch != '\t' && ch != '\n' }
+                    if (startsOnNonWhitespace) {
+                        while (targetEnd > cursor) {
+                            val ch = text[targetEnd - 1]
+                            if (ch == ' ' || ch == '\t' || ch == '\n') {
+                                targetEnd -= 1
+                            } else {
+                                break
+                            }
                         }
                     }
                     targetEnd
@@ -410,23 +414,6 @@ internal object KeymapInvocationDispatcher {
             }
             else -> ApplyOutcome(state, handled = false)
         }
-    }
-
-    private fun applyLinewiseRange(
-        text: String,
-        start: Int,
-        end: Int,
-        isChange: Boolean,
-    ): ApplyOutcome {
-        val safeStart = start.coerceIn(0, text.length)
-        val safeEnd = end.coerceIn(safeStart, text.length)
-        val deleted = text.substring(safeStart, safeEnd)
-        val replacement = if (isChange && deleted.endsWith('\n')) "\n" else ""
-        val updated = text.replaceRange(safeStart, safeEnd, replacement)
-        return ApplyOutcome(
-            TextBufferState(updated, safeStart.coerceIn(0, updated.length)),
-            handled = true,
-        )
     }
 
     private inline fun repeatBufferTransform(

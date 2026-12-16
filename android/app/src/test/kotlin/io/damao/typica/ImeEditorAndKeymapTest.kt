@@ -521,6 +521,13 @@ class ImeEditorAndKeymapTest {
         assertEquals(0, buffer.cursor)
 
         sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "one   two", cursor = 3)
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("w"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("onetwo", buffer.text)
+        assertEquals(3, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
         buffer = TextBufferState(text = "one\n  two", cursor = 0)
         sendKeys(HardwareKeyInput("d"), HardwareKeyInput("w"))
         assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
