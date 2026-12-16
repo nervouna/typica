@@ -411,6 +411,11 @@ test("verifyReleaseArtifacts fails clearly on missing SHA256SUMS.txt, missing fi
         (e) => e.includes("typica-cli-linux-aarch64.tar.gz") && e.includes("SHA256SUMS.txt"),
       ),
     );
+    buildCompleteDistDir(dir, "0.1.0");
+    fs.writeFileSync(path.join(dir, "typica-android-0.1.0.apk.idsig"), Buffer.from("v4-idsig-sidecar"));
+    const idsigRes = verifyReleaseArtifacts({ dir, version: "0.1.0", targets: ["android-apk"], repoRoot: REPO_ROOT });
+    assert.equal(idsigRes.ok, false);
+    assert.ok(idsigRes.errors.some((e) => e.includes("typica-android-0.1.0.apk.idsig")));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -669,6 +674,21 @@ test("validateReleaseWorkflow rejects SHA256SUMS.txt self-inclusion pattern and 
       name: "missing Linux package verification step",
       mutate: (yml) => yml.replace('--targets "cli-linux,linux-app"', '--targets "linux-app"'),
       expectedText: "cli-linux,linux-app",
+    },
+    {
+      name: "apksigner outputs directly to dist/ OUT_APK",
+      mutate: (yml) => yml.replace('--out "$SIGNED_APK"', '--out "$OUT_APK"'),
+      expectedText: "$OUT_APK",
+    },
+    {
+      name: "missing --v4-signing-enabled false on apksigner",
+      mutate: (yml) => yml.replaceAll("--v4-signing-enabled false", "--v3-signing-enabled true"),
+      expectedText: "--v4-signing-enabled false",
+    },
+    {
+      name: "missing .idsig cleanup in Android signing step",
+      mutate: (yml) => yml.replaceAll(".idsig", ".tmp"),
+      expectedText: ".idsig",
     },
   ];
 
