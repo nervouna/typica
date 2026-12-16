@@ -34,18 +34,22 @@ mkdir -p "$SWIFT_OUT_DIR" "$HEADERS_OUT_DIR"
   "$BINDGEN_BIN" "$HOST_LIB" "$SWIFT_OUT_DIR" "$HEADERS_OUT_DIR"
 )
 
-if [ "${TYPICA_FFI_INCLUDE_IOS:-0}" = "1" ]; then
+INCLUDE_IOS="${TYPICA_FFI_INCLUDE_IOS:-0}"
+INCLUDE_IOS_DEVICE="${TYPICA_FFI_INCLUDE_IOS_DEVICE:-$INCLUDE_IOS}"
+INCLUDE_IOS_SIM="${TYPICA_FFI_INCLUDE_IOS_SIM:-$INCLUDE_IOS}"
+
+set -- -library "$HOST_LIB" -headers "$HEADERS_OUT_DIR"
+
+if [ "$INCLUDE_IOS_DEVICE" = "1" ]; then
   cargo build --manifest-path "$CORE_DIR/Cargo.toml" -p typica-ffi --target aarch64-apple-ios $CARGO_PROFILE_FLAG
-  cargo build --manifest-path "$CORE_DIR/Cargo.toml" -p typica-ffi --target aarch64-apple-ios-sim $CARGO_PROFILE_FLAG
   IOS_DEVICE_LIB="$CORE_DIR/target/aarch64-apple-ios/$TARGET_SUBDIR/libtypica_ffi.a"
-  IOS_SIM_LIB="$CORE_DIR/target/aarch64-apple-ios-sim/$TARGET_SUBDIR/libtypica_ffi.a"
-  xcodebuild -create-xcframework \
-    -library "$HOST_LIB" -headers "$HEADERS_OUT_DIR" \
-    -library "$IOS_DEVICE_LIB" -headers "$HEADERS_OUT_DIR" \
-    -library "$IOS_SIM_LIB" -headers "$HEADERS_OUT_DIR" \
-    -output "$XCFRAMEWORK_OUT" >/dev/null
-else
-  xcodebuild -create-xcframework \
-    -library "$HOST_LIB" -headers "$HEADERS_OUT_DIR" \
-    -output "$XCFRAMEWORK_OUT" >/dev/null
+  set -- "$@" -library "$IOS_DEVICE_LIB" -headers "$HEADERS_OUT_DIR"
 fi
+
+if [ "$INCLUDE_IOS_SIM" = "1" ]; then
+  cargo build --manifest-path "$CORE_DIR/Cargo.toml" -p typica-ffi --target aarch64-apple-ios-sim $CARGO_PROFILE_FLAG
+  IOS_SIM_LIB="$CORE_DIR/target/aarch64-apple-ios-sim/$TARGET_SUBDIR/libtypica_ffi.a"
+  set -- "$@" -library "$IOS_SIM_LIB" -headers "$HEADERS_OUT_DIR"
+fi
+
+xcodebuild -create-xcframework "$@" -output "$XCFRAMEWORK_OUT" >/dev/null

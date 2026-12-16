@@ -169,6 +169,8 @@ public struct TypicaShareExtensionView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 360, idealWidth: 460, minHeight: 360, idealHeight: 480)
+        #endif
     }
 }

@@ -160,23 +160,41 @@ public struct TypicaAuthView: View {
     public var body: some View {
         let tokens = workspaceStore.activeTheme.tokens
         VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Auth & Privacy Vault")
-                        .font(.headline)
-                        .foregroundStyle(Color(authHex: tokens.fgPrimary))
-                    Text(authStore.isSignedIn ? "Connected: \(authStore.signedInUsername ?? "Owner")" : "Local Workspace Mode")
-                        .font(.caption)
-                        .foregroundStyle(Color(authHex: tokens.fgMuted))
-                }
-                Spacer()
-                Picker("Section", selection: $selectedTab) {
-                    ForEach(AuthSectionTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auth & Privacy Vault")
+                            .font(.headline)
+                            .foregroundStyle(Color(authHex: tokens.fgPrimary))
+                        Text(authStore.isSignedIn ? "Connected: \(authStore.signedInUsername ?? "Owner")" : "Local Workspace Mode")
+                            .font(.caption)
+                            .foregroundStyle(Color(authHex: tokens.fgMuted))
                     }
+                    Spacer()
+                    Picker("Section", selection: $selectedTab) {
+                        ForEach(AuthSectionTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 460)
                 }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 460)
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auth & Privacy Vault")
+                            .font(.headline)
+                            .foregroundStyle(Color(authHex: tokens.fgPrimary))
+                        Text(authStore.isSignedIn ? "Connected: \(authStore.signedInUsername ?? "Owner")" : "Local Workspace Mode")
+                            .font(.caption)
+                            .foregroundStyle(Color(authHex: tokens.fgMuted))
+                    }
+                    Picker("Section", selection: $selectedTab) {
+                        ForEach(AuthSectionTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
             }
             .padding(16)
             .background(Color(authHex: tokens.bgSecondary))
@@ -217,7 +235,9 @@ public struct TypicaAuthView: View {
                 .padding(16)
             }
         }
+        #if os(macOS)
         .frame(minWidth: 520, idealWidth: 720, minHeight: 460, idealHeight: 580)
+        #endif
         .background(Color(authHex: tokens.bgPrimary))
     }
 
@@ -347,7 +367,11 @@ public struct TypicaAuthView: View {
                         .frame(width: 120)
                     }
 
-                    HStack(spacing: 12) {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 115), alignment: .leading)],
+                        alignment: .leading,
+                        spacing: 8
+                    ) {
                         ForEach(AuthTokenScope.allCases, id: \.self) { scope in
                             Toggle(scope.rawValue, isOn: Binding(
                                 get: { selectedScopes.contains(scope) },
@@ -359,7 +383,11 @@ public struct TypicaAuthView: View {
                                     }
                                 }
                             ))
+                            #if os(macOS)
                             .toggleStyle(.checkbox)
+                            #else
+                            .toggleStyle(.button)
+                            #endif
                             .font(.caption)
                         }
                     }

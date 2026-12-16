@@ -642,4 +642,110 @@ final class ShareExtensionIngestionTests: XCTestCase {
         XCTAssertEqual(transport.events().filter { $0 == "blob.upload" }.count, 1)
         XCTAssertEqual(transport.events().filter { $0 == "blob.commit" }.count, 1)
     }
+
+    @MainActor
+    func testShareExtensionComposerViewModelHandlesEmptySingleAndMultiPayloads() throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let inbox = try coordinator.bridge.createFolder(name: "Mobile Inbox")
+        _ = try coordinator.bridge.createFolder(name: "Secret Vault", isVault: true)
+
+        let emptyVm = ShareExtensionComposerViewModel(coordinator: coordinator, initialPayloads: [])
+        XCTAssertThrowsError(try emptyVm.saveAll()) { error in
+            guard let wsError = error as? WorkspaceError, case .invalidInput = wsError else {
+                XCTFail("Expected invalidInput, got \(error)")
+                return
+            }
+        }
+
+        let singleVm = ShareExtensionComposerViewModel(
+            coordinator: coordinator,
+            initialPayloads: [.url(URL(string: "https://typica.dev/ios")!, title: "Original", notes: nil)]
+        )
+        singleVm.titleOverride = "Custom iOS Clip"
+        singleVm.notesOverride = "Captured from iPad Safari"
+        singleVm.tagsInput = "ios, , safari , reading"
+        singleVm.selectedFolderId = inbox.id
+
+        let singleResults = try singleVm.saveAll()
+        XCTAssertEqual(singleResults.count, 1)
+        XCTAssertEqual(singleResults[0].item.item.title, "Custom iOS Clip")
+        XCTAssertEqual(singleResults[0].item.item.folderId, inbox.id)
+        XCTAssertEqual(Set(singleResults[0].item.tags.map(\.name)), Set(["ios", "safari", "reading"]))
+        XCTAssertLessThan(singleVm.lastElapsedMs ?? 999.0, 100.0)
+
+        let linkVm = LinkViewerViewModel()
+        linkVm.load(contentInline: singleResults[0].item.item.contentInline ?? "", tags: [])
+        XCTAssertEqual(linkVm.notesText, "Captured from iPad Safari")
+
+        let batchVm = ShareExtensionComposerViewModel(
+            coordinator: coordinator,
+            initialPayloads: [
+                .text("First shared snippet", title: "First"),
+                .markdown("# Second Note\nBody", title: "Second"),
+            ]
+        )
+        batchVm.titleOverride = "First Override"
+        batchVm.notesOverride = "Ignored for multi-payload"
+        batchVm.selectedFolderId = inbox.id
+        let batchResults = try batchVm.saveAll()
+        XCTAssertEqual(batchResults.count, 2)
+        XCTAssertEqual(batchResults[0].item.item.title, "First Override")
+        XCTAssertEqual(batchResults[1].item.item.title, "Second")
+        XCTAssertTrue(batchVm.folders.contains(where: { $0.id == inbox.id }))
+    }
+
+    @MainActor
+    func testShareExtensionItemLoaderHandlesNilContextTextFallbacksAndFileURLs() async throws {
+        let nilContextLoaded = await ShareExtensionItemLoader.loadPayloads(from: nil as NSExtensionContext?)
+        XCTAssertTrue(nilContextLoaded.isEmpty)
+
+        let fallbackItem = NSExtensionItem()
+        fallbackItem.attributedTitle = NSAttributedString(string: "iPhone Selection")
+        fallbackItem.attributedContentText = NSAttributedString(string: "Selected paragraph on iOS")
+        fallbackItem.attachments = nil
+
+        let urlTextItem = NSExtensionItem()
+        urlTextItem.attributedTitle = NSAttributedString(string: "Clipped URL")
+        urlTextItem.attachments = [NSItemProvider(object: "https://typica.dev/mobile" as NSString)]
+
+        let multilineTextItem = NSExtensionItem()
+        multilineTextItem.attachments = [NSItemProvider(object: "https://typica.dev/a\nsecond line" as NSString)]
+
+        let mdFileURL = containerBaseURL.appendingPathComponent("ipad-capture.md")
+        try "# iPad Capture\n\nContent".write(to: mdFileURL, atomically: true, encoding: .utf8)
+        let mdProvider = try XCTUnwrap(NSItemProvider(contentsOf: mdFileURL))
+        let mdItem = NSExtensionItem()
+        mdItem.attachments = [mdProvider]
+
+        let loaded = await ShareExtensionItemLoader.loadPayloads(
+            from: [fallbackItem, urlTextItem, multilineTextItem, mdItem]
+        )
+        XCTAssertEqual(loaded.count, 4)
+
+        if case .text(let body, let title) = loaded[0] {
+            XCTAssertEqual(title, "iPhone Selection")
+            XCTAssertEqual(body, "Selected paragraph on iOS")
+        } else {
+            XCTFail("Expected fallback text payload, got \(loaded[0])")
+        }
+
+        if case .url(let url, let title, _) = loaded[1] {
+            XCTAssertEqual(url.absoluteString, "https://typica.dev/mobile")
+            XCTAssertEqual(title, "Clipped URL")
+        } else {
+            XCTFail("Expected URL payload from single-line URL string, got \(loaded[1])")
+        }
+
+        if case .text(let body, _) = loaded[2] {
+            XCTAssertTrue(body.contains("\nsecond line"))
+        } else {
+            XCTFail("Expected multiline text payload, got \(loaded[2])")
+        }
+
+        if case .markdown(let body, _) = loaded[3] {
+            XCTAssertTrue(body.contains("# iPad Capture"))
+        } else {
+            XCTFail("Expected markdown payload from file URL provider, got \(loaded[3])")
+        }
+    }
 }
