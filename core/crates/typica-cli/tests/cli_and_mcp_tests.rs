@@ -900,7 +900,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         json!({
             "title": "Architecture Spec",
             "kind": "markdown",
-            "content": "Alpha\nBeta\nGamma\nDelta",
+            "content_inline": "Alpha\nBeta\nGamma\nDelta",
             "tags": ["arch"]
         }),
     );
@@ -914,7 +914,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         json!({
             "title": "Implementation Notes",
             "kind": "markdown",
-            "content": source_body
+            "content_inline": source_body
         }),
     );
     assert!(!is_err);
@@ -923,7 +923,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         .expect("source id")
         .to_string();
 
-    let (is_err, backlinks) = mcp.call_tool(8, "get_backlinks", json!({ "item_id": target_id }));
+    let (is_err, backlinks) = mcp.call_tool(8, "get_backlinks", json!({ "id": target_id }));
     assert!(!is_err);
     assert_eq!(backlinks["backlinks"][0]["item"]["id"], source_id);
 
@@ -931,9 +931,11 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         9,
         "update_item",
         json!({
-            "item_id": target_id,
-            "replace_range": { "old_text": "Beta", "new_text": "BetaUpdated" },
-            "append": "\nEpsilon",
+            "id": target_id,
+            "mode": "replace_range",
+            "start_line": 2,
+            "end_line": 2,
+            "content": "BetaUpdated",
             "tags": ["arch", "core"]
         }),
     );
@@ -943,7 +945,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
     let (is_err, paged) = mcp.call_tool(
         10,
         "get_item",
-        json!({ "item_id": target_id, "offset": 0, "max_chars": 10 }),
+        json!({ "id": target_id, "offset": 0, "limit": 10 }),
     );
     assert!(!is_err);
     assert_eq!(paged["truncated"], true);
@@ -955,7 +957,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         json!({
             "title": "Logs",
             "kind": "jsonl",
-            "content": "{\"lvl\":\"info\",\"msg\":\"boot\",\"n\":1}\n{\"lvl\":\"error\",\"msg\":\"oom\",\"n\":2}\n{\"lvl\":\"error\",\"msg\":\"timeout\",\"n\":3}"
+            "content_inline": "{\"lvl\":\"info\",\"msg\":\"boot\",\"n\":1}\n{\"lvl\":\"error\",\"msg\":\"oom\",\"n\":2}\n{\"lvl\":\"error\",\"msg\":\"timeout\",\"n\":3}"
         }),
     );
     assert!(!is_err);
@@ -965,15 +967,17 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         12,
         "read_item_slice",
         json!({
-            "item_id": jsonl_id,
-            "filter": "lvl=error",
+            "id": jsonl_id,
+            "mode": "jsonl",
+            "filters": [{ "field": "lvl", "op": "eq", "value": "error" }],
             "fields": ["msg", "n"],
-            "lines": "1-1"
+            "offset": 0,
+            "limit": 1
         }),
     );
     assert!(!is_err, "jsonl slice failed: {jsonl_slice}");
-    assert_eq!(jsonl_slice["records"].as_array().map(Vec::len), Some(1));
-    assert_eq!(jsonl_slice["records"][0]["msg"], "oom");
+    assert_eq!(jsonl_slice["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(jsonl_slice["rows"][0]["msg"], "oom");
 
     let (is_err, json_created) = mcp.call_tool(
         13,
@@ -981,7 +985,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         json!({
             "title": "Settings",
             "kind": "json",
-            "content": r#"{"theme":"nord","tab_size":2}"#
+            "content_inline": r#"{"theme":"nord","tab_size":2}"#
         }),
     );
     assert!(!is_err);
@@ -990,27 +994,28 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
         14,
         "update_item",
         json!({
-            "item_id": json_id,
-            "json_patch": [{ "op": "replace", "path": "/tab_size", "value": 4 }]
+            "id": json_id,
+            "mode": "json_patch",
+            "patch": [{ "op": "replace", "path": "/tab_size", "value": 4 }]
         }),
     );
     assert!(!is_err, "json_patch failed: {patched_json}");
     let (is_err, jsonpath_slice) = mcp.call_tool(
         15,
         "read_item_slice",
-        json!({ "item_id": json_id, "jsonpath": "$.tab_size" }),
+        json!({ "id": json_id, "mode": "jsonpath", "jsonpath": "$.tab_size" }),
     );
     assert!(!is_err);
     assert_eq!(jsonpath_slice["matches"], json!([4]));
 
-    let (is_err, revs) = mcp.call_tool(16, "list_revisions", json!({ "item_id": target_id }));
+    let (is_err, revs) = mcp.call_tool(16, "list_revisions", json!({ "id": target_id }));
     assert!(!is_err);
     assert_eq!(revs["revisions"][0]["actor"], "mcp:stdio");
 
     let (is_err, restored) = mcp.call_tool(
         17,
         "restore_revision",
-        json!({ "item_id": target_id, "revision": 1 }),
+        json!({ "id": target_id, "revision": 1 }),
     );
     assert!(!is_err);
     assert_eq!(restored["revision"], 3);
@@ -1055,7 +1060,7 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
     let (perm_err, perm_resp) = mcp.call_tool(
         22,
         "delete_item",
-        json!({ "item_id": source_id, "permanent": true }),
+        json!({ "id": source_id, "permanent": true }),
     );
     assert!(
         perm_err,
@@ -1063,16 +1068,16 @@ fn mcp_stdio_protocol_tools_resources_slices_and_outbox() {
     );
 
     let (still_exists_err, still_exists) =
-        mcp.call_tool(23, "get_item", json!({ "item_id": source_id }));
+        mcp.call_tool(23, "get_item", json!({ "id": source_id }));
     assert!(
         !still_exists_err,
         "rejected permanent delete must leave item untouched: {still_exists}"
     );
     assert_eq!(still_exists["id"], source_id);
 
-    let (is_err, deleted) = mcp.call_tool(24, "delete_item", json!({ "item_id": source_id }));
+    let (is_err, deleted) = mcp.call_tool(24, "delete_item", json!({ "id": source_id }));
     assert!(!is_err, "soft delete failed: {deleted}");
-    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["ok"], true);
     assert_eq!(deleted["permanent"], false);
 
     mcp.close();
@@ -1184,16 +1189,16 @@ fn mcp_stdio_e2ee_vault_isolation_and_explicit_unlock() {
     assert!(!is_err);
     assert_eq!(folders_locked["folders"].as_array().map(Vec::len), Some(0));
 
-    let (is_err, get_locked) =
-        locked_mcp.call_tool(5, "get_item", json!({ "item_id": "vault-item-1" }));
+    let (is_err, get_locked) = locked_mcp.call_tool(5, "get_item", json!({ "id": "vault-item-1" }));
     assert!(is_err, "locked MCP must reject E2EE get_item: {get_locked}");
 
     let (is_err, create_in_vault) = locked_mcp.call_tool(
         6,
         "create_item",
         json!({
+            "kind": "markdown",
             "title": "Blocked",
-            "content": "nope",
+            "content_inline": "nope",
             "folder_id": "vault-folder-1"
         }),
     );
@@ -1256,17 +1261,18 @@ fn mcp_stdio_e2ee_vault_isolation_and_explicit_unlock() {
     assert_eq!(search_unlocked["results"][0]["item_id"], "vault-item-1");
 
     let (is_err, get_unlocked) =
-        unlocked_mcp.call_tool(3, "get_item", json!({ "item_id": "vault-item-1" }));
+        unlocked_mcp.call_tool(3, "get_item", json!({ "id": "vault-item-1" }));
     assert!(!is_err, "unlocked get_item failed: {get_unlocked}");
     assert_eq!(get_unlocked["title"], "Secret Title");
-    assert_eq!(get_unlocked["content"], "TopSecretVaultPhrase99");
+    assert_eq!(get_unlocked["content_inline"], "TopSecretVaultPhrase99");
 
     let (is_err, updated_vault) = unlocked_mcp.call_tool(
         4,
         "update_item",
         json!({
-            "item_id": "vault-item-1",
-            "append": "\nAddedVaultToken88"
+            "id": "vault-item-1",
+            "mode": "append",
+            "content": "\nAddedVaultToken88"
         }),
     );
     assert!(!is_err, "unlocked update failed: {updated_vault}");
@@ -1392,12 +1398,12 @@ fn mcp_stdio_folder_scope_and_xml_slice_isolation() {
     let (is_err, xml_slice) = mcp.call_tool(
         2,
         "read_item_slice",
-        json!({ "item_id": "item-allowed-xml", "xpath": "//entry/@id" }),
+        json!({ "id": "item-allowed-xml", "mode": "xml", "xpath": "//entry/@id" }),
     );
     assert!(!is_err, "xml slice failed: {xml_slice}");
     assert_eq!(xml_slice["matches"], json!(["1"]));
 
-    let (is_err, outside_get) = mcp.call_tool(3, "get_item", json!({ "item_id": "item-outside" }));
+    let (is_err, outside_get) = mcp.call_tool(3, "get_item", json!({ "id": "item-outside" }));
     assert!(is_err, "outside folder item must be denied: {outside_get}");
 
     let (is_err, list_res) = mcp.call_tool(4, "list_items", json!({}));
@@ -1736,7 +1742,7 @@ fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
     let (is_err, locked_move_res) = locked_mcp.call_tool(
         2,
         "update_item",
-        json!({ "item_id": "mcp-move-1", "folder_id": "fld-vault" }),
+        json!({ "id": "mcp-move-1", "folder_id": "fld-vault" }),
     );
     assert!(
         is_err,
@@ -1754,7 +1760,7 @@ fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
     let (is_err, moved_res) = unlocked_mcp.call_tool(
         2,
         "update_item",
-        json!({ "item_id": "mcp-move-1", "folder_id": "fld-vault" }),
+        json!({ "id": "mcp-move-1", "folder_id": "fld-vault" }),
     );
     assert!(!is_err, "unlocked MCP move into vault failed: {moved_res}");
     assert_eq!(moved_res["title"], "MCP Plain Note");
@@ -1771,7 +1777,7 @@ fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
     let (is_err, restored_res) = unlocked_mcp.call_tool(
         4,
         "restore_revision",
-        json!({ "item_id": "mcp-move-1", "revision": 1 }),
+        json!({ "id": "mcp-move-1", "revision": 1 }),
     );
     assert!(!is_err, "restore revision in vault failed: {restored_res}");
     assert_eq!(restored_res["title"], "MCP Plain Note");
@@ -1779,7 +1785,7 @@ fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
     let (is_err, moved_out_res) = unlocked_mcp.call_tool(
         5,
         "update_item",
-        json!({ "item_id": "mcp-move-1", "folder_id": null }),
+        json!({ "id": "mcp-move-1", "folder_id": null }),
     );
     assert!(!is_err, "move out failed: {moved_out_res}");
     unlocked_mcp.close();
@@ -1910,8 +1916,7 @@ fn mcp_stdio_filters_link_neighbors_by_folder_scope() {
     let mut mcp = McpSession::spawn(&env, &["--folder-scope", "scope-root"], &[]);
     let _ = mcp.request(1, "initialize", Some(json!({})));
 
-    let (is_err, backlinks_res) =
-        mcp.call_tool(2, "get_backlinks", json!({ "item_id": "item-center" }));
+    let (is_err, backlinks_res) = mcp.call_tool(2, "get_backlinks", json!({ "id": "item-center" }));
     assert!(!is_err, "get_backlinks failed: {backlinks_res}");
     let bl_ids: Vec<&str> = backlinks_res["backlinks"]
         .as_array()
@@ -1928,7 +1933,7 @@ fn mcp_stdio_filters_link_neighbors_by_folder_scope() {
     assert_eq!(bl_ids, vec!["item-in-sub"]);
     assert_eq!(out_ids, vec!["item-in-sub"]);
 
-    let (is_err, detail_res) = mcp.call_tool(3, "get_item", json!({ "item_id": "item-center" }));
+    let (is_err, detail_res) = mcp.call_tool(3, "get_item", json!({ "id": "item-center" }));
     assert!(!is_err, "get_item failed: {detail_res}");
     let detail_bl_ids: Vec<&str> = detail_res["backlinks"]
         .as_array()
@@ -2205,10 +2210,10 @@ fn cli_and_mcp_decrypt_encrypted_conflict_copies() {
     );
     let _ = mcp.request(1, "initialize", Some(json!({})));
 
-    let (is_err, mcp_get) = mcp.call_tool(2, "get_item", json!({ "item_id": "cli-conflict-1" }));
+    let (is_err, mcp_get) = mcp.call_tool(2, "get_item", json!({ "id": "cli-conflict-1" }));
     assert!(!is_err, "mcp get_item conflict copy failed: {mcp_get}");
     assert_eq!(mcp_get["title"], "CLI Conflict Title");
-    assert_eq!(mcp_get["content"], "CliConflictSecretPhrase77");
+    assert_eq!(mcp_get["content_inline"], "CliConflictSecretPhrase77");
 
     let (is_err, mcp_list) = mcp.call_tool(3, "list_items", json!({}));
     assert!(!is_err, "mcp list_items conflict copy failed: {mcp_list}");
@@ -2521,16 +2526,15 @@ fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() 
     assert_eq!(search_legit["total"], 1);
     assert_eq!(search_legit["results"][0]["item_id"], "item-a-conflict");
 
-    let (is_err, legit_get) = mcp.call_tool(6, "get_item", json!({ "item_id": "item-a-conflict" }));
+    let (is_err, legit_get) = mcp.call_tool(6, "get_item", json!({ "id": "item-a-conflict" }));
     assert!(!is_err, "get legit conflict failed: {legit_get}");
     assert_eq!(legit_get["title"], "LegitConflictTitle");
-    assert_eq!(legit_get["content"], "LegitConflictToken334");
+    assert_eq!(legit_get["content_inline"], "LegitConflictToken334");
 
-    let (is_err, spoof_get) = mcp.call_tool(7, "get_item", json!({ "item_id": "item-a-spoof" }));
+    let (is_err, spoof_get) = mcp.call_tool(7, "get_item", json!({ "id": "item-a-spoof" }));
     assert!(is_err, "cross-folder spoof must be rejected: {spoof_get}");
 
-    let (is_err, missing_get) =
-        mcp.call_tool(8, "get_item", json!({ "item_id": "item-a-missing" }));
+    let (is_err, missing_get) = mcp.call_tool(8, "get_item", json!({ "id": "item-a-missing" }));
     assert!(
         is_err,
         "missing-source spoof must be rejected: {missing_get}"
@@ -2539,7 +2543,7 @@ fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() 
     let (is_err, spoof_slice) = mcp.call_tool(
         9,
         "read_item_slice",
-        json!({ "item_id": "item-a-spoof", "lines": "1:1" }),
+        json!({ "id": "item-a-spoof", "mode": "lines", "start_line": 1, "end_line": 1 }),
     );
     assert!(
         is_err,
@@ -2549,7 +2553,7 @@ fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() 
     let (is_err, spoof_update) = mcp.call_tool(
         10,
         "update_item",
-        json!({ "item_id": "item-a-spoof", "append": "\nhack" }),
+        json!({ "id": "item-a-spoof", "mode": "append", "content": "\nhack" }),
     );
     assert!(
         is_err,
@@ -2610,7 +2614,7 @@ fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() 
     );
     let _ = mcp_sub.request(1, "initialize", Some(json!({})));
     let (is_err, sub_spoof_get) =
-        mcp_sub.call_tool(2, "get_item", json!({ "item_id": "item-sub-spoof" }));
+        mcp_sub.call_tool(2, "get_item", json!({ "id": "item-sub-spoof" }));
     assert!(
         is_err,
         "parent-folder alias into child scope must be rejected: {sub_spoof_get}"
