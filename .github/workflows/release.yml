@@ -1,0 +1,498 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub Release after packaging and verification
+        required: true
+        default: false
+        type: boolean
+      release_tag:
+        description: Tag name for release metadata when triggered manually
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Resolve version and release flags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { readRepoVersions } from "./scripts/verify-release-artifacts.mjs";
+
+            const versions = readRepoVersions(process.cwd());
+            const eventName = process.env.EVENT_NAME;
+            const refType = process.env.REF_TYPE;
+            const refName = process.env.REF_NAME || "";
+            const inputTag = (process.env.INPUT_TAG || "").trim();
+            const inputPublish = process.env.INPUT_PUBLISH === "true";
+
+            let rawTag;
+            if (eventName === "push" && refType === "tag") {
+              rawTag = refName;
+            } else if (inputTag) {
+              rawTag = inputTag.startsWith("v") ? inputTag : `v${inputTag}`;
+            } else {
+              rawTag = `v${versions.core}`;
+            }
+
+            const version = rawTag.replace(/^v/, "");
+            const prerelease = version.includes("-") ? "true" : "false";
+            const shouldPublish =
+              (eventName === "push" && refType === "tag" && rawTag.startsWith("v")) ||
+              (eventName === "workflow_dispatch" && inputPublish)
+                ? "true"
+                : "false";
+
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `version=${version}\n`);
+            fs.appendFileSync(out, `tag=${rawTag}\n`);
+            fs.appendFileSync(out, `prerelease=${prerelease}\n`);
+            fs.appendFileSync(out, `should_publish=${shouldPublish}\n`);
+          '
+
+  package-macos:
+    name: Package macOS (CLI + Apple App)
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build typica CLI (release)
+        run: cargo build --manifest-path core/Cargo.toml --release -p typica-cli
+      - name: Build Apple Rust FFI and TypicaApp (release)
+        run: |
+          sh apple/scripts/build-rust-ffi.sh
+          swift build --package-path apple -c release --product TypicaApp
+      - name: Package macOS artifacts and verify
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ARCH="$(uname -m)"
+          SWIFT_BIN_DIR="$(swift build --package-path apple -c release --show-bin-path)"
+          rm -rf dist stage
+          mkdir -p dist stage/cli stage/apple/Typica.app/Contents/MacOS
+
+          cp core/target/release/typica stage/cli/typica
+          chmod +x stage/cli/typica
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync("stage/cli/release-manifest.json", JSON.stringify({
+              target: "cli-macos",
+              version: process.env.VERSION,
+              package: "typica-cli",
+              arch: process.argv[1],
+              binaries: ["typica"]
+            }, null, 2));
+          ' "$ARCH"
+          tar -czf "dist/typica-cli-macos-${ARCH}.tar.gz" -C stage/cli typica release-manifest.json
+
+          cp "${SWIFT_BIN_DIR}/TypicaApp" stage/apple/Typica.app/Contents/MacOS/TypicaApp
+          chmod +x stage/apple/Typica.app/Contents/MacOS/TypicaApp
+          cat > stage/apple/Typica.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key>
+            <string>io.damao.typica</string>
+            <key>CFBundleName</key>
+            <string>Typica</string>
+            <key>CFBundleExecutable</key>
+            <string>TypicaApp</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+          </dict>
+          </plist>
+          EOF
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync("stage/apple/release-manifest.json", JSON.stringify({
+              target: "apple-macos",
+              version: process.env.VERSION,
+              package: "Typica",
+              arch: process.argv[1],
+              binaries: ["Typica.app/Contents/MacOS/TypicaApp"]
+            }, null, 2));
+          ' "$ARCH"
+          tar -czf "dist/typica-apple-macos-${ARCH}.tar.gz" -C stage/apple Typica.app release-manifest.json
+
+          (cd dist && shasum -a 256 typica-*.tar.gz > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
+          node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "cli-macos,apple-macos"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/typica-*.tar.gz
+          if-no-files-found: error
+
+  package-linux:
+    name: Package Linux (CLI + GTK4 App)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install GTK4, Libadwaita, and libsecret development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libsecret-1-dev
+      - name: Build typica CLI and typica-linux-app (release)
+        run: |
+          cargo build --manifest-path core/Cargo.toml --release -p typica-cli
+          cargo build --manifest-path linux/Cargo.toml --release -p typica-linux-app
+      - name: Package Linux artifacts and verify
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          ARCH="$(uname -m)"
+          rm -rf dist stage
+          mkdir -p dist stage/cli stage/linux
+
+          cp core/target/release/typica stage/cli/typica
+          chmod +x stage/cli/typica
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync("stage/cli/release-manifest.json", JSON.stringify({
+              target: "cli-linux",
+              version: process.env.VERSION,
+              package: "typica-cli",
+              arch: process.argv[1],
+              binaries: ["typica"]
+            }, null, 2));
+          ' "$ARCH"
+          tar -czf "dist/typica-cli-linux-${ARCH}.tar.gz" -C stage/cli typica release-manifest.json
+
+          cp linux/target/release/typica-linux-app stage/linux/typica-linux-app
+          chmod +x stage/linux/typica-linux-app
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync("stage/linux/release-manifest.json", JSON.stringify({
+              target: "linux-app",
+              version: process.env.VERSION,
+              package: "typica-linux-app",
+              arch: process.argv[1],
+              binaries: ["typica-linux-app"]
+            }, null, 2));
+          ' "$ARCH"
+          tar -czf "dist/typica-linux-${ARCH}.tar.gz" -C stage/linux typica-linux-app release-manifest.json
+
+          (cd dist && sha256sum typica-*.tar.gz > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
+          node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "cli-linux,linux-app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/typica-*.tar.gz
+          if-no-files-found: error
+
+  package-android:
+    name: Package Android (APK)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android NDK and Rust Android targets
+        run: |
+          NDK_VERSION="27.3.13750724"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "error: sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          if [ ! -d "${SDK_ROOT}/ndk/${NDK_VERSION}" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "ndk;${NDK_VERSION}"
+          fi
+          echo "ANDROID_NDK_HOME=${SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --version 4.1.2 --locked
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build Rust FFI and assemble Android release APK
+        run: |
+          sh android/scripts/build-rust-ffi.sh
+          cd android
+          gradle --no-daemon :app:assembleRelease
+      - name: Sign, stage Android APK, and verify
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHOULD_PUBLISH: ${{ needs.prepare.outputs.should_publish }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "error: apksigner not found under $SDK_ROOT/build-tools" >&2
+            exit 1
+          fi
+          OUT_APK="dist/typica-android-${VERSION}.apk"
+          UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$UNSIGNED_APK" ]; then
+            echo "error: release APK not found at $UNSIGNED_APK" >&2
+            exit 1
+          fi
+          ZIPALIGN="$(find "$SDK_ROOT/build-tools" -name zipalign -type f | sort -V | tail -n 1)"
+          ALIGNED_APK="$RUNNER_TEMP/app-release-aligned.apk"
+          if [ -n "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          else
+            cp "$UNSIGNED_APK" "$ALIGNED_APK"
+          fi
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+              echo "error: ANDROID_KEYSTORE_BASE64 is set but signing password/alias secrets are missing" >&2
+              exit 1
+            fi
+            RELEASE_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RELEASE_KEYSTORE"
+            "$APKSIGNER" sign \
+              --ks "$RELEASE_KEYSTORE" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "env:ANDROID_KEY_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            rm -f "$RELEASE_KEYSTORE"
+          elif [ "$SHOULD_PUBLISH" = "true" ]; then
+            echo "error: ANDROID_KEYSTORE_BASE64 and signing secrets are required when publishing a release" >&2
+            exit 1
+          else
+            EPHEMERAL_KEYSTORE="$RUNNER_TEMP/ephemeral-release.p12"
+            EPHEMERAL_PASS="typica-ci-ephemeral"
+            rm -f "$EPHEMERAL_KEYSTORE"
+            keytool -genkeypair -v \
+              -keystore "$EPHEMERAL_KEYSTORE" \
+              -storetype PKCS12 \
+              -storepass "$EPHEMERAL_PASS" \
+              -keypass "$EPHEMERAL_PASS" \
+              -alias typica-release \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=Typica CI, O=Typica, C=US"
+            "$APKSIGNER" sign \
+              --ks "$EPHEMERAL_KEYSTORE" \
+              --ks-type PKCS12 \
+              --ks-pass "pass:$EPHEMERAL_PASS" \
+              --key-pass "pass:$EPHEMERAL_PASS" \
+              --ks-key-alias typica-release \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            rm -f "$EPHEMERAL_KEYSTORE"
+          fi
+          "$APKSIGNER" verify --verbose "$OUT_APK"
+          (cd dist && sha256sum "typica-android-${VERSION}.apk" > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
+          node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --targets "android-apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/typica-android-*.apk
+          if-no-files-found: error
+
+  package-windows:
+    name: Package Windows (CLI + WinUI 3 x64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Build typica CLI (release)
+        shell: pwsh
+        run: cargo build --manifest-path core/Cargo.toml --release -p typica-cli
+      - name: Build Windows Rust FFI and WinUI 3 x64 Release package
+        shell: pwsh
+        run: |
+          ./windows/scripts/build-rust-ffi.ps1 -Configuration Release
+          dotnet build windows/src/Typica.App/Typica.App.csproj -c Release -p:Platform=x64
+      - name: Package Windows artifacts and verify
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+          if (Test-Path stage) { Remove-Item -Recurse -Force stage }
+          New-Item -ItemType Directory -Force -Path dist, stage/cli, stage/windows | Out-Null
+
+          Copy-Item core/target/release/typica.exe stage/cli/typica.exe
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync("stage/cli/release-manifest.json", JSON.stringify({
+              target: "cli-windows",
+              version: process.env.VERSION,
+              package: "typica-cli",
+              arch: "x64",
+              binaries: ["typica.exe"]
+            }, null, 2));
+          '
+          Compress-Archive -Path stage/cli/* -DestinationPath dist/typica-cli-windows-x64.zip -Force
+
+          $winOutDir = "windows/src/Typica.App/bin/x64/Release/net8.0-windows10.0.19041.0/win-x64"
+          if (-not (Test-Path (Join-Path $winOutDir "Typica.App.exe"))) {
+            $exeHit = Get-ChildItem -Path "windows/src/Typica.App/bin/x64/Release" -Filter "Typica.App.exe" -Recurse | Select-Object -First 1
+            if (-not $exeHit) {
+              throw "Typica.App.exe not found under windows/src/Typica.App/bin/x64/Release"
+            }
+            $winOutDir = $exeHit.DirectoryName
+          }
+          Copy-Item -Path (Join-Path $winOutDir "*") -Destination stage/windows -Recurse -Force
+          node -e '
+            const fs = require("node:fs");
+            fs.writeFileSync("stage/windows/release-manifest.json", JSON.stringify({
+              target: "windows-app",
+              version: process.env.VERSION,
+              package: "Typica.App",
+              arch: "x64",
+              binaries: ["Typica.App.exe", "typica_ffi.dll"]
+            }, null, 2));
+          '
+          Compress-Archive -Path stage/windows/* -DestinationPath dist/typica-windows-x64.zip -Force
+
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const files = fs.readdirSync("dist").filter((f) => f.endsWith(".zip")).sort();
+            const lines = files.map((f) => {
+              const sum = crypto.createHash("sha256").update(fs.readFileSync(path.join("dist", f))).digest("hex");
+              return `${sum}  ${f}`;
+            });
+            fs.writeFileSync("dist/SHA256SUMS.txt", `${lines.join("\n")}\n`);
+          '
+          node scripts/verify-release-artifacts.mjs --dir dist --version "$env:VERSION" --targets "cli-windows,windows-app"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/typica-*.zip
+          if-no-files-found: error
+
+  verify-bundle:
+    name: Verify Release Bundle
+    needs: [prepare, package-macos, package-linux, package-android, package-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and verify all release artifacts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          rm -f dist/SHA256SUMS.txt
+          (cd dist && find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          node scripts/verify-release-artifacts.mjs --dir dist --version "$VERSION" --require-all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: typica-release-bundle
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, verify-bundle]
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: typica-release-bundle
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Typica $TAG" --generate-notes $PRERELEASE_FLAG
+          fi

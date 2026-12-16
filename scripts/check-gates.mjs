@@ -561,6 +561,7 @@ export function main() {
     "scripts/tests/cross-client-parity.test.mjs",
     "scripts/tests/backend-deploy-readiness.test.mjs",
     "scripts/tests/mcp-schema-parity.test.mjs",
+    "scripts/tests/release-artifacts.test.mjs",
   ].filter((rel) => fs.existsSync(path.join(ROOT, rel)));
   if (gateTests.length > 0) {
     runCommand(process.execPath, ["--test", ...gateTests], ROOT);
