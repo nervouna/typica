@@ -779,7 +779,7 @@ paths:
   /v1/blobs/presign:
     post:
       tags: [Blobs]
-      summary: Request upload instructions or deduplicate existing content-addressed blob
+      summary: Request upload instructions (PUT or MULTIPART for > 20 MB) or deduplicate existing content-addressed blob
       requestBody:
         required: true
         content:
@@ -794,9 +794,165 @@ paths:
                 is_encrypted: { type: boolean }
       responses:
         "200":
-          description: Upload target or deduplicated blob record
+          description: Upload target (PUT or MULTIPART guidance) or deduplicated blob record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exists: { type: boolean }
+                  deduplicated: { type: boolean }
+                  sha256: { type: string }
+                  r2_key: { type: string }
+                  upload_method: { type: [string, "null"], enum: ["PUT", "MULTIPART", null] }
+                  upload_url: { type: [string, "null"] }
+                  commit_url: { type: string }
+                  multipart:
+                    type: object
+                    properties:
+                      create_url: { type: string }
+                      part_size_bytes: { type: integer }
+                      threshold_bytes: { type: integer }
         "400":
           description: Invalid SHA-256
+  /v1/blobs/multipart/create:
+    post:
+      tags: [Blobs]
+      summary: Create an R2 multipart upload session or return deduplicated blob
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256, byte_size]
+              properties:
+                sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+                mime_type: { type: string }
+                byte_size: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Existing blob deduplicated
+        "201":
+          description: Multipart upload session created
+        "400":
+          description: Invalid SHA-256 or request body
+  /v1/blobs/multipart/{uploadId}/part/{partNumber}:
+    put:
+      tags: [Blobs]
+      summary: Upload a part for an active R2 multipart upload session
+      parameters:
+        - name: uploadId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: partNumber
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 10000 }
+        - name: sha256
+          in: query
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Part uploaded with part_number and etag
+        "400":
+          description: Invalid parameters or part upload error
+        "404":
+          description: Multipart upload not found
+  /v1/blobs/multipart/{uploadId}/complete:
+    post:
+      tags: [Blobs]
+      summary: Complete an R2 multipart upload, verify size/presence, and grant blob access
+      parameters:
+        - name: uploadId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256, parts]
+              properties:
+                sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+                parts:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [part_number, etag]
+                    properties:
+                      part_number: { type: integer, minimum: 1, maximum: 10000 }
+                      etag: { type: string }
+                mime_type: { type: string }
+                byte_size: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Multipart upload completed and verified
+        "400":
+          description: Invalid parameters or part list
+        "403":
+          description: Forbidden blob access
+        "404":
+          description: Multipart upload or final R2 object not found
+        "422":
+          description: Final object size or SHA-256 mismatch
+  /v1/blobs/multipart/{uploadId}:
+    delete:
+      tags: [Blobs]
+      summary: Abort an in-progress R2 multipart upload session
+      parameters:
+        - name: uploadId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: sha256
+          in: query
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+      responses:
+        "200":
+          description: Multipart upload aborted
+        "400":
+          description: Invalid parameters
+        "404":
+          description: Multipart upload not found
+  /v1/blobs/thumb/{sha256}:
+    put:
+      tags: [Blobs]
+      summary: Upload a thumbnail or poster image to R2 and update blobs.thumb_r2_key if present
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+      requestBody:
+        required: true
+        content:
+          image/webp:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Thumbnail updated
+        "201":
+          description: Thumbnail stored
+        "400":
+          description: Invalid SHA-256 or empty payload
+        "403":
+          description: Forbidden blob access
   /v1/blobs/upload/{sha256}:
     put:
       tags: [Blobs]
@@ -848,6 +1004,24 @@ paths:
           description: Uploaded R2 object not found
         "422":
           description: Size mismatch
+  /v1/blobs/{sha256}/thumb:
+    get:
+      tags: [Blobs]
+      summary: Stream blob thumbnail or poster image from R2 with ACL enforcement
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+      responses:
+        "200":
+          description: Thumbnail bytes with ETag and Content-Type
+        "400":
+          description: Invalid SHA-256
+        "403":
+          description: Forbidden folder/blob access
+        "404":
+          description: Thumbnail not found
   /v1/blobs/{sha256}:
     get:
       tags: [Blobs]

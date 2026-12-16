@@ -10,11 +10,44 @@ import {
 } from "../auth/index";
 import { blobR2Key, isValidSha256, parseJsonBody } from "../lib/http";
 
+const MULTIPART_THRESHOLD_BYTES = 20 * 1024 * 1024;
+const MULTIPART_PART_SIZE_BYTES = 5 * 1024 * 1024;
+
+function thumbR2Key(sha256: string): string {
+  return `thumbs/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}.webp`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isR2UploadNotFound(message: string): boolean {
+  return /NoSuchUpload|does not exist|not found|internal error/i.test(message);
+}
+
 const presignSchema = z.object({
   sha256: z.string().trim(),
   mime_type: z.string().trim().min(1).max(256).default("application/octet-stream"),
   byte_size: z.number().int().min(0),
   is_encrypted: z.union([z.boolean(), z.literal(0), z.literal(1)]).default(false),
+});
+
+const multipartCreateSchema = z.object({
+  sha256: z.string().trim(),
+  mime_type: z.string().trim().min(1).max(256).default("application/octet-stream"),
+  byte_size: z.number().int().min(0),
+});
+
+const multipartCompletePartSchema = z.object({
+  part_number: z.number().int().min(1).max(10000),
+  etag: z.string().trim().min(1),
+});
+
+const multipartCompleteSchema = z.object({
+  sha256: z.string().trim(),
+  parts: z.array(multipartCompletePartSchema).min(1),
+  mime_type: z.string().trim().min(1).max(256).optional(),
+  byte_size: z.number().int().min(0).optional(),
 });
 
 const commitSchema = z.object({
@@ -184,6 +217,25 @@ blobRoutes.post(
       }
     }
 
+    if (byte_size > MULTIPART_THRESHOLD_BYTES) {
+      return c.json({
+        exists: false,
+        deduplicated: false,
+        sha256,
+        r2_key: r2Key,
+        mime_type,
+        byte_size,
+        upload_method: "MULTIPART",
+        upload_url: null,
+        commit_url: "/v1/blobs/commit",
+        multipart: {
+          create_url: "/v1/blobs/multipart/create",
+          part_size_bytes: MULTIPART_PART_SIZE_BYTES,
+          threshold_bytes: MULTIPART_THRESHOLD_BYTES,
+        },
+      });
+    }
+
     return c.json({
       exists: false,
       deduplicated: false,
@@ -195,6 +247,354 @@ blobRoutes.post(
       upload_url: `/v1/blobs/upload/${sha256}`,
       commit_url: "/v1/blobs/commit",
     });
+  },
+);
+
+blobRoutes.post(
+  "/multipart/create",
+  requireAuth(),
+  requireScopes("items:write"),
+  requireFolderAccess({ allowUnscoped: true }),
+  async (c) => {
+    const auth = c.get("auth");
+    const bodyResult = await parseJsonBody(c, multipartCreateSchema);
+    if (!bodyResult.ok) {
+      return bodyResult.response;
+    }
+    const { sha256, mime_type, byte_size } = bodyResult.data;
+    if (!isValidSha256(sha256)) {
+      return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    const r2Key = blobR2Key(sha256);
+    const existing = await c.env.DB.prepare(
+      "SELECT sha256, r2_key, mime_type, byte_size, is_encrypted, thumb_r2_key, created_at FROM blobs WHERE sha256 = ?",
+    )
+      .bind(sha256)
+      .first<BlobRow>();
+
+    const existingHead = await c.env.BLOBS.head(existing?.r2_key ?? r2Key);
+    if (existingHead && (await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
+      return c.json({
+        deduplicated: true,
+        exists: true,
+        upload_id: null,
+        key: existing?.r2_key ?? r2Key,
+        r2_key: existing?.r2_key ?? r2Key,
+        sha256,
+        ...(existing ? { blob: serializeBlob(existing) } : {}),
+      });
+    }
+
+    const upload = await c.env.BLOBS.createMultipartUpload(r2Key, {
+      httpMetadata: { contentType: mime_type },
+      customMetadata: {
+        sha256,
+        expected_byte_size: String(byte_size),
+        uploader_token_id: auth.tokenId,
+      },
+    });
+
+    return c.json(
+      {
+        deduplicated: false,
+        exists: false,
+        upload_id: upload.uploadId,
+        key: upload.key,
+        r2_key: upload.key,
+        sha256,
+      },
+      201,
+    );
+  },
+);
+
+blobRoutes.put(
+  "/multipart/:uploadId/part/:partNumber",
+  requireAuth(),
+  requireScopes("items:write"),
+  requireFolderAccess({ allowUnscoped: true }),
+  async (c) => {
+    const uploadId = c.req.param("uploadId").trim();
+    if (!uploadId) {
+      return c.json({ error: "uploadId is required" }, 400);
+    }
+
+    const partNumberRaw = c.req.param("partNumber").trim();
+    if (!/^\d+$/.test(partNumberRaw)) {
+      return c.json({ error: "partNumber must be an integer between 1 and 10000" }, 400);
+    }
+    const partNumber = Number(partNumberRaw);
+    if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      return c.json({ error: "partNumber must be an integer between 1 and 10000" }, 400);
+    }
+
+    const sha256 = (c.req.query("sha256") ?? "").trim();
+    if (!isValidSha256(sha256)) {
+      return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    const payloadBuffer = await c.req.arrayBuffer();
+    const r2Key = blobR2Key(sha256);
+
+    try {
+      const upload = c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId);
+      const uploadedPart = await upload.uploadPart(partNumber, payloadBuffer);
+      return c.json({
+        part_number: uploadedPart.partNumber,
+        etag: uploadedPart.etag,
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      if (isR2UploadNotFound(message)) {
+        return c.json({ error: "Multipart upload not found", message }, 404);
+      }
+      return c.json({ error: "Failed to upload multipart part", message }, 400);
+    }
+  },
+);
+
+blobRoutes.post(
+  "/multipart/:uploadId/complete",
+  requireAuth(),
+  requireScopes("items:write"),
+  requireFolderAccess({ allowUnscoped: true }),
+  async (c) => {
+    const auth = c.get("auth");
+    const uploadId = c.req.param("uploadId").trim();
+    if (!uploadId) {
+      return c.json({ error: "uploadId is required" }, 400);
+    }
+
+    const bodyResult = await parseJsonBody(c, multipartCompleteSchema);
+    if (!bodyResult.ok) {
+      return bodyResult.response;
+    }
+    const { sha256, parts, mime_type, byte_size } = bodyResult.data;
+    if (!isValidSha256(sha256)) {
+      return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    const seenPartNumbers = new Set<number>();
+    for (const part of parts) {
+      if (seenPartNumbers.has(part.part_number)) {
+        return c.json({ error: "Duplicate part_number in parts list" }, 400);
+      }
+      seenPartNumbers.add(part.part_number);
+    }
+
+    const r2Key = blobR2Key(sha256);
+    const existingBlob = await c.env.DB.prepare(
+      "SELECT sha256, r2_key, mime_type, byte_size, is_encrypted, thumb_r2_key, created_at FROM blobs WHERE sha256 = ?",
+    )
+      .bind(sha256)
+      .first<BlobRow>();
+    const existingHead = await c.env.BLOBS.head(existingBlob?.r2_key ?? r2Key);
+
+    if (existingHead || existingBlob) {
+      if (!(await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
+        try {
+          await c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId).abort();
+        } catch {
+        }
+        return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+      }
+      if (existingHead) {
+        if (byte_size !== undefined && existingHead.size !== byte_size) {
+          return c.json(
+            {
+              error: "Blob byte_size mismatch",
+              expected: byte_size,
+              actual: existingHead.size,
+            },
+            422,
+          );
+        }
+        try {
+          await c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId).abort();
+        } catch {
+        }
+        await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
+        return c.json({
+          sha256,
+          r2_key: existingHead.key,
+          byte_size: existingHead.size,
+          mime_type:
+            mime_type ??
+            existingBlob?.mime_type ??
+            existingHead.httpMetadata?.contentType ??
+            "application/octet-stream",
+        });
+      }
+    }
+
+    const sortedParts = [...parts]
+      .sort((a, b) => a.part_number - b.part_number)
+      .map((part) => ({ partNumber: part.part_number, etag: part.etag }));
+
+    try {
+      const upload = c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId);
+      await upload.complete(sortedParts);
+    } catch (error) {
+      const message = errorMessage(error);
+      if (isR2UploadNotFound(message)) {
+        return c.json({ error: "Multipart upload not found", message }, 404);
+      }
+      return c.json({ error: "Failed to complete multipart upload", message }, 400);
+    }
+
+    const r2Head = await c.env.BLOBS.head(r2Key);
+    if (!r2Head) {
+      return c.json({ error: "Uploaded blob object not found in R2" }, 404);
+    }
+
+    if (r2Head.customMetadata?.sha256 && r2Head.customMetadata.sha256 !== sha256) {
+      await c.env.BLOBS.delete(r2Key);
+      return c.json({ error: "SHA-256 mismatch" }, 422);
+    }
+
+    if (
+      auth.folderScope !== null &&
+      r2Head.customMetadata?.uploader_token_id &&
+      r2Head.customMetadata.uploader_token_id !== auth.tokenId
+    ) {
+      await c.env.BLOBS.delete(r2Key);
+      return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+    }
+
+    const metaExpectedSizeRaw = r2Head.customMetadata?.expected_byte_size;
+    const metaExpectedSize =
+      metaExpectedSizeRaw !== undefined ? Number(metaExpectedSizeRaw) : undefined;
+
+    if (byte_size !== undefined && r2Head.size !== byte_size) {
+      await c.env.BLOBS.delete(r2Key);
+      return c.json(
+        {
+          error: "Blob byte_size mismatch",
+          expected: byte_size,
+          actual: r2Head.size,
+        },
+        422,
+      );
+    }
+
+    if (
+      metaExpectedSize !== undefined &&
+      Number.isSafeInteger(metaExpectedSize) &&
+      r2Head.size !== metaExpectedSize
+    ) {
+      await c.env.BLOBS.delete(r2Key);
+      return c.json(
+        {
+          error: "Blob byte_size mismatch",
+          expected: metaExpectedSize,
+          actual: r2Head.size,
+        },
+        422,
+      );
+    }
+
+    await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
+
+    const resolvedMimeType =
+      mime_type ??
+      existingBlob?.mime_type ??
+      r2Head.httpMetadata?.contentType ??
+      "application/octet-stream";
+
+    return c.json({
+      sha256,
+      r2_key: r2Key,
+      byte_size: r2Head.size,
+      mime_type: resolvedMimeType,
+    });
+  },
+);
+
+blobRoutes.delete(
+  "/multipart/:uploadId",
+  requireAuth(),
+  requireScopes("items:write"),
+  requireFolderAccess({ allowUnscoped: true }),
+  async (c) => {
+    const uploadId = c.req.param("uploadId").trim();
+    if (!uploadId) {
+      return c.json({ error: "uploadId is required" }, 400);
+    }
+
+    const sha256 = (c.req.query("sha256") ?? "").trim();
+    if (!isValidSha256(sha256)) {
+      return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    const r2Key = blobR2Key(sha256);
+    try {
+      await c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId).abort();
+    } catch (error) {
+      const message = errorMessage(error);
+      if (isR2UploadNotFound(message)) {
+        return c.json({ error: "Multipart upload not found", message }, 404);
+      }
+      return c.json({ error: "Failed to abort multipart upload", message }, 400);
+    }
+
+    return c.json({
+      aborted: true,
+      upload_id: uploadId,
+      sha256,
+      r2_key: r2Key,
+    });
+  },
+);
+
+blobRoutes.put(
+  "/thumb/:sha256",
+  requireAuth(),
+  requireScopes("items:write"),
+  requireFolderAccess({ allowUnscoped: true }),
+  async (c) => {
+    const auth = c.get("auth");
+    const sha256 = c.req.param("sha256").trim();
+    if (!isValidSha256(sha256)) {
+      return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    if (!(await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
+      return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+    }
+
+    const payloadBuffer = await c.req.arrayBuffer();
+    if (payloadBuffer.byteLength === 0) {
+      return c.json({ error: "Thumbnail payload must not be empty" }, 400);
+    }
+
+    const r2Key = thumbR2Key(sha256);
+    const contentType = c.req.header("Content-Type")?.trim() || "image/webp";
+    const existingHead = await c.env.BLOBS.head(r2Key);
+    const putObj = await c.env.BLOBS.put(r2Key, payloadBuffer, {
+      httpMetadata: { contentType },
+      customMetadata: { sha256, kind: "thumb" },
+    });
+
+    const existingBlob = await c.env.DB.prepare("SELECT sha256 FROM blobs WHERE sha256 = ?")
+      .bind(sha256)
+      .first<{ sha256: string }>();
+    if (existingBlob) {
+      await c.env.DB.prepare("UPDATE blobs SET thumb_r2_key = ? WHERE sha256 = ?")
+        .bind(r2Key, sha256)
+        .run();
+    }
+
+    return c.json(
+      {
+        sha256,
+        thumb_r2_key: r2Key,
+        byte_size: payloadBuffer.byteLength,
+        mime_type: contentType,
+        etag: putObj.httpEtag,
+      },
+      existingHead ? 200 : 201,
+    );
   },
 );
 
@@ -311,6 +711,13 @@ blobRoutes.post(
     const createdAt = Date.now();
     const isEncryptedInt = is_encrypted === true || is_encrypted === 1 ? 1 : 0;
 
+    const resolvedThumbKey =
+      thumb_r2_key !== undefined
+        ? thumb_r2_key
+        : (await c.env.BLOBS.head(thumbR2Key(sha256)))
+          ? thumbR2Key(sha256)
+          : null;
+
     await c.env.DB.prepare(
       "INSERT INTO blobs (sha256, r2_key, mime_type, byte_size, is_encrypted, thumb_r2_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(sha256) DO NOTHING",
     )
@@ -320,7 +727,7 @@ blobRoutes.post(
         mime_type,
         r2Head.size,
         isEncryptedInt,
-        thumb_r2_key ?? null,
+        resolvedThumbKey,
         createdAt,
       )
       .run();
@@ -338,6 +745,38 @@ blobRoutes.post(
       },
       201,
     );
+  },
+);
+
+blobRoutes.get(
+  "/:sha256/thumb",
+  requireAuth(),
+  requireScopes("items:read"),
+  requireFolderAccess({ allowUnscoped: true }),
+  async (c) => {
+    const auth = c.get("auth");
+    const sha256 = c.req.param("sha256").trim();
+    if (!isValidSha256(sha256)) {
+      return c.json({ error: "sha256 must be 64-character lowercase hex" }, 400);
+    }
+
+    if (!(await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
+      return c.json({ error: "Forbidden", message: "Folder access denied" }, 403);
+    }
+
+    const r2Key = thumbR2Key(sha256);
+    const obj = await c.env.BLOBS.get(r2Key);
+    if (!obj) {
+      return c.json({ error: "Thumbnail not found" }, 404);
+    }
+
+    const headers = new Headers();
+    headers.set("Content-Type", obj.httpMetadata?.contentType ?? "image/webp");
+    headers.set("Content-Length", String(obj.size));
+    if (obj.httpEtag) {
+      headers.set("ETag", obj.httpEtag);
+    }
+    return new Response(obj.body, { status: 200, headers });
   },
 );
 
