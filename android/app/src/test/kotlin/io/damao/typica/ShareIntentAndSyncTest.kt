@@ -1,21 +1,27 @@
 package io.damao.typica
 
 import androidx.work.ListenableWorker
+import io.damao.typica.auth.FilePinRateLimitStore
+import io.damao.typica.auth.TypicaBiometricEvaluating
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.share.EndpointValidator
 import io.damao.typica.share.HttpTransportResponse
 import io.damao.typica.share.RegistryBackedSyncCredentialSource
+import io.damao.typica.share.RepositoryShareWorkspaceAccess
 import io.damao.typica.share.ShareBlobUploadCoordinator
 import io.damao.typica.share.ShareBlobUploadTransport
 import io.damao.typica.share.ShareIngestionCoordinator
 import io.damao.typica.share.ShareIngestionPayload
+import io.damao.typica.share.ShareIngestionResult
 import io.damao.typica.share.ShareIntentLoader
 import io.damao.typica.share.ShareIntentSnapshot
 import io.damao.typica.share.ShareLoadState
 import io.damao.typica.share.SharePayloadClassifier
+import io.damao.typica.share.SharePinGate
 import io.damao.typica.share.ShareStreamAttachment
 import io.damao.typica.share.ShareUploadAuthRegistry
 import io.damao.typica.share.ShareUploadRunner
+import io.damao.typica.share.ShareWorkspaceAccess
 import io.damao.typica.share.SyncCredentialSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -24,12 +30,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import uniffi.typica_ffi.FfiFolder
 import uniffi.typica_ffi.FfiItemKind
 import java.io.File
 import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
 
 class ShareIntentAndSyncTest {
 
@@ -435,5 +444,257 @@ class ShareIntentAndSyncTest {
             "Shared file exceeds 64 MB staging limit",
             (errorState as ShareLoadState.Error).message,
         )
+    }
+
+    @Test
+    fun sharePinGateBlocksFolderListingAndSavingUntilPinOrBiometricVerification() = runBlocking {
+        val baseDir = tempFolder.newFolder("share-pin-gate")
+        val dbPath = File(baseDir, "typica.db").absolutePath
+        val blobsDir = File(baseDir, "blobs").absolutePath
+        val rateLimitStore = FilePinRateLimitStore(File(baseDir, "pin-rate-limit"))
+        val clockMs = AtomicLong(1_700_000_000_000L)
+
+        lateinit var privateFolderId: String
+        TypicaRepository.open(
+            dbPath = dbPath,
+            blobsDir = blobsDir,
+            pinRateLimitStore = rateLimitStore,
+            nowMs = { clockMs.get() },
+        ).use { seeder ->
+            privateFolderId = seeder.createFolder("Private Notes").id
+            seeder.setLocalPin("246810")
+        }
+
+        val delegate = RepositoryShareWorkspaceAccess(
+            dbPath = dbPath,
+            blobsDir = blobsDir,
+            storageBaseDir = baseDir,
+            pinRateLimitStore = rateLimitStore,
+            nowMs = { clockMs.get() },
+        )
+        var listFoldersCalls = 0
+        var savePayloadsCalls = 0
+        val spyAccess = object : ShareWorkspaceAccess by delegate {
+            override fun listFolders(): List<FfiFolder> {
+                listFoldersCalls += 1
+                return delegate.listFolders()
+            }
+
+            override fun savePayloads(
+                payloads: List<ShareIngestionPayload>,
+                titleOverride: String?,
+                folderId: String?,
+                tagNames: List<String>,
+            ): List<ShareIngestionResult> {
+                savePayloadsCalls += 1
+                return delegate.savePayloads(payloads, titleOverride, folderId, tagNames)
+            }
+        }
+
+        val bioEvaluator = object : TypicaBiometricEvaluating {
+            var available = true
+            var result = false
+            var calls = 0
+
+            override fun canEvaluateBiometrics(): Boolean = available
+
+            override suspend fun evaluateBiometrics(title: String, subtitle: String): Boolean {
+                calls += 1
+                return result
+            }
+        }
+
+        val payloadSnapshot = ShareIntentSnapshot(
+            action = "android.intent.action.SEND",
+            subject = "Secret Clip",
+            sharedText = "Sensitive shared text",
+            intentMimeType = "text/plain",
+            attachments = emptyList(),
+        )
+        var extractCalls = 0
+        val gate = SharePinGate(
+            workspace = spyAccess,
+            biometrics = bioEvaluator,
+            biometricAppUnlockEnabled = true,
+            ioDispatcher = Dispatchers.IO,
+        )
+
+        val initial = gate.load {
+            extractCalls += 1
+            ShareIntentLoader.extractPayloads(payloadSnapshot)
+        }
+        assertTrue(initial is ShareLoadState.Locked)
+        assertTrue((initial as ShareLoadState.Locked).canUseBiometrics)
+        assertFalse(gate.isUnlocked)
+        assertEquals(0, extractCalls)
+        assertEquals(0, listFoldersCalls)
+        assertEquals(0, savePayloadsCalls)
+
+        try {
+            gate.savePayloads(
+                payloads = listOf(ShareIngestionPayload.Text("Sensitive shared text", "Secret Clip")),
+                titleOverride = "Secret Clip",
+                folderId = privateFolderId,
+                tagNames = listOf("inbox"),
+            )
+            fail("Expected savePayloads to fail while SharePinGate is locked")
+        } catch (_: IllegalStateException) {
+        }
+        assertEquals(0, savePayloadsCalls)
+
+        for (attempt in 1..4) {
+            val failed = gate.unlockWithPin("000000")
+            assertNotNull(failed)
+            assertEquals(attempt, failed!!.failedAttempts)
+            assertEquals(0, failed.lockoutRemainingSeconds)
+            assertFalse(gate.isUnlocked)
+        }
+
+        val lockedOut = gate.unlockWithPin("000000")
+        assertNotNull(lockedOut)
+        assertEquals(5, lockedOut!!.failedAttempts)
+        assertEquals(5, lockedOut.lockoutRemainingSeconds)
+        assertFalse(gate.isUnlocked)
+
+        val reopenedGate = SharePinGate(
+            workspace = spyAccess,
+            biometrics = bioEvaluator,
+            biometricAppUnlockEnabled = true,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val reopenedInitial = reopenedGate.load {
+            extractCalls += 1
+            ShareIntentLoader.extractPayloads(payloadSnapshot)
+        }
+        assertTrue(reopenedInitial is ShareLoadState.Locked)
+        assertEquals(5, (reopenedInitial as ShareLoadState.Locked).failedAttempts)
+        assertEquals(5, reopenedInitial.lockoutRemainingSeconds)
+        assertEquals(0, listFoldersCalls)
+
+        val rejectedDuringLockout = reopenedGate.unlockWithPin("246810")
+        assertNotNull(rejectedDuringLockout)
+        assertEquals(5, rejectedDuringLockout!!.lockoutRemainingSeconds)
+        assertFalse(reopenedGate.isUnlocked)
+
+        val disabledBioGate = SharePinGate(
+            workspace = spyAccess,
+            biometrics = bioEvaluator,
+            biometricAppUnlockEnabled = false,
+            ioDispatcher = Dispatchers.IO,
+        )
+        val disabledBioLoad = disabledBioGate.load { ShareIntentLoader.extractPayloads(payloadSnapshot) }
+        assertFalse((disabledBioLoad as ShareLoadState.Locked).canUseBiometrics)
+        assertNotNull(disabledBioGate.unlockWithBiometrics())
+        assertEquals(0, bioEvaluator.calls)
+
+        val cancelledBio = reopenedGate.unlockWithBiometrics()
+        assertNotNull(cancelledBio)
+        assertEquals(1, bioEvaluator.calls)
+        assertFalse(reopenedGate.isUnlocked)
+
+        bioEvaluator.result = true
+        assertNull(reopenedGate.unlockWithBiometrics())
+        assertEquals(2, bioEvaluator.calls)
+        assertTrue(reopenedGate.isUnlocked)
+        assertEquals(0, spyAccess.pinFailedAttempts())
+        assertEquals(0, spyAccess.pinLockoutRemainingSeconds())
+
+        val readyAfterBio = reopenedGate.load {
+            extractCalls += 1
+            ShareIntentLoader.extractPayloads(payloadSnapshot)
+        }
+        assertTrue(readyAfterBio is ShareLoadState.Ready)
+        val ready = readyAfterBio as ShareLoadState.Ready
+        assertEquals(1, extractCalls)
+        assertEquals(1, listFoldersCalls)
+        assertEquals(listOf("Private Notes"), ready.folders.map { it.name })
+
+        val savedAfterBio = reopenedGate.savePayloads(
+            payloads = ready.payloads,
+            titleOverride = "Unlocked Save",
+            folderId = privateFolderId,
+            tagNames = listOf("shared"),
+        )
+        assertEquals(1, savePayloadsCalls)
+        assertEquals(1, savedAfterBio.size)
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            val items = repo.listItems(folderId = privateFolderId)
+            assertEquals(listOf("Unlocked Save"), items.map { it.title })
+        }
+
+        val pinGateAfterBio = SharePinGate(
+            workspace = spyAccess,
+            biometrics = null,
+            biometricAppUnlockEnabled = false,
+            ioDispatcher = Dispatchers.IO,
+        )
+        repeat(5) {
+            assertNotNull(pinGateAfterBio.unlockWithPin("999999"))
+        }
+        assertEquals(5, pinGateAfterBio.unlockWithPin("246810")!!.lockoutRemainingSeconds)
+        clockMs.addAndGet(5_000L)
+        assertNull(pinGateAfterBio.unlockWithPin("246810"))
+        assertTrue(pinGateAfterBio.isUnlocked)
+        assertEquals(0, spyAccess.pinFailedAttempts())
+        val readyAfterPin = pinGateAfterBio.load { ShareIntentLoader.extractPayloads(payloadSnapshot) }
+        assertTrue(readyAfterPin is ShareLoadState.Ready)
+        pinGateAfterPin as ShareLoadState.Ready
+        pinGateAfterBio.savePayloads(
+            payloads = readyAfterPin.payloads,
+            titleOverride = "Pin Save",
+            folderId = privateFolderId,
+            tagNames = emptyList(),
+        )
+        assertEquals(2, savePayloadsCalls)
+    }
+
+    @Test
+    fun sharePinGateAllowsImmediateAccessWhenNoPinConfigured() = runBlocking {
+        val baseDir = tempFolder.newFolder("share-no-pin")
+        val dbPath = File(baseDir, "typica.db").absolutePath
+        val blobsDir = File(baseDir, "blobs").absolutePath
+        val rateLimitStore = FilePinRateLimitStore(File(baseDir, "pin-rate-limit"))
+
+        TypicaRepository.open(dbPath, blobsDir, pinRateLimitStore = rateLimitStore).use { repo ->
+            repo.createFolder("Inbox Notes")
+        }
+
+        val gate = SharePinGate(
+            workspace = RepositoryShareWorkspaceAccess(
+                dbPath = dbPath,
+                blobsDir = blobsDir,
+                storageBaseDir = baseDir,
+                pinRateLimitStore = rateLimitStore,
+            ),
+            biometrics = null,
+            biometricAppUnlockEnabled = false,
+            ioDispatcher = Dispatchers.IO,
+        )
+
+        val state = gate.load {
+            ShareIntentLoader.extractPayloads(
+                ShareIntentSnapshot(
+                    action = "android.intent.action.SEND",
+                    subject = "Quick Note",
+                    sharedText = "Unprotected workspace note",
+                    intentMimeType = "text/plain",
+                    attachments = emptyList(),
+                )
+            )
+        }
+        assertTrue(gate.isUnlocked)
+        assertTrue(state is ShareLoadState.Ready)
+        val ready = state as ShareLoadState.Ready
+        assertEquals(listOf("Inbox Notes"), ready.folders.map { it.name })
+
+        val saved = gate.savePayloads(
+            payloads = ready.payloads,
+            titleOverride = "Quick Note",
+            folderId = null,
+            tagNames = emptyList(),
+        )
+        assertEquals(1, saved.size)
+        assertEquals("Quick Note", saved.single().item.item.title)
     }
 }

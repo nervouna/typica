@@ -68,6 +68,7 @@ import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiResolvedTheme
 import uniffi.typica_ffi.FfiVimMode
 import uniffi.typica_ffi.FfiVimMotion
+import uniffi.typica_ffi.FfiVimOperator
 
 internal object KeymapInvocationDispatcher {
     data class ApplyOutcome(
@@ -235,7 +236,12 @@ internal object KeymapInvocationDispatcher {
                 )
             }
             "vim.delete_motion", "vim.change_motion" ->
-                applyOperatorMotion(state, invocation.target, count)
+                applyOperatorMotion(
+                    state = state,
+                    target = invocation.target,
+                    count = count,
+                    isChange = cmdId == "vim.change_motion" || invocation.operator == FfiVimOperator.CHANGE,
+                )
             "vim.join_lines" -> {
                 val joins = if (count <= 1) 1 else count - 1
                 val next = repeatBufferTransform(state, joins) { joinNextLine(it) }
@@ -266,40 +272,55 @@ internal object KeymapInvocationDispatcher {
         }
     }
 
+    private fun applyLinewiseRange(
+        text: String,
+        start: Int,
+        end: Int,
+        isChange: Boolean,
+    ): ApplyOutcome {
+        val safeStart = start.coerceIn(0, text.length)
+        val safeEnd = end.coerceIn(safeStart, text.length)
+        val deleted = text.substring(safeStart, safeEnd)
+        val replacement = if (isChange && deleted.endsWith('\n')) "\n" else ""
+        val updated = text.replaceRange(safeStart, safeEnd, replacement)
+        return ApplyOutcome(
+            TextBufferState(updated, safeStart.coerceIn(0, updated.length)),
+            handled = true,
+        )
+    }
+
     private fun applyOperatorMotion(
         state: TextBufferState,
         target: FfiCommandTarget?,
         count: Int,
+        isChange: Boolean,
     ): ApplyOutcome {
         val motion = (target as? FfiCommandTarget.Motion)?.motion ?: return ApplyOutcome(state, handled = false)
         val text = state.text
         val cursor = state.cursor.coerceIn(0, text.length)
         return when (motion) {
             FfiVimMotion.Down -> {
-                val linesToDelete = count + 1
-                var next = state
-                for (i in 0 until linesToDelete) {
-                    val after = TextBufferCommandApplier.apply(next, "vim.delete_line")
-                    if (after == next) break
-                    next = after
+                val startLineStart = lineStartIndex(text, cursor)
+                var endLineStart = startLineStart
+                for (i in 0 until count) {
+                    val lineEnd = lineEndIndex(text, endLineStart)
+                    if (lineEnd >= text.length) break
+                    endLineStart = lineEnd + 1
                 }
-                ApplyOutcome(next, handled = true)
+                val endLineEnd = lineEndIndex(text, endLineStart)
+                val rangeEnd = if (endLineEnd < text.length) endLineEnd + 1 else endLineEnd
+                applyLinewiseRange(text, startLineStart, rangeEnd, isChange)
             }
             FfiVimMotion.Up -> {
-                var topLineStart = lineStartIndex(text, cursor)
-                var movedLines = 0
+                val currentLineStart = lineStartIndex(text, cursor)
+                val currentLineEnd = lineEndIndex(text, currentLineStart)
+                val rangeEnd = if (currentLineEnd < text.length) currentLineEnd + 1 else currentLineEnd
+                var topLineStart = currentLineStart
                 for (i in 0 until count) {
                     if (topLineStart == 0) break
                     topLineStart = lineStartIndex(text, topLineStart - 1)
-                    movedLines += 1
                 }
-                var next = TextBufferState(text, topLineStart)
-                for (i in 0 until movedLines + 1) {
-                    val after = TextBufferCommandApplier.apply(next, "vim.delete_line")
-                    if (after == next) break
-                    next = after
-                }
-                ApplyOutcome(next, handled = true)
+                applyLinewiseRange(text, topLineStart, rangeEnd, isChange)
             }
             FfiVimMotion.Left -> {
                 val start = retreatCodePoints(text, cursor, count, lineStartIndex(text, cursor))
@@ -329,13 +350,37 @@ internal object KeymapInvocationDispatcher {
                 ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
             }
             FfiVimMotion.WordForward -> {
-                var pos = cursor
-                for (i in 0 until count) {
-                    val next = moveWordForward(text, pos)
-                    if (next == pos) break
-                    pos = next
+                val end = if (isChange) {
+                    var targetEnd = cursor
+                    for (i in 0 until count) {
+                        val next = moveWordForward(text, targetEnd)
+                        if (next == targetEnd) break
+                        targetEnd = next
+                    }
+                    while (targetEnd > cursor) {
+                        val ch = text[targetEnd - 1]
+                        if (ch == ' ' || ch == '\t' || ch == '\n') {
+                            targetEnd -= 1
+                        } else {
+                            break
+                        }
+                    }
+                    targetEnd
+                } else {
+                    var mid = cursor
+                    for (i in 0 until (count - 1)) {
+                        val next = moveWordForward(text, mid)
+                        if (next == mid) break
+                        mid = next
+                    }
+                    val midLineEnd = lineEndIndex(text, mid)
+                    var dest = moveWordForward(text, mid)
+                    if (mid < midLineEnd && dest > midLineEnd) {
+                        dest = midLineEnd
+                    }
+                    dest
                 }
-                val updated = text.removeRange(cursor, pos.coerceIn(cursor, text.length))
+                val updated = text.removeRange(cursor, end.coerceIn(cursor, text.length))
                 ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
             }
             FfiVimMotion.WordBackward -> {
@@ -365,6 +410,23 @@ internal object KeymapInvocationDispatcher {
             }
             else -> ApplyOutcome(state, handled = false)
         }
+    }
+
+    private fun applyLinewiseRange(
+        text: String,
+        start: Int,
+        end: Int,
+        isChange: Boolean,
+    ): ApplyOutcome {
+        val safeStart = start.coerceIn(0, text.length)
+        val safeEnd = end.coerceIn(safeStart, text.length)
+        val deleted = text.substring(safeStart, safeEnd)
+        val replacement = if (isChange && deleted.endsWith('\n')) "\n" else ""
+        val updated = text.replaceRange(safeStart, safeEnd, replacement)
+        return ApplyOutcome(
+            TextBufferState(updated, safeStart.coerceIn(0, updated.length)),
+            handled = true,
+        )
     }
 
     private inline fun repeatBufferTransform(
