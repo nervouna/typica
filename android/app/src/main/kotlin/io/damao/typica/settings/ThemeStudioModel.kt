@@ -266,24 +266,22 @@ class ThemeStudioController(
         )
     }
 
-    private val _state: MutableStateFlow<ThemeStudioUiState>
+    private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<ThemeStudioUiState> = _state.asStateFlow()
 
-    init {
+    private fun buildInitialState(): ThemeStudioUiState {
         val ws = workspaceState.uiState.value
         val presets = ws.themePresets.ifEmpty { builtinThemePresets() }
         val active = ws.activeTheme ?: presets.first()
         val initialDraft = CustomThemeDraft.fromTheme(active)
         val initialJson = runCatching { initialDraft.toThemeInputJson() }.getOrDefault("{}")
-        _state = MutableStateFlow(
-            ThemeStudioUiState(
-                builtinPresets = presets,
-                customThemes = ws.customThemes,
-                draft = initialDraft,
-                resolvedPreviewTheme = active,
-                rawThemeJson = initialJson,
-                keymapMode = ws.keymapMode,
-            )
+        return ThemeStudioUiState(
+            builtinPresets = presets,
+            customThemes = ws.customThemes,
+            draft = initialDraft,
+            resolvedPreviewTheme = active,
+            rawThemeJson = initialJson,
+            keymapMode = ws.keymapMode,
         )
     }
 

@@ -3,10 +3,16 @@ package io.damao.typica.state
 import io.damao.typica.auth.PinLockoutException
 import io.damao.typica.auth.TypicaBiometricEvaluating
 import io.damao.typica.data.TypicaRepository
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiEncryptionMode
@@ -20,6 +26,8 @@ import uniffi.typica_ffi.FfiSearchHit
 import uniffi.typica_ffi.FfiSyncReport
 import uniffi.typica_ffi.FfiTag
 import uniffi.typica_ffi.FfiVaultSetupResult
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 enum class AuthSectionTab(val label: String) {
     ACCOUNT("Account & Passkey"),
@@ -97,13 +105,21 @@ data class WorkspaceUiState(
 
 class TypicaWorkspaceState(
     private val repository: TypicaRepository,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : AutoCloseable {
 
     private val _uiState = MutableStateFlow(WorkspaceUiState())
     val uiState: StateFlow<WorkspaceUiState> = _uiState.asStateFlow()
+    private val syncSupervisor = SupervisorJob()
+    private val stateScope = CoroutineScope(syncSupervisor + ioDispatcher)
+    private val isClosed = AtomicBoolean(false)
+    private val activeSyncJob = AtomicReference<Job?>(null)
+    private val syncExecutionLock = Any()
     private var detailSyncCounter: Long = 0L
     private var hasAuthenticatedPinGateThisSession: Boolean = false
     private var lockedSnapshot: FfiColdStartSnapshot? = null
+    private var pendingUnsavedDraftBeforeLock: EditorDraftState? = null
+    private var pendingLockSaveError: String? = null
 
     private fun nextDetailSyncToken(): Long {
         detailSyncCounter += 1L
@@ -852,7 +868,7 @@ class TypicaWorkspaceState(
             "item.save", "emacs.save_buffer" -> saveCurrentDraft()
             "item.pin_toggle" -> togglePinSelectedItem()
             "item.delete" -> deleteSelectedItem()
-            "sync.trigger" -> runCatching { triggerSyncBlocking() }
+            "sync.trigger" -> triggerSyncAsync()
         }
         closeCommandPalette()
     }
@@ -999,6 +1015,33 @@ class TypicaWorkspaceState(
 
     fun lockApp() {
         check(_uiState.value.pinConfigured) { "Configure a local PIN before locking the workspace" }
+        val beforeLock = _uiState.value
+        if (!beforeLock.isAppLocked) {
+            val activeItemId = beforeLock.selectedItemId
+            if (activeItemId != null) {
+                runCatching { repository.setLastOpenItemId(activeItemId) }
+            }
+            if (beforeLock.editorDraft.isDirty) {
+                val isVaultProtectedDraft =
+                    beforeLock.selectedItemDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
+                val saved = saveCurrentDraft()
+                if (saved) {
+                    pendingUnsavedDraftBeforeLock = null
+                    pendingLockSaveError = null
+                } else {
+                    val afterFailedSave = _uiState.value
+                    pendingUnsavedDraftBeforeLock = if (isVaultProtectedDraft) {
+                        null
+                    } else {
+                        afterFailedSave.editorDraft
+                    }
+                    pendingLockSaveError = afterFailedSave.lastError
+                }
+            } else {
+                pendingUnsavedDraftBeforeLock = null
+                pendingLockSaveError = null
+            }
+        }
         hasAuthenticatedPinGateThisSession = false
         lockedSnapshot = null
         val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
@@ -1067,16 +1110,30 @@ class TypicaWorkspaceState(
                 searchQuery = current.searchQuery,
             )
             val refreshedDetail = current.selectedItemId?.let { repository.getItem(it) }
-            val nextDraft = if (current.selectedItemId != null) {
+            val draftWasLocked = current.editorDraft.isLocked ||
+                current.selectedItemDetail?.item?.decryptionLocked == true
+            val canRefreshUnmodifiedVaultItem = !current.editorDraft.isDirty &&
+                refreshedDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
+            val shouldReplaceDraft = current.selectedItemId != null && (
+                current.editorDraft.itemId != current.selectedItemId ||
+                    draftWasLocked ||
+                    canRefreshUnmodifiedVaultItem
+                )
+            val nextDraft = if (shouldReplaceDraft) {
                 draftFromDetail(refreshedDetail)
             } else {
                 current.editorDraft
+            }
+            val nextDetail = if (current.editorDraft.isDirty && !current.editorDraft.isLocked && current.selectedItemDetail != null) {
+                current.selectedItemDetail
+            } else {
+                refreshedDetail
             }
             _uiState.update {
                 it.copy(
                     items = refreshedItems,
                     searchHits = refreshedHits,
-                    selectedItemDetail = refreshedDetail,
+                    selectedItemDetail = nextDetail,
                     editorDraft = nextDraft,
                     vaultUnlocked = isUnlockedNow,
                     lastError = null,
@@ -1153,48 +1210,81 @@ class TypicaWorkspaceState(
         }
     }
 
+    fun triggerSyncAsync(): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+            return null
+        }
+        val existing = activeSyncJob.get()
+        if (existing?.isActive == true) {
+            return existing
+        }
+        val job = stateScope.launch {
+            if (!isClosed.get()) {
+                runCatching { triggerSyncBlocking() }
+            }
+        }
+        if (!activeSyncJob.compareAndSet(existing, job)) {
+            job.cancel()
+            return activeSyncJob.get()
+        }
+        job.invokeOnCompletion {
+            activeSyncJob.compareAndSet(job, null)
+        }
+        return job
+    }
+
     fun triggerSyncBlocking(): FfiSyncReport? {
-        if (_uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+        if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
             return null
         }
         _uiState.update { it.copy(isSyncing = true, syncError = null) }
-        return try {
-            val report = repository.syncNow()
-            val current = _uiState.value
-            val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-                searchQuery = current.searchQuery,
-            )
-            val snap = repository.loadColdStartSnapshot().snapshot
-            val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
-            val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
-            _uiState.update {
-                it.copy(
-                    folders = snap.folders,
-                    tags = snap.tags,
-                    items = refreshedItems,
-                    searchHits = refreshedHits,
-                    activeTheme = resolvedTheme,
-                    customThemes = customThemes,
-                    keymapMode = snap.keymapMode,
-                    outboxPending = report.outboxPending,
-                    lastSyncedSeq = report.lastSyncedSeq,
-                    isSyncing = false,
-                    syncError = null,
-                )
+        return synchronized(syncExecutionLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+                _uiState.update { it.copy(isSyncing = false) }
+                return@synchronized null
             }
-            report
-        } catch (err: Throwable) {
-            _uiState.update {
-                it.copy(
-                    isSyncing = false,
-                    syncError = err.message ?: "Sync failed",
+            try {
+                val report = repository.syncNow()
+                if (isClosed.get() || _uiState.value.isAppLocked) {
+                    _uiState.update { it.copy(isSyncing = false) }
+                    return@synchronized report
+                }
+                val current = _uiState.value
+                val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
                 )
+                val snap = repository.loadColdStartSnapshot().snapshot
+                val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
+                val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
+                _uiState.update {
+                    it.copy(
+                        folders = snap.folders,
+                        tags = snap.tags,
+                        items = refreshedItems,
+                        searchHits = refreshedHits,
+                        activeTheme = resolvedTheme,
+                        customThemes = customThemes,
+                        keymapMode = snap.keymapMode,
+                        outboxPending = report.outboxPending,
+                        lastSyncedSeq = report.lastSyncedSeq,
+                        isSyncing = false,
+                        syncError = null,
+                    )
+                }
+                report
+            } catch (err: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isSyncing = false,
+                        syncError = if (isClosed.get()) null else (err.message ?: "Sync failed"),
+                    )
+                }
+                null
             }
-            null
         }
     }
 
@@ -1243,7 +1333,19 @@ class TypicaWorkspaceState(
         val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
         val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
         val lastDetail = snap.lastOpenItemId?.let { repository.getItem(it) } ?: snap.lastOpenItem
-        val initialDraft = draftFromDetail(lastDetail)
+        val savedPendingDraft = pendingUnsavedDraftBeforeLock
+        val savedPendingError = pendingLockSaveError
+        pendingUnsavedDraftBeforeLock = null
+        pendingLockSaveError = null
+        val restoredDraft = savedPendingDraft?.takeIf { pending ->
+            pending.itemId != null &&
+                pending.itemId == lastDetail?.item?.id &&
+                !lastDetail.item.decryptionLocked &&
+                lastDetail.item.encryptionMode != FfiEncryptionMode.E2EE_V1
+        }
+        val initialDraft = restoredDraft?.copy(detailSyncToken = nextDetailSyncToken())
+            ?: draftFromDetail(lastDetail)
+        val restoredError = if (restoredDraft != null) savedPendingError else null
         _uiState.update { current ->
             val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
                 CompactRoute.EDITOR
@@ -1275,7 +1377,7 @@ class TypicaWorkspaceState(
                 pinFailedAttempts = 0,
                 pinLockoutRemainingSeconds = 0,
                 compactRoute = nextCompactRoute,
-                lastError = null,
+                lastError = restoredError,
             )
         }
     }
@@ -1407,6 +1509,13 @@ class TypicaWorkspaceState(
     }
 
     override fun close() {
+        if (!isClosed.compareAndSet(false, true)) {
+            return
+        }
+        syncSupervisor.cancel()
+        activeSyncJob.getAndSet(null)?.cancel()
+        pendingUnsavedDraftBeforeLock = null
+        pendingLockSaveError = null
         repository.close()
     }
 }

@@ -40,6 +40,10 @@ import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiThemeAppearance
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private class FakeBiometricEvaluator(
@@ -731,5 +735,291 @@ class ThemeStudioAndAuthSecurityTest {
             restartedAuth.retrySyncVaultParamsToServer()
             assertFalse(restartedAuth.uiState.value.vaultServerSyncPending)
         }
+    }
+
+    @Test
+    fun lockAppSavesDirtyDraftBeforeRedactingAndHandlesSaveFailureCleanly() {
+        val root = tempFolder.newFolder("lock-saves-draft")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.setLocalPin("246810")
+
+                val note = state.createNote(title = "Original Note", content = "Initial text")
+                requireNotNull(note)
+
+                state.updateEditorTitle("Edited Before Lock")
+                state.updateEditorContent("Unsaved edits before lock", 5, 11)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                state.lockApp()
+
+                val locked = state.uiState.value
+                assertTrue(locked.isAppLocked)
+                assertNull(locked.selectedItemId)
+                assertNull(locked.selectedItemDetail)
+                assertTrue(locked.items.isEmpty())
+                assertEquals("", locked.editorDraft.title)
+                assertEquals("", locked.editorDraft.content)
+
+                val persisted = repo.getItem(note.item.id)
+                assertEquals("Edited Before Lock", persisted?.item?.title)
+                assertEquals("Unsaved edits before lock", persisted?.item?.contentInline)
+
+                assertTrue(state.unlockAppWithPin("246810"))
+                val unlocked = state.uiState.value
+                assertFalse(unlocked.isAppLocked)
+                assertEquals(note.item.id, unlocked.selectedItemId)
+                assertEquals("Edited Before Lock", unlocked.editorDraft.title)
+                assertEquals("Unsaved edits before lock", unlocked.editorDraft.content)
+                assertFalse(unlocked.editorDraft.isDirty)
+
+                val baseRev = unlocked.editorDraft.baseRevision!!
+                repo.patchItem(
+                    id = note.item.id,
+                    baseRevision = baseRev,
+                    title = "External Conflicting Edit",
+                )
+
+                state.updateEditorTitle("Conflicting Dirty Title")
+                state.updateEditorContent("Conflicting Dirty Body", 4, 4)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                state.lockApp()
+                assertTrue(state.uiState.value.isAppLocked)
+                assertEquals("", state.uiState.value.editorDraft.title)
+                assertEquals("", state.uiState.value.editorDraft.content)
+
+                assertTrue(state.unlockAppWithPin("246810"))
+                val recovered = state.uiState.value
+                assertFalse(recovered.isAppLocked)
+                assertEquals("Conflicting Dirty Title", recovered.editorDraft.title)
+                assertEquals("Conflicting Dirty Body", recovered.editorDraft.content)
+                assertTrue(recovered.editorDraft.isDirty)
+                assertNotNull(recovered.lastError)
+            }
+        }
+    }
+
+    @Test
+    fun unlockVaultPreservesUnrelatedDirtyPublicDraftAndUnlocksSealedVaultDraft() = runTest {
+        val root = tempFolder.newFolder("unlock-preserves-public")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.setupVault("vault-passphrase-123")
+
+                val publicNote = state.createNote(title = "Public Note", content = "Initial public body")
+                val vaultFolder = state.createFolder("Vault", isVault = true)
+                requireNotNull(publicNote)
+                requireNotNull(vaultFolder)
+                val vaultNote = state.createNote(
+                    title = "Secret Note",
+                    content = "Secret body",
+                    folderId = vaultFolder.id,
+                )
+                requireNotNull(vaultNote)
+
+                state.lockVault()
+                assertFalse(state.uiState.value.vaultUnlocked)
+
+                state.selectItem(publicNote.item.id)
+                state.updateEditorTitle("Unsaved Public Title")
+                state.updateEditorContent("Unsaved Public Content", selectionStart = 7, selectionEnd = 12)
+                val tokenBeforeUnlock = state.uiState.value.editorDraft.detailSyncToken
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                assertTrue(state.unlockVault("vault-passphrase-123"))
+                val afterUnlock = state.uiState.value
+                assertTrue(afterUnlock.vaultUnlocked)
+                assertEquals(publicNote.item.id, afterUnlock.selectedItemId)
+                assertEquals("Unsaved Public Title", afterUnlock.editorDraft.title)
+                assertEquals("Unsaved Public Content", afterUnlock.editorDraft.content)
+                assertEquals(7, afterUnlock.editorDraft.selectionStart)
+                assertEquals(12, afterUnlock.editorDraft.selectionEnd)
+                assertEquals(tokenBeforeUnlock, afterUnlock.editorDraft.detailSyncToken)
+                assertTrue(afterUnlock.editorDraft.isDirty)
+
+                val secretStore = InMemorySecretStore()
+                val metadataStore = InMemoryAuthMetadataStore()
+                val biometrics = FakeBiometricEvaluator(available = true, result = true)
+                val vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore)
+                val authStore = TypicaAuthStore(
+                    workspaceState = state,
+                    secretStore = secretStore,
+                    metadataStore = metadataStore,
+                    biometrics = biometrics,
+                    vaultProtector = vaultProtector,
+                    passkeyAuthorizer = FakePasskeyAuthorizer(),
+                    apiClient = TypicaAuthApiClient(
+                        FakeAuthHttpTransport { HttpTransportResponse(404, "{}".toByteArray()) }
+                    ),
+                )
+                authStore.enableBiometricVaultUnlock("vault-passphrase-123")
+                assertEquals("Unsaved Public Title", state.uiState.value.editorDraft.title)
+                assertEquals("Unsaved Public Content", state.uiState.value.editorDraft.content)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                state.saveCurrentDraft()
+                state.selectItem(vaultNote.item.id)
+                state.lockVault()
+                assertTrue(state.uiState.value.editorDraft.isLocked)
+
+                assertTrue(state.unlockVault("vault-passphrase-123"))
+                assertFalse(state.uiState.value.editorDraft.isLocked)
+                assertEquals("Secret Note", state.uiState.value.editorDraft.title)
+                assertEquals("Secret body", state.uiState.value.editorDraft.content)
+            }
+        }
+    }
+
+    @Test
+    fun dispatchCommandSyncTriggerRunsOffMainThreadWithoutBlockingOrThrowing() {
+        val root = tempFolder.newFolder("async-sync-cmd")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                state.openCommandPalette()
+                state.dispatchCommand("sync.trigger")
+                assertFalse(state.uiState.value.isCommandPaletteVisible)
+
+                ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+                    val acceptedLatch = CountDownLatch(1)
+                    val releaseLatch = CountDownLatch(1)
+                    val deltaJson =
+                        "{\"since_seq\":0,\"latest_seq\":1,\"has_more\":false,\"entries\":[],\"entities\":{\"items\":[],\"folders\":[],\"tags\":[],\"config\":[]}}"
+                    val serverThread = Thread {
+                        while (!server.isClosed) {
+                            val socket = runCatching { server.accept() }.getOrNull() ?: break
+                            socket.use { sock ->
+                                val (firstLine, bodyText) = readHttpRequest(sock.getInputStream())
+                                acceptedLatch.countDown()
+                                releaseLatch.await(5, TimeUnit.SECONDS)
+                                val responseJson = if (firstLine.contains("/v1/sync/push")) {
+                                    val pushObj = TypicaJsonCodec.parseObjectOrNull(bodyText)
+                                    val mutations = (pushObj?.get("mutations") as? JsonValue.Array)?.elements.orEmpty()
+                                    val resultItems = mutations.mapIndexed { idx, entry ->
+                                        val m = (entry as? JsonValue.Object)?.entries
+                                        val cid = TypicaJsonCodec.asString(m?.get("client_mutation_id")) ?: "cid_$idx"
+                                        val entityType = TypicaJsonCodec.asString(m?.get("entity_type")) ?: "config"
+                                        val entityId = TypicaJsonCodec.asString(m?.get("entity_id")) ?: "sync.endpoint"
+                                        val op = TypicaJsonCodec.asString(m?.get("op")) ?: "upsert"
+                                        JsonValue.Object(
+                                            mapOf(
+                                                "client_mutation_id" to JsonValue.Str(cid),
+                                                "status" to JsonValue.Str("applied"),
+                                                "replayed" to JsonValue.Bool(false),
+                                                "entity_type" to JsonValue.Str(entityType),
+                                                "entity_id" to JsonValue.Str(entityId),
+                                                "op" to JsonValue.Str(op),
+                                                "revision" to JsonValue.Num("1"),
+                                                "seq" to JsonValue.Num("1"),
+                                            )
+                                        )
+                                    }
+                                    TypicaJsonCodec.encode(
+                                        JsonValue.Object(
+                                            mapOf(
+                                                "results" to JsonValue.Array(resultItems),
+                                                "conflicts" to JsonValue.Array(emptyList()),
+                                                "latest_seq" to JsonValue.Num("1"),
+                                            )
+                                        )
+                                    )
+                                } else {
+                                    deltaJson
+                                }
+                                val responseBytes = responseJson.toByteArray(Charsets.UTF_8)
+                                val response =
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${responseBytes.size}\r\nConnection: close\r\n\r\n"
+                                val out = sock.getOutputStream()
+                                out.write(response.toByteArray(Charsets.UTF_8))
+                                out.write(responseBytes)
+                                out.flush()
+                            }
+                        }
+                    }.apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    state.configureSync("http://127.0.0.1:${server.localPort}", "pat_test", "android")
+                    state.openCommandPalette()
+                    state.dispatchCommand("sync.trigger")
+                    assertFalse(state.uiState.value.isCommandPaletteVisible)
+
+                    assertTrue(acceptedLatch.await(5, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isSyncing)
+
+                    releaseLatch.countDown()
+                    val deadlineMs = System.currentTimeMillis() + 5_000L
+                    while (state.uiState.value.isSyncing && System.currentTimeMillis() < deadlineMs) {
+                        Thread.sleep(10)
+                    }
+                    server.close()
+                    serverThread.join(5_000L)
+
+                    assertFalse(state.uiState.value.isSyncing)
+                    assertNull(state.uiState.value.syncError)
+                    assertEquals(1uL, state.uiState.value.lastSyncedSeq)
+                    assertEquals(0uL, state.uiState.value.outboxPending)
+                }
+            }
+        }
+    }
+
+    private fun readHttpRequest(input: java.io.InputStream): Pair<String, String> {
+        val buffer = java.io.ByteArrayOutputStream()
+        val temp = ByteArray(1024)
+        var headerEnd = -1
+        var raw = ""
+        while (true) {
+            val n = input.read(temp)
+            if (n <= 0) {
+                break
+            }
+            buffer.write(temp, 0, n)
+            raw = String(buffer.toByteArray(), Charsets.UTF_8)
+            headerEnd = raw.indexOf("\r\n\r\n")
+            if (headerEnd >= 0) {
+                break
+            }
+        }
+        if (headerEnd < 0) {
+            return "" to ""
+        }
+        val headersPart = raw.substring(0, headerEnd)
+        val contentLength = headersPart.lineSequence()
+            .firstOrNull { it.startsWith("content-length:", ignoreCase = true) }
+            ?.substringAfter(':')
+            ?.trim()
+            ?.toIntOrNull()
+            ?: 0
+        val bodyStartByteOffset = raw.substring(0, headerEnd + 4).toByteArray(Charsets.UTF_8).size
+        while (buffer.size() < bodyStartByteOffset + contentLength) {
+            val n = input.read(temp)
+            if (n <= 0) {
+                break
+            }
+            buffer.write(temp, 0, n)
+        }
+        val allBytes = buffer.toByteArray()
+        val bodyText = if (contentLength > 0 && allBytes.size >= bodyStartByteOffset + contentLength) {
+            String(allBytes, bodyStartByteOffset, contentLength, Charsets.UTF_8)
+        } else {
+            ""
+        }
+        val firstLine = headersPart.lineSequence().firstOrNull().orEmpty()
+        return firstLine to bodyText
     }
 }
