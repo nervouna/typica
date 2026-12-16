@@ -483,4 +483,128 @@ class ImeEditorAndKeymapTest {
 
         bridge.close()
     }
+
+    @Test
+    fun vimChangeAndDeleteWordForwardPreserveTrailingSpaceAndLineEndings() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        var buffer = TextBufferState(text = "one two", cursor = 0)
+
+        fun sendKeys(vararg keys: HardwareKeyInput) {
+            for (key in keys) {
+                val res = bridge.processKey(key, hasActiveComposition = false)
+                buffer = KeymapInvocationDispatcher.dispatch(
+                    initialState = buffer,
+                    result = res,
+                )
+            }
+        }
+
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("w"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals(" two", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
+
+        buffer = TextBufferState(text = "one\n  two", cursor = 0)
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("w"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("\n  two", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "one two three", cursor = 0)
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("c"), HardwareKeyInput("w"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals(" three", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "one   two", cursor = 3)
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("w"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("onetwo", buffer.text)
+        assertEquals(3, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "one\n  two", cursor = 0)
+        sendKeys(HardwareKeyInput("d"), HardwareKeyInput("w"))
+        assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
+        assertEquals("\n  two", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        buffer = TextBufferState(text = "one two\n  three", cursor = 4)
+        sendKeys(HardwareKeyInput("d"), HardwareKeyInput("w"))
+        assertEquals("one \n  three", buffer.text)
+        assertEquals(4, buffer.cursor)
+
+        buffer = TextBufferState(text = "one\ntwo\n  three", cursor = 0)
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("d"), HardwareKeyInput("w"))
+        assertEquals("\n  three", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        buffer = TextBufferState(text = "one two\nthree four", cursor = 4)
+        sendKeys(HardwareKeyInput("2"), HardwareKeyInput("d"), HardwareKeyInput("w"))
+        assertEquals("one four", buffer.text)
+        assertEquals(4, buffer.cursor)
+
+        buffer = TextBufferState(text = "one\n  two", cursor = 3)
+        sendKeys(HardwareKeyInput("d"), HardwareKeyInput("w"))
+        assertEquals("onetwo", buffer.text)
+        assertEquals(3, buffer.cursor)
+
+        bridge.close()
+    }
+
+    @Test
+    fun vimChangeLinewiseMotionsPreserveBlankReplacementLineWhileDeleteRemovesLines() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        var buffer = TextBufferState(text = "alpha\nbeta\ngamma", cursor = 0)
+
+        fun sendKeys(vararg keys: HardwareKeyInput) {
+            for (key in keys) {
+                val res = bridge.processKey(key, hasActiveComposition = false)
+                buffer = KeymapInvocationDispatcher.dispatch(
+                    initialState = buffer,
+                    result = res,
+                )
+            }
+        }
+
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("j"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("\ngamma", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "alpha\nbeta\ngamma\ndelta", cursor = 7)
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("j"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("alpha\n\ndelta", buffer.text)
+        assertEquals(6, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "alpha\nbeta\ngamma", cursor = 7)
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("k"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("\ngamma", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "alpha\nbeta", cursor = 0)
+        sendKeys(HardwareKeyInput("c"), HardwareKeyInput("j"))
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals("", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        sendKeys(HardwareKeyInput("escape"))
+        buffer = TextBufferState(text = "alpha\nbeta\ngamma", cursor = 0)
+        sendKeys(HardwareKeyInput("d"), HardwareKeyInput("j"))
+        assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
+        assertEquals("gamma", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        bridge.close()
+    }
 }

@@ -45,7 +45,7 @@ class TypicaAuthStore(
                 endpointUrl = persistedEndpoint.orEmpty(),
                 authenticatedEndpointUrl = persistedEndpoint,
                 signedInUsername = metadataStore.getString(KEY_USERNAME),
-                biometricAppUnlockEnabled = metadataStore.getBoolean(KEY_BIOMETRIC_APP_UNLOCK, true),
+                biometricAppUnlockEnabled = isBiometricAppUnlockEnabled(metadataStore),
                 biometricVaultUnlockEnabled = metadataStore.getBoolean(KEY_BIOMETRIC_VAULT_UNLOCK, false),
                 canUseBiometrics = biometrics.canEvaluateBiometrics(),
                 vaultServerSyncPending = metadataStore.getBoolean(KEY_VAULT_SERVER_SYNC_PENDING, false),
@@ -717,7 +717,11 @@ class TypicaAuthStore(
     companion object {
         private const val KEY_ENDPOINT_URL = "typica.auth.endpoint_url"
         private const val KEY_USERNAME = "typica.auth.username"
-        private const val KEY_BIOMETRIC_APP_UNLOCK = "typica.auth.biometric_app_unlock"
+        internal const val KEY_BIOMETRIC_APP_UNLOCK = "typica.auth.biometric_app_unlock"
+
+        fun isBiometricAppUnlockEnabled(metadataStore: AuthMetadataStore): Boolean {
+            return metadataStore.getBoolean(KEY_BIOMETRIC_APP_UNLOCK, true)
+        }
         private const val KEY_BIOMETRIC_VAULT_UNLOCK = "typica.auth.biometric_vault_unlock"
         private const val KEY_VAULT_SERVER_SYNC_PENDING = "typica.auth.vault_server_sync_pending"
         private const val KEY_PENDING_VAULT_SALT = "typica.auth.pending_vault_salt"
