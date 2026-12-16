@@ -1,11 +1,18 @@
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+use std::io::Cursor;
+use std::sync::OnceLock;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use typica_crypto::VaultMasterKey;
+use typica_formats::{
+    JsonPatchOp, JsonlFilter, JsonlQuery, XmlQueryMatch, apply_json_patch, evaluate_jsonpath,
+    format_json, query_jsonl_stream, query_xml_nodes, validate_json,
+};
 use typica_model::{
-    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate, ItemLinkNeighbor,
-    ItemPatch,
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate, ItemKind,
+    ItemLinkNeighbor, ItemPatch, MAX_INLINE_CONTENT_BYTES,
 };
 use typica_storage::{DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex};
 
@@ -14,15 +21,25 @@ use crate::config::{
     into_decrypted_data, is_vault_folder, list_all_items, new_uuid, now_ms, parse_item_kind,
     resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context_in_scope,
 };
-use crate::query::{
-    ContentEditSpec, DEFAULT_GET_MAX_CHARS, MAX_GET_MAX_CHARS, SliceRequest, apply_content_edit,
-    slice_item, truncate_chars,
-};
+use crate::query::{DEFAULT_GET_MAX_CHARS, truncate_chars};
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SERVER_NAME: &str = "typica";
 pub const SERVER_VERSION: &str = "0.1.0";
 pub const MCP_ACTOR: &str = "mcp:stdio";
+
+const DEFAULT_GET_LIMIT: usize = 16_384;
+const MAX_GET_LIMIT: usize = 65_536;
+const DEFAULT_SLICE_LIMIT: usize = 50;
+const MAX_SLICE_LIMIT: usize = 500;
+
+fn canonical_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../specs/mcp-schema.json"))
+            .expect("valid canonical specs/mcp-schema.json")
+    })
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct McpServerConfig {
@@ -256,20 +273,18 @@ fn handle_raw_line(state: &mut McpState, line: &str) -> Option<Value> {
     let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let req_id = id?;
+    let schema = canonical_schema();
 
     Some(match method {
         "initialize" => jsonrpc_ok(
             req_id,
             json!({
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": schema["protocolVersion"],
                 "capabilities": {
                     "tools": { "listChanged": false },
                     "resources": { "subscribe": false, "listChanged": false }
                 },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION
-                }
+                "serverInfo": schema["serverInfo"]
             }),
         ),
         "ping" => jsonrpc_ok(req_id, json!({})),
@@ -286,13 +301,17 @@ fn handle_raw_line(state: &mut McpState, line: &str) -> Option<Value> {
 }
 
 fn handle_tools_call(state: &mut McpState, req_id: Value, params: &Value) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
+    let Some(name) = params
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return jsonrpc_err(req_id, -32602, "Invalid params: missing tool name");
     };
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let args = match params.get("arguments") {
+        None => json!({}),
+        Some(v) => v.clone(),
+    };
 
     match execute_tool(state, name, &args) {
         Ok(payload) => match serde_json::to_string_pretty(&payload) {
@@ -333,7 +352,13 @@ impl From<CliError> for ToolDispatchError {
 
 impl From<typica_storage::StorageError> for ToolDispatchError {
     fn from(value: typica_storage::StorageError) -> Self {
-        Self::Exec(CliError::Storage(value))
+        Self::Exec(CliError::from(value))
+    }
+}
+
+impl From<typica_formats::FormatError> for ToolDispatchError {
+    fn from(value: typica_formats::FormatError) -> Self {
+        Self::Exec(CliError::Format(value))
     }
 }
 
@@ -343,11 +368,144 @@ impl From<serde_json::Error> for ToolDispatchError {
     }
 }
 
-fn req_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, CliError> {
+fn matches_json_type(value: &Value, expected: &str) -> bool {
+    match expected {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        _ => false,
+    }
+}
+
+fn compare_json_bound(val: &Value, bound: &Value) -> Option<Ordering> {
+    if let (Some(a), Some(b)) = (val.as_i64(), bound.as_i64()) {
+        return Some(a.cmp(&b));
+    }
+    if let (Some(a), Some(b)) = (val.as_u64(), bound.as_u64()) {
+        return Some(a.cmp(&b));
+    }
+    val.as_f64()?.partial_cmp(&bound.as_f64()?)
+}
+
+fn validate_schema_node(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array) {
+        let mut matched = false;
+        for candidate in one_of {
+            if validate_schema_node(candidate, value, path).is_ok() {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(format!("invalid argument at {path}: did not match schema"));
+        }
+    }
+
+    if let Some(enum_vals) = schema.get("enum").and_then(Value::as_array)
+        && !enum_vals.iter().any(|candidate| candidate == value)
+    {
+        return Err(format!("invalid enum value at {path}"));
+    }
+
+    if let Some(type_val) = schema.get("type") {
+        let type_ok = match type_val {
+            Value::String(t) => matches_json_type(value, t),
+            Value::Array(ts) => ts
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| matches_json_type(value, t)),
+            _ => false,
+        };
+        if !type_ok {
+            return Err(format!("invalid type at {path}"));
+        }
+    }
+
+    if let Some(s) = value.as_str()
+        && let Some(min_len) = schema.get("minLength").and_then(Value::as_u64)
+        && (s.chars().count() as u64) < min_len
+    {
+        return Err(format!("string at {path} violates minLength {min_len}"));
+    }
+
+    if value.is_number() {
+        if let Some(min_bound) = schema.get("minimum")
+            && matches!(compare_json_bound(value, min_bound), Some(Ordering::Less))
+        {
+            return Err(format!("number at {path} is below minimum {min_bound}"));
+        }
+        if let Some(max_bound) = schema.get("maximum")
+            && matches!(
+                compare_json_bound(value, max_bound),
+                Some(Ordering::Greater)
+            )
+        {
+            return Err(format!("number at {path} exceeds maximum {max_bound}"));
+        }
+    }
+
+    if let Some(arr) = value.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for (idx, el) in arr.iter().enumerate() {
+            validate_schema_node(item_schema, el, &format!("{path}[{idx}]"))?;
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        if let Some(req_arr) = schema.get("required").and_then(Value::as_array) {
+            for req in req_arr.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(req) {
+                    return Err(format!("missing required parameter '{req}' at {path}"));
+                }
+            }
+        }
+        let props = schema.get("properties").and_then(Value::as_object);
+        if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
+            for key in obj.keys() {
+                if !props.is_some_and(|p| p.contains_key(key)) {
+                    return Err(format!("unexpected parameter '{key}' at {path}"));
+                }
+            }
+        }
+        if let Some(props_map) = props {
+            for (key, val) in obj {
+                if let Some(prop_schema) = props_map.get(key) {
+                    validate_schema_node(prop_schema, val, &format!("{path}.{key}"))?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_tool_args(tool_name: &str, args: &Value) -> Result<(), ToolDispatchError> {
+    let tools = canonical_schema()["tools"]
+        .as_array()
+        .ok_or_else(|| ToolDispatchError::UnknownTool(tool_name.to_string()))?;
+    let Some(tool_spec) = tools
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(tool_name))
+    else {
+        return Err(ToolDispatchError::UnknownTool(tool_name.to_string()));
+    };
+    let input_schema = &tool_spec["inputSchema"];
+    validate_schema_node(input_schema, args, "arguments").map_err(ToolDispatchError::InvalidArgs)
+}
+
+fn req_nonempty_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolDispatchError> {
     args.get(field)
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| CliError::InvalidInput(format!("missing or invalid parameter: {field}")))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ToolDispatchError::InvalidArgs(format!("missing or empty parameter: {field}"))
+        })
 }
 
 fn opt_str_list(args: &Value, field: &str) -> Vec<String> {
@@ -362,11 +520,170 @@ fn opt_str_list(args: &Value, field: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn opt_str_list_option(args: &Value, field: &str) -> Option<Vec<String>> {
+    args.get(field).and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let year = y - if m <= 2 { 1 } else { 0 };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_tz_offset_ms(tz: &str) -> Option<i64> {
+    let sign: i64 = if tz.starts_with('-') {
+        -1
+    } else if tz.starts_with('+') {
+        1
+    } else {
+        return None;
+    };
+    let rest = &tz[1..];
+    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
+        if m.contains(':') {
+            return None;
+        }
+        (h, m)
+    } else if rest.len() == 4 {
+        (&rest[..2], &rest[2..])
+    } else if rest.len() == 2 {
+        (rest, "0")
+    } else {
+        return None;
+    };
+    if !h_str.bytes().all(|b| b.is_ascii_digit()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h: i64 = h_str.parse().ok()?;
+    let m: i64 = m_str.parse().ok()?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60) * 1000)
+}
+
+fn parse_fractional_ms(frac: &str) -> Option<i64> {
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = frac.as_bytes();
+    let d0 = (bytes[0] - b'0') as i64;
+    let d1 = bytes.get(1).map_or(0, |b| (b - b'0') as i64);
+    let d2 = bytes.get(2).map_or(0, |b| (b - b'0') as i64);
+    Some(d0 * 100 + d1 * 10 + d2)
+}
+
+fn parse_iso_timestamp_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(num) = trimmed.parse::<i64>() {
+        return Some(num);
+    }
+    let (date_part, time_part) = match trimmed.split_once(['T', 't']) {
+        Some((d, t)) => (d, Some(t)),
+        None => (
+            trimmed
+                .strip_suffix('Z')
+                .or_else(|| trimmed.strip_suffix('z'))
+                .unwrap_or(trimmed),
+            None,
+        ),
+    };
+    let mut date_parts = date_part.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hour, min, sec, ms, tz_offset_ms) = if let Some(tp) = time_part {
+        let (time_body, tz_offset_ms) =
+            if let Some(stripped) = tp.strip_suffix('Z').or_else(|| tp.strip_suffix('z')) {
+                (stripped, 0)
+            } else if let Some(pos) = tp.find(['+', '-']) {
+                let (body, tz) = tp.split_at(pos);
+                (body, parse_tz_offset_ms(tz)?)
+            } else {
+                (tp, 0)
+            };
+        let (hms_body, frac_part) = match time_body.split_once('.') {
+            Some((hms, frac)) => (hms, Some(frac)),
+            None => (time_body, None),
+        };
+        let mut tparts = hms_body.split(':');
+        let h: i64 = tparts.next()?.parse().ok()?;
+        let mi: i64 = tparts.next()?.parse().ok()?;
+        let s: i64 = match tparts.next() {
+            Some(sec_str) => sec_str.parse().ok()?,
+            None => {
+                if frac_part.is_some() {
+                    return None;
+                }
+                0
+            }
+        };
+        if tparts.next().is_some()
+            || !(0..=23).contains(&h)
+            || !(0..=59).contains(&mi)
+            || !(0..=59).contains(&s)
+        {
+            return None;
+        }
+        let ms = match frac_part {
+            Some(frac) => parse_fractional_ms(frac)?,
+            None => 0,
+        };
+        (h, mi, s, ms, tz_offset_ms)
+    } else {
+        (0, 0, 0, 0, 0)
+    };
+    let days = days_from_civil(year, month, day);
+    Some(((days * 86_400) + (hour * 3600) + (min * 60) + sec) * 1000 + ms - tz_offset_ms)
+}
+
+fn parse_date_bound(val: Option<&Value>, label: &str) -> Result<Option<i64>, ToolDispatchError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if let Some(n) = v.as_i64() {
+        return Ok(Some(n));
+    }
+    if let Some(n) = v.as_u64() {
+        let converted = i64::try_from(n)
+            .map_err(|_| ToolDispatchError::InvalidArgs(format!("invalid date_range.{label}")))?;
+        return Ok(Some(converted));
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() {
+            return Err(ToolDispatchError::InvalidArgs(format!(
+                "invalid date_range.{label}"
+            )));
+        }
+        return Ok(Some(f as i64));
+    }
+    if let Some(s) = v.as_str() {
+        let parsed = parse_iso_timestamp_ms(s)
+            .ok_or_else(|| ToolDispatchError::InvalidArgs(format!("invalid date_range.{label}")))?;
+        return Ok(Some(parsed));
+    }
+    Err(ToolDispatchError::InvalidArgs(format!(
+        "invalid date_range.{label}"
+    )))
+}
+
 fn execute_tool(
     state: &mut McpState,
     name: &str,
     args: &Value,
 ) -> Result<Value, ToolDispatchError> {
+    validate_tool_args(name, args)?;
     match name {
         "search_items" => tool_search_items(state, args),
         "get_item" => tool_get_item(state, args),
@@ -385,45 +702,84 @@ fn execute_tool(
 }
 
 fn tool_search_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let query = req_str(args, "query")?;
-    let kind_filter = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(parse_item_kind)
-        .transpose()?;
+    let query = req_nonempty_str(args, "query")?;
+    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("hybrid");
+    let mut kinds = Vec::new();
+    match args.get("kind") {
+        Some(Value::String(k)) => kinds.push(parse_item_kind(k)?),
+        Some(Value::Array(arr)) => {
+            for item_kind_val in arr {
+                if let Some(k) = item_kind_val.as_str() {
+                    let parsed = parse_item_kind(k)?;
+                    if !kinds.contains(&parsed) {
+                        kinds.push(parsed);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
     let folder_id = args
         .get("folder_id")
+        .or_else(|| args.get("folder"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
     if let Some(fid) = folder_id.as_deref() {
         state.check_folder_scope(Some(fid))?;
     }
+
     let tags = opt_str_list(args, "tags");
+    let (date_field, date_from, date_to) = if let Some(dr) = args.get("date_range") {
+        let df = match dr.get("field").and_then(Value::as_str) {
+            Some("created_at") => DateFilterField::CreatedAt,
+            _ => DateFilterField::UpdatedAt,
+        };
+        let from = parse_date_bound(dr.get("from"), "from")?;
+        let to = parse_date_bound(dr.get("to"), "to")?;
+        if let (Some(f), Some(t)) = (from, to)
+            && f > t
+        {
+            return Err(ToolDispatchError::InvalidArgs(
+                "date_range.from must be <= date_range.to".to_string(),
+            ));
+        }
+        (df, from, to)
+    } else {
+        (DateFilterField::default(), None, None)
+    };
+
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(20)
-        .min(100) as usize;
+        .clamp(1, 100) as usize;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let kinds = kind_filter.into_iter().collect();
 
+    let allowed = state.allowed_folder_ids()?;
+    let fetch_all_for_scope = allowed.is_some() && folder_id.is_none();
     let res = state.storage.search_with_vault(
         &LocalSearchQuery {
             query: query.to_string(),
             kinds,
             folder_id,
             tags,
-            date_field: DateFilterField::default(),
-            date_from: None,
-            date_to: None,
-            limit,
-            offset,
+            date_field,
+            date_from,
+            date_to,
+            limit: if fetch_all_for_scope {
+                (limit + offset).max(200)
+            } else {
+                limit
+            },
+            offset: if fetch_all_for_scope { 0 } else { offset },
         },
         state.vault_index.as_ref(),
     )?;
 
-    let allowed = state.allowed_folder_ids()?;
-    let mut hits = Vec::new();
+    let mut accessible_hits = Vec::new();
     for hit in res.results {
         if !state.is_item_accessible_in_scope(
             &hit.item_id,
@@ -433,26 +789,47 @@ fn tool_search_items(state: &McpState, args: &Value) -> Result<Value, ToolDispat
         )? {
             continue;
         }
-        hits.push(json!({
+        accessible_hits.push(json!({
             "item_id": hit.item_id,
             "title": hit.title,
             "kind": hit.kind,
+            "mime_type": hit.mime_type,
             "folder_id": hit.folder_id,
             "snippet": hit.snippet,
             "score": hit.score,
-            "from_vault": hit.encryption_mode == EncryptionMode::E2eeV1
+            "tags": hit.tags,
+            "from_vault": hit.encryption_mode == EncryptionMode::E2eeV1,
+            "created_at": hit.created_at,
+            "updated_at": hit.updated_at
         }));
     }
 
+    let (total, hits) = if fetch_all_for_scope {
+        let total = accessible_hits.len();
+        let paged = accessible_hits
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect();
+        (total, paged)
+    } else {
+        (accessible_hits.len(), accessible_hits)
+    };
+
     Ok(json!({
         "query": res.query,
-        "total": hits.len(),
+        "mode_requested": mode,
+        "mode_used": "fts5_only",
+        "degraded": false,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "results": hits
     }))
 }
 
 fn tool_get_item(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let detail = state
         .storage
         .get_item_detail(item_id)?
@@ -467,47 +844,76 @@ fn tool_get_item(state: &McpState, args: &Value) -> Result<Value, ToolDispatchEr
         allowed.as_ref(),
     )?;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let max_chars = args
-        .get("max_chars")
+    let limit = args
+        .get("limit")
         .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_GET_MAX_CHARS as u64)
-        .min(MAX_GET_MAX_CHARS as u64) as usize;
+        .unwrap_or(DEFAULT_GET_LIMIT as u64)
+        .clamp(1, MAX_GET_LIMIT as u64) as usize;
 
-    let (content_val, truncated, total_chars, next_offset) = match dec.content_inline.as_deref() {
+    let (content_val, total_chars, truncated, next_offset, hint) = match dec
+        .content_inline
+        .as_deref()
+    {
         Some(text) => {
-            let (slice, total, trunc, next) = truncate_chars(text, offset, max_chars);
-            (Value::String(slice), trunc, total, next)
+            let (slice, total, trunc_tail, next) = truncate_chars(text, offset, limit);
+            let trunc = trunc_tail || (offset > 0 && total > 0);
+            let hint_val = next.map(|n| {
+                    Value::String(format!(
+                        "Content truncated ({offset}-{n} of {total} chars). Call get_item with offset={n} or use read_item_slice."
+                    ))
+                });
+            (
+                Value::String(slice),
+                total,
+                trunc,
+                next,
+                hint_val.unwrap_or(Value::Null),
+            )
         }
-        None => (Value::Null, false, 0, None),
+        None => (Value::Null, 0, false, None, Value::Null),
     };
 
     let backlinks = state.filter_accessible_links(detail.backlinks)?;
     let outgoing_links = state.filter_accessible_links(detail.outgoing_links)?;
+    let tag_names: Vec<String> = detail.tags.into_iter().map(|t| t.name).collect();
+    let blob_url = detail
+        .item
+        .blob_sha256
+        .as_ref()
+        .map(|h| format!("/v1/blobs/{h}"));
 
     Ok(json!({
         "id": detail.item.id,
-        "title": dec.title,
+        "folder_id": detail.item.folder_id,
         "kind": detail.item.kind,
         "mime_type": detail.item.mime_type,
-        "folder_id": detail.item.folder_id,
-        "tags": detail.tags,
+        "title": dec.title,
+        "content_inline": content_val,
+        "extracted_text": detail.item.extracted_text,
+        "blob_sha256": detail.item.blob_sha256,
+        "blob_url": blob_url,
+        "byte_size": detail.item.byte_size,
+        "metadata": detail.item.metadata,
+        "tags": tag_names,
         "backlinks": backlinks,
         "outgoing_links": outgoing_links,
-        "content": content_val,
-        "truncated": truncated,
-        "total_chars": total_chars,
-        "next_offset": next_offset,
-        "blob_sha256": detail.item.blob_sha256,
+        "ai_index_status": detail.item.ai_index_status,
         "encryption_mode": detail.item.encryption_mode,
         "pinned": detail.item.pinned,
         "revision": detail.item.revision,
         "created_at": detail.item.created_at,
-        "updated_at": detail.item.updated_at
+        "updated_at": detail.item.updated_at,
+        "offset": offset,
+        "limit": limit,
+        "total_chars": total_chars,
+        "truncated": truncated,
+        "next_offset": next_offset,
+        "hint": hint
     }))
 }
 
 fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let item = state
         .storage
         .get_item(item_id)?
@@ -516,35 +922,206 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
     let allowed = state.allowed_folder_ids()?;
     let dec = decrypt_item_fields(&state.storage, state.vmk.as_ref(), &item, allowed.as_ref())?;
 
-    let req = SliceRequest {
-        jsonpath: args
-            .get("jsonpath")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        xpath: args
-            .get("xpath")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        lines: args
-            .get("lines")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        fields: args.get("fields").and_then(Value::as_array).map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        }),
-        filter: args
-            .get("filter")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        max_chars: args
-            .get("max_chars")
-            .and_then(Value::as_u64)
-            .map(|n| n as usize),
+    let raw = dec
+        .content_inline
+        .as_deref()
+        .ok_or_else(|| CliError::InvalidInput("item has no inline text content".to_string()))?;
+
+    let explicit_mode = args.get("mode").and_then(Value::as_str);
+    let xpath = args
+        .get("xpath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let jsonpath = args
+        .get("jsonpath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let end_line = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let max_lines = args
+        .get("max_lines")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let fields = opt_str_list_option(args, "fields");
+    let has_jsonl_params =
+        fields.is_some() || args.get("filters").is_some() || args.get("where").is_some();
+    let has_line_params = start_line.is_some() || end_line.is_some() || max_lines.is_some();
+
+    let effective_mode = match explicit_mode {
+        Some(m) => m,
+        None if xpath.is_some() => "xml",
+        None if jsonpath.is_some() => "jsonpath",
+        None if has_line_params => "lines",
+        None if has_jsonl_params || item.kind == ItemKind::Jsonl => "jsonl",
+        None if item.kind == ItemKind::Json => "jsonpath",
+        None => "lines",
     };
-    Ok(slice_item(&item, dec.content_inline.as_deref(), &req)?)
+
+    match effective_mode {
+        "xml" => {
+            let xp = xpath.unwrap_or("/*");
+            let nodes = query_xml_nodes(raw, xp)?;
+            let matches: Vec<Value> = nodes
+                .into_iter()
+                .map(|m| match m {
+                    XmlQueryMatch::Text(s) => Value::String(s),
+                    XmlQueryMatch::Node(n) => json!({
+                        "tag": n.tag,
+                        "attributes": n.attributes,
+                        "text": n.text,
+                        "children_count": n.children_count
+                    }),
+                })
+                .collect();
+            let count = matches.len();
+            Ok(json!({
+                "item_id": item.id,
+                "kind": item.kind,
+                "mode": "xml",
+                "xpath": xp,
+                "matches": matches,
+                "count": count
+            }))
+        }
+        "jsonpath" => {
+            let jp = jsonpath.unwrap_or("$");
+            let doc = validate_json(raw)?;
+            let matches = evaluate_jsonpath(&doc, jp)?;
+            let count = matches.len();
+            Ok(json!({
+                "item_id": item.id,
+                "kind": item.kind,
+                "mode": "jsonpath",
+                "jsonpath": jp,
+                "matches": matches,
+                "count": count
+            }))
+        }
+        "jsonl" => {
+            let filters: Vec<JsonlFilter> = match args.get("filters") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .map(|el| serde_json::from_value(el.clone()))
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => Vec::new(),
+            };
+            let mut where_eq = BTreeMap::new();
+            if let Some(Value::Object(map)) = args.get("where") {
+                for (k, v) in map {
+                    where_eq.insert(k.clone(), v.clone());
+                }
+            }
+            let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SLICE_LIMIT as u64)
+                .clamp(1, MAX_SLICE_LIMIT as u64) as usize;
+            let query = JsonlQuery {
+                fields,
+                filters,
+                where_eq,
+                offset,
+                limit,
+            };
+            let page = query_jsonl_stream(Cursor::new(raw.as_bytes()), &query)?;
+            Ok(json!({
+                "item_id": item.id,
+                "kind": item.kind,
+                "mode": "jsonl",
+                "total_rows": page.total_rows,
+                "matched_rows": page.matched_rows,
+                "offset": page.offset,
+                "limit": page.limit,
+                "rows": page.rows
+            }))
+        }
+        _ => {
+            let all_lines: Vec<&str> = if raw.is_empty() {
+                Vec::new()
+            } else {
+                raw.split('\n')
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l))
+                    .collect()
+            };
+            let total_lines = all_lines.len();
+            let start = start_line.unwrap_or(1);
+            if let Some(e) = end_line
+                && e < start
+            {
+                return Err(ToolDispatchError::InvalidArgs(
+                    "end_line must be greater than or equal to start_line".to_string(),
+                ));
+            }
+            let effective_max_lines = match (end_line, max_lines) {
+                (None, None) => Some(DEFAULT_SLICE_LIMIT),
+                (_, Some(m)) => Some(m.clamp(1, MAX_SLICE_LIMIT)),
+                (Some(_), None) => None,
+            };
+            let mut end = end_line.unwrap_or(total_lines);
+            if end_line.is_none()
+                && let Some(m) = effective_max_lines
+            {
+                end = total_lines.min(start.saturating_add(m).saturating_sub(1));
+            }
+            if let Some(m) = effective_max_lines
+                && end >= start
+                && end - start + 1 > m
+            {
+                end = start.saturating_add(m).saturating_sub(1);
+            }
+            let mut clamped_end = end.min(total_lines);
+            let mut sliced: Vec<String> = Vec::new();
+            let mut char_truncated = false;
+            if total_lines > 0 && start <= total_lines && clamped_end >= start {
+                let mut used_chars = 0usize;
+                let mut included = 0usize;
+                for line in &all_lines[(start - 1)..clamped_end] {
+                    let line_chars = line.chars().count();
+                    let sep_chars = if included == 0 { 0 } else { 1 };
+                    if included > 0 && used_chars + sep_chars + line_chars > DEFAULT_GET_MAX_CHARS {
+                        char_truncated = true;
+                        break;
+                    }
+                    if included == 0 && line_chars > DEFAULT_GET_MAX_CHARS {
+                        let (prefix, _, _, _) = truncate_chars(line, 0, DEFAULT_GET_MAX_CHARS);
+                        sliced.push(prefix);
+                        included = 1;
+                        char_truncated = true;
+                        break;
+                    }
+                    sliced.push((*line).to_string());
+                    used_chars += sep_chars + line_chars;
+                    included += 1;
+                }
+                clamped_end = start + included - 1;
+            }
+            let text = sliced.join("\n");
+            let has_more_lines = clamped_end < total_lines;
+            let truncated = char_truncated || has_more_lines;
+            let next_line = has_more_lines.then_some(clamped_end + 1);
+            Ok(json!({
+                "item_id": item.id,
+                "kind": item.kind,
+                "mode": "lines",
+                "total_lines": total_lines,
+                "start_line": start,
+                "end_line": clamped_end,
+                "lines": sliced,
+                "text": text,
+                "truncated": truncated,
+                "next_line": next_line
+            }))
+        }
+    }
 }
 
 fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
@@ -561,12 +1138,12 @@ fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatch
         .map(parse_item_kind)
         .transpose()?;
     let tag_filter = args.get("tag").and_then(Value::as_str);
-    let pinned_only = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+    let pinned_only = args.get("pinned").and_then(Value::as_bool);
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
         .unwrap_or(50)
-        .min(200) as usize;
+        .clamp(1, 200) as usize;
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
 
     let raw_items = list_all_items(
@@ -574,7 +1151,7 @@ fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatch
         ItemFilter {
             folder_id,
             kind,
-            pinned: pinned_only.then_some(true),
+            pinned: pinned_only,
             include_deleted: false,
             ..Default::default()
         },
@@ -600,16 +1177,22 @@ fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatch
             continue;
         }
         let title = decrypt_item_title_or_placeholder(state, &item, allowed.as_ref());
-        let tags = detail.map(|d| d.tags).unwrap_or_default();
+        let tag_names: Vec<String> = detail
+            .map(|d| d.tags.into_iter().map(|t| t.name).collect())
+            .unwrap_or_default();
         visible.push(json!({
             "id": item.id,
-            "title": title,
-            "kind": item.kind,
             "folder_id": item.folder_id,
-            "tags": tags,
+            "kind": item.kind,
+            "mime_type": item.mime_type,
+            "title": title,
+            "byte_size": item.byte_size,
+            "tags": tag_names,
+            "ai_index_status": item.ai_index_status,
             "pinned": item.pinned,
             "encryption_mode": item.encryption_mode,
             "revision": item.revision,
+            "created_at": item.created_at,
             "updated_at": item.updated_at
         }));
     }
@@ -618,6 +1201,8 @@ fn tool_list_items(state: &McpState, args: &Value) -> Result<Value, ToolDispatch
     let sliced: Vec<Value> = visible.into_iter().skip(offset).take(limit).collect();
     Ok(json!({
         "total": total,
+        "limit": limit,
+        "offset": offset,
         "items": sliced
     }))
 }
@@ -642,23 +1227,22 @@ fn tool_list_folders(state: &McpState, args: &Value) -> Result<Value, ToolDispat
 }
 
 fn tool_list_tags(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let query = args.get("query").and_then(Value::as_str);
+    let query = args.get("q").and_then(Value::as_str);
     let tags = state.storage.list_tags(query, false)?;
     Ok(json!({ "tags": tags }))
 }
 
 fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let title = req_str(args, "title")?.to_string();
-    let kind = args
-        .get("kind")
+    let kind = parse_item_kind(req_nonempty_str(args, "kind")?)?;
+    let title = args
+        .get("title")
         .and_then(Value::as_str)
-        .map(parse_item_kind)
-        .transpose()?
-        .unwrap_or(typica_model::ItemKind::Markdown);
-    let content = args
-        .get("content")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+        .unwrap_or("")
+        .to_string();
+    let content_inline = match args.get("content_inline") {
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => None,
+    };
     let folder_id = args
         .get("folder_id")
         .and_then(Value::as_str)
@@ -666,24 +1250,72 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     if state.folder_scope.is_some() || folder_id.is_some() {
         state.ensure_folder_accessible(folder_id.as_deref())?;
     }
+    let encrypt_to_vault = is_vault_folder(&state.storage, folder_id.as_deref())?;
+    let blob_sha256 = args
+        .get("blob_sha256")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if encrypt_to_vault && blob_sha256.is_some() {
+        return Err(CliError::InvalidInput(
+            "cannot attach plaintext blob_sha256 to a Privacy Vault item".to_string(),
+        )
+        .into());
+    }
+    if let Some(sha) = blob_sha256.as_deref() {
+        let blob_meta = state
+            .storage
+            .get_blob_meta(sha)?
+            .ok_or_else(|| CliError::NotFound(format!("referenced blob not found: {sha}")))?;
+        if blob_meta.is_encrypted {
+            return Err(CliError::InvalidInput(
+                "encrypted blobs cannot be attached via MCP".to_string(),
+            )
+            .into());
+        }
+    }
+
+    let item_id = match args.get("id").and_then(Value::as_str) {
+        Some(raw_id) => {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                return Err(ToolDispatchError::InvalidArgs(
+                    "id must not be empty".to_string(),
+                ));
+            }
+            if state.storage.get_item(trimmed)?.is_some() {
+                return Err(CliError::Conflict(format!("item already exists: {trimmed}")).into());
+            }
+            trimmed.to_string()
+        }
+        None => new_uuid()?,
+    };
+
+    let mime_type = args
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| kind.default_mime_type().to_string());
+    let metadata = args.get("metadata").cloned();
     let pinned = args.get("pinned").and_then(Value::as_bool);
     let tag_names = opt_str_list(args, "tags");
 
-    if let Some(body) = content.as_deref() {
-        if body.len() > typica_model::MAX_INLINE_CONTENT_BYTES {
+    if let Some(body) = content_inline.as_deref() {
+        if body.len() > MAX_INLINE_CONTENT_BYTES {
             return Err(
                 CliError::InvalidInput("content exceeds 256 KiB inline limit".to_string()).into(),
             );
         }
-        if kind == typica_model::ItemKind::Json {
-            let _ = typica_formats::validate_json(body).map_err(CliError::from)?;
+        if kind == ItemKind::Json {
+            let _ = validate_json(body)?;
         }
     }
 
     let ts = now_ms();
-    let item_id = new_uuid()?;
     let tag_ids = resolve_or_create_tag_ids(&state.storage, &tag_names, ts)?;
-    let encrypt_to_vault = is_vault_folder(&state.storage, folder_id.as_deref())?;
 
     let (stored_title, stored_content, encryption_mode, encryption_meta, stored_tag_names) =
         if encrypt_to_vault {
@@ -692,7 +1324,7 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
                 .as_ref()
                 .ok_or_else(|| CliError::VaultLocked("vault is locked".to_string()))?;
             let (ph, enc_content, meta) =
-                encrypt_item_fields(vmk, &item_id, &title, content.as_deref())?;
+                encrypt_item_fields(vmk, &item_id, &title, content_inline.as_deref())?;
             (
                 Some(ph),
                 enc_content,
@@ -703,7 +1335,7 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         } else {
             (
                 Some(title.clone()),
-                content.clone(),
+                content_inline.clone(),
                 EncryptionMode::None,
                 None,
                 if tag_names.is_empty() {
@@ -720,9 +1352,9 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
             kind,
             title: stored_title,
             content_inline: stored_content,
-            blob_sha256: None,
-            mime_type: Some(kind.default_mime_type().to_string()),
-            metadata: None,
+            blob_sha256,
+            mime_type: Some(mime_type),
+            metadata,
             extracted_text: None,
             folder_id,
             encryption_mode,
@@ -744,7 +1376,7 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     if encrypt_to_vault && let Some(idx) = state.vault_index.as_mut() {
         idx.upsert_decrypted_item_with_tag_ids(
             &detail.item,
-            &into_decrypted_data(title.clone(), content.clone()),
+            &into_decrypted_data(title.clone(), content_inline.clone()),
             &tag_names,
             &tag_ids,
         )?;
@@ -752,12 +1384,19 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     enqueue_item_upsert(&state.storage, &detail, None, ts)?;
 
     let reloaded = state.storage.get_item_detail(&item_id)?.unwrap_or(detail);
+    let out_tags: Vec<String> = reloaded.tags.into_iter().map(|t| t.name).collect();
     Ok(json!({
         "id": reloaded.item.id,
-        "title": title,
-        "kind": reloaded.item.kind,
         "folder_id": reloaded.item.folder_id,
-        "tags": reloaded.tags,
+        "kind": reloaded.item.kind,
+        "mime_type": reloaded.item.mime_type,
+        "title": title,
+        "content_inline": content_inline,
+        "blob_sha256": reloaded.item.blob_sha256,
+        "byte_size": reloaded.item.byte_size,
+        "metadata": reloaded.item.metadata,
+        "tags": out_tags,
+        "pinned": reloaded.item.pinned,
         "revision": reloaded.item.revision,
         "created_at": reloaded.item.created_at,
         "updated_at": reloaded.item.updated_at
@@ -765,7 +1404,7 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
 }
 
 fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let existing = state
         .storage
         .get_item_detail(item_id)?
@@ -794,35 +1433,161 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| current_view.title.clone());
+    let next_kind = args
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(parse_item_kind)
+        .transpose()?
+        .unwrap_or(existing.item.kind);
+    let next_mime = args
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let next_metadata = args.get("metadata").cloned();
 
-    let replace_range = args.get("replace_range").and_then(|rr| {
-        let old_text = rr.get("old_text").and_then(Value::as_str)?;
-        let new_text = rr.get("new_text").and_then(Value::as_str)?;
-        Some((old_text.to_string(), new_text.to_string()))
-    });
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("replace");
 
-    let edit_spec = ContentEditSpec {
-        replace_content: args
-            .get("content")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        append: args
-            .get("append")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        prepend: args
-            .get("prepend")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        replace_range,
-        json_patch: args.get("json_patch").cloned(),
+    let (next_plaintext_body, content_changed, clear_blob) = match mode {
+        "replace" => match args.get("content_inline") {
+            Some(Value::Null) => (None, true, false),
+            Some(Value::String(s)) => (Some(s.clone()), true, true),
+            _ => match args.get("content").and_then(Value::as_str) {
+                Some(s) => (Some(s.to_string()), true, true),
+                None => (current_view.content_inline.clone(), false, false),
+            },
+        },
+        "append" => {
+            if existing.item.blob_sha256.is_some() && current_view.content_inline.is_none() {
+                return Err(CliError::InvalidInput(
+                    "cannot apply targeted text edit to binary or blob-backed item".to_string(),
+                )
+                .into());
+            }
+            let base = current_view.content_inline.as_deref().unwrap_or("");
+            let delta = args
+                .get("content")
+                .or_else(|| args.get("content_inline"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (Some(format!("{base}{delta}")), true, true)
+        }
+        "prepend" => {
+            if existing.item.blob_sha256.is_some() && current_view.content_inline.is_none() {
+                return Err(CliError::InvalidInput(
+                    "cannot apply targeted text edit to binary or blob-backed item".to_string(),
+                )
+                .into());
+            }
+            let base = current_view.content_inline.as_deref().unwrap_or("");
+            let delta = args
+                .get("content")
+                .or_else(|| args.get("content_inline"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (Some(format!("{delta}{base}")), true, true)
+        }
+        "replace_range" => {
+            if existing.item.blob_sha256.is_some() && current_view.content_inline.is_none() {
+                return Err(CliError::InvalidInput(
+                    "cannot apply targeted text edit to binary or blob-backed item".to_string(),
+                )
+                .into());
+            }
+            let start_line = args
+                .get("start_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .ok_or_else(|| {
+                    ToolDispatchError::InvalidArgs(
+                        "replace_range requires start_line and end_line".to_string(),
+                    )
+                })?;
+            let end_line = args
+                .get("end_line")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .ok_or_else(|| {
+                    ToolDispatchError::InvalidArgs(
+                        "replace_range requires start_line and end_line".to_string(),
+                    )
+                })?;
+            if end_line < start_line {
+                return Err(ToolDispatchError::InvalidArgs(
+                    "end_line must be >= start_line".to_string(),
+                ));
+            }
+            let base = current_view.content_inline.as_deref().unwrap_or("");
+            let mut lines: Vec<String> = base
+                .split('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                .collect();
+            let start_idx = start_line - 1;
+            if start_idx > lines.len() {
+                return Err(
+                    CliError::InvalidInput("start_line is beyond end of item".to_string()).into(),
+                );
+            }
+            let end_idx = end_line.min(lines.len());
+            let replacement_text = args
+                .get("content")
+                .or_else(|| args.get("content_inline"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let replacement_lines: Vec<String> = if replacement_text.is_empty() {
+                Vec::new()
+            } else {
+                replacement_text
+                    .split('\n')
+                    .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+                    .collect()
+            };
+            lines.splice(start_idx..end_idx, replacement_lines);
+            (Some(lines.join("\n")), true, true)
+        }
+        "json_patch" => {
+            if existing.item.blob_sha256.is_some() && current_view.content_inline.is_none() {
+                return Err(CliError::InvalidInput(
+                    "cannot apply json_patch to binary or blob-backed item".to_string(),
+                )
+                .into());
+            }
+            let patch_val = args.get("patch").ok_or_else(|| {
+                ToolDispatchError::InvalidArgs(
+                    "json_patch mode requires patch operations".to_string(),
+                )
+            })?;
+            let ops: Vec<JsonPatchOp> = serde_json::from_value(patch_val.clone())?;
+            let base_src = if current_view.content_inline.is_none() {
+                "null"
+            } else {
+                current_view.content_inline.as_deref().unwrap_or("")
+            };
+            let doc = validate_json(base_src)?;
+            let patched = apply_json_patch(&doc, &ops)?;
+            let pretty = format_json(&serde_json::to_string(&patched)?, true)?;
+            (Some(pretty), true, true)
+        }
+        _ => {
+            return Err(ToolDispatchError::InvalidArgs(format!(
+                "unsupported update mode: {mode}"
+            )));
+        }
     };
 
-    let current_body = current_view.content_inline.as_deref().unwrap_or("");
-    let next_body_opt = apply_content_edit(existing.item.kind, current_body, &edit_spec)?;
-    let next_plaintext_body = next_body_opt
-        .clone()
-        .or_else(|| current_view.content_inline.clone());
+    if let Some(body) = next_plaintext_body.as_deref() {
+        if body.len() > MAX_INLINE_CONTENT_BYTES {
+            return Err(CliError::InvalidInput(
+                "updated inline content exceeds 256 KiB limit".to_string(),
+            )
+            .into());
+        }
+        if next_kind == ItemKind::Json && (content_changed || next_kind != existing.item.kind) {
+            let _ = validate_json(body)?;
+        }
+    }
 
     let folder_patch = match args.get("folder_id") {
         None => None,
@@ -835,9 +1600,9 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
             Some(Some(fid.clone()))
         }
         Some(_) => {
-            return Err(
-                CliError::InvalidInput("folder_id must be string or null".to_string()).into(),
-            );
+            return Err(ToolDispatchError::InvalidArgs(
+                "folder_id must be string or null".to_string(),
+            ));
         }
     };
 
@@ -872,6 +1637,7 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     let (
         patch_title,
         patch_content,
+        patch_blob_sha256,
         patch_enc_mode,
         patch_enc_meta,
         patch_ai_status,
@@ -890,6 +1656,7 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         (
             Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
             Some(enc_content),
+            if clear_blob { Some(None) } else { None },
             if was_e2ee {
                 None
             } else {
@@ -908,7 +1675,12 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
             args.get("title")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            next_body_opt.map(Some),
+            if content_changed {
+                Some(next_plaintext_body.clone())
+            } else {
+                None
+            },
+            if clear_blob { Some(None) } else { None },
             None,
             None,
             None,
@@ -917,12 +1689,12 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     };
 
     let patch = ItemPatch {
-        kind: None,
+        kind: (next_kind != existing.item.kind).then_some(next_kind),
         title: patch_title,
         content_inline: patch_content,
-        blob_sha256: None,
-        mime_type: None,
-        metadata: None,
+        blob_sha256: patch_blob_sha256,
+        mime_type: next_mime,
+        metadata: next_metadata,
         extracted_text: patch_extracted_text,
         folder_id: folder_patch,
         encryption_mode: patch_enc_mode,
@@ -930,7 +1702,7 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         ai_index_status: patch_ai_status,
         pinned: args.get("pinned").and_then(Value::as_bool),
         tags: None,
-        tag_ids: next_tag_ids.clone(),
+        tag_ids: next_tag_ids,
         base_revision: existing.item.revision,
     };
 
@@ -950,25 +1722,27 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
 
     enqueue_item_upsert(&state.storage, &updated, Some(existing.item.revision), ts)?;
 
+    let out_tags: Vec<String> = updated.tags.into_iter().map(|t| t.name).collect();
     Ok(json!({
         "id": updated.item.id,
-        "title": next_title,
-        "kind": updated.item.kind,
         "folder_id": updated.item.folder_id,
-        "tags": updated.tags,
+        "kind": updated.item.kind,
+        "mime_type": updated.item.mime_type,
+        "title": next_title,
+        "content_inline": next_plaintext_body,
+        "blob_sha256": updated.item.blob_sha256,
+        "byte_size": updated.item.byte_size,
+        "metadata": updated.item.metadata,
+        "tags": out_tags,
         "pinned": updated.item.pinned,
         "revision": updated.item.revision,
+        "created_at": updated.item.created_at,
         "updated_at": updated.item.updated_at
     }))
 }
 
 fn tool_delete_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    if args.get("permanent").is_some() {
-        return Err(ToolDispatchError::InvalidArgs(
-            "permanent deletion is disallowed via MCP".to_string(),
-        ));
-    }
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let existing = state
         .storage
         .get_item(item_id)?
@@ -983,14 +1757,15 @@ fn tool_delete_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     enqueue_item_delete(&state.storage, item_id, existing.revision, false, ts)?;
 
     Ok(json!({
-        "deleted": true,
-        "item_id": item_id,
-        "permanent": false
+        "ok": true,
+        "id": item_id,
+        "permanent": false,
+        "deleted_at": ts
     }))
 }
 
 fn tool_get_backlinks(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let item = state
         .storage
         .get_item(item_id)?
@@ -1007,14 +1782,20 @@ fn tool_get_backlinks(state: &McpState, args: &Value) -> Result<Value, ToolDispa
 }
 
 fn tool_list_revisions(state: &McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let item = state
         .storage
         .get_item(item_id)?
         .ok_or_else(|| CliError::NotFound(format!("item not found: {item_id}")))?;
     state.ensure_item_accessible(&item)?;
 
-    let revisions = state.storage.list_item_revisions(item_id)?;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let mut revisions = state.storage.list_item_revisions(item_id)?;
+    revisions.truncate(limit);
     Ok(json!({
         "item_id": item_id,
         "revisions": revisions
@@ -1022,16 +1803,27 @@ fn tool_list_revisions(state: &McpState, args: &Value) -> Result<Value, ToolDisp
 }
 
 fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, ToolDispatchError> {
-    let item_id = req_str(args, "item_id")?;
+    let item_id = req_nonempty_str(args, "id")?;
     let revision = args
         .get("revision")
         .and_then(Value::as_u64)
-        .ok_or_else(|| CliError::InvalidInput("missing revision number".to_string()))?;
+        .ok_or_else(|| ToolDispatchError::InvalidArgs("missing revision number".to_string()))?;
     let existing = state
         .storage
         .get_item(item_id)?
         .ok_or_else(|| CliError::NotFound(format!("item not found: {item_id}")))?;
     state.ensure_item_accessible(&existing)?;
+
+    if let Some(base_rev) = args.get("base_revision").and_then(Value::as_u64)
+        && base_rev != existing.revision
+    {
+        return Err(CliError::Conflict(format!(
+            "revision conflict: expected {base_rev}, current is {}",
+            existing.revision
+        ))
+        .into());
+    }
+
     let target_rev = state
         .storage
         .get_item_revision(item_id, revision)?
@@ -1174,7 +1966,12 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
                 ..Default::default()
             },
         ) {
-            Ok(items) => {
+            Ok(mut items) => {
+                items.sort_by(|a, b| {
+                    b.updated_at
+                        .cmp(&a.updated_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                });
                 let allowed = match state.allowed_folder_ids() {
                     Ok(a) => a,
                     Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
@@ -1194,13 +1991,15 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
                     let title = decrypt_item_title_or_placeholder(state, &item, allowed.as_ref());
                     recent.push(json!({
                         "id": item.id,
-                        "title": title,
-                        "kind": item.kind,
                         "folder_id": item.folder_id,
+                        "kind": item.kind,
+                        "mime_type": item.mime_type,
+                        "title": title,
+                        "byte_size": item.byte_size,
                         "revision": item.revision,
                         "updated_at": item.updated_at
                     }));
-                    if recent.len() >= 25 {
+                    if recent.len() >= 20 {
                         break;
                     }
                 }
@@ -1210,7 +2009,7 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
                         "contents": [{
                             "uri": uri,
                             "mimeType": "application/json",
-                            "text": serde_json::to_string_pretty(&recent).unwrap_or_default()
+                            "text": serde_json::to_string_pretty(&json!({ "items": recent })).unwrap_or_default()
                         }]
                     }),
                 );
@@ -1220,11 +2019,17 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
     }
 
     if let Some(item_id) = uri.strip_prefix("typica://items/") {
-        let Ok(Some(item)) = state.storage.get_item(item_id) else {
-            return jsonrpc_err(req_id, -32602, &format!("Item not found: {item_id}"));
+        if item_id.is_empty() || item_id.contains('/') {
+            return jsonrpc_err(req_id, -32002, &format!("Resource not found: {uri}"));
+        }
+        let Ok(Some(detail)) = state.storage.get_item_detail(item_id) else {
+            return jsonrpc_err(req_id, -32002, &format!("Resource not found: {item_id}"));
         };
-        if let Err(e) = state.ensure_item_accessible(&item) {
-            return jsonrpc_err(req_id, -32602, &e.to_string());
+        if detail.item.deleted_at.is_some() {
+            return jsonrpc_err(req_id, -32002, &format!("Resource not found: {item_id}"));
+        }
+        if let Err(e) = state.ensure_item_accessible(&detail.item) {
+            return jsonrpc_err(req_id, -32003, &e.to_string());
         }
         let allowed = match state.allowed_folder_ids() {
             Ok(a) => a,
@@ -1233,43 +2038,74 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
         let dec = match decrypt_item_fields(
             &state.storage,
             state.vmk.as_ref(),
-            &item,
+            &detail.item,
             allowed.as_ref(),
         ) {
             Ok(d) => d,
-            Err(e) => return jsonrpc_err(req_id, -32602, &e.to_string()),
+            Err(e) => return jsonrpc_err(req_id, -32003, &e.to_string()),
         };
-        let mime = if item.mime_type.is_empty() {
-            item.kind.default_mime_type().to_string()
+        let mime = if detail.item.mime_type.is_empty() {
+            detail.item.kind.default_mime_type().to_string()
         } else {
-            item.mime_type.clone()
+            detail.item.mime_type.clone()
         };
+        let tag_names: Vec<String> = detail.tags.into_iter().map(|t| t.name).collect();
+        let payload = json!({
+            "id": detail.item.id,
+            "folder_id": detail.item.folder_id,
+            "kind": detail.item.kind,
+            "mime_type": mime,
+            "title": dec.title,
+            "content_inline": dec.content_inline,
+            "extracted_text": detail.item.extracted_text,
+            "blob_sha256": detail.item.blob_sha256,
+            "byte_size": detail.item.byte_size,
+            "metadata": detail.item.metadata,
+            "tags": tag_names,
+            "revision": detail.item.revision,
+            "updated_at": detail.item.updated_at
+        });
         return jsonrpc_ok(
             req_id,
             json!({
                 "contents": [{
                     "uri": uri,
-                    "mimeType": mime,
-                    "text": dec.content_inline.unwrap_or_default()
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
                 }]
             }),
         );
     }
 
     if let Some(folder_raw) = uri.strip_prefix("typica://folders/") {
-        let target_folder = if folder_raw == "root" {
-            None
+        if folder_raw.is_empty() || folder_raw.contains('/') {
+            return jsonrpc_err(req_id, -32002, &format!("Unknown resource URI: {uri}"));
+        }
+        let (folder_json, target_folder) = if folder_raw == "root" {
+            if let Err(e) = state.check_folder_scope(None) {
+                return jsonrpc_err(req_id, -32003, &e.to_string());
+            }
+            (Value::Null, None)
         } else {
             if let Err(e) = state.ensure_folder_accessible(Some(folder_raw)) {
-                return jsonrpc_err(req_id, -32602, &e.to_string());
+                return jsonrpc_err(req_id, -32003, &e.to_string());
             }
-            Some(folder_raw.to_string())
+            let Ok(Some(folder)) = state.storage.get_folder(folder_raw) else {
+                return jsonrpc_err(req_id, -32002, "Folder not found");
+            };
+            if folder.deleted_at.is_some() {
+                return jsonrpc_err(req_id, -32002, "Folder not found");
+            }
+            (
+                serde_json::to_value(folder).unwrap_or(Value::Null),
+                Some(folder_raw.to_string()),
+            )
         };
         let allowed = match state.allowed_folder_ids() {
             Ok(a) => a,
             Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
         };
-        let items = match list_all_items(
+        let mut items = match list_all_items(
             &state.storage,
             ItemFilter {
                 folder_id: target_folder,
@@ -1280,6 +2116,11 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
             Ok(list) => list,
             Err(e) => return jsonrpc_err(req_id, -32603, &e.to_string()),
         };
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         let mut payload = Vec::new();
         for item in items {
             match state.is_item_accessible_in_scope(
@@ -1295,240 +2136,123 @@ fn handle_resources_read(state: &McpState, req_id: Value, params: &Value) -> Val
             let title = decrypt_item_title_or_placeholder(state, &item, allowed.as_ref());
             payload.push(json!({
                 "id": item.id,
-                "title": title,
                 "kind": item.kind,
+                "mime_type": item.mime_type,
+                "title": title,
+                "byte_size": item.byte_size,
                 "folder_id": item.folder_id,
                 "revision": item.revision,
                 "updated_at": item.updated_at
             }));
+            if payload.len() >= 200 {
+                break;
+            }
         }
+        let body = json!({
+            "folder": folder_json,
+            "items": payload
+        });
         return jsonrpc_ok(
             req_id,
             json!({
                 "contents": [{
                     "uri": uri,
                     "mimeType": "application/json",
-                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    "text": serde_json::to_string_pretty(&body).unwrap_or_default()
                 }]
             }),
         );
     }
 
-    jsonrpc_err(req_id, -32602, &format!("Unknown resource URI: {uri}"))
+    jsonrpc_err(req_id, -32002, &format!("Unknown resource URI: {uri}"))
 }
 
 pub fn resource_definitions() -> Vec<Value> {
-    vec![json!({
-        "uri": "typica://recent",
-        "name": "Recent Items",
-        "description": "Recent non-deleted items sorted by updated_at",
-        "mimeType": "application/json"
-    })]
+    canonical_schema()["resources"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|r| {
+                    r.get("uri")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| !u.contains('{'))
+                })
+                .map(|r| {
+                    json!({
+                        "uri": r["uri"],
+                        "name": r["name"],
+                        "description": r["description"],
+                        "mimeType": r["mimeType"]
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn resource_template_definitions() -> Vec<Value> {
-    vec![
-        json!({
-            "uriTemplate": "typica://items/{id}",
-            "name": "Item",
-            "description": "Canonical item content and metadata",
-            "mimeType": "text/plain"
-        }),
-        json!({
-            "uriTemplate": "typica://folders/{id}",
-            "name": "Folder Items",
-            "description": "Items in a folder (use \"root\" for root)",
-            "mimeType": "application/json"
-        }),
-    ]
+    canonical_schema()["resourceTemplates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub fn tool_definitions() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "search_items",
-            "description": "Search notes, files, bookmarks, and structured documents",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "required": ["query"],
-                "properties": {
-                    "query": { "type": "string", "minLength": 1 },
-                    "mode": { "type": "string", "enum": ["hybrid", "fts", "semantic"], "default": "hybrid" },
-                    "kind": { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml", "image", "audio", "video", "file"] },
-                    "folder_id": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0 }
-                }
-            }
-        }),
-        json!({
-            "name": "get_item",
-            "description": "Get an item's metadata and text content slice with truncation notice if large",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id"],
-                "properties": {
-                    "item_id": { "type": "string" },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
-                    "max_chars": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16000 }
-                }
-            }
-        }),
-        json!({
-            "name": "read_item_slice",
-            "description": "Read a targeted slice of a structured or large document (JSONPath, XML XPath, JSONL filter/fields/lines, or line range)",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id"],
-                "properties": {
-                    "item_id": { "type": "string" },
-                    "jsonpath": { "type": "string" },
-                    "xpath": { "type": "string" },
-                    "lines": { "type": "string", "pattern": "^[0-9]*[:-]?[0-9]*$" },
-                    "fields": { "type": "array", "items": { "type": "string" } },
-                    "filter": { "type": "string" },
-                    "max_chars": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16000 }
-                }
-            }
-        }),
-        json!({
-            "name": "list_items",
-            "description": "List items filtered by folder, kind, tag, or status",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "folder_id": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "tag": { "type": "string" },
-                    "pinned": { "type": "boolean" },
-                    "archived": { "type": "boolean" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 },
-                    "offset": { "type": "integer", "minimum": 0, "default": 0 }
-                }
-            }
-        }),
-        json!({
-            "name": "list_folders",
-            "description": "List folders in the workspace or within a parent folder",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "parent_id": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "list_tags",
-            "description": "List tags in the workspace",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "create_item",
-            "description": "Create a new note or structured item",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-            "inputSchema": {
-                "type": "object",
-                "required": ["title"],
-                "properties": {
-                    "title": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["markdown", "plaintext", "link", "html", "json", "jsonl", "xml"], "default": "markdown" },
-                    "content": { "type": "string" },
-                    "folder_id": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "pinned": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
-            "name": "update_item",
-            "description": "Update an item by full replace, append, prepend, literal range replacement, or RFC 6902 JSON Patch",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id"],
-                "properties": {
-                    "item_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "content": { "type": "string" },
-                    "append": { "type": "string" },
-                    "prepend": { "type": "string" },
-                    "replace_range": {
-                        "type": "object",
-                        "required": ["old_text", "new_text"],
-                        "properties": {
-                            "old_text": { "type": "string" },
-                            "new_text": { "type": "string" }
-                        }
-                    },
-                    "json_patch": { "type": "array" },
-                    "folder_id": { "type": ["string", "null"] },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "pinned": { "type": "boolean" },
-                    "archived": { "type": "boolean" },
-                    "base_revision": { "type": "integer", "minimum": 1 }
-                }
-            }
-        }),
-        json!({
-            "name": "delete_item",
-            "description": "Soft-deletes a non-E2EE item (recoverable via UI/API; permanent deletion is disallowed via MCP).",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id"],
-                "properties": {
-                    "item_id": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "get_backlinks",
-            "description": "Get incoming backlinks and outgoing links for an item",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id"],
-                "properties": {
-                    "item_id": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "list_revisions",
-            "description": "List revision history snapshots for an item",
-            "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id"],
-                "properties": {
-                    "item_id": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "restore_revision",
-            "description": "Restore an item to a previous revision number",
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false },
-            "inputSchema": {
-                "type": "object",
-                "required": ["item_id", "revision"],
-                "properties": {
-                    "item_id": { "type": "string" },
-                    "revision": { "type": "integer", "minimum": 1 }
-                }
-            }
-        }),
-    ]
+    canonical_schema()["tools"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    json!({
+                        "name": t["name"],
+                        "description": t["description"],
+                        "inputSchema": t["inputSchema"],
+                        "annotations": t["annotations"]
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_iso_timestamp_ms;
+
+    #[test]
+    fn parse_iso_timestamp_ms_preserves_fractional_seconds_and_offsets() {
+        let base = 1_767_225_600_000_i64;
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00Z"), Some(base));
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.000Z"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.5Z"),
+            Some(base + 500)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.05Z"),
+            Some(base + 50)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.999Z"),
+            Some(base + 999)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.123456Z"),
+            Some(base + 123)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T02:00:00.999+02:00"),
+            Some(base + 999)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2025-12-31T18:30:00.250-05:30"),
+            Some(base + 250)
+        );
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00.abcZ"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00+25:00"), None);
+    }
 }
