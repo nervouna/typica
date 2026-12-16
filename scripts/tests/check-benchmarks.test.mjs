@@ -102,9 +102,12 @@ test("runBenchmarks passes across all five platforms when measurements are under
     runStep: (cmd, args, cwd) => {
       calls.push({ cmd, args, cwd });
       if (cmd === "cargo") {
+        const isLinux = cwd.endsWith("linux");
         return {
           status: 0,
-          stdout: "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+          stdout: isLinux
+            ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=3.80\n"
+            : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
           stderr: "",
           durationMs: 12,
         };
@@ -146,6 +149,7 @@ test("runBenchmarks passes across all five platforms when measurements are under
   assert.equal(summary.platforms.android.status, "passed");
   assert.equal(summary.platforms.android.measuredMs, 14.5);
   assert.equal(summary.platforms.linux.status, "passed");
+  assert.equal(summary.platforms.linux.measuredMs, 3.8);
   assert.equal(summary.platforms.windows.status, "passed");
   assert.ok(calls.some((c) => c.cmd === "sh" && c.args.includes("scripts/build-rust-ffi.sh")));
   assert.ok(calls.some((c) => c.cmd === "sh" && c.args.includes("--host-only")));
@@ -168,7 +172,7 @@ test("runBenchmarks skips unavailable toolchains cleanly without failing", () =>
     ...fakeFs,
     commandExists: (cmd) => cmd === "cargo" || cmd === "swift",
     supportsMinDotnet: () => false,
-    runStep: (cmd) => {
+    runStep: (cmd, _args, cwd) => {
       if (cmd === "swift") {
         return {
           status: 0,
@@ -179,7 +183,9 @@ test("runBenchmarks skips unavailable toolchains cleanly without failing", () =>
       }
       return {
         status: 0,
-        stdout: "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        stdout: cwd.endsWith("linux")
+          ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=4.10\n"
+          : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
         stderr: "",
         durationMs: 25,
       };
@@ -211,7 +217,7 @@ test("runBenchmarks fails when measured latency meets or exceeds 80 ms", () => {
     ...fakeFs,
     commandExists: (cmd) => cmd === "cargo" || cmd === "swift",
     supportsMinDotnet: () => false,
-    runStep: (cmd) => {
+    runStep: (cmd, _args, cwd) => {
       if (cmd === "swift") {
         return {
           status: 0,
@@ -222,7 +228,9 @@ test("runBenchmarks fails when measured latency meets or exceeds 80 ms", () => {
       }
       return {
         status: 0,
-        stdout: "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        stdout: cwd.endsWith("linux")
+          ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=5.20\n"
+          : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
         stderr: "",
         durationMs: 25,
       };
@@ -281,4 +289,44 @@ test("runBenchmarks fails when Apple omits MEASURED_COLD_START_MS or cargo runs 
   assert.equal(summary.platforms.core.status, "failed");
   assert.equal(summary.platforms.apple.status, "failed");
   assert.equal(summary.platforms.linux.status, "failed");
+});
+
+test("runBenchmarks fails when Linux or Android omits MEASURED_COLD_START_MS", () => {
+  const root = "/repo";
+  const fakeFs = makeFakeFs([
+    "/repo/android/settings.gradle.kts",
+    "/repo/android/gradlew",
+    "/repo/linux/Cargo.toml",
+    "/fake/android-sdk",
+  ]);
+  const summary = runBenchmarks({
+    root,
+    platform: "linux",
+    env: { ANDROID_HOME: "/fake/android-sdk" },
+    ...fakeFs,
+    commandExists: (cmd) => cmd === "cargo",
+    supportsMinDotnet: () => false,
+    runStep: (cmd) => {
+      if (cmd.endsWith("gradlew")) {
+        return {
+          status: 0,
+          stdout: "BUILD SUCCESSFUL\n",
+          stderr: "",
+          durationMs: 300,
+        };
+      }
+      return {
+        status: 0,
+        stdout: "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        stderr: "",
+        durationMs: 25,
+      };
+    },
+  });
+
+  assert.equal(summary.ok, false);
+  assert.equal(summary.platforms.linux.status, "failed");
+  assert.match(summary.platforms.linux.reason, /MEASURED_COLD_START_MS/);
+  assert.equal(summary.platforms.android.status, "failed");
+  assert.match(summary.platforms.android.reason, /MEASURED_COLD_START_MS/);
 });

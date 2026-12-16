@@ -67,6 +67,15 @@ fn cold_start_hydration_and_filtering_work() {
     let mut reopened =
         LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("reopen");
     let snapshot = reopened.bootstrap_cold_start(50).expect("cold start");
+    println!(
+        "MEASURED_COLD_START_MS={:.2}",
+        snapshot.cold_start_latency_ms
+    );
+    assert!(
+        snapshot.cold_start_latency_ms < 80.0,
+        "cold start took {:.2} ms, exceeding 80 ms budget",
+        snapshot.cold_start_latency_ms
+    );
 
     assert_eq!(
         snapshot.last_open_item_id.as_deref(),

@@ -351,7 +351,7 @@ function runAndroidBenchmark({
     step,
     budgetMs,
     command,
-    requireMeasured: false,
+    requireMeasured: true,
   });
   result.durationMs += prepDuration;
   return result;
@@ -379,7 +379,7 @@ function runLinuxBenchmark({ root, budgetMs, fileExists, commandExists, runStep 
     step,
     budgetMs,
     command,
-    requireMeasured: false,
+    requireMeasured: true,
     parseTestSummary: parseCargoTestSummary,
   });
 }

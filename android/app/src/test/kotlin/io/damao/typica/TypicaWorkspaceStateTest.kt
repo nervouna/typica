@@ -46,7 +46,9 @@ class TypicaWorkspaceStateTest {
             state.bootstrapColdStart()
 
             val ui = state.uiState.value
-            assertNotNull(ui.coldStartLatencyMs)
+            val latencyMs = requireNotNull(ui.coldStartLatencyMs)
+            println("MEASURED_COLD_START_MS=${"%.2f".format(java.util.Locale.US, latencyMs)}")
+            assertTrue("Cold start took $latencyMs ms, exceeding 80 ms budget", latencyMs < 80.0)
             assertEquals(createdId, ui.selectedItemId)
             assertEquals("Cold Start Spec", ui.editorDraft.title)
             assertEquals("Offline SQLite snapshot hydration", ui.editorDraft.content)
