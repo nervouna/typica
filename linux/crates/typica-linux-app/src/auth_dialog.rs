@@ -273,12 +273,15 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
-        logout_btn.connect_clicked(move |_| match ctx_ref.borrow_mut().logout() {
-            Ok(()) => {
-                banner_ref.set_text("Signed out and cleared bearer token from keyring.");
-                cb();
+        logout_btn.connect_clicked(move |_| {
+            let res = ctx_ref.borrow_mut().logout();
+            match res {
+                Ok(()) => {
+                    banner_ref.set_text("Signed out and cleared bearer token from keyring.");
+                    cb();
+                }
+                Err(err) => banner_ref.set_text(&format!("Logout failed: {err}")),
             }
-            Err(err) => banner_ref.set_text(&format!("Logout failed: {err}")),
         });
     }
 
@@ -289,7 +292,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let p1 = pin_row.clone();
         let p2 = pin_confirm_row.clone();
         set_pin_btn.connect_clicked(move |_| {
-            match ctx_ref.borrow_mut().set_pin(&p1.text(), &p2.text()) {
+            let res = ctx_ref.borrow_mut().set_pin(&p1.text(), &p2.text());
+            match res {
                 Ok(()) => {
                     p1.set_text("");
                     p2.set_text("");
@@ -306,12 +310,15 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
         let dlg = dialog.clone();
-        lock_app_btn.connect_clicked(move |_| match ctx_ref.borrow_mut().lock_app() {
-            Ok(()) => {
-                dlg.close();
-                cb();
+        lock_app_btn.connect_clicked(move |_| {
+            let res = ctx_ref.borrow_mut().lock_app();
+            match res {
+                Ok(()) => {
+                    dlg.close();
+                    cb();
+                }
+                Err(err) => banner_ref.set_text(&format!("Cannot lock workspace: {err}")),
             }
-            Err(err) => banner_ref.set_text(&format!("Cannot lock workspace: {err}")),
         });
     }
 
@@ -323,7 +330,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let p2 = vault_confirm_row.clone();
         let rec_buf = recovery_output_buf.clone();
         setup_vault_btn.connect_clicked(move |_| {
-            match ctx_ref.borrow_mut().setup_vault(&p1.text(), &p2.text()) {
+            let res = ctx_ref.borrow_mut().setup_vault(&p1.text(), &p2.text());
+            match res {
                 Ok(recovery_info) => {
                     rec_buf.set_text(&recovery_info);
                     banner_ref.set_text("Privacy Vault created. Save your recovery key!");
@@ -340,7 +348,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let banner_ref = banner.clone();
         let pass_ref = vault_pass_row.clone();
         unlock_vault_btn.connect_clicked(move |_| {
-            match ctx_ref.borrow_mut().unlock_vault(&pass_ref.text()) {
+            let res = ctx_ref.borrow_mut().unlock_vault(&pass_ref.text());
+            match res {
                 Ok(true) => {
                     banner_ref.set_text("Privacy Vault unlocked.");
                     cb();
@@ -356,7 +365,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
         keyring_unlock_btn.connect_clicked(move |_| {
-            match ctx_ref.borrow_mut().unlock_vault_keyring() {
+            let res = ctx_ref.borrow_mut().unlock_vault_keyring();
+            match res {
                 Ok(true) => {
                     banner_ref.set_text("Privacy Vault unlocked via Secret Service keyring.");
                     cb();
@@ -372,7 +382,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let banner_ref = banner.clone();
         let pass_ref = vault_pass_row.clone();
         save_keyring_btn.connect_clicked(move |_| {
-            match ctx_ref.borrow_mut().store_vault_keyring(&pass_ref.text()) {
+            let res = ctx_ref.borrow_mut().store_vault_keyring(&pass_ref.text());
+            match res {
                 Ok(()) => banner_ref.set_text("Saved vault passphrase to Secret Service keyring."),
                 Err(err) => banner_ref.set_text(&format!("Keyring save failed: {err}")),
             }
@@ -383,12 +394,15 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
-        lock_vault_btn.connect_clicked(move |_| match ctx_ref.borrow_mut().lock_vault() {
-            Ok(()) => {
-                banner_ref.set_text("Privacy Vault locked & memory redacted.");
-                cb();
+        lock_vault_btn.connect_clicked(move |_| {
+            let res = ctx_ref.borrow_mut().lock_vault();
+            match res {
+                Ok(()) => {
+                    banner_ref.set_text("Privacy Vault locked & memory redacted.");
+                    cb();
+                }
+                Err(err) => banner_ref.set_text(&format!("Lock vault failed: {err}")),
             }
-            Err(err) => banner_ref.set_text(&format!("Lock vault failed: {err}")),
         });
     }
 
@@ -400,10 +414,10 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let pass_ref = vault_pass_row.clone();
         let rec_buf = recovery_output_buf;
         recover_vault_btn.connect_clicked(move |_| {
-            match ctx_ref
+            let res = ctx_ref
                 .borrow_mut()
-                .recover_vault(&rec_in.text(), &pass_ref.text())
-            {
+                .recover_vault(&rec_in.text(), &pass_ref.text());
+            match res {
                 Ok(new_recovery) => {
                     rec_buf.set_text(&new_recovery);
                     banner_ref.set_text("Vault recovered & passphrase rotated!");

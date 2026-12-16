@@ -1,12 +1,17 @@
+use serde_json::json;
 use std::sync::Arc;
 use tempfile::TempDir;
+use typica_crypto::{derive_vault_master_key, encrypt_inline_item};
 use typica_linux_core::{
     EndpointValidator, HtmlSanitizer, HtmlViewerModel, InMemoryKeyring, JsonTreeModel,
     JsonlFilterOperator, JsonlTableModel, LinkViewerModel, LinuxCoreError, LinuxWorkspaceState,
     MarkdownDecoratorPlan, MarkdownTagKind, PinRateLimitPolicy, SecretKeyring, ThemeStudioDraft,
     XmlTreeModel, generate_gtk_css,
 };
-use typica_model::ItemKind;
+use typica_model::{
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
+};
+use typica_storage::Storage;
 use typica_theme::light_preset;
 
 fn make_workspace() -> (TempDir, LinuxWorkspaceState) {
@@ -273,4 +278,111 @@ fn vault_recovery_key_and_theme_studio_config_sync_work() {
     assert!(css.contains("font-size: 19.0pt;"));
     assert!(css.contains("line-height: 1.65;"));
     assert!(ws.list_custom_themes().expect("list custom").len() == 1);
+}
+
+#[test]
+fn vault_recovery_rekeys_encrypted_conflict_copy_with_own_aad() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    let setup = ws
+        .setup_vault_with_recovery("initial-passphrase-99")
+        .expect("setup vault");
+    let orig = ws
+        .create_item(typica_linux_core::LinuxItemCreate {
+            title: "Original Vault Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Original secret body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create orig");
+    ws.lock_vault().expect("lock vault");
+
+    let old_vmk = derive_vault_master_key("initial-passphrase-99", &setup.vault_kdf_salt)
+        .expect("derive old vmk");
+    let enc_conflict = encrypt_inline_item(
+        &old_vmk,
+        "vk_1",
+        &orig.item.id,
+        "Conflict Copy Title",
+        Some("Conflict Copy Body Payload"),
+    )
+    .expect("encrypt conflict copy");
+    let mut conflict_meta = enc_conflict.encryption_meta.clone();
+    conflict_meta.source_item_id = Some(orig.item.id.clone());
+    let conflict_id = "01JCONFLICTCOPY00000000001".to_string();
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(conflict_id.clone()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_conflict.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": orig.item.id })),
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_meta).expect("meta json")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1000,
+        )
+        .expect("insert conflict copy");
+
+    let mnemonic = setup.recovery_words.join(" ");
+    ws.recover_vault_with_recovery_key(&mnemonic, "rotated-passphrase-100")
+        .expect("recover vault");
+
+    let recovered_conflict = ws
+        .get_item(&conflict_id)
+        .expect("get conflict item")
+        .expect("conflict exists");
+    assert_eq!(recovered_conflict.item.title, "Conflict Copy Title");
+    assert_eq!(
+        recovered_conflict.item.content_inline.as_deref(),
+        Some("Conflict Copy Body Payload")
+    );
+    assert!(!recovered_conflict.decryption_locked);
+
+    let stored_conflict = storage
+        .get_item(&conflict_id)
+        .expect("get stored conflict")
+        .expect("stored exists");
+    assert!(
+        stored_conflict
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id"))
+            .is_none()
+    );
+
+    ws.lock_vault().expect("lock vault");
+    assert!(
+        ws.unlock_vault("rotated-passphrase-100")
+            .expect("unlock with rotated passphrase")
+    );
+    let after_reunlock = ws
+        .get_item(&conflict_id)
+        .expect("get after reunlock")
+        .expect("exists after reunlock");
+    assert_eq!(after_reunlock.item.title, "Conflict Copy Title");
+    assert_eq!(
+        after_reunlock.item.content_inline.as_deref(),
+        Some("Conflict Copy Body Payload")
+    );
 }

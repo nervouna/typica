@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
     DecryptedItemData, EncryptedItemData, KdfParams, RecoveryKey, VaultMasterKey,
-    decrypt_inline_item, derive_vault_master_key, encrypt_inline_item, hash_pin,
-    setup_vault_credentials, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
-    verify_vault_key_check, wrap_dek,
+    decrypt_conflict_copy_inline_item, decrypt_inline_item, derive_vault_master_key,
+    encrypt_inline_item, hash_pin, setup_vault_credentials, unwrap_dek,
+    unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check, wrap_dek,
 };
 use typica_formats::{MarkdownDocument, extract_links_from_text};
 use typica_keymap::KeymapMode;
@@ -1449,47 +1449,78 @@ impl LinuxWorkspaceState {
 
         let new_bundle = setup_vault_credentials(new_passphrase, KdfParams::interactive())?;
         let ts = now_ms();
-        let all_items = self.list_all_items(ItemFilter {
-            include_deleted: true,
-            ..Default::default()
-        })?;
+        let all_items = self.list_all_items(ItemFilter::default())?;
         for item in all_items {
-            if item.encryption_mode != EncryptionMode::E2eeV1 {
+            if item.deleted_at.is_some() || item.encryption_mode != EncryptionMode::E2eeV1 {
                 continue;
             }
             let Some(meta_val) = item.encryption_meta.as_ref() else {
                 continue;
             };
             let mut meta: typica_crypto::EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-            let aad_id = meta.source_item_id.as_deref().unwrap_or(&item.id);
-            if let Ok(dek) = unwrap_dek(&old_vmk, &meta.wrapped_dek, aad_id) {
-                meta.wrapped_dek = wrap_dek(&new_bundle.vmk, &dek, &item.id)?;
-                meta.source_item_id = None;
-                let next_meta = serde_json::to_value(&meta)?;
-                let updated = self.storage.patch_item(
-                    &item.id,
-                    ItemPatch {
-                        base_revision: item.revision,
-                        folder_id: None,
-                        kind: None,
-                        mime_type: None,
-                        title: None,
-                        content_inline: None,
-                        blob_sha256: None,
-                        metadata: None,
-                        extracted_text: None,
-                        encryption_mode: None,
-                        encryption_meta: Some(Some(next_meta)),
-                        ai_index_status: None,
-                        pinned: None,
-                        tags: None,
-                        tag_ids: None,
-                    },
-                    "owner",
-                    ts,
-                )?;
-                self.enqueue_item_upsert(&updated, Some(item.revision), ts)?;
-            }
+            let (next_content, next_meta) = match meta.source_item_id.as_deref() {
+                Some(src) if src != item.id => {
+                    if item.blob_sha256.is_some()
+                        || self
+                            .storage
+                            .authorize_e2ee_source_item(&item, src, None)
+                            .is_err()
+                    {
+                        continue;
+                    }
+                    let Ok(decrypted) = decrypt_conflict_copy_inline_item(
+                        &old_vmk,
+                        &item.id,
+                        src,
+                        item.content_inline.as_deref(),
+                        &meta,
+                    ) else {
+                        continue;
+                    };
+                    let reencrypted = encrypt_inline_item(
+                        &new_bundle.vmk,
+                        &meta.key_id,
+                        &item.id,
+                        &decrypted.title,
+                        decrypted.content_inline.as_deref(),
+                    )?;
+                    (
+                        Some(reencrypted.content_inline),
+                        serde_json::to_value(&reencrypted.encryption_meta)?,
+                    )
+                }
+                _ => {
+                    let Ok(dek) = unwrap_dek(&old_vmk, &meta.wrapped_dek, &item.id) else {
+                        continue;
+                    };
+                    meta.wrapped_dek = wrap_dek(&new_bundle.vmk, &dek, &item.id)?;
+                    meta.source_item_id = None;
+                    (None, serde_json::to_value(&meta)?)
+                }
+            };
+            let updated = self.storage.patch_item(
+                &item.id,
+                ItemPatch {
+                    base_revision: item.revision,
+                    folder_id: None,
+                    kind: None,
+                    mime_type: None,
+                    title: None,
+                    content_inline: next_content,
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: None,
+                    encryption_meta: Some(Some(next_meta)),
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                ts,
+            )?;
+            self.enqueue_item_upsert(&updated, Some(item.revision), ts)?;
         }
 
         let recovery_words: Vec<String> = new_bundle

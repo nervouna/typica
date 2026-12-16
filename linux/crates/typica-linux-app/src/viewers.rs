@@ -876,8 +876,11 @@ impl MultiFormatViewerPane {
                 let text = buf_ref
                     .text(&buf_ref.start_iter(), &buf_ref.end_iter(), false)
                     .to_string();
-                let mut guard = model_ref.borrow_mut();
-                if let Some(pretty) = guard.format_source(&text, true) {
+                let formatted = {
+                    let mut guard = model_ref.borrow_mut();
+                    guard.format_source(&text, true)
+                };
+                if let Some(pretty) = formatted {
                     buf_ref.set_text(&pretty);
                     status_ref.set_text("Formatted JSON");
                 }
@@ -892,15 +895,16 @@ impl MultiFormatViewerPane {
                 let text = buf_ref
                     .text(&buf_ref.start_iter(), &buf_ref.end_iter(), false)
                     .to_string();
-                let mut guard = model_ref.borrow_mut();
-                guard.jsonpath_query = q_entry.text().to_string();
-                guard.evaluate_query(&text);
-                q_res.set_text(
+                let out = {
+                    let mut guard = model_ref.borrow_mut();
+                    guard.jsonpath_query = q_entry.text().to_string();
+                    guard.evaluate_query(&text);
                     guard
                         .jsonpath_error
-                        .as_deref()
-                        .unwrap_or(&guard.jsonpath_result),
-                );
+                        .clone()
+                        .unwrap_or_else(|| guard.jsonpath_result.clone())
+                };
+                q_res.set_text(&out);
             });
         }
         {
@@ -1032,13 +1036,14 @@ impl MultiFormatViewerPane {
                 let text = buf_ref
                     .text(&buf_ref.start_iter(), &buf_ref.end_iter(), false)
                     .to_string();
-                let mut m = model_ref.borrow_mut();
-                m.xpath_query = x_entry.text().to_string();
-                m.evaluate_xpath(&text);
-                let out = m
-                    .xpath_error
-                    .clone()
-                    .unwrap_or_else(|| m.xpath_results.join("\n"));
+                let out = {
+                    let mut m = model_ref.borrow_mut();
+                    m.xpath_query = x_entry.text().to_string();
+                    m.evaluate_xpath(&text);
+                    m.xpath_error
+                        .clone()
+                        .unwrap_or_else(|| m.xpath_results.join("\n"))
+                };
                 x_res.set_text(&out);
             });
         }

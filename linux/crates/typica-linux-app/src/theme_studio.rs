@@ -253,28 +253,31 @@ pub fn present_theme_studio<FP, FS, FR>(
             if sync_flag.get() {
                 return;
             }
-            let mut d = draft_rc.borrow_mut();
-            d.id = id_row.text().to_string();
-            d.name = name_row.text().to_string();
-            d.typography.prose_font = prose_row.text().to_string();
-            d.typography.ui_font = ui_row.text().to_string();
-            d.typography.mono_font = mono_row.text().to_string();
-            d.typography.cjk_fallback_font = cjk_row.text().to_string();
-            d.typography.font_size = size_row.value();
-            d.typography.line_height_multiple = line_height_row.value();
-            d.typography.paragraph_spacing = para_row.value();
-            d.typography.letter_spacing = letter_row.value();
-            d.typography.max_line_width_chars =
-                measure_row.value().round().clamp(20.0, 240.0) as u32;
-            d.typography.cjk_latin_auto_spacing = cjk_spacing_row.is_active();
-            d.semantic.bg_primary = bg_row.text().to_string();
-            d.semantic.fg_primary = fg_row.text().to_string();
-            d.semantic.accent = accent_row.text().to_string();
-            d.syntax.heading = heading_row.text().to_string();
-            d.syntax.link = link_row.text().to_string();
-            d.syntax.code = code_row.text().to_string();
+            let resolved_res = {
+                let mut d = draft_rc.borrow_mut();
+                d.id = id_row.text().to_string();
+                d.name = name_row.text().to_string();
+                d.typography.prose_font = prose_row.text().to_string();
+                d.typography.ui_font = ui_row.text().to_string();
+                d.typography.mono_font = mono_row.text().to_string();
+                d.typography.cjk_fallback_font = cjk_row.text().to_string();
+                d.typography.font_size = size_row.value();
+                d.typography.line_height_multiple = line_height_row.value();
+                d.typography.paragraph_spacing = para_row.value();
+                d.typography.letter_spacing = letter_row.value();
+                d.typography.max_line_width_chars =
+                    measure_row.value().round().clamp(20.0, 240.0) as u32;
+                d.typography.cjk_latin_auto_spacing = cjk_spacing_row.is_active();
+                d.semantic.bg_primary = bg_row.text().to_string();
+                d.semantic.fg_primary = fg_row.text().to_string();
+                d.semantic.accent = accent_row.text().to_string();
+                d.syntax.heading = heading_row.text().to_string();
+                d.syntax.link = link_row.text().to_string();
+                d.syntax.code = code_row.text().to_string();
+                d.resolve()
+            };
 
-            match d.resolve() {
+            match resolved_res {
                 Ok(resolved) => {
                     css_preview_buf.set_text(&generate_gtk_css(&resolved));
                     status_label.set_text("Live preview active");
