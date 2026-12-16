@@ -1,0 +1,359 @@
+package io.damao.typica
+
+import io.damao.typica.data.TypicaRepository
+import io.damao.typica.state.AdaptiveLayoutMode
+import io.damao.typica.state.TypicaWorkspaceState
+import io.damao.typica.state.WindowGeometry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import uniffi.typica_ffi.FfiItemKind
+import java.io.File
+
+class TypicaWorkspaceStateTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun coldStartHydratesPersistedWorkspaceWithoutNetwork() {
+        val root = tempFolder.newFolder("workspace")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        var createdId: String
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            val folder = repo.createFolder("Projects")
+            val item = repo.createItem(
+                title = "Cold Start Spec",
+                content = "Offline SQLite snapshot hydration",
+                kind = FfiItemKind.MARKDOWN,
+                folderId = folder.id,
+                tagNames = listOf("android", "architecture"),
+                pinned = true,
+            )
+            createdId = item.item.id
+            repo.setLastOpenItemId(createdId)
+        }
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val ui = state.uiState.value
+            assertNotNull(ui.coldStartLatencyMs)
+            assertEquals(createdId, ui.selectedItemId)
+            assertEquals("Cold Start Spec", ui.editorDraft.title)
+            assertEquals("Offline SQLite snapshot hydration", ui.editorDraft.content)
+            assertEquals(1, ui.folders.size)
+            assertEquals("Projects", ui.folders.first().name)
+            assertEquals(2, ui.tags.size)
+            assertEquals(1, ui.items.size)
+            assertNotNull(ui.activeTheme)
+            assertTrue(ui.themePresets.isNotEmpty())
+            assertTrue(ui.commands.isNotEmpty())
+            assertTrue(ui.outboxPending > 0uL)
+        }
+    }
+
+    @Test
+    fun folderTagPinnedKindFiltersAndSearchWorkEndToEnd() {
+        val blobsDir = tempFolder.newFolder("blobs-filter").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val workFolder = state.createFolder("Work")
+            requireNotNull(workFolder)
+            val personalFolder = state.createFolder("Personal")
+            requireNotNull(personalFolder)
+
+            state.createNote(
+                title = "Compose Architecture",
+                content = "WindowInfoTracker foldable layout",
+                kind = FfiItemKind.MARKDOWN,
+                folderId = workFolder.id,
+                tagNames = listOf("compose"),
+                pinned = true,
+            )
+            state.createNote(
+                title = "Config Payload",
+                content = "{\"theme\":\"dark\"}",
+                kind = FfiItemKind.JSON,
+                folderId = personalFolder.id,
+                tagNames = listOf("config"),
+                pinned = false,
+            )
+
+            state.selectFolder(workFolder.id)
+            assertEquals(1, state.uiState.value.items.size)
+            assertEquals("Compose Architecture", state.uiState.value.items.first().title)
+
+            state.selectTag("config")
+            assertEquals(1, state.uiState.value.items.size)
+            assertEquals("Config Payload", state.uiState.value.items.first().title)
+
+            state.selectPinnedOnly()
+            assertEquals(1, state.uiState.value.items.size)
+            assertEquals("Compose Architecture", state.uiState.value.items.first().title)
+
+            state.selectFolder(null)
+            state.selectKindFilter(FfiItemKind.JSON)
+            assertEquals(1, state.uiState.value.items.size)
+            assertEquals(FfiItemKind.JSON, state.uiState.value.items.first().kind)
+
+            state.selectKindFilter(null)
+            state.updateSearchQuery("WindowInfoTracker")
+            assertEquals(1, state.uiState.value.searchHits.size)
+            assertEquals("Compose Architecture", state.uiState.value.searchHits.first().title)
+
+            state.updateCommandPaletteQuery("inspector")
+            assertTrue(state.filteredCommands().any { it.id == "nav.toggle_inspector" })
+            state.dispatchCommand("nav.toggle_inspector")
+            assertTrue(state.uiState.value.isInspectorVisible)
+            assertEquals("nav.toggle_inspector", state.uiState.value.lastDispatchedCommandId)
+        }
+    }
+
+    @Test
+    fun selectItemAndCreateNoteAbortAndPreserveDirtyDraftAndErrorWhenSaveFails() {
+        val blobsDir = tempFolder.newFolder("blobs-save-fail").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val first = state.createNote(title = "First Note", content = "Initial body")
+            val second = state.createNote(title = "Second Note", content = "Second body")
+            requireNotNull(first)
+            requireNotNull(second)
+
+            state.selectItem(first.item.id)
+            assertEquals(first.item.id, state.uiState.value.selectedItemId)
+
+            repo.patchItem(
+                id = first.item.id,
+                baseRevision = first.item.revision,
+                title = "Conflicting External Update",
+            )
+
+            state.updateEditorTitle("Dirty Unsaved Title")
+            state.updateEditorContent(
+                content = "Dirty Unsaved Content",
+                selectionStart = 5,
+                selectionEnd = 10,
+            )
+            assertTrue(state.uiState.value.editorDraft.isDirty)
+
+            state.selectItem(second.item.id)
+            val afterSelectFail = state.uiState.value
+            assertEquals(first.item.id, afterSelectFail.selectedItemId)
+            assertEquals(first.item.id, afterSelectFail.selectedItemDetail?.item?.id)
+            assertEquals("Dirty Unsaved Title", afterSelectFail.editorDraft.title)
+            assertEquals("Dirty Unsaved Content", afterSelectFail.editorDraft.content)
+            assertTrue(afterSelectFail.editorDraft.isDirty)
+            assertNotNull(afterSelectFail.lastError)
+
+            val savedErrorBeforeCreate = afterSelectFail.lastError
+            val created = state.createNote(title = "Should Not Be Created", content = "Noop")
+            assertNull(created)
+
+            val afterCreateFail = state.uiState.value
+            assertEquals(first.item.id, afterCreateFail.selectedItemId)
+            assertEquals("Dirty Unsaved Title", afterCreateFail.editorDraft.title)
+            assertEquals("Dirty Unsaved Content", afterCreateFail.editorDraft.content)
+            assertTrue(afterCreateFail.editorDraft.isDirty)
+            assertEquals(savedErrorBeforeCreate, afterCreateFail.lastError)
+            assertFalse(repo.listItems(limit = 50u).any { it.title == "Should Not Be Created" })
+        }
+    }
+
+    @Test
+    fun editorDraftPreservesImeCompositionAcrossEditsAndResetsOnSwitch() {
+        val blobsDir = tempFolder.newFolder("blobs-ime").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val first = state.createNote(title = "IME Note", content = "")
+            val second = state.createNote(title = "Other Note", content = "Existing")
+            requireNotNull(first)
+            requireNotNull(second)
+
+            state.selectItem(first.item.id)
+            assertNull(state.uiState.value.editorDraft.compositionStart)
+            assertNull(state.uiState.value.editorDraft.compositionEnd)
+
+            state.updateEditorContent(
+                content = "ni",
+                selectionStart = 2,
+                selectionEnd = 2,
+                compositionStart = 0,
+                compositionEnd = 2,
+            )
+            val composing = state.uiState.value.editorDraft
+            assertEquals(0, composing.compositionStart)
+            assertEquals(2, composing.compositionEnd)
+
+            assertTrue(state.saveCurrentDraft())
+            val afterSave = state.uiState.value.editorDraft
+            assertEquals(0, afterSave.compositionStart)
+            assertEquals(2, afterSave.compositionEnd)
+
+            state.selectItem(second.item.id)
+            val afterSwitch = state.uiState.value.editorDraft
+            assertEquals(second.item.id, afterSwitch.itemId)
+            assertNull(afterSwitch.compositionStart)
+            assertNull(afterSwitch.compositionEnd)
+        }
+    }
+
+    @Test
+    fun tagFilteringFindsTaggedItemsBeyondFirstHundredUnfilteredItems() {
+        val blobsDir = tempFolder.newFolder("blobs-tag-paging").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val expectedIds = mutableSetOf<String>()
+            for (idx in 1..3) {
+                val tagged = repo.createItem(
+                    title = "Tagged Beyond Page $idx",
+                    content = "Body $idx",
+                    tagNames = listOf("beyond-page"),
+                )
+                expectedIds.add(tagged.item.id)
+            }
+            for (idx in 1..110) {
+                repo.createItem(
+                    title = "Unfiltered Spacer $idx",
+                    content = "Spacer $idx",
+                    pinned = true,
+                )
+            }
+
+            val firstPage = repo.listItems(limit = 100u)
+            assertEquals(100, firstPage.size)
+            assertTrue(firstPage.none { it.id in expectedIds })
+
+            val repoTagged = repo.listItemsByTag("beyond-page")
+            assertEquals(expectedIds, repoTagged.map { it.id }.toSet())
+
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+            state.selectTag("beyond-page")
+            assertEquals(expectedIds, state.uiState.value.items.map { it.id }.toSet())
+        }
+    }
+
+    @Test
+    fun mediumModeCollapsesSidebarOnSelectOrCreateAndAllowsToggleWithSelection() {
+        val blobsDir = tempFolder.newFolder("blobs-medium-sidebar").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+            state.updateWindowGeometry(WindowGeometry(widthDp = 760, heightDp = 900))
+            assertEquals(AdaptiveLayoutMode.MEDIUM, state.uiState.value.layoutMode)
+            assertTrue(state.uiState.value.isSidebarVisible)
+
+            val first = state.createNote(title = "Medium First", content = "One")
+            val second = state.createNote(title = "Medium Second", content = "Two")
+            requireNotNull(first)
+            requireNotNull(second)
+            assertFalse(state.uiState.value.isSidebarVisible)
+
+            state.toggleSidebar()
+            assertTrue(state.uiState.value.isSidebarVisible)
+
+            state.selectItem(first.item.id)
+            assertEquals(first.item.id, state.uiState.value.selectedItemId)
+            assertFalse(state.uiState.value.isSidebarVisible)
+
+            state.toggleSidebar()
+            assertTrue(state.uiState.value.isSidebarVisible)
+
+            state.selectItem(first.item.id)
+            assertFalse(state.uiState.value.isSidebarVisible)
+        }
+    }
+
+    @Test
+    fun activeSearchHitsRefreshWhenChangingScopeOrKindFilter() {
+        val blobsDir = tempFolder.newFolder("blobs-search-refresh").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val workFolder = state.createFolder("Work")
+            val personalFolder = state.createFolder("Personal")
+            requireNotNull(workFolder)
+            requireNotNull(personalFolder)
+
+            val workMarkdown = state.createNote(
+                title = "Work Markdown Spec",
+                content = "syncprotocol details",
+                kind = FfiItemKind.MARKDOWN,
+                folderId = workFolder.id,
+                tagNames = listOf("alpha"),
+                pinned = true,
+            )
+            val workJson = state.createNote(
+                title = "Work Json Payload",
+                content = "{\"topic\":\"syncprotocol\"}",
+                kind = FfiItemKind.JSON,
+                folderId = workFolder.id,
+                tagNames = listOf("beta"),
+                pinned = false,
+            )
+            val personalMarkdown = state.createNote(
+                title = "Personal Markdown Note",
+                content = "syncprotocol personal",
+                kind = FfiItemKind.MARKDOWN,
+                folderId = personalFolder.id,
+                tagNames = listOf("alpha"),
+                pinned = false,
+            )
+            requireNotNull(workMarkdown)
+            requireNotNull(workJson)
+            requireNotNull(personalMarkdown)
+
+            state.updateSearchQuery("syncprotocol")
+            assertEquals(
+                setOf(workMarkdown.item.id, workJson.item.id, personalMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId }.toSet(),
+            )
+
+            state.selectKindFilter(FfiItemKind.JSON)
+            assertEquals(
+                listOf(workJson.item.id),
+                state.uiState.value.searchHits.map { it.itemId },
+            )
+
+            state.selectKindFilter(null)
+            state.selectFolder(workFolder.id)
+            assertEquals(
+                setOf(workMarkdown.item.id, workJson.item.id),
+                state.uiState.value.searchHits.map { it.itemId }.toSet(),
+            )
+
+            state.selectFolder(personalFolder.id)
+            assertEquals(
+                listOf(personalMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId },
+            )
+
+            state.selectTag("alpha")
+            assertEquals(
+                setOf(workMarkdown.item.id, personalMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId }.toSet(),
+            )
+
+            state.selectPinnedOnly()
+            assertEquals(
+                listOf(workMarkdown.item.id),
+                state.uiState.value.searchHits.map { it.itemId },
+            )
+        }
+    }
+}
