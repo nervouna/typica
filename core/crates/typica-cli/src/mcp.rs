@@ -961,7 +961,6 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
         None if jsonpath.is_some() => "jsonpath",
         None if has_line_params => "lines",
         None if has_jsonl_params || item.kind == ItemKind::Jsonl => "jsonl",
-        None if item.kind == ItemKind::Json => "jsonpath",
         None => "lines",
     };
 
@@ -995,14 +994,48 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
             let jp = jsonpath.unwrap_or("$");
             let doc = validate_json(raw)?;
             let matches = evaluate_jsonpath(&doc, jp)?;
-            let count = matches.len();
+            let total_matches = matches.len();
+            let serialized = serde_json::to_string(&matches)?;
+            let (out_matches, truncated, hint) = if serialized.chars().count()
+                > DEFAULT_GET_MAX_CHARS
+            {
+                let mut acc = Vec::new();
+                let mut used = 2usize;
+                for m in matches {
+                    let s = serde_json::to_string(&m)?;
+                    let s_chars = s.chars().count();
+                    let sep = if acc.is_empty() { 0 } else { 1 };
+                    if used + sep + s_chars > DEFAULT_GET_MAX_CHARS {
+                        break;
+                    }
+                    used += sep + s_chars;
+                    acc.push(m);
+                }
+                let returned = acc.len();
+                let hint_msg = if returned == 0 {
+                    format!(
+                        "JSONPath match exceeds {DEFAULT_GET_MAX_CHARS} chars (0 of {total_matches} matches returned). Narrow jsonpath, use mode='lines', or call get_item(offset=0)."
+                    )
+                } else {
+                    format!(
+                        "JSONPath output truncated at {DEFAULT_GET_MAX_CHARS} chars ({returned} of {total_matches} matches returned). Narrow jsonpath or use mode='lines'."
+                    )
+                };
+                (acc, true, Some(hint_msg))
+            } else {
+                (matches, false, None)
+            };
+            let count = out_matches.len();
             Ok(json!({
                 "item_id": item.id,
                 "kind": item.kind,
                 "mode": "jsonpath",
                 "jsonpath": jp,
-                "matches": matches,
-                "count": count
+                "matches": out_matches,
+                "count": count,
+                "total_matches": total_matches,
+                "truncated": truncated,
+                "hint": hint
             }))
         }
         "jsonl" => {
@@ -1081,6 +1114,7 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
             let mut clamped_end = end.min(total_lines);
             let mut sliced: Vec<String> = Vec::new();
             let mut char_truncated = false;
+            let mut truncated_line_chars: Option<usize> = None;
             if total_lines > 0 && start <= total_lines && clamped_end >= start {
                 let mut used_chars = 0usize;
                 let mut included = 0usize;
@@ -1096,6 +1130,7 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
                         sliced.push(prefix);
                         included = 1;
                         char_truncated = true;
+                        truncated_line_chars = Some(line_chars);
                         break;
                     }
                     sliced.push((*line).to_string());
@@ -1107,7 +1142,27 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
             let text = sliced.join("\n");
             let has_more_lines = clamped_end < total_lines;
             let truncated = char_truncated || has_more_lines;
-            let next_line = has_more_lines.then_some(clamped_end + 1);
+            let (next_line, next_offset, hint) = if let Some(line_chars) = truncated_line_chars {
+                let line_start_offset: usize = raw
+                    .split('\n')
+                    .take(start - 1)
+                    .map(|l| l.chars().count() + 1)
+                    .sum();
+                let continue_offset = line_start_offset + DEFAULT_GET_MAX_CHARS;
+                let msg = if has_more_lines {
+                    format!(
+                        "Line {start} truncated ({DEFAULT_GET_MAX_CHARS} of {line_chars} chars). Call get_item(offset={continue_offset}) to read the remainder of this line, or read_item_slice(start_line={}) for subsequent lines.",
+                        clamped_end + 1
+                    )
+                } else {
+                    format!(
+                        "Line {start} truncated ({DEFAULT_GET_MAX_CHARS} of {line_chars} chars). Call get_item(offset={continue_offset}) to read the remainder of this line."
+                    )
+                };
+                (None, Some(continue_offset), Some(msg))
+            } else {
+                (has_more_lines.then_some(clamped_end + 1), None, None)
+            };
             Ok(json!({
                 "item_id": item.id,
                 "kind": item.kind,
@@ -1118,7 +1173,9 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
                 "lines": sliced,
                 "text": text,
                 "truncated": truncated,
-                "next_line": next_line
+                "next_line": next_line,
+                "next_offset": next_offset,
+                "hint": hint
             }))
         }
     }
@@ -2217,7 +2274,60 @@ pub fn tool_definitions() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_iso_timestamp_ms;
+    use serde_json::json;
+    use tempfile::tempdir;
+    use typica_model::{EncryptionMode, ItemCreate, ItemKind};
+    use typica_storage::Storage;
+
+    use super::{McpServerConfig, McpState, execute_tool, parse_iso_timestamp_ms};
+    use crate::query::DEFAULT_GET_MAX_CHARS;
+
+    fn test_state() -> (tempfile::TempDir, McpState) {
+        let dir = tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path().join("test.db")).expect("open storage");
+        let state = McpState::new(storage, McpServerConfig::default()).expect("mcp state");
+        (dir, state)
+    }
+
+    fn call_tool_ok(
+        state: &mut McpState,
+        name: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        match execute_tool(state, name, &args) {
+            Ok(v) => v,
+            Err(super::ToolDispatchError::UnknownTool(t)) => panic!("unknown tool: {t}"),
+            Err(super::ToolDispatchError::InvalidArgs(msg)) => panic!("invalid args: {msg}"),
+            Err(super::ToolDispatchError::Exec(err)) => panic!("exec error: {err}"),
+        }
+    }
+
+    fn create_test_item(state: &McpState, id: &str, kind: ItemKind, content: String) {
+        state
+            .storage
+            .create_item(
+                ItemCreate {
+                    id: Some(id.to_string()),
+                    kind,
+                    title: Some(id.to_string()),
+                    content_inline: Some(content),
+                    blob_sha256: None,
+                    mime_type: Some(kind.default_mime_type().to_string()),
+                    metadata: None,
+                    extracted_text: None,
+                    folder_id: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(false),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "test",
+                100,
+            )
+            .expect("create item");
+    }
 
     #[test]
     fn parse_iso_timestamp_ms_preserves_fractional_seconds_and_offsets() {
@@ -2254,5 +2364,154 @@ mod tests {
         assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00.Z"), None);
         assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00.abcZ"), None);
         assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00+25:00"), None);
+    }
+
+    #[test]
+    fn read_item_slice_bounds_default_json_reads() {
+        let (_dir, mut state) = test_state();
+
+        let entries: Vec<_> = (0..300)
+            .map(|i| json!({ "idx": i, "payload": "z".repeat(200) }))
+            .collect();
+        let pretty_json = serde_json::to_string_pretty(&json!({
+            "small_key": "ok",
+            "items": entries
+        }))
+        .expect("pretty json");
+        assert!(pretty_json.len() > 60_000);
+        create_test_item(&state, "json-pretty", ItemKind::Json, pretty_json);
+
+        let minified_json = format!(r#"{{"small_key":"ok","blob":"{}"}}"#, "m".repeat(50_000));
+        create_test_item(&state, "json-minified", ItemKind::Json, minified_json);
+
+        let default_pretty = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "json-pretty" }),
+        );
+        assert_eq!(default_pretty["mode"], "lines");
+        assert_eq!(default_pretty["truncated"], true);
+        assert!(
+            default_pretty["text"]
+                .as_str()
+                .expect("text")
+                .chars()
+                .count()
+                <= DEFAULT_GET_MAX_CHARS
+        );
+        assert!(default_pretty["lines"].as_array().expect("lines").len() <= 50);
+
+        let default_minified = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "json-minified" }),
+        );
+        assert_eq!(default_minified["mode"], "lines");
+        assert_eq!(default_minified["truncated"], true);
+        assert_eq!(
+            default_minified["text"]
+                .as_str()
+                .expect("text")
+                .chars()
+                .count(),
+            DEFAULT_GET_MAX_CHARS
+        );
+        assert!(default_minified["next_line"].is_null());
+        assert_eq!(default_minified["next_offset"], DEFAULT_GET_MAX_CHARS);
+        let hint = default_minified["hint"].as_str().expect("hint");
+        assert!(hint.contains(&format!("get_item(offset={DEFAULT_GET_MAX_CHARS})")));
+
+        let root_jsonpath = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "json-minified", "mode": "jsonpath" }),
+        );
+        assert_eq!(root_jsonpath["mode"], "jsonpath");
+        assert_eq!(root_jsonpath["truncated"], true);
+        assert_eq!(root_jsonpath["matches"], json!([]));
+        assert!(root_jsonpath["hint"].as_str().is_some());
+
+        let array_jsonpath = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "json-pretty", "jsonpath": "$.items[*]" }),
+        );
+        assert_eq!(array_jsonpath["mode"], "jsonpath");
+        assert_eq!(array_jsonpath["truncated"], true);
+        let returned_matches = array_jsonpath["matches"].as_array().expect("matches");
+        assert!(!returned_matches.is_empty());
+        assert!(returned_matches.len() < 300);
+        assert!(
+            serde_json::to_string(returned_matches)
+                .expect("serialize")
+                .chars()
+                .count()
+                <= DEFAULT_GET_MAX_CHARS
+        );
+
+        let small_jsonpath = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "json-pretty", "jsonpath": "$.small_key" }),
+        );
+        assert_eq!(small_jsonpath["truncated"], false);
+        assert_eq!(small_jsonpath["matches"], json!(["ok"]));
+    }
+
+    #[test]
+    fn read_item_slice_emits_intra_line_continuation_for_long_single_line() {
+        let (_dir, mut state) = test_state();
+
+        let body = format!(
+            "hdr\n{}\ntail-line",
+            "a".repeat(DEFAULT_GET_MAX_CHARS + 4_000)
+        );
+        create_test_item(&state, "long-mid-line", ItemKind::Plaintext, body);
+
+        let slice = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "long-mid-line", "start_line": 2 }),
+        );
+        assert_eq!(slice["start_line"], 2);
+        assert_eq!(slice["end_line"], 2);
+        assert_eq!(slice["lines"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            slice["text"].as_str().map(|s| s.chars().count()),
+            Some(DEFAULT_GET_MAX_CHARS)
+        );
+        assert_eq!(slice["truncated"], true);
+        assert!(slice["next_line"].is_null());
+        let expected_offset = 4 + DEFAULT_GET_MAX_CHARS;
+        assert_eq!(slice["next_offset"], expected_offset);
+        let hint = slice["hint"].as_str().expect("continuation hint");
+        assert!(hint.contains(&format!("get_item(offset={expected_offset})")));
+
+        let resumed = call_tool_ok(
+            &mut state,
+            "get_item",
+            json!({ "id": "long-mid-line", "offset": expected_offset }),
+        );
+        assert_eq!(
+            resumed["content_inline"],
+            format!("{}\ntail-line", "a".repeat(4_000))
+        );
+
+        let crlf_body = format!("prefix\r\n{}", "b".repeat(DEFAULT_GET_MAX_CHARS + 2_000));
+        create_test_item(&state, "long-crlf-line", ItemKind::Plaintext, crlf_body);
+        let crlf_slice = call_tool_ok(
+            &mut state,
+            "read_item_slice",
+            json!({ "id": "long-crlf-line", "start_line": 2 }),
+        );
+        assert!(crlf_slice["next_line"].is_null());
+        let crlf_offset = 8 + DEFAULT_GET_MAX_CHARS;
+        assert_eq!(crlf_slice["next_offset"], crlf_offset);
+        let crlf_resumed = call_tool_ok(
+            &mut state,
+            "get_item",
+            json!({ "id": "long-crlf-line", "offset": crlf_offset }),
+        );
+        assert_eq!(crlf_resumed["content_inline"], "b".repeat(2_000));
     }
 }
