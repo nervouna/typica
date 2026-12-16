@@ -703,7 +703,7 @@ paths:
   /s/{slug}:
     get:
       tags: [Shares]
-      summary: Public read-only view of a shared non-E2EE item
+      summary: Public read-only view of a shared non-E2EE item (JSON, HTML5 reader, or raw download)
       security:
         - {}
         - sharePasswordHeader: []
@@ -719,15 +719,61 @@ paths:
         - name: download
           in: query
           schema: { type: boolean }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, html] }
       responses:
         "200":
-          description: Public item payload or raw download
+          description: Public item JSON payload, CSP-hardened HTML5 reader page, or raw download
+          content:
+            application/json:
+              schema:
+                type: object
+            text/html:
+              schema:
+                type: string
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
         "401":
-          description: Share password required
+          description: Share password required (JSON or HTML password form)
         "403":
           description: Invalid password, download disallowed, or e2ee_v1 item
         "404":
           description: Share or item not found
+        "410":
+          description: Share revoked or expired
+    post:
+      tags: [Shares]
+      summary: Submit HTML password form to unlock a password-protected public share
+      security:
+        - {}
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        "200":
+          description: Unlocked CSP-hardened HTML5 reader page
+        "401":
+          description: Share password required
+        "403":
+          description: Invalid share password or e2ee_v1 item
+        "404":
+          description: Share or item not found
+        "405":
+          description: Non-form POST or share is not password-protected
         "410":
           description: Share revoked or expired
   /v1/blobs/presign:

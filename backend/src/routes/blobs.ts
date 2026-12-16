@@ -47,11 +47,11 @@ function serializeBlob(row: BlobRow) {
   };
 }
 
-type ParsedRange =
+export type ParsedRange =
   | { ok: true; start: number; end: number }
   | { ok: false };
 
-function parseHttpByteRange(rangeHeader: string, totalSize: number): ParsedRange {
+export function parseHttpByteRange(rangeHeader: string, totalSize: number): ParsedRange {
   if (totalSize <= 0) {
     return { ok: false };
   }
