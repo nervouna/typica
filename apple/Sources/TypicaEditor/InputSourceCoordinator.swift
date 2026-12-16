@@ -109,16 +109,34 @@ public final class VimInputSourceCoordinator {
     private let controller: any InputSourceControlling
     public private(set) var savedNonASCIIInputSourceID: String?
 
+    var usesNoOpController: Bool {
+        controller is NoOpInputSourceController
+    }
+
     public init(controller: any InputSourceControlling) {
         self.controller = controller
     }
 
     public convenience init() {
         #if canImport(Carbon)
-        self.init(controller: SystemTISInputSourceController())
+        if Self.isRunningUnderXCTest() {
+            self.init(controller: NoOpInputSourceController())
+        } else {
+            self.init(controller: SystemTISInputSourceController())
+        }
         #else
         self.init(controller: NoOpInputSourceController())
         #endif
+    }
+
+    private static func isRunningUnderXCTest() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil {
+            return true
+        }
+        return NSClassFromString("XCTestCase") != nil
     }
 
     public func handleImeSignal(_ signal: FfiImeSignal) {
