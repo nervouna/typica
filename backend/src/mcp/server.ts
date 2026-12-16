@@ -33,7 +33,6 @@ import {
   SearchForbiddenError,
   SearchValidationError,
   executeHybridSearch,
-  searchQuerySchema,
 } from "../search/hybrid";
 import {
   buildItemInsertStatement,
@@ -106,47 +105,81 @@ const TEXT_READABLE_KINDS = new Set([
   "xml",
 ]);
 
-const getItemArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-  offset: z.number().int().min(0).default(0),
-  limit: z.number().int().min(1).max(65_536).default(16_384),
-});
+const searchItemsArgsSchema = z
+  .object({
+    query: z.string().trim().min(1).max(2000),
+    mode: z.enum(["hybrid", "keyword", "semantic"]).default("hybrid"),
+    kind: z
+      .union([z.enum(ITEM_KINDS), z.array(z.enum(ITEM_KINDS)).min(1).max(20)])
+      .optional(),
+    folder_id: z.string().trim().min(1).max(128).optional(),
+    folder: z.string().trim().min(1).max(128).optional(),
+    tags: z.array(z.string().trim().min(1).max(128)).max(50).optional(),
+    date_range: z
+      .object({
+        from: z.union([z.number(), z.string()]).optional(),
+        to: z.union([z.number(), z.string()]).optional(),
+        field: z.enum(["created_at", "updated_at"]).default("updated_at"),
+      })
+      .optional(),
+    limit: z.number().int().min(1).max(100).default(20),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
 
-const readSliceArgsSchema = itemQuerySchema.extend({
-  id: z.string().trim().min(1).max(128),
-  mode: z.enum(["lines", "jsonpath", "jsonl", "xml"]).optional(),
-  xpath: z.string().trim().min(1).max(1024).optional(),
-});
+const getItemArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    offset: z.number().int().min(0).default(0),
+    limit: z.number().int().min(1).max(65_536).default(16_384),
+  })
+  .strict();
 
-const listItemsArgsSchema = z.object({
-  folder_id: z.string().trim().min(1).max(128).optional(),
-  kind: z.enum(ITEM_KINDS).optional(),
-  tag: z.string().trim().min(1).max(128).optional(),
-  pinned: z.boolean().optional(),
-  limit: z.number().int().min(1).max(200).default(50),
-  offset: z.number().int().min(0).default(0),
-});
+const readSliceArgsSchema = itemQuerySchema
+  .extend({
+    id: z.string().trim().min(1).max(128),
+    mode: z.enum(["lines", "jsonpath", "jsonl", "xml"]).optional(),
+    xpath: z.string().trim().min(1).max(1024).optional(),
+  })
+  .strict();
 
-const listFoldersArgsSchema = z.object({
-  parent_id: z.string().trim().min(1).max(128).optional(),
-});
+const listItemsArgsSchema = z
+  .object({
+    folder_id: z.string().trim().min(1).max(128).optional(),
+    kind: z.enum(ITEM_KINDS).optional(),
+    tag: z.string().trim().min(1).max(128).optional(),
+    pinned: z.boolean().optional(),
+    limit: z.number().int().min(1).max(200).default(50),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict();
 
-const listTagsArgsSchema = z.object({
-  q: z.string().trim().max(128).optional(),
-});
+const listFoldersArgsSchema = z
+  .object({
+    parent_id: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
 
-const createItemArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128).optional(),
-  folder_id: z.string().trim().min(1).max(128).nullable().optional(),
-  kind: z.enum(ITEM_KINDS),
-  mime_type: z.string().trim().min(1).max(256).optional(),
-  title: z.string().max(1024).default(""),
-  content_inline: z.string().nullable().optional(),
-  blob_sha256: z.string().trim().nullable().optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-  tags: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
-  pinned: z.boolean().default(false),
-});
+const listTagsArgsSchema = z
+  .object({
+    q: z.string().trim().max(128).optional(),
+  })
+  .strict();
+
+const createItemArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128).optional(),
+    folder_id: z.string().trim().min(1).max(128).nullable().optional(),
+    kind: z.enum(ITEM_KINDS),
+    mime_type: z.string().trim().min(1).max(256).optional(),
+    title: z.string().max(1024).default(""),
+    content_inline: z.string().nullable().optional(),
+    blob_sha256: z.string().trim().nullable().optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    tags: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+    pinned: z.boolean().default(false),
+  })
+  .strict();
 
 const jsonPatchOpSchema = z.object({
   op: z.enum(["add", "remove", "replace", "move", "copy", "test"]),
@@ -155,42 +188,52 @@ const jsonPatchOpSchema = z.object({
   value: z.unknown().optional(),
 });
 
-const updateItemArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-  base_revision: z.number().int().min(1).optional(),
-  mode: z.enum(["replace", "append", "prepend", "replace_range", "json_patch"]).default("replace"),
-  folder_id: z.string().trim().min(1).max(128).nullable().optional(),
-  kind: z.enum(ITEM_KINDS).optional(),
-  mime_type: z.string().trim().min(1).max(256).optional(),
-  title: z.string().max(1024).optional(),
-  content_inline: z.string().nullable().optional(),
-  content: z.string().optional(),
-  start_line: z.number().int().min(1).optional(),
-  end_line: z.number().int().min(1).optional(),
-  patch: z.array(jsonPatchOpSchema).max(200).optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-  tags: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
-  pinned: z.boolean().optional(),
-});
+const updateItemArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    base_revision: z.number().int().min(1).optional(),
+    mode: z.enum(["replace", "append", "prepend", "replace_range", "json_patch"]).default("replace"),
+    folder_id: z.string().trim().min(1).max(128).nullable().optional(),
+    kind: z.enum(ITEM_KINDS).optional(),
+    mime_type: z.string().trim().min(1).max(256).optional(),
+    title: z.string().max(1024).optional(),
+    content_inline: z.string().nullable().optional(),
+    content: z.string().optional(),
+    start_line: z.number().int().min(1).optional(),
+    end_line: z.number().int().min(1).optional(),
+    patch: z.array(jsonPatchOpSchema).max(200).optional(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+    tags: z.array(z.string().trim().min(1).max(128)).max(100).optional(),
+    pinned: z.boolean().optional(),
+  })
+  .strict();
 
-const deleteItemArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-});
+const deleteItemArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+  })
+  .strict();
 
-const itemIdArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-});
+const itemIdArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+  })
+  .strict();
 
-const listRevisionsArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-  limit: z.number().int().min(1).max(200).default(50),
-});
+const listRevisionsArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    limit: z.number().int().min(1).max(200).default(50),
+  })
+  .strict();
 
-const restoreRevisionArgsSchema = z.object({
-  id: z.string().trim().min(1).max(128),
-  revision: z.number().int().min(1),
-  base_revision: z.number().int().min(1).optional(),
-});
+const restoreRevisionArgsSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    revision: z.number().int().min(1),
+    base_revision: z.number().int().min(1).optional(),
+  })
+  .strict();
 
 function mcpActorName(auth: AuthContext): string {
   return auth.actor.startsWith("mcp:") ? auth.actor : `mcp:${auth.tokenName}`;
@@ -285,9 +328,9 @@ async function executeMcpTool(
 
   switch (name) {
     case "search_items": {
-      const input = parseArgs(searchQuerySchema, rawArgs);
+      const input = parseArgs(searchItemsArgsSchema, rawArgs);
       try {
-        return await executeHybridSearch(env, auth, input);
+        return await executeHybridSearch(env, auth, { ...input, rrf_k: 60 });
       } catch (error) {
         if (error instanceof SearchForbiddenError) {
           throw new McpProtocolError(-32003, error.message);

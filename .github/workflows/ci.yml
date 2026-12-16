@@ -43,6 +43,21 @@ jobs:
             echo "core/ not initialized yet"
           fi
 
+  e2e-integration:
+    name: Live Worker & CLI E2E Integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install backend deps
+        run: cd backend && npm ci
+      - name: Build typica CLI binary
+        run: cd core && cargo build -p typica-cli
+      - name: Run live backend-to-CLI E2E suite
+        run: node --test scripts/tests/e2e-sync-mcp.test.mjs
+
   apple-native:
     name: Apple Native (macOS)
     runs-on: macos-15

@@ -364,10 +364,10 @@ pub enum TokenCommand {
         name: String,
         #[arg(long = "type", default_value = "pat")]
         token_type: String,
-        #[arg(long = "scope", default_value = "read")]
+        #[arg(long = "scope", default_value = "items:read")]
         scopes: Vec<String>,
-        #[arg(long)]
-        folder_scope: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        folder_scope: Vec<String>,
         #[arg(long)]
         expires_in: Option<u64>,
     },
@@ -919,17 +919,24 @@ async fn cmd_search(
 ) -> Result<Value, CliError> {
     if args.remote {
         let (client, base) = authed_http_client(server, token)?;
+        let mut body = json!({
+            "query": args.query,
+            "mode": args.mode,
+            "limit": args.limit,
+            "offset": args.offset
+        });
+        if let Some(kind) = args.kind {
+            body["kind"] = Value::String(kind);
+        }
+        if let Some(folder) = args.folder {
+            body["folder_id"] = Value::String(folder);
+        }
+        if !args.tags.is_empty() {
+            body["tags"] = json!(args.tags);
+        }
         let resp = client
             .post(format!("{base}/v1/search"))
-            .json(&json!({
-                "query": args.query,
-                "mode": args.mode,
-                "kind": args.kind,
-                "folder_id": args.folder,
-                "tags": if args.tags.is_empty() { Value::Null } else { json!(args.tags) },
-                "limit": args.limit,
-                "offset": args.offset
-            }))
+            .json(&body)
             .send()
             .await?;
         return parse_json_response(resp).await;
@@ -1642,13 +1649,16 @@ async fn cmd_auth(
                     CliError::InvalidInput("pass --password with --username".to_string())
                 })?;
                 let client = reqwest::Client::new();
+                let mut login_body = json!({
+                    "username": user,
+                    "password": pass
+                });
+                if let Some(dev) = device_name {
+                    login_body["device_name"] = Value::String(dev);
+                }
                 let resp = client
                     .post(format!("{base}/v1/auth/login/password"))
-                    .json(&json!({
-                        "username": user,
-                        "password": pass,
-                        "device_name": device_name
-                    }))
+                    .json(&login_body)
                     .send()
                     .await?;
                 let payload = parse_json_response(resp).await?;
@@ -1703,15 +1713,20 @@ async fn cmd_auth(
                     folder_scope,
                     expires_in,
                 } => {
+                    let mut token_body = json!({
+                        "name": name,
+                        "token_type": token_type,
+                        "scopes": scopes
+                    });
+                    if !folder_scope.is_empty() {
+                        token_body["folder_scope"] = json!(folder_scope);
+                    }
+                    if let Some(exp) = expires_in {
+                        token_body["expires_in_seconds"] = json!(exp);
+                    }
                     let resp = client
                         .post(format!("{base}/v1/auth/tokens"))
-                        .json(&json!({
-                            "name": name,
-                            "token_type": token_type,
-                            "scopes": scopes,
-                            "folder_scope": folder_scope,
-                            "expires_in_seconds": expires_in
-                        }))
+                        .json(&token_body)
                         .send()
                         .await?;
                     parse_json_response(resp).await
