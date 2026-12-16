@@ -422,10 +422,11 @@ public sealed class PrivacyVaultTests : IDisposable
             coordinator.LockVault();
 
             Assert.True(coordinator.UnlockVaultWithRecoveryKey(setup.RecoveryKeyBase32));
-            var unsealedRecoveryDraft = coordinator.PrivacyVault.ConsumeUnsealedPendingDraft();
-            Assert.NotNull(unsealedRecoveryDraft);
-            Assert.Equal("Recovery Draft Title", unsealedRecoveryDraft.Title);
-            Assert.Equal("Recovery Draft Body", unsealedRecoveryDraft.Content);
+            Assert.False(coordinator.HasSealedPendingDraft);
+            Assert.Equal("Recovery Draft Title", coordinator.DraftTitle);
+            Assert.Equal("Recovery Draft Body", coordinator.DraftContent);
+            Assert.Equal("Recovery Draft Title", store.DraftTitle);
+            Assert.Equal("Recovery Draft Body", store.DraftContent);
         }
 
         var importedRoot = Path.Combine(_tempRoot, "imported-vault");
@@ -452,9 +453,8 @@ public sealed class PrivacyVaultTests : IDisposable
         Assert.True(importedCoordinator.HasSealedPendingDraft);
 
         Assert.True(importedCoordinator.UnlockVaultWithPassphrase("existing-vault-pass-1"));
-        var unsealedImportedDraft = importedCoordinator.PrivacyVault.ConsumeUnsealedPendingDraft();
-        Assert.NotNull(unsealedImportedDraft);
-        Assert.Equal("Imported Draft Title", unsealedImportedDraft.Title);
-        Assert.Equal("Imported Draft Content", unsealedImportedDraft.Content);
+        Assert.False(importedCoordinator.HasSealedPendingDraft);
+        Assert.Equal("Imported Draft Title", importedCoordinator.DraftTitle);
+        Assert.Equal("Imported Draft Content", importedCoordinator.DraftContent);
     }
 }
