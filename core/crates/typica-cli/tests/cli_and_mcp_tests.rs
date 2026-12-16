@@ -177,6 +177,7 @@ impl McpSession {
 struct MockServerState {
     requests: Vec<(String, String, String)>,
     items: HashMap<String, Value>,
+    revisions: HashMap<String, Vec<Value>>,
     blobs: HashMap<String, Vec<u8>>,
     shares: HashMap<String, Value>,
     tokens: Vec<Value>,
@@ -365,6 +366,38 @@ fn handle_mock_request(
             if guard.vault_params.is_some() && !overwrite {
                 (409, json!({ "error": "Vault is already configured" }))
             } else {
+                if overwrite && let Some(rekeyed) = v["rekeyed_revisions"].as_array() {
+                    for rr in rekeyed {
+                        let Some(rev_id) = rr["id"].as_str() else {
+                            continue;
+                        };
+                        let Some(item_id) = rr["item_id"].as_str() else {
+                            continue;
+                        };
+                        let Some(rev_num) = rr["revision"].as_u64() else {
+                            continue;
+                        };
+                        let Some(meta_raw) = rr["encryption_meta_json"].as_str() else {
+                            continue;
+                        };
+                        let Ok(meta_val) = serde_json::from_str::<Value>(meta_raw) else {
+                            continue;
+                        };
+                        if let Some(revs) = guard.revisions.get_mut(item_id) {
+                            for rev_row in revs.iter_mut() {
+                                if rev_row["id"].as_str() == Some(rev_id)
+                                    && rev_row["revision"].as_u64() == Some(rev_num)
+                                    && rev_row["encryption_mode"].as_str() == Some("e2ee_v1")
+                                {
+                                    rev_row["encryption_meta"] = meta_val.clone();
+                                    if let Some(content) = rr["content_inline"].as_str() {
+                                        rev_row["content_inline"] = json!(content);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let stored = json!({
                     "configured": true,
                     "vault_kdf_salt": v["vault_kdf_salt"],
@@ -373,6 +406,17 @@ fn handle_mock_request(
                 });
                 guard.vault_params = Some(stored.clone());
                 (200, stored)
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/items/") && p.ends_with("/revisions") => {
+            let item_id = p
+                .trim_start_matches("/v1/items/")
+                .trim_end_matches("/revisions");
+            if guard.revisions.contains_key(item_id) || guard.items.contains_key(item_id) {
+                let revs = guard.revisions.get(item_id).cloned().unwrap_or_default();
+                (200, json!({ "item_id": item_id, "revisions": revs }))
+            } else {
+                (404, json!({ "error": "Item not found" }))
             }
         }
         ("GET", "/v1/auth/vault/params") => match &guard.vault_params {
@@ -407,6 +451,15 @@ fn handle_mock_request(
                 let op = m["op"].as_str().unwrap_or("upsert");
                 if etype == "item" {
                     guard.items.insert(eid.clone(), m["data"].clone());
+                    if op == "upsert" {
+                        let revs = guard.revisions.entry(eid.clone()).or_default();
+                        let next_rev = (revs.len() as u64) + 1;
+                        let mut rev_entry = m["data"].clone();
+                        rev_entry["id"] = json!(format!("rev-{eid}-{next_rev}"));
+                        rev_entry["item_id"] = json!(eid.clone());
+                        rev_entry["revision"] = json!(next_rev);
+                        revs.push(rev_entry);
+                    }
                 }
                 results.push(json!({
                     "client_mutation_id": cid,
@@ -3668,6 +3721,42 @@ fn cli_vault_rotate_treats_transient_push_retry_as_incomplete_and_recovers_via_s
             err_rot.contains("typica sync") && err_rot.contains("retried: 1"),
             "expected recoverable incomplete-rotation error, got: {err_rot}"
         );
+        assert_eq!(out_rot["rotated"], true);
+        assert_eq!(out_rot["local_rotated"], true);
+        assert_eq!(out_rot["synced_remote"], false);
+        assert_eq!(out_rot["incomplete_remote_rotation"], true);
+        assert_eq!(out_rot["rekeyed_items"], 1);
+        assert_eq!(out_rot["pending_outbox"], 1);
+        let recovery_mnemonic = out_rot["recovery_key_mnemonic"]
+            .as_str()
+            .expect("recovery_key_mnemonic on incomplete rotation");
+        let recovery_base32 = out_rot["recovery_key_base32"]
+            .as_str()
+            .expect("recovery_key_base32 on incomplete rotation");
+        assert_eq!(recovery_mnemonic.split_whitespace().count(), 24);
+        assert!(!recovery_base32.is_empty());
+
+        let (ok_ver, ver_res, err_ver) = env.run_cli(&[
+            "auth",
+            "vault-verify-recovery",
+            "--recovery-key",
+            recovery_mnemonic,
+        ]);
+        assert!(ok_ver, "vault-verify-recovery failed: {err_ver}");
+        assert_eq!(ver_res["valid"], true);
+
+        let (ok_get_rec, get_rec_res, err_get_rec) = env.run_cli(&[
+            "get",
+            &item_id,
+            "--unlock-vault",
+            "--recovery-key",
+            recovery_base32,
+        ]);
+        assert!(
+            ok_get_rec,
+            "get with new recovery key failed: {err_get_rec}"
+        );
+        assert_eq!(get_rec_res["content_inline"], "secret-transient-body");
 
         let storage = Storage::open(env.db_path()).unwrap();
         assert_eq!(storage.count_outbox_pending().unwrap(), 1);
@@ -3686,4 +3775,180 @@ fn cli_vault_rotate_treats_transient_push_retry_as_incomplete_and_recovers_via_s
             .to_string();
         assert_ne!(post_wrapped, pre_wrapped);
     }
+}
+
+#[test]
+fn cli_sync_pull_only_preserves_local_only_blob_until_synced_and_acked() {
+    let (url, state, _srv) = spawn_mock_server();
+    let env = TestEnv::new();
+
+    assert!(
+        env.run_cli(&[
+            "auth",
+            "login",
+            "--server",
+            &url,
+            "--username",
+            "owner",
+            "--password",
+            "pw",
+        ])
+        .0
+    );
+
+    let big_bytes = vec![0x5Au8; 1_500_000];
+    let big_path = env.dir.path().join("local-only-huge.bin");
+    std::fs::write(&big_path, &big_bytes).unwrap();
+
+    let (ok_push, pushed, err_push) = env.run_cli(&[
+        "push",
+        big_path.to_str().unwrap(),
+        "--title",
+        "Local Only Huge",
+        "--local-only",
+    ]);
+    assert!(ok_push, "push --local-only failed: {err_push}");
+    let item_id = pushed["id"].as_str().unwrap().to_string();
+    let sha = pushed["blob_sha256"].as_str().unwrap().to_string();
+
+    let (ok_pull, pull_res, err_pull) = env.run_cli(&["sync", "--pull-only", "--blob-max-mb", "1"]);
+    assert!(ok_pull, "sync --pull-only failed: {err_pull}");
+    assert_eq!(pull_res["cache_evicted_blobs"], 0);
+
+    let (ok_stats1, stats1, _) = env.run_cli(&["cache", "stats"]);
+    assert!(ok_stats1);
+    assert_eq!(stats1["entry_count"], 1);
+    assert_eq!(stats1["total_bytes"], 1_500_000);
+
+    let out_before_sync = env.dir.path().join("before-sync.bin");
+    let (ok_get1, _, err_get1) = env.run_cli(&[
+        "get",
+        &item_id,
+        "--output",
+        out_before_sync.to_str().unwrap(),
+    ]);
+    assert!(ok_get1, "get before sync failed: {err_get1}");
+    assert_eq!(std::fs::read(&out_before_sync).unwrap(), big_bytes);
+
+    let (ok_sync, sync_res, err_sync) = env.run_cli(&["sync", "--blob-max-mb", "1"]);
+    assert!(ok_sync, "sync failed: {err_sync}");
+    assert_eq!(sync_res["pushed_acked"], 1);
+    assert_eq!(sync_res["outbox_pending"], 0);
+    assert_eq!(sync_res["cache_evicted_blobs"], 1);
+    assert_eq!(sync_res["cache_evicted_bytes"], 1_500_000);
+    assert!(state.lock().unwrap().blobs.contains_key(&sha));
+
+    let (ok_stats2, stats2, _) = env.run_cli(&["cache", "stats"]);
+    assert!(ok_stats2);
+    assert_eq!(stats2["entry_count"], 0);
+    assert_eq!(stats2["total_bytes"], 0);
+}
+
+#[test]
+fn cli_vault_rotate_rejects_unwrappable_remote_revision_before_setup() {
+    let (url, state, _srv) = spawn_mock_server();
+    let env = TestEnv::new();
+
+    assert!(
+        env.run_cli(&[
+            "auth",
+            "login",
+            "--server",
+            &url,
+            "--username",
+            "owner",
+            "--password",
+            "pw",
+        ])
+        .0
+    );
+    let (ok_setup, setup_json, err_setup) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "PassOne!23",
+        "--sync-remote",
+    ]);
+    assert!(ok_setup, "vault-setup failed: {err_setup}");
+    let initial_salt = setup_json["vault_kdf_salt"].as_str().unwrap().to_string();
+
+    let (ok_item, item_json, err_item) = env.run_cli(&[
+        "new",
+        "Remote Rev Item",
+        "--encrypt",
+        "--vault-passphrase",
+        "PassOne!23",
+        "-c",
+        "valid-body",
+    ]);
+    assert!(ok_item, "new --encrypt failed: {err_item}");
+    let item_id = item_json["id"].as_str().unwrap().to_string();
+    assert!(env.run_cli(&["sync"]).0);
+
+    let foreign = setup_vault_credentials("ForeignPass!99", KdfParams::interactive()).unwrap();
+    let foreign_enc = encrypt_inline_item(
+        &foreign.vmk,
+        "vk_1",
+        &item_id,
+        "Foreign Title",
+        Some("Foreign Body"),
+    )
+    .unwrap();
+    {
+        let mut guard = state.lock().unwrap();
+        let revs = guard.revisions.get_mut(&item_id).unwrap();
+        revs.push(json!({
+            "id": "rev-corrupt-remote",
+            "item_id": item_id,
+            "revision": 99,
+            "kind": "markdown",
+            "mime_type": "text/markdown",
+            "title": ENCRYPTED_TITLE_PLACEHOLDER,
+            "content_inline": foreign_enc.content_inline,
+            "blob_sha256": null,
+            "metadata": {},
+            "encryption_mode": "e2ee_v1",
+            "encryption_meta": serde_json::to_value(&foreign_enc.encryption_meta).unwrap(),
+            "actor": "owner",
+            "created_at": 1700000005000_i64
+        }));
+    }
+
+    let setup_calls_before = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p == "/v1/auth/vault/setup")
+        .count();
+
+    let (ok_rot, _, err_rot) = env.run_cli(&[
+        "auth",
+        "vault-rotate",
+        "--old-passphrase",
+        "PassOne!23",
+        "--new-passphrase",
+        "PassTwo!45",
+        "--sync-remote",
+    ]);
+    assert!(
+        !ok_rot,
+        "rotation must abort when remote revision cannot be unwrapped"
+    );
+    assert!(err_rot.contains("rev-corrupt-remote"), "got: {err_rot}");
+
+    let setup_calls_after = state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p == "/v1/auth/vault/setup")
+        .count();
+    assert_eq!(setup_calls_after, setup_calls_before);
+
+    let storage = Storage::open(env.db_path()).unwrap();
+    assert_eq!(
+        storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
+        Some(initial_salt.as_str())
+    );
 }

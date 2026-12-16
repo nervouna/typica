@@ -215,7 +215,14 @@ impl BlobCache {
     }
 
     pub fn evict_to_budget(&self, storage: &Storage) -> Result<EvictionReport, StorageError> {
-        self.evict_to_budget_excluding(storage, None)
+        self.evict_to_budget_with_hook(storage, None, false, |_| {})
+    }
+
+    pub fn evict_to_budget_for_sync(
+        &self,
+        storage: &Storage,
+    ) -> Result<EvictionReport, StorageError> {
+        self.evict_to_budget_with_hook(storage, None, true, |_| {})
     }
 
     fn evict_to_budget_excluding(
@@ -223,18 +230,50 @@ impl BlobCache {
         storage: &Storage,
         protected_sha256: Option<&str>,
     ) -> Result<EvictionReport, StorageError> {
-        self.evict_to_budget_with_hook(storage, protected_sha256, |_| {})
+        self.evict_to_budget_with_hook(storage, protected_sha256, true, |_| {})
     }
 
     fn evict_to_budget_with_hook<F>(
         &self,
         storage: &Storage,
         protected_sha256: Option<&str>,
+        protect_pending_uploads: bool,
         mut before_delete: F,
     ) -> Result<EvictionReport, StorageError>
     where
         F: FnMut(&str),
     {
+        let pending_guard = if protect_pending_uploads {
+            " AND NOT EXISTS (
+                SELECT 1
+                FROM mutation_outbox m
+                LEFT JOIN items i ON m.entity_type = 'item' AND m.entity_id = i.id
+                WHERE m.status IN ('pending', 'in_flight')
+                  AND (
+                    i.blob_sha256 = blob_cache_entries.sha256
+                    OR (m.data_json IS NOT NULL AND instr(m.data_json, blob_cache_entries.sha256) > 0)
+                    OR (m.payload_json IS NOT NULL AND instr(m.payload_json, blob_cache_entries.sha256) > 0)
+                    OR EXISTS (
+                      SELECT 1 FROM item_revisions r
+                      WHERE m.entity_type = 'item'
+                        AND m.entity_id = r.item_id
+                        AND r.blob_sha256 = blob_cache_entries.sha256
+                    )
+                  )
+            )"
+        } else {
+            ""
+        };
+        let select_sql = format!(
+            "SELECT sha256, byte_size, relative_path, pinned, last_accessed_at, created_at
+             FROM blob_cache_entries
+             WHERE pinned = 0{pending_guard}
+             ORDER BY last_accessed_at ASC, created_at ASC, sha256 ASC"
+        );
+        let delete_sql = format!(
+            "DELETE FROM blob_cache_entries WHERE sha256 = ?1 AND pinned = 0{pending_guard}"
+        );
+
         let (mut total_bytes, candidates) = {
             let conn = storage.lock_conn()?;
             let total_i64: i64 = conn.query_row(
@@ -242,12 +281,7 @@ impl BlobCache {
                 [],
                 |row| row.get(0),
             )?;
-            let mut stmt = conn.prepare(
-                "SELECT sha256, byte_size, relative_path, pinned, last_accessed_at, created_at
-                 FROM blob_cache_entries
-                 WHERE pinned = 0
-                 ORDER BY last_accessed_at ASC, created_at ASC, sha256 ASC",
-            )?;
+            let mut stmt = conn.prepare(&select_sql)?;
             let rows = stmt.query_map([], row_to_cache_entry)?;
             let mut list = Vec::new();
             for row in rows {
@@ -269,10 +303,7 @@ impl BlobCache {
             before_delete(&candidate.sha256);
             let deleted = {
                 let conn = storage.lock_conn()?;
-                conn.execute(
-                    "DELETE FROM blob_cache_entries WHERE sha256 = ?1 AND pinned = 0",
-                    [&candidate.sha256],
-                )?
+                conn.execute(&delete_sql, [&candidate.sha256])?
             };
             if deleted == 0 {
                 continue;
@@ -370,7 +401,7 @@ mod tests {
 
         let tight_cache = BlobCache::new(&blobs_dir, 50).unwrap();
         let report = tight_cache
-            .evict_to_budget_with_hook(&storage, None, |sha| {
+            .evict_to_budget_with_hook(&storage, None, false, |sha| {
                 if sha == e1.sha256 {
                     tight_cache.pin(&storage, sha, true).unwrap();
                 }
@@ -395,5 +426,102 @@ mod tests {
         assert_eq!(stats.entry_count, 1);
         assert_eq!(stats.pinned_count, 1);
         assert_eq!(stats.total_bytes, 40);
+    }
+
+    #[test]
+    fn evict_to_budget_for_sync_preserves_pending_outbox_blobs_until_acked() {
+        use typica_model::{
+            EncryptionMode, ItemCreate, ItemKind, PushMutation, SyncEntityType, SyncOp,
+        };
+
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("meta.db")).unwrap();
+        let blobs_dir = dir.path().join("blobs");
+        let wide_cache = BlobCache::new(&blobs_dir, 1024).unwrap();
+
+        let pending_bytes = vec![7u8; 64];
+        let synced_bytes = vec![8u8; 64];
+        let pending_entry = wide_cache
+            .put(&storage, None, &pending_bytes, false, 100)
+            .unwrap();
+        let synced_entry = wide_cache
+            .put(&storage, None, &synced_bytes, false, 200)
+            .unwrap();
+
+        storage
+            .upsert_blob_meta(&BlobMeta {
+                sha256: pending_entry.sha256.clone(),
+                r2_key: BlobMeta::r2_key_for_sha256(&pending_entry.sha256).unwrap(),
+                mime_type: "application/octet-stream".to_owned(),
+                byte_size: 64,
+                is_encrypted: false,
+                thumb_r2_key: None,
+                created_at: 100,
+            })
+            .unwrap();
+
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some("local-blob-item".to_owned()),
+                    folder_id: None,
+                    kind: ItemKind::File,
+                    mime_type: Some("application/octet-stream".to_owned()),
+                    title: Some("Local Blob".to_owned()),
+                    content_inline: None,
+                    blob_sha256: Some(pending_entry.sha256.clone()),
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(false),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "cli",
+                100,
+            )
+            .unwrap();
+
+        storage
+            .enqueue_outbox(
+                &PushMutation {
+                    client_mutation_id: "mut-local-blob-1".to_owned(),
+                    entity_type: SyncEntityType::Item,
+                    entity_id: Some("local-blob-item".to_owned()),
+                    op: SyncOp::Upsert,
+                    base_revision: None,
+                    permanent: None,
+                    data: Some(serde_json::json!({
+                        "id": "local-blob-item",
+                        "blob_sha256": pending_entry.sha256
+                    })),
+                    payload: None,
+                },
+                100,
+            )
+            .unwrap();
+
+        let zero_cache = BlobCache::new(&blobs_dir, 0).unwrap();
+        let rep1 = zero_cache.evict_to_budget_for_sync(&storage).unwrap();
+        assert_eq!(rep1.evicted_sha256s, vec![synced_entry.sha256.clone()]);
+        assert!(
+            zero_cache
+                .blob_path(&pending_entry.sha256)
+                .unwrap()
+                .exists()
+        );
+        assert!(!zero_cache.blob_path(&synced_entry.sha256).unwrap().exists());
+
+        storage.mark_outbox_acked("mut-local-blob-1", 300).unwrap();
+        let rep2 = zero_cache.evict_to_budget_for_sync(&storage).unwrap();
+        assert_eq!(rep2.evicted_sha256s, vec![pending_entry.sha256.clone()]);
+        assert!(
+            !zero_cache
+                .blob_path(&pending_entry.sha256)
+                .unwrap()
+                .exists()
+        );
     }
 }

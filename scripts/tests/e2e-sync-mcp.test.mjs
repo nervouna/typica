@@ -1966,6 +1966,65 @@ test("Live E2E E2EE Privacy Vault recovery key verification/export, live rotatio
     assert.equal(stdioFreshGet.parsed.content_inline, secretBody1Rev2);
     await stdioFresh.close();
 
+    const restorePreRotateRevRes = await httpJson(
+      baseUrl,
+      `/v1/items/${item1Id}/restore/1`,
+      {
+        method: "POST",
+        token: loginA.data.token,
+        body: {},
+      }
+    );
+    assert.equal(
+      restorePreRotateRevRes.status,
+      200,
+      `restore pre-rotation revision failed: ${JSON.stringify(restorePreRotateRevRes.data)}`
+    );
+    assert.ok(restorePreRotateRevRes.data.revision >= 4);
+
+    assert.equal((await runCli(binPath, profileFresh, ["sync", "--pull-only"])).ok, true);
+    assert.equal(
+      (
+        await runCli(binPath, profileFresh, [
+          "get",
+          item1Id,
+          "--unlock-vault",
+          "--vault-passphrase",
+          oldPassphrase,
+        ])
+      ).ok,
+      false
+    );
+    const freshRestoredRev1Pass = await runCli(binPath, profileFresh, [
+      "get",
+      item1Id,
+      "--unlock-vault",
+      "--vault-passphrase",
+      newPassphrase,
+    ]);
+    assert.equal(
+      freshRestoredRev1Pass.ok,
+      true,
+      `decrypting restored pre-rotation revision with new passphrase failed: ${freshRestoredRev1Pass.stderr}`
+    );
+    assert.equal(freshRestoredRev1Pass.data.title, secretTitle1);
+    assert.equal(freshRestoredRev1Pass.data.content_inline, secretBody1Rev1);
+
+    const freshRestoredRev1Rec = await runCli(binPath, profileFresh, [
+      "get",
+      item1Id,
+      "--unlock-vault",
+      "--recovery-key",
+      newBase32,
+    ]);
+    assert.equal(
+      freshRestoredRev1Rec.ok,
+      true,
+      `decrypting restored pre-rotation revision with new recovery key failed: ${freshRestoredRev1Rec.stderr}`
+    );
+    assert.equal(freshRestoredRev1Rec.data.title, secretTitle1);
+    assert.equal(freshRestoredRev1Rec.data.content_inline, secretBody1Rev1);
+
     const remoteItems = await httpJson(baseUrl, "/v1/items", { token: loginA.data.token });
     const remoteItem1 = await httpJson(baseUrl, `/v1/items/${item1Id}`, { token: loginA.data.token });
     const remoteItem1Revs = await httpJson(baseUrl, `/v1/items/${item1Id}/revisions`, {
@@ -2252,6 +2311,67 @@ test("Live E2E large/binary attachment push, R2 LRU cache eviction/clear, and SH
       sha256Hex(fs.readFileSync(path.join(exportDirB, exportedMdNameB))),
       expectedMdSha
     );
+
+    const localOnlySize = 1_500_000;
+    const localOnlyBytes = Buffer.alloc(localOnlySize, 0x5c);
+    const expectedLocalOnlySha = sha256Hex(localOnlyBytes);
+    const localOnlyFixture = path.join(fixturesDir, "local-only-protected.bin");
+    fs.writeFileSync(localOnlyFixture, localOnlyBytes);
+
+    const pushLocalOnlyA = await runCli(binPath, profileA, [
+      "push",
+      localOnlyFixture,
+      "--title",
+      "Local Only Protected Blob",
+      "--folder",
+      mediaFolderId,
+      "--local-only",
+    ]);
+    assert.equal(pushLocalOnlyA.ok, true, `push --local-only failed: ${pushLocalOnlyA.stderr}`);
+    const localOnlyItemId = pushLocalOnlyA.data.id;
+    assert.equal(pushLocalOnlyA.data.blob_sha256, expectedLocalOnlySha);
+    assert.equal(fs.existsSync(blobCacheFilePath(profileA, expectedLocalOnlySha)), true);
+
+    const syncPullOnlyProtected = await runCli(binPath, profileA, [
+      "sync",
+      "--pull-only",
+      "--blob-max-mb",
+      "1",
+    ]);
+    assert.equal(
+      syncPullOnlyProtected.ok,
+      true,
+      `sync --pull-only failed: ${syncPullOnlyProtected.stderr}`
+    );
+    assert.equal(syncPullOnlyProtected.data.cache_evicted_blobs, 2);
+    assert.equal(fs.existsSync(blobCacheFilePath(profileA, expectedBinSha)), false);
+    assert.equal(fs.existsSync(blobCacheFilePath(profileA, expectedMdSha)), false);
+    assert.equal(fs.existsSync(blobCacheFilePath(profileA, expectedLocalOnlySha)), true);
+
+    const syncUploadAndEvict = await runCli(binPath, profileA, [
+      "sync",
+      "--blob-max-mb",
+      "1",
+    ]);
+    assert.equal(
+      syncUploadAndEvict.ok,
+      true,
+      `sync upload+evict failed: ${syncUploadAndEvict.stderr}`
+    );
+    assert.equal(syncUploadAndEvict.data.pushed_acked, 1);
+    assert.equal(syncUploadAndEvict.data.outbox_pending, 0);
+    assert.ok(syncUploadAndEvict.data.cache_evicted_blobs >= 1);
+    assert.equal(fs.existsSync(blobCacheFilePath(profileA, expectedLocalOnlySha)), false);
+
+    const refetchedLocalOnlyOut = path.join(tmpRoot, "refetched-local-only.bin");
+    const getLocalOnlyRes = await runCli(binPath, profileA, [
+      "get",
+      localOnlyItemId,
+      "--output",
+      refetchedLocalOnlyOut,
+    ]);
+    assert.equal(getLocalOnlyRes.ok, true, `re-fetch local-only blob failed: ${getLocalOnlyRes.stderr}`);
+    assert.equal(sha256Hex(fs.readFileSync(refetchedLocalOnlyOut)), expectedLocalOnlySha);
   } finally {
     if (server) {
       await server.stop();
