@@ -53,6 +53,7 @@ import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.ExternalSyncDecision
 import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.editor.ImeComposingGuard
+import io.damao.typica.editor.KeymapInterceptResult
 import io.damao.typica.editor.MarkdownDecorationMapper
 import io.damao.typica.editor.MarkdownSpanRole
 import io.damao.typica.editor.TextBufferCommandApplier
@@ -61,9 +62,491 @@ import io.damao.typica.state.EditorDraftState
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.TypicaColors
 import io.damao.typica.ui.theme.parseHexColor
+import uniffi.typica_ffi.FfiCommandInvocation
+import uniffi.typica_ffi.FfiCommandTarget
 import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiResolvedTheme
 import uniffi.typica_ffi.FfiVimMode
+import uniffi.typica_ffi.FfiVimMotion
+
+internal object KeymapInvocationDispatcher {
+    data class ApplyOutcome(
+        val state: TextBufferState,
+        val handled: Boolean,
+    )
+
+    private val basicBufferCommands = setOf(
+        "emacs.move_line_start",
+        "vim.move_line_start",
+        "editor.move_line_start",
+        "emacs.move_line_end",
+        "vim.move_line_end",
+        "editor.move_line_end",
+        "emacs.move_next_line",
+        "vim.move_down",
+        "editor.move_down",
+        "emacs.move_prev_line",
+        "vim.move_up",
+        "editor.move_up",
+        "emacs.move_doc_start",
+        "vim.move_doc_start",
+        "editor.move_doc_start",
+        "emacs.move_doc_end",
+        "vim.move_doc_end",
+        "editor.move_doc_end",
+        "emacs.kill_line",
+        "vim.delete_line",
+    )
+
+    fun dispatch(
+        initialState: TextBufferState,
+        result: KeymapInterceptResult,
+        onExecuteCommand: (String) -> Unit = {},
+    ): TextBufferState {
+        var current = initialState
+        dispatchResult(
+            readState = { current },
+            result = result,
+            applyState = { current = it },
+            onExecuteCommand = onExecuteCommand,
+        )
+        return current
+    }
+
+    fun dispatchResult(
+        readState: () -> TextBufferState,
+        result: KeymapInterceptResult,
+        applyState: (TextBufferState) -> Unit,
+        onExecuteCommand: (String) -> Unit,
+    ) {
+        val invocations = if (result.invocations.isNotEmpty()) {
+            result.invocations
+        } else {
+            result.commands.map { cmdId ->
+                FfiCommandInvocation(
+                    commandId = cmdId,
+                    count = 1u,
+                    register = null,
+                    operator = null,
+                    target = null,
+                    charArg = null,
+                    textArg = null,
+                    argsJson = null,
+                )
+            }
+        }
+        for (inv in invocations) {
+            val current = readState()
+            val outcome = applyInvocation(current, inv)
+            if (outcome.handled) {
+                if (outcome.state != current) {
+                    applyState(outcome.state)
+                }
+            } else {
+                onExecuteCommand(inv.commandId)
+            }
+        }
+    }
+
+    fun applyInvocation(state: TextBufferState, invocation: FfiCommandInvocation): ApplyOutcome {
+        val count = invocation.count.toInt().coerceAtLeast(1)
+        val cmdId = invocation.commandId
+
+        if (cmdId in basicBufferCommands) {
+            val next = repeatBufferTransform(state, count) { current ->
+                TextBufferCommandApplier.apply(current, cmdId)
+            }
+            return ApplyOutcome(next, handled = true)
+        }
+
+        return when (cmdId) {
+            "emacs.move_forward_char", "vim.move_right", "editor.move_right" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                ApplyOutcome(
+                    state.copy(cursor = advanceCodePoints(state.text, cursor, count, state.text.length)),
+                    handled = true,
+                )
+            }
+            "emacs.move_backward_char", "vim.move_left", "editor.move_left" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                ApplyOutcome(
+                    state.copy(cursor = retreatCodePoints(state.text, cursor, count, 0)),
+                    handled = true,
+                )
+            }
+            "vim.move_first_non_blank" ->
+                ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
+            "vim.move_line_number" -> {
+                val targetLine = ((invocation.target as? FfiCommandTarget.Motion)?.motion as? FfiVimMotion.LineNumber)
+                    ?.line?.toInt() ?: count
+                ApplyOutcome(state.copy(cursor = moveToLineNumber(state.text, targetLine)), handled = true)
+            }
+            "vim.move_word_forward", "emacs.move_forward_word", "editor.move_word_forward" ->
+                ApplyOutcome(
+                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordForward(it.text, it.cursor)) },
+                    handled = true,
+                )
+            "vim.move_word_backward", "emacs.move_backward_word", "editor.move_word_backward" ->
+                ApplyOutcome(
+                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordBackward(it.text, it.cursor)) },
+                    handled = true,
+                )
+            "vim.move_word_end" ->
+                ApplyOutcome(
+                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordEnd(it.text, it.cursor)) },
+                    handled = true,
+                )
+            "vim.delete_char" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val lineEnd = lineEndIndex(state.text, cursor)
+                val deleteEnd = advanceCodePoints(state.text, cursor, count, lineEnd)
+                val updated = state.text.removeRange(cursor, deleteEnd)
+                ApplyOutcome(
+                    TextBufferState(updated, cursor.coerceIn(0, updated.length)),
+                    handled = true,
+                )
+            }
+            "emacs.delete_forward_char", "editor.delete_forward" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val deleteEnd = advanceCodePoints(state.text, cursor, count, state.text.length)
+                val updated = state.text.removeRange(cursor, deleteEnd)
+                ApplyOutcome(
+                    TextBufferState(updated, cursor.coerceIn(0, updated.length)),
+                    handled = true,
+                )
+            }
+            "vim.delete_char_backward", "editor.delete_backward" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val floor = if (cmdId == "vim.delete_char_backward") lineStartIndex(state.text, cursor) else 0
+                val deleteStart = retreatCodePoints(state.text, cursor, count, floor)
+                val updated = state.text.removeRange(deleteStart, cursor)
+                ApplyOutcome(
+                    TextBufferState(updated, deleteStart.coerceIn(0, updated.length)),
+                    handled = true,
+                )
+            }
+            "vim.delete_to_line_end", "vim.change_to_line_end" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val lineEnd = lineEndIndex(state.text, cursor)
+                val updated = state.text.removeRange(cursor, lineEnd)
+                ApplyOutcome(
+                    TextBufferState(updated, cursor.coerceIn(0, updated.length)),
+                    handled = true,
+                )
+            }
+            "vim.delete_motion", "vim.change_motion" ->
+                applyOperatorMotion(state, invocation.target, count)
+            "vim.join_lines" -> {
+                val joins = if (count <= 1) 1 else count - 1
+                val next = repeatBufferTransform(state, joins) { joinNextLine(it) }
+                ApplyOutcome(next, handled = true)
+            }
+            "vim.enter_insert_after" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val lineEnd = lineEndIndex(state.text, cursor)
+                ApplyOutcome(state.copy(cursor = advanceCodePoints(state.text, cursor, 1, lineEnd)), handled = true)
+            }
+            "vim.enter_insert_line_start" ->
+                ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
+            "vim.enter_insert_line_end" ->
+                ApplyOutcome(state.copy(cursor = lineEndIndex(state.text, state.cursor.coerceIn(0, state.text.length))), handled = true)
+            "vim.open_line_below" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val lineEnd = lineEndIndex(state.text, cursor)
+                val updated = StringBuilder(state.text).insert(lineEnd, '\n').toString()
+                ApplyOutcome(TextBufferState(updated, lineEnd + 1), handled = true)
+            }
+            "vim.open_line_above" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val lineStart = lineStartIndex(state.text, cursor)
+                val updated = StringBuilder(state.text).insert(lineStart, '\n').toString()
+                ApplyOutcome(TextBufferState(updated, lineStart), handled = true)
+            }
+            else -> ApplyOutcome(state, handled = false)
+        }
+    }
+
+    private fun applyOperatorMotion(
+        state: TextBufferState,
+        target: FfiCommandTarget?,
+        count: Int,
+    ): ApplyOutcome {
+        val motion = (target as? FfiCommandTarget.Motion)?.motion ?: return ApplyOutcome(state, handled = false)
+        val text = state.text
+        val cursor = state.cursor.coerceIn(0, text.length)
+        return when (motion) {
+            FfiVimMotion.Down -> {
+                val linesToDelete = count + 1
+                var next = state
+                for (i in 0 until linesToDelete) {
+                    val after = TextBufferCommandApplier.apply(next, "vim.delete_line")
+                    if (after == next) break
+                    next = after
+                }
+                ApplyOutcome(next, handled = true)
+            }
+            FfiVimMotion.Up -> {
+                var topLineStart = lineStartIndex(text, cursor)
+                var movedLines = 0
+                for (i in 0 until count) {
+                    if (topLineStart == 0) break
+                    topLineStart = lineStartIndex(text, topLineStart - 1)
+                    movedLines += 1
+                }
+                var next = TextBufferState(text, topLineStart)
+                for (i in 0 until movedLines + 1) {
+                    val after = TextBufferCommandApplier.apply(next, "vim.delete_line")
+                    if (after == next) break
+                    next = after
+                }
+                ApplyOutcome(next, handled = true)
+            }
+            FfiVimMotion.Left -> {
+                val start = retreatCodePoints(text, cursor, count, lineStartIndex(text, cursor))
+                val updated = text.removeRange(start, cursor)
+                ApplyOutcome(TextBufferState(updated, start.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.Right -> {
+                val end = advanceCodePoints(text, cursor, count, lineEndIndex(text, cursor))
+                val updated = text.removeRange(cursor, end)
+                ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.LineStart -> {
+                val start = lineStartIndex(text, cursor)
+                val updated = text.removeRange(start, cursor)
+                ApplyOutcome(TextBufferState(updated, start.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.FirstNonBlank -> {
+                val targetPos = firstNonBlankOnLine(text, cursor)
+                val start = minOf(cursor, targetPos)
+                val end = maxOf(cursor, targetPos)
+                val updated = text.removeRange(start, end)
+                ApplyOutcome(TextBufferState(updated, start.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.LineEnd -> {
+                val end = lineEndIndex(text, cursor)
+                val updated = text.removeRange(cursor, end)
+                ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.WordForward -> {
+                var pos = cursor
+                for (i in 0 until count) {
+                    val next = moveWordForward(text, pos)
+                    if (next == pos) break
+                    pos = next
+                }
+                val updated = text.removeRange(cursor, pos.coerceIn(cursor, text.length))
+                ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.WordBackward -> {
+                var pos = cursor
+                for (i in 0 until count) {
+                    val next = moveWordBackward(text, pos)
+                    if (next == pos) break
+                    pos = next
+                }
+                val updated = text.removeRange(pos.coerceIn(0, cursor), cursor)
+                ApplyOutcome(TextBufferState(updated, pos.coerceIn(0, updated.length)), handled = true)
+            }
+            FfiVimMotion.WordEnd -> {
+                var pos = cursor
+                for (i in 0 until count) {
+                    val next = moveWordEnd(text, pos)
+                    if (next == pos) break
+                    pos = next
+                }
+                val end = if (text.isEmpty() || pos >= text.length) {
+                    text.length
+                } else {
+                    advanceCodePoints(text, pos, 1, text.length).coerceAtLeast(cursor)
+                }
+                val updated = text.removeRange(cursor, end)
+                ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
+            }
+            else -> ApplyOutcome(state, handled = false)
+        }
+    }
+
+    private inline fun repeatBufferTransform(
+        initial: TextBufferState,
+        count: Int,
+        step: (TextBufferState) -> TextBufferState,
+    ): TextBufferState {
+        var current = initial
+        for (i in 0 until count) {
+            val next = step(current)
+            if (next == current) break
+            current = next
+        }
+        return current
+    }
+
+    private fun advanceCodePoints(text: String, start: Int, count: Int, ceiling: Int): Int {
+        val bound = ceiling.coerceIn(0, text.length)
+        var index = start.coerceIn(0, bound)
+        for (i in 0 until count) {
+            if (index >= bound) break
+            val cp = Character.codePointAt(text, index)
+            index = (index + Character.charCount(cp)).coerceAtMost(bound)
+        }
+        return index
+    }
+
+    private fun retreatCodePoints(text: String, start: Int, count: Int, floor: Int): Int {
+        val bound = floor.coerceIn(0, text.length)
+        var index = start.coerceIn(bound, text.length)
+        for (i in 0 until count) {
+            if (index <= bound) break
+            val cp = Character.codePointBefore(text, index)
+            index = (index - Character.charCount(cp)).coerceAtLeast(bound)
+        }
+        return index
+    }
+
+    private fun lineStartIndex(text: String, cursor: Int): Int {
+        val clamped = cursor.coerceIn(0, text.length)
+        if (clamped == 0) return 0
+        val prevNewline = text.lastIndexOf('\n', clamped - 1)
+        return if (prevNewline < 0) 0 else prevNewline + 1
+    }
+
+    private fun lineEndIndex(text: String, cursor: Int): Int {
+        val clamped = cursor.coerceIn(0, text.length)
+        val nl = text.indexOf('\n', clamped)
+        return if (nl < 0) text.length else nl
+    }
+
+    private fun firstNonBlankOnLine(text: String, cursor: Int): Int {
+        val start = lineStartIndex(text, cursor)
+        val end = lineEndIndex(text, cursor)
+        var i = start
+        while (i < end && (text[i] == ' ' || text[i] == '\t')) {
+            i += 1
+        }
+        return i
+    }
+
+    private fun moveToLineNumber(text: String, oneBasedLine: Int): Int {
+        if (text.isEmpty() || oneBasedLine <= 1) {
+            return firstNonBlankOnLine(text, 0)
+        }
+        var currentLine = 1
+        var index = 0
+        while (index < text.length && currentLine < oneBasedLine) {
+            val nl = text.indexOf('\n', index)
+            if (nl < 0) {
+                return firstNonBlankOnLine(text, text.length)
+            }
+            index = nl + 1
+            currentLine += 1
+        }
+        return firstNonBlankOnLine(text, index)
+    }
+
+    private fun isWordCodePoint(cp: Int): Boolean = Character.isLetterOrDigit(cp) || cp == '_'.code
+
+    private fun moveWordForward(text: String, cursor: Int): Int {
+        val len = text.length
+        var i = cursor.coerceIn(0, len)
+        if (i >= len) return len
+        val firstCp = Character.codePointAt(text, i)
+        if (isWordCodePoint(firstCp)) {
+            while (i < len) {
+                val cp = Character.codePointAt(text, i)
+                if (!isWordCodePoint(cp)) break
+                i += Character.charCount(cp)
+            }
+        } else if (!Character.isWhitespace(firstCp)) {
+            while (i < len) {
+                val cp = Character.codePointAt(text, i)
+                if (isWordCodePoint(cp) || Character.isWhitespace(cp)) break
+                i += Character.charCount(cp)
+            }
+        }
+        while (i < len) {
+            val cp = Character.codePointAt(text, i)
+            if (!Character.isWhitespace(cp)) break
+            i += Character.charCount(cp)
+        }
+        return i
+    }
+
+    private fun moveWordBackward(text: String, cursor: Int): Int {
+        var i = cursor.coerceIn(0, text.length)
+        if (i <= 0) return 0
+        var cp = Character.codePointBefore(text, i)
+        i -= Character.charCount(cp)
+        while (i > 0) {
+            cp = Character.codePointAt(text, i)
+            if (!Character.isWhitespace(cp)) break
+            val prevCp = Character.codePointBefore(text, i)
+            i -= Character.charCount(prevCp)
+        }
+        cp = Character.codePointAt(text, i)
+        if (isWordCodePoint(cp)) {
+            while (i > 0) {
+                val prevCp = Character.codePointBefore(text, i)
+                if (!isWordCodePoint(prevCp)) break
+                i -= Character.charCount(prevCp)
+            }
+        } else if (!Character.isWhitespace(cp)) {
+            while (i > 0) {
+                val prevCp = Character.codePointBefore(text, i)
+                if (isWordCodePoint(prevCp) || Character.isWhitespace(prevCp)) break
+                i -= Character.charCount(prevCp)
+            }
+        }
+        return i
+    }
+
+    private fun moveWordEnd(text: String, cursor: Int): Int {
+        val len = text.length
+        if (len == 0) return 0
+        val lastCpStart = retreatCodePoints(text, len, 1, 0)
+        var i = advanceCodePoints(text, cursor, 1, lastCpStart)
+        while (i < lastCpStart) {
+            val cp = Character.codePointAt(text, i)
+            if (!Character.isWhitespace(cp)) break
+            i += Character.charCount(cp)
+        }
+        val startCp = Character.codePointAt(text, i)
+        if (isWordCodePoint(startCp)) {
+            while (i < lastCpStart) {
+                val nextIdx = i + Character.charCount(Character.codePointAt(text, i))
+                if (nextIdx >= len) break
+                val nextCp = Character.codePointAt(text, nextIdx)
+                if (!isWordCodePoint(nextCp)) break
+                i = nextIdx
+            }
+        } else if (!Character.isWhitespace(startCp)) {
+            while (i < lastCpStart) {
+                val nextIdx = i + Character.charCount(Character.codePointAt(text, i))
+                if (nextIdx >= len) break
+                val nextCp = Character.codePointAt(text, nextIdx)
+                if (isWordCodePoint(nextCp) || Character.isWhitespace(nextCp)) break
+                i = nextIdx
+            }
+        }
+        return i
+    }
+
+    private fun joinNextLine(state: TextBufferState): TextBufferState {
+        val text = state.text
+        val cursor = state.cursor.coerceIn(0, text.length)
+        val lineEnd = lineEndIndex(text, cursor)
+        if (lineEnd >= text.length) return state
+        var nextContentStart = lineEnd + 1
+        while (nextContentStart < text.length && (text[nextContentStart] == ' ' || text[nextContentStart] == '\t')) {
+            nextContentStart += 1
+        }
+        val needsSpace = lineEnd > lineStartIndex(text, cursor) &&
+            nextContentStart < text.length &&
+            text[nextContentStart] != '\n'
+        val replacement = if (needsSpace) " " else ""
+        val updated = text.replaceRange(lineEnd, nextContentStart, replacement)
+        return TextBufferState(updated, lineEnd.coerceIn(0, updated.length))
+    }
+}
 
 private class TypicaImeEditText(context: Context) : EditText(context) {
     val imeGuard = ImeComposingGuard()
@@ -498,18 +981,17 @@ fun TypicaMarkdownImeEditor(
                     vimModeBadge = result.vimMode
                     pendingHint = result.pendingHint
                     commandBuffer = result.commandBuffer
-                    for (cmd in result.commands) {
-                        val currentBuf = TextBufferState(
-                            text = view.text?.toString().orEmpty(),
-                            cursor = view.selectionStart.coerceAtLeast(0),
-                        )
-                        val updatedBuf = TextBufferCommandApplier.apply(currentBuf, cmd)
-                        if (updatedBuf != currentBuf) {
-                            view.applyBufferEdit(updatedBuf)
-                        } else {
-                            onExecuteCommand(cmd)
-                        }
-                    }
+                    KeymapInvocationDispatcher.dispatchResult(
+                        readState = {
+                            TextBufferState(
+                                text = view.text?.toString().orEmpty(),
+                                cursor = view.selectionStart.coerceAtLeast(0),
+                            )
+                        },
+                        result = result,
+                        applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
+                        onExecuteCommand = onExecuteCommand,
+                    )
                     result.consumed
                 }
                 view.applyExternalDraft(

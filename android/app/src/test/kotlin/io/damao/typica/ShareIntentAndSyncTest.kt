@@ -9,10 +9,15 @@ import io.damao.typica.share.ShareBlobUploadCoordinator
 import io.damao.typica.share.ShareBlobUploadTransport
 import io.damao.typica.share.ShareIngestionCoordinator
 import io.damao.typica.share.ShareIngestionPayload
+import io.damao.typica.share.ShareIntentLoader
+import io.damao.typica.share.ShareIntentSnapshot
+import io.damao.typica.share.ShareLoadState
 import io.damao.typica.share.SharePayloadClassifier
+import io.damao.typica.share.ShareStreamAttachment
 import io.damao.typica.share.ShareUploadAuthRegistry
 import io.damao.typica.share.ShareUploadRunner
 import io.damao.typica.share.SyncCredentialSource
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -324,5 +329,111 @@ class ShareIntentAndSyncTest {
             ShareUploadAuthRegistry.syncEndpointProvider = prevEndpointProvider
             ShareUploadAuthRegistry.bearerTokenProvider = prevTokenProvider
         }
+    }
+
+    @Test
+    fun shareIntentLoaderExtractsAttachmentsAndFoldersOnIoDispatcher() = runBlocking {
+        val baseDir = tempFolder.newFolder("share-loader")
+        val dbPath = File(baseDir, "typica.db").absolutePath
+        val blobsDir = File(baseDir, "blobs").absolutePath
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            repo.createFolder("Inbox Notes")
+        }
+
+        val callerThreadId = Thread.currentThread().id
+        var extractThreadId: Long? = null
+        var foldersThreadId: Long? = null
+
+        val snapshot = ShareIntentSnapshot(
+            action = "android.intent.action.SEND",
+            subject = "Diagram",
+            sharedText = "Captured from browser",
+            intentMimeType = "image/png",
+            attachments = listOf(
+                ShareStreamAttachment(
+                    mimeType = "image/png",
+                    displayName = "diagram.png",
+                    readBytes = { byteArrayOf(1, 2, 3, 4) },
+                ),
+            ),
+        )
+
+        val state = ShareIntentLoader.load(
+            ioDispatcher = Dispatchers.IO,
+            extract = {
+                extractThreadId = Thread.currentThread().id
+                ShareIntentLoader.extractPayloads(snapshot)
+            },
+            loadFolders = {
+                foldersThreadId = Thread.currentThread().id
+                TypicaRepository.open(dbPath, blobsDir).use { it.listFolders() }
+            },
+        )
+
+        assertTrue(state is ShareLoadState.Ready)
+        val ready = state as ShareLoadState.Ready
+        assertTrue(extractThreadId != null && extractThreadId != callerThreadId)
+        assertTrue(foldersThreadId != null && foldersThreadId != callerThreadId)
+        assertEquals("diagram.png", ready.initialTitle)
+        assertEquals(1, ready.payloads.size)
+        assertTrue(ready.payloads.single() is ShareIngestionPayload.Image)
+        assertEquals(listOf("Inbox Notes"), ready.folders.map { it.name })
+
+        val urlOutcome = ShareIntentLoader.extractPayloads(
+            ShareIntentSnapshot(
+                action = "android.intent.action.SEND",
+                subject = "Spec",
+                sharedText = "https://typica.dev/spec",
+                intentMimeType = "text/plain",
+                attachments = emptyList(),
+            )
+        )
+        assertTrue(urlOutcome.payloads.single() is ShareIngestionPayload.Url)
+
+        val emptyState = ShareIntentLoader.load(
+            ioDispatcher = Dispatchers.IO,
+            extract = {
+                ShareIntentLoader.extractPayloads(
+                    ShareIntentSnapshot(
+                        action = "android.intent.action.SEND",
+                        subject = null,
+                        sharedText = "   ",
+                        intentMimeType = null,
+                        attachments = emptyList(),
+                    )
+                )
+            },
+            loadFolders = { emptyList() },
+        )
+        assertEquals(ShareLoadState.Empty, emptyState)
+
+        val errorState = ShareIntentLoader.load(
+            ioDispatcher = Dispatchers.IO,
+            extract = {
+                ShareIntentLoader.extractPayloads(
+                    ShareIntentSnapshot(
+                        action = "android.intent.action.SEND",
+                        subject = null,
+                        sharedText = null,
+                        intentMimeType = "application/octet-stream",
+                        attachments = listOf(
+                            ShareStreamAttachment(
+                                mimeType = "application/octet-stream",
+                                displayName = "huge.bin",
+                                readBytes = {
+                                    throw IllegalArgumentException("Shared file exceeds 64 MB staging limit")
+                                },
+                            ),
+                        ),
+                    )
+                )
+            },
+            loadFolders = { emptyList() },
+        )
+        assertTrue(errorState is ShareLoadState.Error)
+        assertEquals(
+            "Shared file exceeds 64 MB staging limit",
+            (errorState as ShareLoadState.Error).message,
+        )
     }
 }
