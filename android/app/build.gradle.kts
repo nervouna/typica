@@ -90,8 +90,9 @@ val verifyAndroidJniLibs by tasks.registering {
     }
 }
 
+val androidPackagingTasks = setOf("assembleDebug", "assembleRelease", "bundleDebug", "bundleRelease")
 tasks.matching {
-    it.name.startsWith("assemble") || it.name.startsWith("bundle")
+    it.name in androidPackagingTasks
 }.configureEach {
     dependsOn(verifyAndroidJniLibs)
 }

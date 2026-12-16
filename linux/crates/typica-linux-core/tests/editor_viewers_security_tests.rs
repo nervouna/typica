@@ -717,3 +717,65 @@ fn vault_recovery_is_atomic_on_error() {
         .expect("restore rev 1 under old passphrase");
     assert_eq!(restored_rev1.item.title, "Good Item v1");
 }
+
+#[test]
+fn linux_core_matches_theme_keymap_and_openapi_specs() {
+    let theme_schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../specs/theme-schema.json"))
+            .expect("valid theme schema");
+    let schema_presets: std::collections::BTreeSet<String> =
+        theme_schema["$defs"]["builtinPresetId"]["enum"]
+            .as_array()
+            .expect("builtinPresetId enum")
+            .iter()
+            .map(|v| v.as_str().expect("preset str").to_owned())
+            .collect();
+    let core_presets: std::collections::BTreeSet<String> = typica_theme::builtin_presets()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(core_presets, schema_presets);
+    for id in &schema_presets {
+        let resolved = typica_theme::ThemeRegistry::new()
+            .resolve(id)
+            .expect("resolve preset");
+        let draft = ThemeStudioDraft::from_resolved(&resolved);
+        let custom_json = draft.to_json().expect("serialize draft");
+        assert!(
+            typica_linux_core::generate_gtk_css_from_custom_json(&custom_json).is_ok(),
+            "failed CSS generation for preset {id}"
+        );
+    }
+
+    let keymap_schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../specs/keymap-schema.json"))
+            .expect("valid keymap schema");
+    let schema_cmds: std::collections::BTreeSet<String> =
+        keymap_schema["$defs"]["commandId"]["enum"]
+            .as_array()
+            .expect("commandId enum")
+            .iter()
+            .map(|v| v.as_str().expect("cmd str").to_owned())
+            .collect();
+    let linux_cmds: std::collections::BTreeSet<String> = typica_linux_core::rank_commands("")
+        .into_iter()
+        .map(|m| m.descriptor.canonical_id.to_owned())
+        .collect();
+    assert_eq!(linux_cmds, schema_cmds);
+
+    let openapi = include_str!("../../../../specs/openapi.yaml");
+    for path in [
+        "/v1/auth/login/password:",
+        "/v1/auth/setup:",
+        "/v1/auth/logout:",
+        "/v1/auth/vault/params:",
+        "/v1/auth/vault/setup:",
+    ] {
+        assert!(openapi.contains(path), "openapi missing {path}");
+    }
+    assert!(EndpointValidator::normalize("https://notes.example.com").is_ok());
+    assert!(EndpointValidator::normalize("http://127.0.0.1:8787").is_ok());
+    assert!(EndpointValidator::normalize("http://localhost:8787").is_ok());
+    assert!(EndpointValidator::normalize("http://[::1]:8787").is_ok());
+    assert!(EndpointValidator::normalize("http://notes.example.com").is_err());
+}

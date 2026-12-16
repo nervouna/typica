@@ -1,11 +1,26 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const ROOT = process.cwd();
-const C_STYLE_EXTS = new Set([".ts", ".tsx", ".js", ".mjs", ".cjs", ".rs", ".swift", ".kt", ".java", ".c", ".h"]);
+const C_STYLE_EXTS = new Set([
+  ".ts",
+  ".tsx",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".rs",
+  ".swift",
+  ".kt",
+  ".kts",
+  ".java",
+  ".c",
+  ".h",
+]);
 const HASH_EXTS = new Set([".py", ".sh", ".zsh", ".bash"]);
 const SQL_EXTS = new Set([".sql"]);
+const XML_EXTS = new Set([".xml"]);
 const SWIFT_PACKAGE_FILE_RE = /^Package(?:@swift-[0-9]+(?:\.[0-9]+)*)?\.swift$/;
 const SWIFT_TOOLS_VERSION_LINE_RE = /^\/\/\s*swift-tools-version:\s*\d+\.\d+(?:\.\d+)?$/;
 
@@ -48,7 +63,16 @@ function listCandidateFiles() {
 function walkDir(dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === ".git" || entry.name === ".worktrees" || entry.name === "node_modules" || entry.name === "target") {
+    if (
+      entry.name === ".git" ||
+      entry.name === ".worktrees" ||
+      entry.name === "node_modules" ||
+      entry.name === "target" ||
+      entry.name === ".gradle" ||
+      entry.name === ".build" ||
+      entry.name === "build" ||
+      entry.name === "Generated"
+    ) {
       continue;
     }
     const full = path.join(dir, entry.name);
@@ -65,7 +89,7 @@ function canStartRegex(prevChar) {
   return prevChar === "" || "=(,[!&|?:;{}\n".includes(prevChar);
 }
 
-function findCStyleComments(content, ext) {
+export function findCStyleComments(content, ext) {
   const hits = [];
   const isJsLike = ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".ts" || ext === ".tsx";
   let line = 1;
@@ -152,7 +176,7 @@ function findCStyleComments(content, ext) {
   return hits;
 }
 
-function findSqlComments(content) {
+export function findSqlComments(content) {
   const hits = [];
   let line = 1;
   let inSingle = false;
@@ -210,7 +234,7 @@ function findSqlComments(content) {
   return hits;
 }
 
-function findHashComments(content) {
+export function findHashComments(content) {
   const hits = [];
   const lines = content.split("\n");
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -236,6 +260,91 @@ function findHashComments(content) {
   return hits;
 }
 
+export function findXmlComments(content) {
+  const hits = [];
+  let line = 1;
+  let state = "text";
+  let i = 0;
+  while (i < content.length) {
+    const ch = content[i];
+    if (ch === "\n") {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (state === "text") {
+      if (content.startsWith("<!--", i)) {
+        hits.push(line);
+        state = "comment";
+        i += 4;
+        continue;
+      }
+      if (content.startsWith("<![CDATA[", i)) {
+        state = "cdata";
+        i += 9;
+        continue;
+      }
+      if (content.startsWith("<?", i)) {
+        state = "pi";
+        i += 2;
+        continue;
+      }
+      if (ch === "<") {
+        state = "tag";
+        i += 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (state === "comment") {
+      if (content.startsWith("-->", i)) {
+        state = "text";
+        i += 3;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (state === "cdata") {
+      if (content.startsWith("]]>", i)) {
+        state = "text";
+        i += 3;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (state === "pi") {
+      if (content.startsWith("?>", i)) {
+        state = "text";
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (state === "tag") {
+      if (ch === '"') {
+        state = "tag_double";
+      } else if (ch === "'") {
+        state = "tag_single";
+      } else if (ch === ">") {
+        state = "text";
+      }
+      i += 1;
+      continue;
+    }
+    if (state === "tag_double" && ch === '"') {
+      state = "tag";
+    } else if (state === "tag_single" && ch === "'") {
+      state = "tag";
+    }
+    i += 1;
+  }
+  return hits;
+}
+
 function isAllowedSwiftToolsVersionPragma(rel, content, lineNumber) {
   if (lineNumber !== 1 || !SWIFT_PACKAGE_FILE_RE.test(path.basename(rel))) {
     return false;
@@ -244,11 +353,114 @@ function isAllowedSwiftToolsVersionPragma(rel, content, lineNumber) {
   return SWIFT_TOOLS_VERSION_LINE_RE.test(firstLine);
 }
 
+export function scanFileContent(rel, content) {
+  const failures = [];
+  const ext = path.extname(rel).toLowerCase();
+
+  if (C_STYLE_EXTS.has(ext)) {
+    for (const ln of findCStyleComments(content, ext)) {
+      if (ext === ".swift" && isAllowedSwiftToolsVersionPragma(rel, content, ln)) {
+        continue;
+      }
+      failures.push(`comment forbidden: ${rel}:${ln}`);
+    }
+  } else if (XML_EXTS.has(ext)) {
+    for (const ln of findXmlComments(content)) {
+      failures.push(`comment forbidden: ${rel}:${ln}`);
+    }
+  } else if (SQL_EXTS.has(ext)) {
+    for (const ln of findSqlComments(content)) {
+      failures.push(`comment forbidden: ${rel}:${ln}`);
+    }
+  } else if (HASH_EXTS.has(ext)) {
+    for (const ln of findHashComments(content)) {
+      failures.push(`comment forbidden: ${rel}:${ln}`);
+    }
+  }
+
+  if (rel !== "scripts/check-gates.mjs") {
+    for (const pat of SECRET_PATTERNS) {
+      if (pat.regex.test(content)) {
+        failures.push(`secret pattern (${pat.name}) matched: ${rel}`);
+      }
+    }
+    for (const pat of LOCAL_INFO_PATTERNS) {
+      if (pat.regex.test(content)) {
+        failures.push(`local machine info (${pat.name}) matched: ${rel}`);
+      }
+    }
+  }
+
+  return failures;
+}
+
+export function commandExists(cmd) {
+  try {
+    execFileSync(process.platform === "win32" ? "where" : "which", [cmd], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasGtkPkgConfig() {
+  if (!commandExists("pkg-config")) {
+    return false;
+  }
+  try {
+    execFileSync("pkg-config", ["--exists", "gtk4", "libadwaita-1", "libsecret-1"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function shouldRunLinuxWorkspace(gtkProbe = hasGtkPkgConfig) {
+  return Boolean(gtkProbe());
+}
+
+function supportsMinGradleVersion(minMajor, minMinor) {
+  try {
+    const out = execFileSync("gradle", ["--version"], { encoding: "utf8" });
+    const match = out.match(/Gradle\s+(\d+)\.(\d+)/);
+    if (!match) {
+      return false;
+    }
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    return major > minMajor || (major === minMajor && minor >= minMinor);
+  } catch {
+    return false;
+  }
+}
+
+export function shouldRunAndroidGradle({
+  hasSettingsGradle,
+  env = process.env,
+  dirExists = (p) => fs.existsSync(p),
+  fileExists = (p) => fs.existsSync(p),
+  commandExists: cmdExists = commandExists,
+  supportsMinGradle = () => supportsMinGradleVersion(8, 9),
+}) {
+  if (!hasSettingsGradle) {
+    return false;
+  }
+  const sdkRoot = env.ANDROID_HOME || env.ANDROID_SDK_ROOT;
+  if (!sdkRoot || !dirExists(sdkRoot)) {
+    return false;
+  }
+  const gradlewPath = path.join(ROOT, "android", process.platform === "win32" ? "gradlew.bat" : "gradlew");
+  if (fileExists(gradlewPath)) {
+    return true;
+  }
+  return cmdExists("gradle") && supportsMinGradle();
+}
+
 function runCommand(cmd, args, cwd) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
 
-function main() {
+export function main() {
   const files = listCandidateFiles();
   const failures = [];
 
@@ -267,37 +479,7 @@ function main() {
       continue;
     }
     const content = fs.readFileSync(abs, "utf8");
-    const ext = path.extname(rel).toLowerCase();
-
-    if (C_STYLE_EXTS.has(ext)) {
-      for (const ln of findCStyleComments(content, ext)) {
-        if (ext === ".swift" && isAllowedSwiftToolsVersionPragma(rel, content, ln)) {
-          continue;
-        }
-        failures.push(`comment forbidden: ${rel}:${ln}`);
-      }
-    } else if (SQL_EXTS.has(ext)) {
-      for (const ln of findSqlComments(content)) {
-        failures.push(`comment forbidden: ${rel}:${ln}`);
-      }
-    } else if (HASH_EXTS.has(ext)) {
-      for (const ln of findHashComments(content)) {
-        failures.push(`comment forbidden: ${rel}:${ln}`);
-      }
-    }
-
-    if (rel !== "scripts/check-gates.mjs") {
-      for (const pat of SECRET_PATTERNS) {
-        if (pat.regex.test(content)) {
-          failures.push(`secret pattern (${pat.name}) matched: ${rel}`);
-        }
-      }
-      for (const pat of LOCAL_INFO_PATTERNS) {
-        if (pat.regex.test(content)) {
-          failures.push(`local machine info (${pat.name}) matched: ${rel}`);
-        }
-      }
-    }
+    failures.push(...scanFileContent(rel, content));
   }
 
   if (failures.length > 0) {
@@ -305,6 +487,14 @@ function main() {
       console.error(`GATE FAIL: ${msg}`);
     }
     process.exit(1);
+  }
+
+  const gateTests = [
+    "scripts/tests/check-gates.test.mjs",
+    "scripts/tests/cross-client-parity.test.mjs",
+  ].filter((rel) => fs.existsSync(path.join(ROOT, rel)));
+  if (gateTests.length > 0) {
+    runCommand(process.execPath, ["--test", ...gateTests], ROOT);
   }
 
   const backendPkg = path.join(ROOT, "backend", "package.json");
@@ -334,7 +524,36 @@ function main() {
     runCommand("swift", ["test"], path.join(ROOT, "apple"));
   }
 
+  const linuxDir = path.join(ROOT, "linux");
+  if (fs.existsSync(path.join(linuxDir, "Cargo.toml")) && commandExists("cargo")) {
+    runCommand("cargo", ["fmt", "--all", "--", "--check"], linuxDir);
+    if (shouldRunLinuxWorkspace()) {
+      runCommand("cargo", ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"], linuxDir);
+      runCommand("cargo", ["test", "--workspace"], linuxDir);
+    } else {
+      console.log("Skipping linux/ full --workspace checks (gtk4/libadwaita-1/libsecret-1 pkg-config not present)");
+      runCommand("cargo", ["clippy", "-p", "typica-linux-core", "--all-targets", "--", "-D", "warnings"], linuxDir);
+      runCommand("cargo", ["test", "-p", "typica-linux-core"], linuxDir);
+    }
+  }
+
+  const androidDir = path.join(ROOT, "android");
+  const androidBuildFfi = path.join(androidDir, "scripts", "build-rust-ffi.sh");
+  if (fs.existsSync(androidBuildFfi) && commandExists("cargo")) {
+    runCommand("sh", ["scripts/build-rust-ffi.sh", "--host-only"], androidDir);
+  }
+  const hasSettingsGradle = fs.existsSync(path.join(androidDir, "settings.gradle.kts"));
+  if (shouldRunAndroidGradle({ hasSettingsGradle })) {
+    const gradlewPath = path.join(androidDir, process.platform === "win32" ? "gradlew.bat" : "gradlew");
+    const gradleCmd = fs.existsSync(gradlewPath) ? gradlewPath : "gradle";
+    runCommand(gradleCmd, ["--no-daemon", ":core-ffi:testDebugUnitTest", ":app:testDebugUnitTest"], androidDir);
+  } else if (hasSettingsGradle) {
+    console.log("Skipping android/ Gradle checks (Android SDK or compatible Gradle >= 8.9 not available)");
+  }
+
   console.log(`GATES PASSED (${files.length} files scanned)`);
 }
 
-main();
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  main();
+}
