@@ -678,4 +678,104 @@ describe("Public Share HTML5 Reader View & Password Flow (/s/:slug)", () => {
     const hashLen = (await sha256Hex("ok")).length;
     expect(hashLen).toBe(64);
   });
+
+  it("renders sparse JSONL rows with Object.prototype key names safely without crashing", async () => {
+    const token = await setupOwnerAndToken();
+    const item = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "jsonl",
+        title: "Sparse Prototype Keys",
+        content_inline: [
+          JSON.stringify({ name: "alpha", constructor: "ctor<1>" }),
+          JSON.stringify({ name: "beta", toString: "str&2" }),
+          JSON.stringify({ name: "gamma" }),
+        ].join("\n"),
+      },
+    });
+    expect(item.status).toBe(201);
+
+    const share = await apiJson<{ slug: string }>("/v1/shares", {
+      method: "POST",
+      token,
+      body: { item_id: item.data.id, slug: "sparse-jsonl-proto", allow_download: true },
+    });
+    expect(share.status).toBe(201);
+
+    const res = await exports.default.fetch("http://localhost:8787/s/sparse-jsonl-proto", {
+      headers: { Accept: BROWSER_ACCEPT },
+    });
+    expect(res.status).toBe(200);
+    assertHardenedHtmlResponse(res);
+    const html = await res.text();
+    expect(html).toContain("<th>constructor</th>");
+    expect(html).toContain("<th>toString</th>");
+    expect(html).toContain("<tr><td>alpha</td><td>ctor&lt;1&gt;</td><td></td></tr>");
+    expect(html).toContain("<tr><td>beta</td><td></td><td>str&amp;2</td></tr>");
+    expect(html).toContain("<tr><td>gamma</td><td></td><td></td></tr>");
+  });
+
+  it("supports HTTP byte ranges on GET /s/:slug?download=1 for shared blobs", async () => {
+    const token = await setupOwnerAndToken();
+    const payload = new TextEncoder().encode("0123456789abcdef");
+    const blobSha = await uploadAndCommitBlob(token, payload, "audio/mpeg");
+
+    const item = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "audio",
+        title: "Seekable Audio",
+        blob_sha256: blobSha,
+        mime_type: "audio/mpeg",
+      },
+    });
+    expect(item.status).toBe(201);
+
+    const share = await apiJson<{ slug: string }>("/v1/shares", {
+      method: "POST",
+      token,
+      body: {
+        item_id: item.data.id,
+        slug: "range-audio-1",
+        password: "range-secret-password",
+        allow_download: true,
+      },
+    });
+    expect(share.status).toBe(201);
+
+    const fullRes = await exports.default.fetch(
+      "http://localhost:8787/s/range-audio-1?download=1&password=range-secret-password",
+    );
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(fullRes.headers.get("Content-Length")).toBe(String(payload.byteLength));
+    expect(fullRes.headers.get("Set-Cookie")).toContain("typica_share_auth=");
+    expect(await fullRes.text()).toBe("0123456789abcdef");
+
+    const rangeRes = await exports.default.fetch(
+      "http://localhost:8787/s/range-audio-1?download=1&password=range-secret-password",
+      {
+        headers: { Range: "bytes=4-9" },
+      },
+    );
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(rangeRes.headers.get("Content-Range")).toBe(`bytes 4-9/${payload.byteLength}`);
+    expect(rangeRes.headers.get("Content-Length")).toBe("6");
+    expect(rangeRes.headers.get("Set-Cookie")).toContain("typica_share_auth=");
+    expect(await rangeRes.text()).toBe("456789");
+
+    const invalidRangeRes = await exports.default.fetch(
+      "http://localhost:8787/s/range-audio-1?download=1&password=range-secret-password",
+      {
+        headers: { Range: "bytes=999-1005" },
+      },
+    );
+    expect(invalidRangeRes.status).toBe(416);
+    expect(invalidRangeRes.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(invalidRangeRes.headers.get("Content-Range")).toBe(`bytes */${payload.byteLength}`);
+    expect(invalidRangeRes.headers.get("Set-Cookie")).toContain("typica_share_auth=");
+  });
 });

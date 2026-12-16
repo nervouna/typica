@@ -19,6 +19,7 @@ import {
   parseJsonBody,
   parseJsonObject,
 } from "../lib/http";
+import { parseHttpByteRange } from "./blobs";
 
 const SLUG_REGEX = /^[A-Za-z0-9_-]{4,64}$/;
 const SHARE_AUTH_COOKIE = "typica_share_auth";
@@ -592,13 +593,13 @@ function renderJsonlHtml(source: string): string {
     .map((row) => {
       const cells = columns
         .map((col) => {
-          const val = row[col];
+          const val = Object.hasOwn(row, col) ? row[col] : undefined;
           const text =
             val === undefined
               ? ""
               : typeof val === "string"
                 ? val
-                : JSON.stringify(val);
+                : (JSON.stringify(val) ?? "");
           return `<td>${escapeHtml(text)}</td>`;
         })
         .join("");
@@ -1070,17 +1071,64 @@ publicShareRoutes.get("/:slug", async (c) => {
         : c.json({ error: "Download not permitted for this share" }, 403);
     }
     if (row.blob_sha256) {
-      const obj = await c.env.BLOBS.get(blobR2Key(row.blob_sha256));
-      if (!obj) {
+      const r2Key = blobR2Key(row.blob_sha256);
+      const rangeHeader = c.req.header("Range");
+
+      if (rangeHeader === undefined) {
+        const obj = await c.env.BLOBS.get(r2Key);
+        if (!obj) {
+          return c.json({ error: "Shared blob not found" }, 404);
+        }
+        const headers = new Headers();
+        headers.set("Content-Type", row.mime_type);
+        headers.set("Content-Length", String(obj.size));
+        headers.set("Accept-Ranges", "bytes");
+        if (obj.httpEtag) {
+          headers.set("ETag", obj.httpEtag);
+        }
+        if (authResult.setCookieHeader) {
+          headers.set("Set-Cookie", authResult.setCookieHeader);
+        }
+        return new Response(obj.body, { status: 200, headers });
+      }
+
+      const head = await c.env.BLOBS.head(r2Key);
+      if (!head) {
         return c.json({ error: "Shared blob not found" }, 404);
       }
+
+      const parsedRange = parseHttpByteRange(rangeHeader, head.size);
+      if (!parsedRange.ok) {
+        const headers = new Headers({
+          "Content-Range": `bytes */${head.size}`,
+          "Accept-Ranges": "bytes",
+        });
+        if (authResult.setCookieHeader) {
+          headers.set("Set-Cookie", authResult.setCookieHeader);
+        }
+        return new Response(null, { status: 416, headers });
+      }
+
+      const length = parsedRange.end - parsedRange.start + 1;
+      const rangedObj = await c.env.BLOBS.get(r2Key, {
+        range: { offset: parsedRange.start, length },
+      });
+      if (!rangedObj) {
+        return c.json({ error: "Shared blob not found" }, 404);
+      }
+
       const headers = new Headers();
       headers.set("Content-Type", row.mime_type);
-      headers.set("Content-Length", String(obj.size));
+      headers.set("Content-Range", `bytes ${parsedRange.start}-${parsedRange.end}/${head.size}`);
+      headers.set("Content-Length", String(length));
+      headers.set("Accept-Ranges", "bytes");
+      if (rangedObj.httpEtag) {
+        headers.set("ETag", rangedObj.httpEtag);
+      }
       if (authResult.setCookieHeader) {
         headers.set("Set-Cookie", authResult.setCookieHeader);
       }
-      return new Response(obj.body, { status: 200, headers });
+      return new Response(rangedObj.body, { status: 206, headers });
     }
     const headers = new Headers({ "Content-Type": row.mime_type });
     if (authResult.setCookieHeader) {
