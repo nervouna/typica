@@ -1,6 +1,5 @@
 package io.damao.typica.ui
 
-import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -52,20 +51,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
+import io.damao.typica.ui.viewers.TypicaViewerRouter
 import kotlinx.coroutines.flow.distinctUntilChanged
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiItemKind
+import uniffi.typica_ffi.FfiKeymapMode
 
 @Composable
 fun SidebarPane(
@@ -298,7 +294,7 @@ fun ItemListPane(
                 onClick = { onSelectKindFilter(null) },
                 label = { Text("All") },
             )
-            listOf(FfiItemKind.MARKDOWN, FfiItemKind.PLAINTEXT, FfiItemKind.LINK, FfiItemKind.JSON).forEach { kind ->
+            FfiItemKind.entries.forEach { kind ->
                 FilterChip(
                     selected = state.selectedKindFilter == kind,
                     onClick = {
@@ -419,10 +415,16 @@ private fun ItemRowCard(
 @Composable
 fun EditorPane(
     state: WorkspaceUiState,
+    cachedBlobLoader: (String) -> ByteArray?,
+    onKeymapModeChange: (FfiKeymapMode) -> Unit,
     onTitleChange: (String) -> Unit,
     onContentChange: (String, Int, Int, Int?, Int?) -> Unit,
+    onSelectionChange: (Int, Int) -> Unit,
     onScrollChanged: (Int) -> Unit,
     onFocusChanged: (Boolean) -> Unit,
+    onExecuteCommand: (String) -> Unit,
+    onUpdateTags: (List<String>) -> Unit,
+    onSelectLinkedItem: (String) -> Unit,
     onSave: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
@@ -431,22 +433,6 @@ fun EditorPane(
 ) {
     val colors = LocalTypicaColors.current
     val draft = state.editorDraft
-    val focusRequester = remember { FocusRequester() }
-    val scrollState = remember(draft.itemId) {
-        ScrollState(initial = draft.scrollOffsetPx)
-    }
-
-    LaunchedEffect(scrollState) {
-        snapshotFlow { scrollState.value }
-            .distinctUntilChanged()
-            .collect { offset -> onScrollChanged(offset) }
-    }
-
-    LaunchedEffect(state.layoutMode, draft.itemId) {
-        if (draft.isFocused && draft.itemId != null && !draft.isLocked) {
-            focusRequester.requestFocus()
-        }
-    }
 
     Column(
         modifier = modifier
@@ -538,49 +524,20 @@ fun EditorPane(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        val compositionRange = if (draft.compositionStart != null && draft.compositionEnd != null) {
-            TextRange(
-                draft.compositionStart.coerceIn(0, draft.content.length),
-                draft.compositionEnd.coerceIn(0, draft.content.length),
-            )
-        } else {
-            null
-        }
-
-        var textFieldValue by remember(draft.itemId, draft.detailSyncToken) {
-            mutableStateOf(
-                TextFieldValue(
-                    text = draft.content,
-                    selection = TextRange(
-                        draft.selectionStart.coerceIn(0, draft.content.length),
-                        draft.selectionEnd.coerceIn(0, draft.content.length),
-                    ),
-                    composition = compositionRange,
-                )
-            )
-        }
-
-        OutlinedTextField(
-            value = textFieldValue,
-            onValueChange = { updated ->
-                textFieldValue = updated
-                onContentChange(
-                    updated.text,
-                    updated.selection.start,
-                    updated.selection.end,
-                    updated.composition?.start,
-                    updated.composition?.end,
-                )
-            },
-            label = { Text("Content") },
+        TypicaViewerRouter(
+            state = state,
+            cachedBlobLoader = cachedBlobLoader,
+            onKeymapModeChange = onKeymapModeChange,
+            onContentChange = onContentChange,
+            onSelectionChange = onSelectionChange,
+            onScrollChanged = onScrollChanged,
+            onFocusChanged = onFocusChanged,
+            onExecuteCommand = onExecuteCommand,
+            onUpdateTags = onUpdateTags,
+            onOpenLinkedItem = onSelectLinkedItem,
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .verticalScroll(scrollState)
-                .focusRequester(focusRequester)
-                .onFocusChanged { focusState ->
-                    onFocusChanged(focusState.isFocused)
-                },
+                .weight(1f),
         )
     }
 }

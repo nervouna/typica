@@ -1,0 +1,276 @@
+package io.damao.typica
+
+import io.damao.typica.editor.AndroidKeymapBridge
+import io.damao.typica.editor.ExternalSyncDecision
+import io.damao.typica.editor.HardwareKeyInput
+import io.damao.typica.editor.ImeComposingGuard
+import io.damao.typica.editor.MarkdownDecorationMapper
+import io.damao.typica.editor.MarkdownSpanRole
+import io.damao.typica.editor.TextBufferCommandApplier
+import io.damao.typica.editor.TextBufferState
+import io.damao.typica.ui.theme.toTypicaColors
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uniffi.typica_ffi.FfiImeSignal
+import uniffi.typica_ffi.FfiKeymapMode
+import uniffi.typica_ffi.FfiVimMode
+import uniffi.typica_ffi.resolveTheme
+
+class ImeEditorAndKeymapTest {
+
+    @Test
+    fun imeComposingGuardTracksSetComposingTextAndCommitText() {
+        val guard = ImeComposingGuard()
+
+        val step1 = guard.onSetComposingText(
+            currentText = "Hello ",
+            selectionStart = 6,
+            selectionEnd = 6,
+            text = "ni",
+            newCursorPosition = 1,
+        )
+        assertEquals("Hello ni", step1.text)
+        assertEquals(6, step1.compositionStart)
+        assertEquals(8, step1.compositionEnd)
+        assertEquals(8, step1.selectionStart)
+        assertEquals(8, step1.selectionEnd)
+        assertTrue(guard.hasActiveComposition)
+
+        val step2 = guard.onSetComposingText(
+            currentText = step1.text,
+            selectionStart = step1.selectionStart,
+            selectionEnd = step1.selectionEnd,
+            text = "nihao",
+            newCursorPosition = 1,
+        )
+        assertEquals("Hello nihao", step2.text)
+        assertEquals(6, step2.compositionStart)
+        assertEquals(11, step2.compositionEnd)
+        assertTrue(guard.hasActiveComposition)
+
+        val committed = guard.onCommitText(
+            currentText = step2.text,
+            selectionStart = step2.selectionStart,
+            selectionEnd = step2.selectionEnd,
+            text = "你好",
+            newCursorPosition = 1,
+        )
+        assertEquals("Hello 你好", committed.text)
+        assertNull(committed.compositionStart)
+        assertNull(committed.compositionEnd)
+        assertEquals(8, committed.selectionStart)
+        assertEquals(8, committed.selectionEnd)
+        assertFalse(guard.hasActiveComposition)
+    }
+
+    @Test
+    fun externalComposeStateUpdatesDoNotResetActiveImeComposition() {
+        val guard = ImeComposingGuard()
+        guard.markDetailSyncToken(10L)
+        guard.onSetComposingText(
+            currentText = "中文",
+            selectionStart = 2,
+            selectionEnd = 2,
+            text = "ceshi",
+            newCursorPosition = 1,
+        )
+
+        val duringComposition = guard.evaluateExternalUpdate(
+            editorText = "中文ceshi",
+            incomingText = "中文",
+            incomingSyncToken = 10L,
+            isFocused = true,
+        )
+        assertEquals(ExternalSyncDecision.DEFER_PRESERVE_COMPOSITION, duringComposition)
+
+        val afterSameTextRecompose = guard.evaluateExternalUpdate(
+            editorText = "中文ceshi",
+            incomingText = "中文ceshi",
+            incomingSyncToken = 10L,
+            isFocused = true,
+        )
+        assertEquals(ExternalSyncDecision.DEFER_PRESERVE_COMPOSITION, afterSameTextRecompose)
+
+        val onItemSwitch = guard.evaluateExternalUpdate(
+            editorText = "中文ceshi",
+            incomingText = "Next note body",
+            incomingSyncToken = 11L,
+            isFocused = true,
+        )
+        assertEquals(ExternalSyncDecision.APPLY_FULL_RESET, onItemSwitch)
+    }
+
+    @Test
+    fun decorationRangesSplitAroundActiveComposingSpan() {
+        val nonComposing = ImeComposingGuard.nonComposingRanges(
+            spanStart = 0,
+            spanEnd = 20,
+            composingStart = 6,
+            composingEnd = 11,
+        )
+        assertEquals(listOf(0 until 6, 11 until 20), nonComposing)
+
+        val untouched = ImeComposingGuard.nonComposingRanges(
+            spanStart = 0,
+            spanEnd = 5,
+            composingStart = 6,
+            composingEnd = 11,
+        )
+        assertEquals(listOf(0 until 5), untouched)
+
+        val fullyInside = ImeComposingGuard.nonComposingRanges(
+            spanStart = 7,
+            spanEnd = 10,
+            composingStart = 6,
+            composingEnd = 11,
+        )
+        assertTrue(fullyInside.isEmpty())
+    }
+
+    @Test
+    fun markdownDecorationMapperMapsSpansAndPreservesRawSourceAndCjkBoundaries() {
+        val source = "# 标题Title\n\n**Bold** *em* `code` [[target-id]] ~~old~~"
+        val theme = resolveTheme("light")
+        val mapper = MarkdownDecorationMapper()
+
+        val planCursorOnLine0 = mapper.buildPlan(
+            source = source,
+            theme = theme,
+            selectionStart = 2,
+            selectionEnd = 2,
+        )
+        assertEquals(source, planCursorOnLine0.source)
+        assertTrue(planCursorOnLine0.runs.any { it.role is MarkdownSpanRole.Heading && it.isOnActiveLine })
+        assertTrue(planCursorOnLine0.runs.any { it.role == MarkdownSpanRole.Strong && !it.isOnActiveLine })
+        assertTrue(planCursorOnLine0.runs.any { it.role == MarkdownSpanRole.Emphasis })
+        assertTrue(planCursorOnLine0.runs.any { it.role == MarkdownSpanRole.InlineCode })
+        assertTrue(planCursorOnLine0.runs.any { it.role == MarkdownSpanRole.WikiLink })
+        assertTrue(planCursorOnLine0.runs.any { it.role == MarkdownSpanRole.Strikethrough })
+
+        val annotated = mapper.toAnnotatedString(
+            source = source,
+            colors = theme.toTypicaColors(),
+            theme = theme,
+            selectionStart = 2,
+            selectionEnd = 2,
+        )
+        assertEquals(source, annotated.text)
+        assertTrue(annotated.spanStyles.isNotEmpty())
+
+        val boundaries = MarkdownDecorationMapper.cjkLatinBoundaryLocations("测试Markdown排版123")
+        assertEquals(listOf(1, 9, 11), boundaries)
+    }
+
+    @Test
+    fun keymapBridgeGuardsActiveImeAndExecutesVimAndEmacsShortcuts() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
+
+        val blockedDuringComposition = bridge.processKey(
+            input = HardwareKeyInput(key = "i"),
+            hasActiveComposition = true,
+        )
+        assertFalse(blockedDuringComposition.consumed)
+        assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
+
+        val enterInsert = bridge.processKey(
+            input = HardwareKeyInput(key = "i"),
+            hasActiveComposition = false,
+        )
+        assertTrue(enterInsert.consumed)
+        assertEquals(FfiVimMode.INSERT, bridge.vimMode)
+        assertEquals(FfiImeSignal.RESTORE_SAVED_INPUT_SOURCE, enterInsert.imeSignal)
+
+        val exitInsert = bridge.processKey(
+            input = HardwareKeyInput(key = "escape"),
+            hasActiveComposition = false,
+        )
+        assertTrue(exitInsert.consumed)
+        assertEquals(FfiVimMode.NORMAL, bridge.vimMode)
+        assertEquals(FfiImeSignal.SWITCH_TO_ASCII_AND_SAVE, exitInsert.imeSignal)
+
+        bridge.setMode(FfiKeymapMode.EMACS)
+        val chordPrefix = bridge.processKey(
+            input = HardwareKeyInput(key = "x", ctrl = true),
+            hasActiveComposition = false,
+        )
+        assertTrue(chordPrefix.consumed)
+        assertNotNull(chordPrefix.pendingHint)
+
+        val chordSave = bridge.processKey(
+            input = HardwareKeyInput(key = "s", ctrl = true),
+            hasActiveComposition = false,
+        )
+        assertTrue(chordSave.consumed)
+        assertTrue(chordSave.commands.contains("emacs.save_buffer"))
+
+        var buffer = TextBufferState(text = "alpha\nbeta\ngamma", cursor = 7)
+        val emacsKill = bridge.processKey(HardwareKeyInput(key = "k", ctrl = true), hasActiveComposition = false)
+        assertTrue(emacsKill.consumed)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsKill.commands)
+        assertEquals("alpha\nb\ngamma", buffer.text)
+        assertEquals(7, buffer.cursor)
+
+        val emacsLineStart = bridge.processKey(HardwareKeyInput(key = "a", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsLineStart.commands)
+        assertEquals(6, buffer.cursor)
+
+        val emacsForward = bridge.processKey(HardwareKeyInput(key = "f", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsForward.commands)
+        assertEquals(7, buffer.cursor)
+
+        val emacsBackward = bridge.processKey(HardwareKeyInput(key = "b", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsBackward.commands)
+        assertEquals(6, buffer.cursor)
+
+        val emacsNextLine = bridge.processKey(HardwareKeyInput(key = "n", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsNextLine.commands)
+        assertEquals(8, buffer.cursor)
+
+        val emacsPrevLine = bridge.processKey(HardwareKeyInput(key = "p", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsPrevLine.commands)
+        assertEquals(6, buffer.cursor)
+
+        val emacsLineEnd = bridge.processKey(HardwareKeyInput(key = "e", ctrl = true), hasActiveComposition = false)
+        buffer = TextBufferCommandApplier.applyAll(buffer, emacsLineEnd.commands)
+        assertEquals(7, buffer.cursor)
+
+        bridge.setMode(FfiKeymapMode.VIM)
+        var vimBuffer = TextBufferState(text = "one\ntwo\nthree", cursor = 4)
+        val vimRight = bridge.processKey(HardwareKeyInput(key = "l"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimRight.commands)
+        assertEquals(5, vimBuffer.cursor)
+
+        val vimLeft = bridge.processKey(HardwareKeyInput(key = "h"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimLeft.commands)
+        assertEquals(4, vimBuffer.cursor)
+
+        val vimEnd = bridge.processKey(HardwareKeyInput(key = "$"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimEnd.commands)
+        assertEquals(7, vimBuffer.cursor)
+
+        val vimStart = bridge.processKey(HardwareKeyInput(key = "0"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimStart.commands)
+        assertEquals(4, vimBuffer.cursor)
+
+        val vimDown = bridge.processKey(HardwareKeyInput(key = "j"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimDown.commands)
+        assertEquals(8, vimBuffer.cursor)
+
+        val vimUp = bridge.processKey(HardwareKeyInput(key = "k"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, vimUp.commands)
+        assertEquals(4, vimBuffer.cursor)
+
+        val deleteFirstD = bridge.processKey(HardwareKeyInput(key = "d"), hasActiveComposition = false)
+        assertTrue(deleteFirstD.consumed)
+        val deleteSecondD = bridge.processKey(HardwareKeyInput(key = "d"), hasActiveComposition = false)
+        vimBuffer = TextBufferCommandApplier.applyAll(vimBuffer, deleteSecondD.commands)
+        assertEquals("one\nthree", vimBuffer.text)
+        assertEquals(4, vimBuffer.cursor)
+        bridge.close()
+    }
+}
