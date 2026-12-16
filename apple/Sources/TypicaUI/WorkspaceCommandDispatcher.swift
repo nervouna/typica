@@ -208,7 +208,7 @@ public struct WorkspaceCommandDispatcher {
                 }
             }
         case "item.share":
-            if store.selectedItemDetail != nil {
+            if store.selectedItemDetail != nil, commitPendingDraftIfNeeded() {
                 layout.isShareSheetPresented = true
             }
         case "sync.trigger":

@@ -141,6 +141,8 @@ public struct TypicaWorkspaceView: View {
                             theme: store.activeTheme,
                             authStore: authStore,
                             model: shareModel,
+                            layout: layout,
+                            shareFlushCoordinator: shareFlushCoordinator,
                             onOpenAuth: {
                                 layout.isAuthPresented = true
                             }
@@ -741,7 +743,7 @@ public struct TypicaWorkspaceView: View {
                         }
                         HStack {
                             Button("Manage Share Links...") {
-                                layout.isShareSheetPresented = true
+                                dispatcher.execute(commandId: "item.share")
                             }
                             Spacer()
                             Button {

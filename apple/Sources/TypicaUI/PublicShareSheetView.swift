@@ -72,13 +72,26 @@ public final class PublicShareSheetModel {
     public private(set) var lastCopiedShareURL: String?
 
     private let pasteboard: any SharePasteboardWriting
+    private var activeItemId: String?
+    private var itemEpoch: UInt64 = 0
+    private var loadGeneration: UInt64 = 0
+    private var submitGeneration: UInt64 = 0
+    private var revokeGeneration: UInt64 = 0
 
     public init(pasteboard: any SharePasteboardWriting = SystemSharePasteboardWriter()) {
         self.pasteboard = pasteboard
     }
 
     public func resetForItemChange() {
+        itemEpoch &+= 1
+        loadGeneration &+= 1
+        submitGeneration &+= 1
+        revokeGeneration &+= 1
+        activeItemId = nil
         activeShares = []
+        isLoading = false
+        isSubmitting = false
+        isRevokingSlug = nil
         statusMessage = nil
         errorMessage = nil
         lastCopiedShareURL = nil
@@ -89,9 +102,12 @@ public final class PublicShareSheetModel {
     }
 
     public func loadShares(for item: WorkspaceItem, authStore: TypicaAuthStore) async {
+        prepareActiveItemContext(for: item.id, preserveDraftInputs: false)
+        loadGeneration &+= 1
         errorMessage = nil
         guard item.encryptionMode != .e2eeV1 else {
             activeShares = []
+            isLoading = false
             return
         }
         let credentials: (endpoint: URL, token: String)
@@ -99,28 +115,60 @@ public final class PublicShareSheetModel {
             credentials = try resolveCredentials(authStore: authStore)
         } catch {
             activeShares = []
+            isLoading = false
             errorMessage = error.localizedDescription
             return
         }
 
+        let targetItemId = item.id
+        let capturedEpoch = itemEpoch
+        let capturedLoadGeneration = loadGeneration
+
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            if itemEpoch == capturedEpoch && loadGeneration == capturedLoadGeneration {
+                isLoading = false
+            }
+        }
 
         do {
             let client = authStore.makeShareAPIClient()
             let allShares = try await client.listShares(
                 endpoint: credentials.endpoint,
                 token: credentials.token,
-                itemId: item.id
+                itemId: targetItemId
             )
+            guard isCurrentLoad(
+                itemId: targetItemId,
+                epoch: capturedEpoch,
+                generation: capturedLoadGeneration
+            ), !Task.isCancelled else {
+                return
+            }
             activeShares = allShares.filter { $0.isActive() }
+        } catch is CancellationError {
+            return
         } catch {
+            guard isCurrentLoad(
+                itemId: targetItemId,
+                epoch: capturedEpoch,
+                generation: capturedLoadGeneration
+            ), !Task.isCancelled else {
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
 
     @discardableResult
-    public func createShare(for item: WorkspaceItem, authStore: TypicaAuthStore) async -> PublicShareRecord? {
+    public func createShare(
+        for item: WorkspaceItem,
+        authStore: TypicaAuthStore,
+        layout: WorkspaceLayoutState? = nil,
+        shareFlushCoordinator: ShareBlobFlushCoordinator? = nil
+    ) async -> PublicShareRecord? {
+        prepareActiveItemContext(for: item.id, preserveDraftInputs: true)
+        submitGeneration &+= 1
         statusMessage = nil
         errorMessage = nil
 
@@ -129,6 +177,14 @@ public final class PublicShareSheetModel {
             return nil
         }
 
+        let trimmedSlug = customSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSlug.isEmpty && !TypicaShareAPIClient.isValidSlug(trimmedSlug) {
+            errorMessage = ShareFlowError.invalidInput(
+                "Custom slug must be 4-64 characters using letters, numbers, '-' or '_'."
+            ).localizedDescription
+            return nil
+        }
+
         let credentials: (endpoint: URL, token: String)
         do {
             credentials = try resolveCredentials(authStore: authStore)
@@ -137,27 +193,74 @@ public final class PublicShareSheetModel {
             return nil
         }
 
+        let targetItemId = item.id
+        let capturedEpoch = itemEpoch
+        let capturedSubmitGeneration = submitGeneration
+        let requestedSlug = customSlug
+        let requestedPassword = password
+        let requestedExpirySeconds = expiryPreset.seconds
+        let requestedAllowDownload = allowDownload
+
         isSubmitting = true
-        defer { isSubmitting = false }
+        defer {
+            if itemEpoch == capturedEpoch && submitGeneration == capturedSubmitGeneration {
+                isSubmitting = false
+            }
+        }
 
         do {
+            let preparedItem = try await prepareItemForShare(
+                item,
+                authStore: authStore,
+                layout: layout,
+                shareFlushCoordinator: shareFlushCoordinator
+            )
+            guard isCurrentSubmit(
+                itemId: targetItemId,
+                epoch: capturedEpoch,
+                generation: capturedSubmitGeneration
+            ), !Task.isCancelled else {
+                return nil
+            }
+            guard preparedItem.encryptionMode != .e2eeV1 else {
+                errorMessage = ShareFlowError.vaultItemNotShareable.localizedDescription
+                return nil
+            }
+
             let client = authStore.makeShareAPIClient()
             let created = try await client.createShare(
                 endpoint: credentials.endpoint,
                 token: credentials.token,
-                item: item,
-                slug: customSlug,
-                password: password,
-                expiresInSeconds: expiryPreset.seconds,
-                allowDownload: allowDownload
+                item: preparedItem,
+                slug: requestedSlug,
+                password: requestedPassword,
+                expiresInSeconds: requestedExpirySeconds,
+                allowDownload: requestedAllowDownload
             )
+            guard isCurrentSubmit(
+                itemId: targetItemId,
+                epoch: capturedEpoch,
+                generation: capturedSubmitGeneration
+            ), !Task.isCancelled else {
+                return nil
+            }
+            loadGeneration &+= 1
             activeShares.removeAll { $0.slug == created.slug }
             activeShares.insert(created, at: 0)
             customSlug = ""
             password = ""
             statusMessage = "Share link created: \(created.resolvedURL(endpoint: credentials.endpoint).absoluteString)"
             return created
+        } catch is CancellationError {
+            return nil
         } catch {
+            guard isCurrentSubmit(
+                itemId: targetItemId,
+                epoch: capturedEpoch,
+                generation: capturedSubmitGeneration
+            ), !Task.isCancelled else {
+                return nil
+            }
             errorMessage = error.localizedDescription
             return nil
         }
@@ -165,6 +268,7 @@ public final class PublicShareSheetModel {
 
     @discardableResult
     public func revokeShare(slug: String, authStore: TypicaAuthStore) async -> Bool {
+        revokeGeneration &+= 1
         statusMessage = nil
         errorMessage = nil
 
@@ -176,8 +280,16 @@ public final class PublicShareSheetModel {
             return false
         }
 
+        let capturedItemId = activeItemId
+        let capturedEpoch = itemEpoch
+        let capturedRevokeGeneration = revokeGeneration
+
         isRevokingSlug = slug
-        defer { isRevokingSlug = nil }
+        defer {
+            if itemEpoch == capturedEpoch && revokeGeneration == capturedRevokeGeneration {
+                isRevokingSlug = nil
+            }
+        }
 
         do {
             let client = authStore.makeShareAPIClient()
@@ -186,10 +298,27 @@ public final class PublicShareSheetModel {
                 token: credentials.token,
                 slug: slug
             )
+            guard isCurrentRevoke(
+                itemId: capturedItemId,
+                epoch: capturedEpoch,
+                generation: capturedRevokeGeneration
+            ), !Task.isCancelled else {
+                return false
+            }
+            loadGeneration &+= 1
             activeShares.removeAll { $0.slug == slug }
             statusMessage = "Revoked share link \(slug)."
             return true
+        } catch is CancellationError {
+            return false
         } catch {
+            guard isCurrentRevoke(
+                itemId: capturedItemId,
+                epoch: capturedEpoch,
+                generation: capturedRevokeGeneration
+            ), !Task.isCancelled else {
+                return false
+            }
             errorMessage = error.localizedDescription
             return false
         }
@@ -214,6 +343,125 @@ public final class PublicShareSheetModel {
         errorMessage = nil
     }
 
+    private func prepareActiveItemContext(for itemId: String, preserveDraftInputs: Bool) {
+        if activeItemId != itemId {
+            if activeItemId != nil {
+                itemEpoch &+= 1
+                loadGeneration &+= 1
+                submitGeneration &+= 1
+                revokeGeneration &+= 1
+                activeShares = []
+                isLoading = false
+                isSubmitting = false
+                isRevokingSlug = nil
+                statusMessage = nil
+                errorMessage = nil
+                lastCopiedShareURL = nil
+                if !preserveDraftInputs {
+                    customSlug = ""
+                    password = ""
+                    expiryPreset = .never
+                    allowDownload = true
+                }
+            }
+            activeItemId = itemId
+        }
+    }
+
+    private func isCurrentLoad(itemId: String, epoch: UInt64, generation: UInt64) -> Bool {
+        activeItemId == itemId && itemEpoch == epoch && loadGeneration == generation
+    }
+
+    private func isCurrentSubmit(itemId: String, epoch: UInt64, generation: UInt64) -> Bool {
+        activeItemId == itemId && itemEpoch == epoch && submitGeneration == generation
+    }
+
+    private func isCurrentRevoke(itemId: String?, epoch: UInt64, generation: UInt64) -> Bool {
+        activeItemId == itemId && itemEpoch == epoch && revokeGeneration == generation
+    }
+
+    private func prepareItemForShare(
+        _ item: WorkspaceItem,
+        authStore: TypicaAuthStore,
+        layout: WorkspaceLayoutState?,
+        shareFlushCoordinator: ShareBlobFlushCoordinator?
+    ) async throws -> WorkspaceItem {
+        let store = authStore.workspaceStore
+        guard !store.isAppLocked else {
+            throw ShareFlowError.syncFailed("Workspace is locked.")
+        }
+
+        if let layout,
+           let detail = store.selectedItemDetail,
+           detail.item.id == item.id,
+           layout.selectedItemId == item.id,
+           !detail.item.decryptionLocked,
+           !layout.editorDraftLocked,
+           layout.isEditorDraftDirty {
+            let updated = try store.updateSelectedItem(
+                title: layout.editorTitleDraft,
+                content: layout.editorContentDraft,
+                baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+            )
+            if let updated {
+                layout.applyItemDetail(updated)
+            }
+        }
+
+        let latestItem: WorkspaceItem
+        if let selected = store.selectedItemDetail, selected.item.id == item.id {
+            latestItem = selected.item
+        } else if let fetched = try? store.bridge.getItem(id: item.id) {
+            latestItem = fetched.item
+        } else {
+            latestItem = item
+        }
+
+        guard latestItem.encryptionMode != .e2eeV1 else {
+            throw ShareFlowError.vaultItemNotShareable
+        }
+
+        if store.syncStatus.isSyncing {
+            throw ShareFlowError.syncFailed("A sync is already in progress. Please try again.")
+        }
+
+        let previousSyncedAt = store.syncStatus.lastSyncedAt
+        if let shareFlushCoordinator {
+            await shareFlushCoordinator.syncWithPendingShareFlush(store: store, authStore: authStore)
+        } else {
+            await store.triggerSync()
+        }
+
+        guard !store.isAppLocked else {
+            throw ShareFlowError.syncFailed("Workspace is locked.")
+        }
+        if let syncError = store.syncStatus.lastError, !syncError.isEmpty {
+            throw ShareFlowError.syncFailed(syncError)
+        }
+        if store.syncStatus.lastSyncedAt == previousSyncedAt {
+            if store.syncStatus.outboxPending > 0 {
+                throw ShareFlowError.syncFailed("Local changes are still pending sync.")
+            }
+        } else if let report = store.syncStatus.lastReport {
+            if report.pushedRejected > 0 {
+                throw ShareFlowError.syncFailed("Local changes were rejected during sync.")
+            }
+            if report.outboxPending > 0 {
+                throw ShareFlowError.syncFailed("Local changes are still pending sync.")
+            }
+        } else if store.syncStatus.outboxPending > 0 {
+            throw ShareFlowError.syncFailed("Local changes are still pending sync.")
+        }
+
+        if let refreshed = store.selectedItemDetail, refreshed.item.id == item.id {
+            return refreshed.item
+        }
+        if let fetched = try? store.bridge.getItem(id: item.id) {
+            return fetched.item
+        }
+        return latestItem
+    }
+
     private func resolveCredentials(authStore: TypicaAuthStore) throws -> (endpoint: URL, token: String) {
         do {
             return try authStore.authenticatedEndpointAndToken()
@@ -232,6 +480,8 @@ public struct PublicShareSheetView: View {
     let theme: WorkspaceTheme
     @Bindable var authStore: TypicaAuthStore
     @Bindable var model: PublicShareSheetModel
+    let layout: WorkspaceLayoutState?
+    let shareFlushCoordinator: ShareBlobFlushCoordinator?
     let onOpenAuth: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -240,12 +490,16 @@ public struct PublicShareSheetView: View {
         theme: WorkspaceTheme,
         authStore: TypicaAuthStore,
         model: PublicShareSheetModel,
+        layout: WorkspaceLayoutState? = nil,
+        shareFlushCoordinator: ShareBlobFlushCoordinator? = nil,
         onOpenAuth: @escaping () -> Void = {}
     ) {
         self.item = item
         self.theme = theme
         self.authStore = authStore
         self.model = model
+        self.layout = layout
+        self.shareFlushCoordinator = shareFlushCoordinator
         self.onOpenAuth = onOpenAuth
     }
 
@@ -398,7 +652,12 @@ public struct PublicShareSheetView: View {
                 HStack {
                     Button {
                         Task {
-                            await model.createShare(for: item, authStore: authStore)
+                            await model.createShare(
+                                for: item,
+                                authStore: authStore,
+                                layout: layout,
+                                shareFlushCoordinator: shareFlushCoordinator
+                            )
                         }
                     } label: {
                         if model.isSubmitting {

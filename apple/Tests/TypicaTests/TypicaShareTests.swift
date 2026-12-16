@@ -3,7 +3,82 @@ import SwiftUI
 import XCTest
 @testable import TypicaAuth
 @testable import TypicaCore
+@testable import TypicaShareExtension
 @testable import TypicaUI
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+
+    func withValue<T>(_ body: (inout Value) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&storage)
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func set(_ value: Value) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage = value
+    }
+}
+
+private actor AsyncTestGate {
+    private var arrived = false
+    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func signalArrivalAndWaitForRelease() async {
+        arrived = true
+        for waiter in arrivalWaiters {
+            waiter.resume()
+        }
+        arrivalWaiters.removeAll()
+        if released {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            releaseWaiters.append(continuation)
+        }
+    }
+
+    func waitForArrival() async {
+        if arrived {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            arrivalWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        for waiter in releaseWaiters {
+            waiter.resume()
+        }
+        releaseWaiters.removeAll()
+    }
+}
+
+private final class NoopShareBlobUploadTransport: ShareBlobUploadTransport, @unchecked Sendable {
+    func send(_ request: URLRequest, body: Data?) async throws -> (Data, HTTPURLResponse) {
+        (
+            Data(),
+            HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        )
+    }
+}
 
 private final class MockShareHTTPTransport: AuthHTTPTransport, @unchecked Sendable {
     struct RecordedRequest: Sendable {
@@ -15,14 +90,14 @@ private final class MockShareHTTPTransport: AuthHTTPTransport, @unchecked Sendab
     }
 
     private let lock = NSLock()
-    private var handler: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    private var handler: @Sendable (URLRequest) async throws -> (HTTPURLResponse, Data)
     private var recorded: [RecordedRequest] = []
 
-    init(handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+    init(handler: @escaping @Sendable (URLRequest) async throws -> (HTTPURLResponse, Data)) {
         self.handler = handler
     }
 
-    func setHandler(_ handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+    func setHandler(_ handler: @escaping @Sendable (URLRequest) async throws -> (HTTPURLResponse, Data)) {
         lock.lock()
         defer { lock.unlock() }
         self.handler = handler
@@ -35,7 +110,7 @@ private final class MockShareHTTPTransport: AuthHTTPTransport, @unchecked Sendab
     }
 
     func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let snapshotHandler: @Sendable (URLRequest) throws -> (HTTPURLResponse, Data) = lock.withLock {
+        let snapshotHandler: @Sendable (URLRequest) async throws -> (HTTPURLResponse, Data) = lock.withLock {
             recorded.append(
                 RecordedRequest(
                     method: request.httpMethod ?? "GET",
@@ -47,7 +122,7 @@ private final class MockShareHTTPTransport: AuthHTTPTransport, @unchecked Sendab
             )
             return handler
         }
-        let (response, data) = try snapshotHandler(request)
+        let (response, data) = try await snapshotHandler(request)
         return (data, response)
     }
 }
@@ -373,7 +448,20 @@ final class TypicaShareTests: XCTestCase {
     @MainActor
     func testPublicShareSheetModelManageLifecycleUnauthenticatedOfflineAndVaultBlock() async throws {
         let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
-        let store = TypicaWorkspaceStore(bridge: bridge)
+        let syncCallCount = LockedBox(0)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                syncCallCount.withValue { $0 += 1 }
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
         try store.bootstrapColdStart()
 
         let publicNote = try store.createItem(title: "Public Note", content: "Hello world")
@@ -514,5 +602,459 @@ final class TypicaShareTests: XCTestCase {
 
         let workspaceView = TypicaWorkspaceView(store: store, layout: layout, authStore: authStore)
         _ = workspaceView.body
+        XCTAssertEqual(syncCallCount.get(), 1)
+    }
+
+    @MainActor
+    func testPublicShareSheetModelIgnoresStaleInFlightResponsesAfterResetOrItemSwitch() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let itemA = try store.createItem(title: "Item A", content: "Alpha")
+        let itemB = try store.createItem(title: "Item B", content: "Beta")
+
+        let loadGateA = AsyncTestGate()
+        let loadGateB = AsyncTestGate()
+        let createGateA = AsyncTestGate()
+        let revokeGateA = AsyncTestGate()
+        let shouldFailItemALoad = LockedBox(false)
+
+        let transport = MockShareHTTPTransport { request in
+            let url = request.url!
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let queryItemId = components?.queryItems?.first(where: { $0.name == "item_id" })?.value
+
+            if url.path == "/v1/shares" && request.httpMethod == "GET" {
+                if queryItemId == itemA.item.id {
+                    await loadGateA.signalArrivalAndWaitForRelease()
+                    if shouldFailItemALoad.get() {
+                        throw URLError(.notConnectedToInternet)
+                    }
+                    let payload = """
+                    {
+                      "shares": [
+                        {
+                          "slug": "stale-a-slug",
+                          "item_id": "\(itemA.item.id)",
+                          "has_password": false,
+                          "expires_at": null,
+                          "allow_download": true,
+                          "created_at": 1735603200000,
+                          "revoked_at": null,
+                          "share_url": "/s/stale-a-slug"
+                        }
+                      ]
+                    }
+                    """
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+                }
+                if queryItemId == itemB.item.id {
+                    await loadGateB.signalArrivalAndWaitForRelease()
+                    let payload = """
+                    {
+                      "shares": [
+                        {
+                          "slug": "fresh-b-slug",
+                          "item_id": "\(itemB.item.id)",
+                          "has_password": false,
+                          "expires_at": null,
+                          "allow_download": true,
+                          "created_at": 1735603250000,
+                          "revoked_at": null,
+                          "share_url": "/s/fresh-b-slug"
+                        }
+                      ]
+                    }
+                    """
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+                }
+            }
+
+            if url.path == "/v1/shares" && request.httpMethod == "POST" {
+                let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                if body?["item_id"] as? String == itemA.item.id {
+                    await createGateA.signalArrivalAndWaitForRelease()
+                    let payload = """
+                    {
+                      "slug": "created-a-late",
+                      "item_id": "\(itemA.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603300000,
+                      "revoked_at": null,
+                      "share_url": "/s/created-a-late"
+                    }
+                    """
+                    return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+                }
+            }
+
+            if url.path == "/v1/shares/fresh-b-slug" && request.httpMethod == "DELETE" {
+                await revokeGateA.signalArrivalAndWaitForRelease()
+                let payload = "{\"ok\":true,\"slug\":\"fresh-b-slug\",\"revoked_at\":1735603400000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let keychain = InMemoryKeychainStore()
+        let suite = "typica-share-race-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        try authStore.configureManualPAT(endpoint: "https://notes.example.com", token: "pat_race_test")
+
+        let model = PublicShareSheetModel(pasteboard: MockSharePasteboard())
+
+        let loadATask = Task { @MainActor in
+            await model.loadShares(for: itemA.item, authStore: authStore)
+        }
+        await loadGateA.waitForArrival()
+        XCTAssertTrue(model.isLoading)
+
+        model.resetForItemChange()
+        XCTAssertFalse(model.isLoading)
+
+        let loadBTask = Task { @MainActor in
+            await model.loadShares(for: itemB.item, authStore: authStore)
+        }
+        await loadGateB.waitForArrival()
+        XCTAssertTrue(model.isLoading)
+
+        await loadGateA.release()
+        await loadATask.value
+        XCTAssertTrue(model.isLoading)
+        XCTAssertTrue(model.activeShares.isEmpty)
+        XCTAssertNil(model.errorMessage)
+
+        await loadGateB.release()
+        await loadBTask.value
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["fresh-b-slug"])
+        XCTAssertNil(model.errorMessage)
+
+        let secondGateA = AsyncTestGate()
+        let secondGateB = AsyncTestGate()
+        shouldFailItemALoad.set(true)
+        transport.setHandler { request in
+            let url = request.url!
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let queryItemId = components?.queryItems?.first(where: { $0.name == "item_id" })?.value
+            if url.path == "/v1/shares" && request.httpMethod == "GET" && queryItemId == itemA.item.id {
+                await secondGateA.signalArrivalAndWaitForRelease()
+                throw URLError(.notConnectedToInternet)
+            }
+            if url.path == "/v1/shares" && request.httpMethod == "GET" && queryItemId == itemB.item.id {
+                await secondGateB.signalArrivalAndWaitForRelease()
+                let payload = """
+                {
+                  "shares": [
+                    {
+                      "slug": "fresh-b-slug",
+                      "item_id": "\(itemB.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603250000,
+                      "revoked_at": null,
+                      "share_url": "/s/fresh-b-slug"
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares" && request.httpMethod == "POST" {
+                await createGateA.signalArrivalAndWaitForRelease()
+                let payload = """
+                {
+                  "slug": "created-a-late",
+                  "item_id": "\(itemA.item.id)",
+                  "has_password": false,
+                  "expires_at": null,
+                  "allow_download": true,
+                  "created_at": 1735603300000,
+                  "revoked_at": null,
+                  "share_url": "/s/created-a-late"
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares/fresh-b-slug" && request.httpMethod == "DELETE" {
+                await revokeGateA.signalArrivalAndWaitForRelease()
+                let payload = "{\"ok\":true,\"slug\":\"fresh-b-slug\",\"revoked_at\":1735603400000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let failingLoadATask = Task { @MainActor in
+            await model.loadShares(for: itemA.item, authStore: authStore)
+        }
+        await secondGateA.waitForArrival()
+
+        model.resetForItemChange()
+        let loadB2Task = Task { @MainActor in
+            await model.loadShares(for: itemB.item, authStore: authStore)
+        }
+        await secondGateB.release()
+        await loadB2Task.value
+        XCTAssertEqual(model.activeShares.map(\.slug), ["fresh-b-slug"])
+        XCTAssertNil(model.errorMessage)
+
+        await secondGateA.release()
+        await failingLoadATask.value
+        XCTAssertEqual(model.activeShares.map(\.slug), ["fresh-b-slug"])
+        XCTAssertNil(model.errorMessage)
+
+        let createATask = Task { @MainActor in
+            await model.createShare(for: itemA.item, authStore: authStore)
+        }
+        await createGateA.waitForArrival()
+        XCTAssertTrue(model.isSubmitting)
+
+        model.resetForItemChange()
+        XCTAssertFalse(model.isSubmitting)
+
+        await createGateA.release()
+        let staleCreated = await createATask.value
+        XCTAssertNil(staleCreated)
+        XCTAssertTrue(model.activeShares.isEmpty)
+        XCTAssertNil(model.statusMessage)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.isSubmitting)
+
+        let revokeTask = Task { @MainActor in
+            await model.revokeShare(slug: "fresh-b-slug", authStore: authStore)
+        }
+        await revokeGateA.waitForArrival()
+        XCTAssertEqual(model.isRevokingSlug, "fresh-b-slug")
+
+        model.resetForItemChange()
+        XCTAssertNil(model.isRevokingSlug)
+
+        await revokeGateA.release()
+        let staleRevokeResult = await revokeTask.value
+        XCTAssertFalse(staleRevokeResult)
+        XCTAssertNil(model.statusMessage)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNil(model.isRevokingSlug)
+    }
+
+    @MainActor
+    func testPublicShareSheetModelCommitsDirtyDraftAndSyncsBeforeCreatingShare() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let events = LockedBox<[String]>([])
+        let observedTitleAtSync = LockedBox<String?>(nil)
+        let observedBodyAtSync = LockedBox<String?>(nil)
+
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                events.withValue { $0.append("sync") }
+                let persisted = try bridge.listItems(WorkspaceItemFilter(limit: 10, offset: 0)).first
+                if let persisted, let detail = try bridge.getItem(id: persisted.id) {
+                    observedTitleAtSync.set(detail.item.title)
+                    observedBodyAtSync.set(detail.item.contentInline)
+                }
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 2,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let note = try store.createItem(title: "Initial Title", content: "Initial Body")
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        layout.bind(to: store)
+        layout.editorTitleDraft = "Committed Title"
+        layout.editorContentDraft = "Committed Body"
+        XCTAssertTrue(layout.isEditorDraftDirty)
+
+        let transport = MockShareHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/shares" && request.httpMethod == "POST" {
+                events.withValue { $0.append("post.share") }
+                let payload = """
+                {
+                  "slug": "synced-share-1",
+                  "item_id": "\(note.item.id)",
+                  "has_password": false,
+                  "expires_at": null,
+                  "allow_download": true,
+                  "created_at": 1735603500000,
+                  "revoked_at": null,
+                  "share_url": "/s/synced-share-1"
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let keychain = InMemoryKeychainStore()
+        let suite = "typica-share-preflight-ok-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        try authStore.configureManualPAT(endpoint: "https://notes.example.com", token: "pat_preflight_ok")
+
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: tempRoot,
+            transport: NoopShareBlobUploadTransport()
+        )
+        let model = PublicShareSheetModel(pasteboard: MockSharePasteboard())
+
+        let created = await model.createShare(
+            for: note.item,
+            authStore: authStore,
+            layout: layout,
+            shareFlushCoordinator: flushCoordinator
+        )
+
+        XCTAssertEqual(created?.slug, "synced-share-1")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(layout.isEditorDraftDirty)
+        XCTAssertEqual(store.selectedItemDetail?.item.title, "Committed Title")
+        XCTAssertEqual(store.selectedItemDetail?.item.contentInline, "Committed Body")
+        XCTAssertEqual(store.syncStatus.lastReport?.outboxPending, 0)
+        XCTAssertEqual(observedTitleAtSync.get(), "Committed Title")
+        XCTAssertEqual(observedBodyAtSync.get(), "Committed Body")
+        XCTAssertEqual(events.get(), ["sync", "post.share"])
+    }
+
+    @MainActor
+    func testPublicShareSheetModelAbortsShareCreationWhenPreFlightCommitOrSyncFails() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let rejectSyncWithError = LockedBox(true)
+        let syncCallCount = LockedBox(0)
+
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                syncCallCount.withValue { $0 += 1 }
+                if rejectSyncWithError.get() {
+                    throw URLError(.notConnectedToInternet)
+                }
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 0,
+                    pushedRejected: 1,
+                    lastSyncedSeq: 0,
+                    outboxPending: 1
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let note = try store.createItem(title: "Unsynced Note", content: "Draft content")
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        layout.bind(to: store)
+        layout.editorTitleDraft = "Edited Locally"
+        layout.editorContentDraft = "Edited Body"
+
+        let transport = MockShareHTTPTransport { request in
+            XCTFail("Share API must not be called when pre-flight save or sync fails")
+            return (HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let keychain = InMemoryKeychainStore()
+        let suite = "typica-share-preflight-fail-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        try authStore.configureManualPAT(endpoint: "https://notes.example.com", token: "pat_preflight_fail")
+
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: tempRoot,
+            transport: NoopShareBlobUploadTransport()
+        )
+        let model = PublicShareSheetModel(pasteboard: MockSharePasteboard())
+
+        let failedSyncResult = await model.createShare(
+            for: note.item,
+            authStore: authStore,
+            layout: layout,
+            shareFlushCoordinator: flushCoordinator
+        )
+        XCTAssertNil(failedSyncResult)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertTrue(model.errorMessage?.contains("Failed to save and sync item before sharing") == true)
+        XCTAssertTrue(transport.requests().isEmpty)
+        XCTAssertFalse(layout.isEditorDraftDirty)
+        XCTAssertGreaterThan(store.syncStatus.outboxPending, 0)
+
+        rejectSyncWithError.set(false)
+        let rejectedSyncResult = await model.createShare(
+            for: note.item,
+            authStore: authStore,
+            layout: layout,
+            shareFlushCoordinator: flushCoordinator
+        )
+        XCTAssertNil(rejectedSyncResult)
+        XCTAssertEqual(
+            model.errorMessage,
+            ShareFlowError.syncFailed("Local changes were rejected during sync.").localizedDescription
+        )
+        XCTAssertTrue(transport.requests().isEmpty)
+
+        let syncCallsBeforeConflict = syncCallCount.get()
+        let currentRevision = try XCTUnwrap(store.selectedItemDetail?.item.revision)
+        _ = try bridge.patchItem(
+            id: note.item.id,
+            patch: WorkspaceItemPatch(
+                title: "External Revision Bump",
+                baseRevision: currentRevision
+            )
+        )
+        layout.editorTitleDraft = "Stale Revision Draft"
+        XCTAssertTrue(layout.isEditorDraftDirty)
+
+        let conflictResult = await model.createShare(
+            for: note.item,
+            authStore: authStore,
+            layout: layout,
+            shareFlushCoordinator: flushCoordinator
+        )
+        XCTAssertNil(conflictResult)
+        XCTAssertNotNil(model.errorMessage)
+        XCTAssertEqual(syncCallCount.get(), syncCallsBeforeConflict)
+        XCTAssertTrue(transport.requests().isEmpty)
     }
 }

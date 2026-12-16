@@ -6,6 +6,7 @@ public enum ShareFlowError: Error, LocalizedError, Equatable, Sendable {
     case invalidEndpoint
     case notSignedIn
     case invalidInput(String)
+    case syncFailed(String)
     case offlineOrUnreachable(String)
     case httpError(status: Int, message: String)
     case decodingFailed
@@ -20,6 +21,8 @@ public enum ShareFlowError: Error, LocalizedError, Equatable, Sendable {
             return "Sign in or configure a bearer token to manage public shares."
         case .invalidInput(let message):
             return message
+        case .syncFailed(let message):
+            return "Failed to save and sync item before sharing: \(message)"
         case .offlineOrUnreachable(let message):
             return "Unable to reach server (offline or unreachable): \(message)"
         case .httpError(let status, let message):
