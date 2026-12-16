@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import {
+  isFolderAllowed,
   isVaultExcludedAuth,
   requireAuth,
   requireFolderAccess,
@@ -22,6 +23,12 @@ type DeltaResult = Awaited<ReturnType<typeof querySyncDelta>>;
 type ItemVaultMeta = {
   id: string;
   folder_id: string | null;
+  encryption_mode: string;
+};
+
+type ItemRevisionEncryptionRow = {
+  item_id: string;
+  revision: number;
   encryption_mode: string;
 };
 
@@ -238,6 +245,88 @@ async function enforceSyncPushVaultIsolation(
   }
 }
 
+function isVaultExcludedItemMeta(
+  meta: ItemVaultMeta | undefined,
+  entry: DeltaEntry,
+  vaultFolderIds: Set<string>,
+): boolean {
+  if (meta) {
+    return (
+      meta.encryption_mode !== "none" ||
+      (meta.folder_id !== null && vaultFolderIds.has(meta.folder_id))
+    );
+  }
+  return (
+    typeof entry.payload?.folder_id === "string" &&
+    vaultFolderIds.has(entry.payload.folder_id)
+  );
+}
+
+function toRedactedMovedOutDelete(entry: DeltaEntry): DeltaEntry {
+  return {
+    seq: entry.seq,
+    entity_type: "item",
+    entity_id: entry.entity_id,
+    op: "delete",
+    payload: { moved_out: true },
+    created_at: entry.created_at,
+  };
+}
+
+function shouldEmitRedactedVaultDelete(
+  entry: DeltaEntry,
+  meta: ItemVaultMeta | undefined,
+  auth: AuthContext,
+  folderIdFilter: string | undefined,
+  vaultFolderIds: Set<string>,
+  revMap: Map<number, string> | undefined,
+): boolean {
+  if (entry.op !== "upsert") {
+    return false;
+  }
+
+  const payload = entry.payload;
+  const hasPrevFolder = payload !== null && "prev_folder_id" in payload;
+  const prevFolderId = typeof payload?.prev_folder_id === "string" ? payload.prev_folder_id : null;
+  const entryFolderId = typeof payload?.folder_id === "string" ? payload.folder_id : null;
+  const priorFolderId = hasPrevFolder
+    ? prevFolderId
+    : payload !== null && "folder_id" in payload
+      ? entryFolderId
+      : (meta?.folder_id ?? null);
+
+  if (priorFolderId !== null && vaultFolderIds.has(priorFolderId)) {
+    return false;
+  }
+  if (!isFolderAllowed(auth, priorFolderId)) {
+    return false;
+  }
+  if (folderIdFilter && priorFolderId !== folderIdFilter) {
+    return false;
+  }
+
+  const movedToVaultAtEntry = entryFolderId !== null && vaultFolderIds.has(entryFolderId);
+  const rev = typeof payload?.revision === "number" ? payload.revision : null;
+  if (rev === 1) {
+    return false;
+  }
+  if (rev === null) {
+    return hasPrevFolder && movedToVaultAtEntry;
+  }
+
+  const prevMode = revMap?.get(rev - 1);
+  if (prevMode !== undefined) {
+    if (prevMode !== "none") {
+      return false;
+    }
+    const currMode = revMap?.get(rev);
+    const encryptedAtEntry = currMode !== undefined && currMode !== "none";
+    return encryptedAtEntry || movedToVaultAtEntry;
+  }
+
+  return hasPrevFolder && movedToVaultAtEntry && (!revMap || revMap.size === 0);
+}
+
 async function queryVaultFilteredSyncDelta(
   env: Cloudflare.Env,
   auth: AuthContext,
@@ -273,6 +362,33 @@ async function queryVaultFilteredSyncDelta(
     );
     const itemMetaMap = new Map(itemMetas.map((row) => [row.id, row]));
 
+    const vaultExcludedItemIds = itemMetas
+      .filter(
+        (row) =>
+          row.encryption_mode !== "none" ||
+          (row.folder_id !== null && vaultFolderIds.has(row.folder_id)),
+      )
+      .map((row) => row.id);
+    const itemRevisions = await fetchByIdsChunked<ItemRevisionEncryptionRow>(
+      env.DB,
+      vaultExcludedItemIds,
+      (placeholders) =>
+        `SELECT item_id, revision, encryption_mode FROM item_revisions WHERE item_id IN (${placeholders})`,
+    );
+    const revisionModeByItem = new Map<string, Map<number, string>>();
+    const plaintextRevisionItems = new Set<string>();
+    for (const row of itemRevisions) {
+      let revMap = revisionModeByItem.get(row.item_id);
+      if (!revMap) {
+        revMap = new Map<number, string>();
+        revisionModeByItem.set(row.item_id, revMap);
+      }
+      revMap.set(row.revision, row.encryption_mode);
+      if (row.encryption_mode === "none") {
+        plaintextRevisionItems.add(row.item_id);
+      }
+    }
+
     for (const item of page.entities.items) {
       if (
         item.encryption_mode === "none" &&
@@ -297,26 +413,34 @@ async function queryVaultFilteredSyncDelta(
       if (entry.entity_type === "folder" && vaultFolderIds.has(entry.entity_id)) {
         continue;
       }
-      if (
-        entry.entity_type === "item" &&
-        !(entry.op === "delete" && entry.payload?.moved_out === true)
-      ) {
+      let emittedEntry = entry;
+      if (entry.entity_type === "item") {
         const meta = itemMetaMap.get(entry.entity_id);
-        if (meta) {
+        if (entry.op === "delete" && entry.payload?.moved_out === true) {
           if (
-            meta.encryption_mode !== "none" ||
-            (meta.folder_id !== null && vaultFolderIds.has(meta.folder_id))
+            meta &&
+            meta.encryption_mode !== "none" &&
+            !plaintextRevisionItems.has(entry.entity_id)
           ) {
             continue;
           }
-        } else if (
-          typeof entry.payload?.folder_id === "string" &&
-          vaultFolderIds.has(entry.payload.folder_id)
-        ) {
-          continue;
+        } else if (isVaultExcludedItemMeta(meta, entry, vaultFolderIds)) {
+          if (
+            !shouldEmitRedactedVaultDelete(
+              entry,
+              meta,
+              auth,
+              folderIdFilter,
+              vaultFolderIds,
+              revisionModeByItem.get(entry.entity_id),
+            )
+          ) {
+            continue;
+          }
+          emittedEntry = toRedactedMovedOutDelete(entry);
         }
       }
-      visibleEntries.push(entry);
+      visibleEntries.push(emittedEntry);
       if (visibleEntries.length > limit) {
         break;
       }
