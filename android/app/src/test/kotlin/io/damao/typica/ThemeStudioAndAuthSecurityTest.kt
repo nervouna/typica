@@ -1,0 +1,735 @@
+package io.damao.typica
+
+import io.damao.typica.auth.AuthFlowException
+import io.damao.typica.auth.AuthHttpTransport
+import io.damao.typica.auth.AuthTokenScope
+import io.damao.typica.auth.AuthTokenType
+import io.damao.typica.auth.FilePinRateLimitStore
+import io.damao.typica.auth.InMemoryAuthMetadataStore
+import io.damao.typica.auth.InMemorySecretStore
+import io.damao.typica.auth.InMemoryVaultBiometricProtector
+import io.damao.typica.auth.PasskeyAuthorizer
+import io.damao.typica.auth.PinLockoutException
+import io.damao.typica.auth.TypicaAuthApiClient
+import io.damao.typica.auth.TypicaAuthStore
+import io.damao.typica.auth.TypicaBiometricEvaluating
+import io.damao.typica.auth.TypicaSecretAccounts
+import io.damao.typica.data.JsonValue
+import io.damao.typica.data.TypicaJsonCodec
+import io.damao.typica.data.TypicaRepository
+import io.damao.typica.settings.ThemeStudioController
+import io.damao.typica.share.HttpTransportResponse
+import io.damao.typica.state.TypicaWorkspaceState
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import io.damao.typica.ui.theme.parseHexColor
+import io.damao.typica.ui.theme.toTypicaColors
+import io.damao.typica.ui.theme.toTypicaTypography
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import uniffi.typica_ffi.FfiEncryptionMode
+import uniffi.typica_ffi.FfiKeymapMode
+import uniffi.typica_ffi.FfiThemeAppearance
+import java.io.File
+import java.util.concurrent.atomic.AtomicLong
+
+private class FakeBiometricEvaluator(
+    var available: Boolean = true,
+    var result: Boolean = true,
+) : TypicaBiometricEvaluating {
+    var calls: Int = 0
+        private set
+
+    override fun canEvaluateBiometrics(): Boolean = available
+
+    override suspend fun evaluateBiometrics(title: String, subtitle: String): Boolean {
+        calls += 1
+        return result
+    }
+}
+
+private data class RecordedAuthRequest(
+    val method: String,
+    val url: String,
+    val headers: Map<String, String>,
+    val bodyText: String?,
+)
+
+private class FakeAuthHttpTransport(
+    private var handler: (RecordedAuthRequest) -> HttpTransportResponse,
+) : AuthHttpTransport {
+    val requests = mutableListOf<RecordedAuthRequest>()
+
+    fun setHandler(next: (RecordedAuthRequest) -> HttpTransportResponse) {
+        handler = next
+    }
+
+    override suspend fun send(
+        method: String,
+        url: String,
+        headers: Map<String, String>,
+        body: ByteArray?,
+    ): HttpTransportResponse {
+        val req = RecordedAuthRequest(
+            method = method,
+            url = url,
+            headers = headers,
+            bodyText = body?.toString(Charsets.UTF_8),
+        )
+        requests.add(req)
+        return handler(req)
+    }
+}
+
+private class FakePasskeyAuthorizer : PasskeyAuthorizer {
+    var lastCreateRequestJson: String? = null
+    var lastGetRequestJson: String? = null
+    var createResult: Result<String> = Result.failure(AuthFlowException.PasskeyCancelled)
+    var getResult: Result<String> = Result.failure(AuthFlowException.PasskeyCancelled)
+
+    override suspend fun createPasskey(requestJson: String): String {
+        lastCreateRequestJson = requestJson
+        return createResult.getOrThrow()
+    }
+
+    override suspend fun getPasskey(requestJson: String): String {
+        lastGetRequestJson = requestJson
+        return getResult.getOrThrow()
+    }
+}
+
+class ThemeStudioAndAuthSecurityTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun themePresetsResolutionCustomValidationAndConfigPersistenceRoundTrip() {
+        val root = tempFolder.newFolder("theme-studio")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val studio = ThemeStudioController(state)
+            val presetIds = studio.state.value.builtinPresets.map { it.id }.toSet()
+            assertEquals(setOf("light", "dark", "high-contrast"), presetIds)
+
+            studio.selectPreset("dark")
+            assertEquals("dark", state.uiState.value.activeTheme?.id)
+            assertEquals(FfiThemeAppearance.DARK, state.uiState.value.activeTheme?.appearance)
+
+            val hc = repo.resolveThemeById("high-contrast")
+            assertEquals(17.0, hc.typography.fontSize, 0.001)
+            assertEquals(1.65, hc.typography.lineHeightMultiple, 0.001)
+
+            val threeDigitColor = parseHexColor("#abc", Color.Black)
+            assertEquals(0xFFAABBCC.toInt(), threeDigitColor.toArgb())
+            val eightDigitRgba = parseHexColor("#11223380", Color.Black)
+            assertEquals(0x80112233.toInt(), eightDigitRgba.toArgb())
+
+            studio.updateDraft { draft ->
+                draft.copy(
+                    id = "tokyo-ink",
+                    name = "Tokyo Ink",
+                    base = "dark",
+                    appearance = FfiThemeAppearance.DARK,
+                    proseFont = "Charter, Georgia, serif",
+                    uiFont = "Inter, Roboto, sans-serif",
+                    monoFont = "JetBrains Mono, monospace",
+                    cjkFallbackFont = "Noto Sans CJK SC, sans-serif",
+                    fontSize = 18.5,
+                    lineHeightMultiple = 1.75,
+                    paragraphSpacing = 16.0,
+                    letterSpacing = 0.25,
+                    maxLineWidthChars = 64u,
+                    cjkLatinAutoSpacing = false,
+                    semanticColors = draft.semanticColors.copy(
+                        bgPrimary = "#16161E",
+                        accent = "#7AA2F7",
+                    ),
+                    syntaxColors = draft.syntaxColors.copy(
+                        heading = "#C0CAF5",
+                        link = "#7DCFFF",
+                    ),
+                )
+            }
+
+            val previewState = studio.state.value
+            assertNull(previewState.validationError)
+            assertEquals("tokyo-ink", previewState.resolvedPreviewTheme.id)
+            assertEquals("Tokyo Ink", previewState.resolvedPreviewTheme.name)
+            assertEquals("Charter, Georgia, serif", previewState.resolvedPreviewTheme.typography.proseFont)
+            assertEquals(18.5, previewState.resolvedPreviewTheme.typography.fontSize, 0.001)
+            assertEquals(64u, previewState.resolvedPreviewTheme.typography.maxLineWidthChars)
+            assertFalse(previewState.resolvedPreviewTheme.typography.cjkLatinAutoSpacing)
+            assertEquals("#16161E", previewState.resolvedPreviewTheme.tokens.bgPrimary)
+            assertEquals("#7AA2F7", previewState.resolvedPreviewTheme.tokens.accent)
+            assertEquals("#C0CAF5", previewState.resolvedPreviewTheme.syntax.heading)
+            assertEquals("tokyo-ink", state.uiState.value.activeTheme?.id)
+
+            val typicaColors = previewState.resolvedPreviewTheme.toTypicaColors()
+            assertTrue(typicaColors.isDark)
+            val typicaTypo = previewState.resolvedPreviewTheme.toTypicaTypography()
+            assertEquals(64, typicaTypo.maxLineWidthChars)
+            assertFalse(typicaTypo.cjkLatinAutoSpacing)
+
+            val previousValid = previewState.resolvedPreviewTheme
+            studio.updateDraft { draft ->
+                draft.copy(semanticColors = draft.semanticColors.copy(bgPrimary = "invalid-hex"))
+            }
+            assertNotNull(studio.state.value.validationError)
+            assertEquals(previousValid, studio.state.value.resolvedPreviewTheme)
+
+            studio.updateDraft { draft ->
+                draft.copy(
+                    semanticColors = draft.semanticColors.copy(bgPrimary = "#16161E"),
+                    fontSize = 120.0,
+                )
+            }
+            assertNotNull(studio.state.value.validationError)
+
+            studio.updateDraft { draft -> draft.copy(fontSize = 18.5) }
+            assertNull(studio.state.value.validationError)
+
+            studio.saveAndApplyCustomTheme()
+            studio.setKeymapMode(FfiKeymapMode.VIM)
+
+            assertEquals("\"tokyo-ink\"", repo.getConfig("theme.active"))
+            assertNotNull(repo.getConfig("theme.custom.tokyo-ink"))
+            assertNotNull(repo.getConfig("theme.custom.index"))
+            assertEquals("\"vim\"", repo.getConfig("editor.keymap_mode"))
+            assertTrue(repo.outboxPendingCount() >= 4uL)
+        }
+
+        TypicaRepository.open(dbPath, blobsDir).use { reopenedRepo ->
+            val reopenedState = TypicaWorkspaceState(reopenedRepo)
+            reopenedState.bootstrapColdStart()
+
+            val active = reopenedState.uiState.value.activeTheme
+            assertNotNull(active)
+            assertEquals("tokyo-ink", active?.id)
+            assertEquals("Tokyo Ink", active?.name)
+            assertEquals("#16161E", active?.tokens?.bgPrimary)
+            assertEquals("#7DCFFF", active?.syntax?.link)
+            assertEquals(18.5, active?.typography?.fontSize ?: 0.0, 0.001)
+            assertEquals(64u, active?.typography?.maxLineWidthChars)
+            assertEquals(FfiKeymapMode.VIM, reopenedState.uiState.value.keymapMode)
+            assertTrue(reopenedState.uiState.value.customThemes.any { it.id == "tokyo-ink" })
+
+            val reopenedStudio = ThemeStudioController(reopenedState)
+            assertTrue(reopenedStudio.state.value.customThemes.any { it.id == "tokyo-ink" })
+        }
+    }
+
+    @Test
+    fun authEndpointValidationRejectsRemoteCleartextHttpWhileAllowingHttpsAndLoopback() {
+        assertEquals(
+            "https://notes.example.com",
+            TypicaAuthApiClient.normalizeEndpoint("https://notes.example.com/").toString(),
+        )
+        assertEquals(
+            "http://localhost:8787",
+            TypicaAuthApiClient.normalizeEndpoint("http://localhost:8787/").toString(),
+        )
+        assertEquals(
+            "http://127.0.0.1:8787",
+            TypicaAuthApiClient.normalizeEndpoint("http://127.0.0.1:8787").toString(),
+        )
+        assertEquals(
+            "http://[::1]:8787",
+            TypicaAuthApiClient.normalizeEndpoint("http://[::1]:8787").toString(),
+        )
+
+        val rejected = listOf(
+            "http://notes.example.com",
+            "http://192.168.1.50:8787",
+            "ftp://notes.example.com",
+            "javascript:alert(1)",
+            "",
+        )
+        for (raw in rejected) {
+            try {
+                TypicaAuthApiClient.normalizeEndpoint(raw)
+                fail("Expected InvalidEndpoint for $raw")
+            } catch (_: AuthFlowException.InvalidEndpoint) {
+            }
+        }
+    }
+
+    @Test
+    fun persistedPinRateLimitingEnforcesBelowUiPersistsAcrossRestartAndResetsOnSuccess() = runTest {
+        val root = tempFolder.newFolder("pin-rate-limit")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+        val rateLimitDir = File(root, "pin-rate-limit-store")
+        val rateLimitStore = FilePinRateLimitStore(rateLimitDir)
+        val clockMs = AtomicLong(1_700_000_000_000L)
+
+        lateinit var publicItemId: String
+        TypicaRepository.open(
+            dbPath = dbPath,
+            blobsDir = blobsDir,
+            pinRateLimitStore = rateLimitStore,
+            nowMs = { clockMs.get() },
+        ).use { seeder ->
+            val created = seeder.createItem(
+                title = "Protected Public Note",
+                content = "Must stay hidden until PIN unlock",
+            )
+            publicItemId = created.item.id
+            seeder.setLastOpenItemId(publicItemId)
+            seeder.setLocalPin("246810")
+        }
+
+        TypicaRepository.open(
+            dbPath = dbPath,
+            blobsDir = blobsDir,
+            pinRateLimitStore = rateLimitStore,
+            nowMs = { clockMs.get() },
+        ).use { repo1 ->
+            val state1 = TypicaWorkspaceState(repo1)
+            state1.bootstrapColdStart()
+
+            assertTrue(state1.uiState.value.pinConfigured)
+            assertTrue(state1.uiState.value.isAppLocked)
+            assertTrue(state1.uiState.value.items.isEmpty())
+            assertTrue(state1.uiState.value.folders.isEmpty())
+            assertNull(state1.uiState.value.selectedItemId)
+            assertNull(state1.uiState.value.selectedItemDetail)
+            assertEquals("", state1.uiState.value.editorDraft.content)
+
+            for (attempt in 1..4) {
+                assertFalse(state1.unlockAppWithPin("000000"))
+                assertEquals(attempt, state1.uiState.value.pinFailedAttempts)
+                assertEquals(0, state1.uiState.value.pinLockoutRemainingSeconds)
+                assertTrue(state1.uiState.value.isAppLocked)
+            }
+
+            assertFalse(state1.unlockAppWithPin("000000"))
+            assertEquals(5, state1.uiState.value.pinFailedAttempts)
+            assertEquals(5, state1.uiState.value.pinLockoutRemainingSeconds)
+
+            try {
+                repo1.verifyLocalPin("246810")
+                fail("Expected PinLockoutException directly from repository below UI")
+            } catch (err: PinLockoutException) {
+                assertEquals(5, err.remainingSeconds)
+            }
+            assertFalse(state1.unlockAppWithPin("246810"))
+            assertTrue(state1.uiState.value.isAppLocked)
+            assertNotNull(state1.uiState.value.lastError)
+        }
+
+        TypicaRepository.open(
+            dbPath = dbPath,
+            blobsDir = blobsDir,
+            pinRateLimitStore = FilePinRateLimitStore(rateLimitDir),
+            nowMs = { clockMs.get() },
+        ).use { restartedRepo ->
+            val restartedState = TypicaWorkspaceState(restartedRepo)
+            restartedState.bootstrapColdStart()
+            assertTrue(restartedState.uiState.value.isAppLocked)
+            assertEquals(5, restartedState.uiState.value.pinFailedAttempts)
+            assertEquals(5, restartedState.uiState.value.pinLockoutRemainingSeconds)
+
+            assertFalse(restartedState.unlockAppWithPin("246810"))
+            assertTrue(restartedState.uiState.value.isAppLocked)
+
+            val expectedCooldowns = listOf(15, 30, 60, 120, 300, 300)
+            var prevCooldown = 5L
+            for (expected in expectedCooldowns) {
+                clockMs.addAndGet(prevCooldown * 1000L)
+                assertEquals(0, restartedRepo.pinLockoutRemainingSeconds())
+                assertFalse(restartedState.unlockAppWithPin("111111"))
+                assertEquals(expected, restartedState.uiState.value.pinLockoutRemainingSeconds)
+                prevCooldown = expected.toLong()
+            }
+
+            clockMs.addAndGet(300_000L)
+            assertTrue(restartedState.unlockAppWithPin("246810"))
+            assertFalse(restartedState.uiState.value.isAppLocked)
+            assertEquals(0, restartedState.uiState.value.pinFailedAttempts)
+            assertEquals(0, restartedState.uiState.value.pinLockoutRemainingSeconds)
+            assertTrue(restartedState.uiState.value.items.any { it.id == publicItemId })
+            assertEquals("Must stay hidden until PIN unlock", restartedState.uiState.value.editorDraft.content)
+
+            restartedState.lockApp()
+            assertTrue(restartedState.uiState.value.isAppLocked)
+            assertTrue(restartedState.uiState.value.items.isEmpty())
+            assertNull(restartedState.uiState.value.selectedItemDetail)
+            assertEquals("", restartedState.uiState.value.editorDraft.content)
+
+            repeat(5) {
+                assertFalse(restartedState.unlockAppWithPin("999999"))
+            }
+            assertEquals(5, restartedState.uiState.value.pinLockoutRemainingSeconds)
+
+            val bioFail = FakeBiometricEvaluator(available = true, result = false)
+            assertFalse(restartedState.unlockAppWithBiometrics(bioFail))
+            assertTrue(restartedState.uiState.value.isAppLocked)
+
+            val bioSuccess = FakeBiometricEvaluator(available = true, result = true)
+            assertTrue(restartedState.unlockAppWithBiometrics(bioSuccess))
+            assertFalse(restartedState.uiState.value.isAppLocked)
+            assertEquals(0, restartedState.uiState.value.pinFailedAttempts)
+            assertEquals(0, restartedState.uiState.value.pinLockoutRemainingSeconds)
+
+            restartedRepo.setLocalPin("654321")
+            assertEquals(0, restartedRepo.pinFailedAttempts())
+            assertEquals(0, restartedRepo.pinLockoutRemainingSeconds())
+        }
+    }
+
+    @Test
+    fun passwordLoginPatTokensPasskeyCoordinatorAndKeystoreSecretsRoundTrip() = runTest {
+        val blobsDir = tempFolder.newFolder("blobs-auth").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val secretStore = InMemorySecretStore()
+            val metadataStore = InMemoryAuthMetadataStore()
+            val biometrics = FakeBiometricEvaluator(available = true, result = true)
+            val vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore)
+            val passkeyAuthorizer = FakePasskeyAuthorizer()
+
+            val transport = FakeAuthHttpTransport { req ->
+                when {
+                    req.url.endsWith("/v1/auth/login/password") -> HttpTransportResponse(
+                        200,
+                        "{\"owner\":{\"username\":\"nervouna\"},\"token\":\"tok_pw_123\",\"token_id\":\"tid_pw\",\"token_type\":\"session\",\"scopes\":[\"owner\"],\"expires_at\":null}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/tokens") && req.method == "POST" -> HttpTransportResponse(
+                        201,
+                        "{\"id\":\"pat_1\",\"name\":\"CLI\",\"token\":\"pat_raw_secret\",\"token_type\":\"pat\",\"scopes\":[\"items:read\",\"search\"],\"folder_scope\":null,\"expires_at\":null,\"created_at\":1000}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/tokens") && req.method == "GET" -> HttpTransportResponse(
+                        200,
+                        "{\"tokens\":[{\"id\":\"pat_1\",\"name\":\"CLI\",\"token_type\":\"pat\",\"scopes\":[\"items:read\",\"search\"],\"folder_scope\":null,\"expires_at\":null,\"last_used_at\":null,\"revoked_at\":null,\"created_at\":1000}]}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/tokens/pat_1") && req.method == "DELETE" -> HttpTransportResponse(
+                        200,
+                        "{\"ok\":true,\"id\":\"pat_1\",\"revoked_at\":2000}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/logout") && req.method == "POST" -> HttpTransportResponse(
+                        200,
+                        "{\"ok\":true,\"revoked\":true}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/passkey/register/options") -> HttpTransportResponse(
+                        200,
+                        "{\"challenge_id\":\"chg_reg\",\"expires_at\":9999999,\"options\":{\"challenge\":\"AQIDBA\",\"rp\":{\"id\":\"notes.example.com\",\"name\":\"Typica\"},\"user\":{\"id\":\"b3duZXI\",\"name\":\"nervouna\",\"displayName\":\"nervouna\"}}}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/passkey/register/verify") -> HttpTransportResponse(
+                        201,
+                        "{\"verified\":true,\"credential_id\":\"cred_1\",\"device_name\":\"Pixel 9 Passkey\",\"credential_device_type\":\"multiDevice\",\"credential_backed_up\":true,\"created_at\":1234}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/passkey/login/options") -> HttpTransportResponse(
+                        200,
+                        "{\"challenge_id\":\"chg_login\",\"expires_at\":9999999,\"options\":{\"challenge\":\"BQYHCA\",\"rpId\":\"notes.example.com\",\"allowCredentials\":[{\"id\":\"cred_1\",\"type\":\"public-key\"}]}}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/passkey/login/verify") -> HttpTransportResponse(
+                        200,
+                        "{\"verified\":true,\"owner\":{\"username\":\"nervouna\"},\"credential_id\":\"cred_1\",\"token\":\"tok_passkey_999\",\"token_id\":\"tid_pk\",\"token_type\":\"session\",\"scopes\":[\"owner\"],\"expires_at\":null}".toByteArray(),
+                    )
+                    else -> HttpTransportResponse(404, "{\"error\":\"not found\"}".toByteArray())
+                }
+            }
+
+            passkeyAuthorizer.createResult = Result.success(
+                "{\"id\":\"cred_1\",\"rawId\":\"cred_1\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"Y2xpZW50\",\"attestationObject\":\"YXR0ZXN0\"}}"
+            )
+            passkeyAuthorizer.getResult = Result.success(
+                "{\"id\":\"cred_1\",\"rawId\":\"cred_1\",\"type\":\"public-key\",\"response\":{\"clientDataJSON\":\"Y2xpZW50\",\"authenticatorData\":\"YXV0aA\",\"signature\":\"c2ln\"}}"
+            )
+
+            val authStore = TypicaAuthStore(
+                workspaceState = state,
+                secretStore = secretStore,
+                metadataStore = metadataStore,
+                biometrics = biometrics,
+                vaultProtector = vaultProtector,
+                passkeyAuthorizer = passkeyAuthorizer,
+                apiClient = TypicaAuthApiClient(transport),
+            )
+
+            authStore.updateEndpointUrl("https://notes.example.com/")
+            authStore.loginWithPassword("nervouna", "strong-password-123")
+
+            val afterLogin = authStore.uiState.value
+            assertTrue(afterLogin.isSignedIn)
+            assertEquals("nervouna", afterLogin.signedInUsername)
+            assertEquals("https://notes.example.com", afterLogin.endpointUrl)
+            assertTrue(state.uiState.value.syncConfigured)
+            assertEquals("tok_pw_123", secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN))
+            assertNull(repo.getConfig("auth.token"))
+
+            val created = authStore.createScopedToken(
+                name = "CLI",
+                tokenType = AuthTokenType.PAT,
+                scopes = listOf(AuthTokenScope.ITEMS_READ, AuthTokenScope.SEARCH),
+            )
+            assertEquals("pat_raw_secret", created.token)
+            assertEquals("pat_raw_secret", authStore.uiState.value.lastCreatedRawToken)
+
+            authStore.refreshTokens()
+            assertEquals(1, authStore.uiState.value.tokens.size)
+
+            authStore.revokeToken("pat_1")
+            assertTrue(authStore.uiState.value.tokens.isEmpty())
+
+            val regResult = authStore.registerPasskey("Pixel 9 Passkey")
+            assertTrue(regResult.verified)
+            assertEquals("cred_1", regResult.credentialId)
+            val createReqParsed = TypicaJsonCodec.parseObjectOrNull(passkeyAuthorizer.lastCreateRequestJson!!)
+            assertEquals("AQIDBA", TypicaJsonCodec.asString(createReqParsed?.get("challenge")))
+
+            authStore.logout()
+            assertFalse(authStore.uiState.value.isSignedIn)
+            assertFalse(state.uiState.value.syncConfigured)
+            assertNull(secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN))
+
+            authStore.updateEndpointUrl("https://notes.example.com")
+            authStore.loginWithPasskey()
+            assertTrue(authStore.uiState.value.isSignedIn)
+            assertEquals("tok_passkey_999", secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN))
+            val getReqParsed = TypicaJsonCodec.parseObjectOrNull(passkeyAuthorizer.lastGetRequestJson!!)
+            assertEquals("BQYHCA", TypicaJsonCodec.asString(getReqParsed?.get("challenge")))
+
+            val verifyReq = transport.requests.last { it.url.endsWith("/v1/auth/passkey/login/verify") }
+            val verifyBody = TypicaJsonCodec.parseObjectOrNull(verifyReq.bodyText!!)
+            assertEquals("chg_login", TypicaJsonCodec.asString(verifyBody?.get("challenge_id")))
+            assertTrue(verifyBody?.get("response") is JsonValue.Object)
+
+            authStore.configureManualPat("https://sync.example.com", "manual_pat_555")
+            assertEquals("https://sync.example.com", authStore.uiState.value.endpointUrl)
+            assertEquals("manual_pat_555", secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN))
+        }
+    }
+
+    @Test
+    fun privacyVaultSetupRecoveryServerReconciliationAndImmediateRedactionOnLock() = runTest {
+        val root = tempFolder.newFolder("vault-reconcile")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        lateinit var serverSalt: String
+        lateinit var serverCheck: String
+        TypicaRepository.openInMemory(tempFolder.newFolder("server-sim").absolutePath).use { serverRepo ->
+            val res = serverRepo.setupVault("server-master-pass-1")
+            serverSalt = res.vaultKdfSalt
+            serverCheck = res.vaultKeyCheck
+        }
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            val state = TypicaWorkspaceState(repo)
+            state.bootstrapColdStart()
+
+            val secretStore = InMemorySecretStore()
+            secretStore.saveSecret(TypicaSecretAccounts.BEARER_TOKEN, "tok_owner")
+            val metadataStore = InMemoryAuthMetadataStore()
+            val biometrics = FakeBiometricEvaluator(available = true, result = true)
+            val vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore)
+            val transport = FakeAuthHttpTransport { req ->
+                when {
+                    req.url.endsWith("/v1/auth/vault/params") && req.method == "GET" -> HttpTransportResponse(
+                        200,
+                        "{\"configured\":true,\"vault_kdf_salt\":\"$serverSalt\",\"vault_key_check\":\"$serverCheck\",\"updated_at\":1000}".toByteArray(),
+                    )
+                    else -> HttpTransportResponse(500, "{}".toByteArray())
+                }
+            }
+
+            val authStore = TypicaAuthStore(
+                workspaceState = state,
+                secretStore = secretStore,
+                metadataStore = metadataStore,
+                biometrics = biometrics,
+                vaultProtector = vaultProtector,
+                passkeyAuthorizer = FakePasskeyAuthorizer(),
+                apiClient = TypicaAuthApiClient(transport),
+            )
+            authStore.updateEndpointUrl("https://notes.example.com")
+            authStore.loadPersistedSessionIfUnlocked()
+
+            try {
+                authStore.setupPrivacyVault("conflicting-local-pass", syncToServer = true)
+                fail("Expected VaultAlreadyConfiguredOnServer")
+            } catch (_: AuthFlowException.VaultAlreadyConfiguredOnServer) {
+            }
+            assertFalse(state.uiState.value.vaultConfigured)
+            assertFalse(state.uiState.value.vaultUnlocked)
+            assertFalse(transport.requests.any { it.url.endsWith("/v1/auth/vault/setup") })
+
+            authStore.syncVaultParamsFromServer()
+            assertTrue(state.uiState.value.vaultConfigured)
+            assertFalse(state.uiState.value.vaultUnlocked)
+            assertFalse(authStore.unlockVault("conflicting-local-pass"))
+            assertTrue(authStore.unlockVault("server-master-pass-1"))
+            assertTrue(state.uiState.value.vaultUnlocked)
+
+            val vaultFolder = state.createFolder("Vault", isVault = true)
+            requireNotNull(vaultFolder)
+            val vaultItem = state.createNote(
+                title = "Vault Secret Title",
+                content = "Top secret recovery needle",
+                folderId = vaultFolder.id,
+            )
+            val publicItem = state.createNote(
+                title = "Public Note",
+                content = "Public recovery needle",
+                folderId = null,
+            )
+            requireNotNull(vaultItem)
+            requireNotNull(publicItem)
+
+            state.selectItem(vaultItem.item.id)
+            state.updateEditorTitle("Unsaved Vault Title")
+            state.updateEditorContent(
+                content = "Unsaved Vault Secret Body",
+                selectionStart = 5,
+                selectionEnd = 5,
+                compositionStart = 0,
+                compositionEnd = 5,
+            )
+            val tokenBeforeLock = state.uiState.value.editorDraft.detailSyncToken
+            state.updateSearchQuery("recovery")
+            assertTrue(state.uiState.value.searchHits.any { it.itemId == vaultItem.item.id && it.fromVault })
+
+            authStore.enableBiometricVaultUnlock("server-master-pass-1")
+            assertTrue(authStore.uiState.value.biometricVaultUnlockEnabled)
+
+            authStore.lockVault()
+
+            val lockedState = state.uiState.value
+            assertFalse(lockedState.vaultUnlocked)
+            assertEquals("", lockedState.searchQuery)
+            assertTrue(lockedState.searchHits.isEmpty())
+            assertTrue(lockedState.editorDraft.isLocked)
+            assertEquals("", lockedState.editorDraft.title)
+            assertEquals("", lockedState.editorDraft.content)
+            assertEquals("", lockedState.editorDraft.cleanTitle)
+            assertEquals("", lockedState.editorDraft.cleanContent)
+            assertNull(lockedState.editorDraft.compositionStart)
+            assertNull(lockedState.editorDraft.compositionEnd)
+            assertNotEquals(tokenBeforeLock, lockedState.editorDraft.detailSyncToken)
+            assertEquals(true, lockedState.selectedItemDetail?.item?.decryptionLocked)
+            assertNull(lockedState.selectedItemDetail?.item?.contentInline)
+            assertEquals(FfiEncryptionMode.E2EE_V1, lockedState.selectedItemDetail?.item?.encryptionMode)
+
+            assertTrue(authStore.unlockVaultWithBiometrics())
+            assertTrue(state.uiState.value.vaultUnlocked)
+            assertFalse(state.uiState.value.editorDraft.isLocked)
+            assertEquals("Vault Secret Title", state.uiState.value.editorDraft.title)
+            assertEquals("Top secret recovery needle", state.uiState.value.editorDraft.content)
+
+            state.selectItem(publicItem.item.id)
+            state.updateEditorTitle("Dirty Public Title")
+            state.updateEditorContent("Dirty Public Content", 5, 5)
+            state.updateSearchQuery("recovery")
+            assertFalse(state.uiState.value.searchHits.isEmpty())
+
+            authStore.lockVault()
+            assertFalse(state.uiState.value.vaultUnlocked)
+            assertTrue(state.uiState.value.searchHits.isEmpty())
+            assertFalse(state.uiState.value.editorDraft.isLocked)
+            assertEquals("Dirty Public Title", state.uiState.value.editorDraft.title)
+            assertEquals("Dirty Public Content", state.uiState.value.editorDraft.content)
+        }
+
+        TypicaRepository.openInMemory(tempFolder.newFolder("vault-retry").absolutePath).use { retryRepo ->
+            val retryState = TypicaWorkspaceState(retryRepo)
+            retryState.bootstrapColdStart()
+
+            val secretStore = InMemorySecretStore()
+            secretStore.saveSecret(TypicaSecretAccounts.BEARER_TOKEN, "tok_retry")
+            val metadataStore = InMemoryAuthMetadataStore()
+            val biometrics = FakeBiometricEvaluator(available = true, result = true)
+            val vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore)
+            val transport = FakeAuthHttpTransport { req ->
+                when {
+                    req.url.endsWith("/v1/auth/vault/params") && req.method == "GET" -> HttpTransportResponse(
+                        200,
+                        "{\"configured\":false,\"vault_kdf_salt\":null,\"vault_key_check\":null,\"updated_at\":1000}".toByteArray(),
+                    )
+                    req.url.endsWith("/v1/auth/vault/setup") && req.method == "PUT" -> HttpTransportResponse(
+                        503,
+                        "{\"error\":\"service unavailable\"}".toByteArray(),
+                    )
+                    else -> HttpTransportResponse(404, "{}".toByteArray())
+                }
+            }
+
+            val authStore = TypicaAuthStore(
+                workspaceState = retryState,
+                secretStore = secretStore,
+                metadataStore = metadataStore,
+                biometrics = biometrics,
+                vaultProtector = vaultProtector,
+                passkeyAuthorizer = FakePasskeyAuthorizer(),
+                apiClient = TypicaAuthApiClient(transport),
+            )
+            authStore.updateEndpointUrl("https://notes.example.com")
+            authStore.loadPersistedSessionIfUnlocked()
+
+            try {
+                authStore.setupPrivacyVault("correct-horse-battery-staple", syncToServer = true)
+                fail("Expected HTTP 503 error")
+            } catch (err: AuthFlowException.HttpError) {
+                assertEquals(503, err.status)
+            }
+
+            val recovery = authStore.uiState.value.pendingRecoverySetup
+            assertNotNull(recovery)
+            assertEquals(24, recovery!!.recoveryKeyMnemonic.trim().split(Regex("\\s+")).size)
+            assertTrue(recovery.recoveryKeyBase32.isNotBlank())
+            assertTrue(authStore.uiState.value.vaultServerSyncPending)
+            assertTrue(retryState.uiState.value.vaultConfigured)
+
+            authStore.acknowledgeRecoveryKeySaved()
+            assertNull(authStore.uiState.value.pendingRecoverySetup)
+
+            transport.setHandler { req ->
+                when {
+                    req.url.endsWith("/v1/auth/vault/setup") && req.method == "PUT" -> {
+                        val obj = TypicaJsonCodec.parseObjectOrNull(req.bodyText!!)
+                        val salt = TypicaJsonCodec.asString(obj?.get("vault_kdf_salt")) ?: ""
+                        val check = TypicaJsonCodec.asString(obj?.get("vault_key_check")) ?: ""
+                        HttpTransportResponse(
+                            200,
+                            "{\"configured\":true,\"vault_kdf_salt\":\"$salt\",\"vault_key_check\":\"$check\",\"updated_at\":2000}".toByteArray(),
+                        )
+                    }
+                    else -> HttpTransportResponse(404, "{}".toByteArray())
+                }
+            }
+
+            val restartedAuth = TypicaAuthStore(
+                workspaceState = retryState,
+                secretStore = secretStore,
+                metadataStore = metadataStore,
+                biometrics = biometrics,
+                vaultProtector = vaultProtector,
+                passkeyAuthorizer = FakePasskeyAuthorizer(),
+                apiClient = TypicaAuthApiClient(transport),
+            )
+            restartedAuth.updateEndpointUrl("https://notes.example.com")
+            restartedAuth.loadPersistedSessionIfUnlocked()
+            assertTrue(restartedAuth.uiState.value.vaultServerSyncPending)
+
+            restartedAuth.retrySyncVaultParamsToServer()
+            assertFalse(restartedAuth.uiState.value.vaultServerSyncPending)
+        }
+    }
+}

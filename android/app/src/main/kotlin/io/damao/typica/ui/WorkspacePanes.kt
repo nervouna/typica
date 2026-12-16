@@ -28,7 +28,10 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -37,8 +40,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -70,13 +75,16 @@ fun SidebarPane(
     onSelectPinned: () -> Unit,
     onSelectFolder: (String) -> Unit,
     onSelectTag: (String) -> Unit,
-    onCreateFolder: (String) -> Unit,
+    onCreateFolder: (String, Boolean) -> Unit,
     onSelectTheme: (String) -> Unit,
+    onOpenThemeStudio: () -> Unit = {},
+    onOpenAuthSheet: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var newFolderIsVault by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -144,7 +152,7 @@ fun SidebarPane(
             }
         }
 
-        if (state.themePresets.isNotEmpty()) {
+        if (state.themePresets.isNotEmpty() || state.customThemes.isNotEmpty()) {
             HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
             Text(
                 text = "Theme",
@@ -158,26 +166,86 @@ fun SidebarPane(
                     onClick = { onSelectTheme(preset.id) },
                 )
             }
+            state.customThemes.forEach { custom ->
+                SidebarRow(
+                    label = custom.name,
+                    selected = state.activeTheme?.id == custom.id,
+                    onClick = { onSelectTheme(custom.id) },
+                )
+            }
+        }
+
+        HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.bgSecondary)
+                .clickable(onClick = onOpenThemeStudio)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Default.Palette, contentDescription = null, tint = colors.accent)
+            Text(
+                text = "Theme Studio",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.fgPrimary,
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.bgSecondary)
+                .clickable(onClick = onOpenAuthSheet)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(Icons.Default.Security, contentDescription = null, tint = colors.accent)
+            Text(
+                text = "Auth & Privacy Vault",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.fgPrimary,
+            )
         }
     }
 
     if (showNewFolderDialog) {
         AlertDialog(
-            onDismissRequest = { showNewFolderDialog = false },
+            onDismissRequest = {
+                showNewFolderDialog = false
+                newFolderIsVault = false
+            },
             title = { Text("Create Folder") },
             text = {
-                OutlinedTextField(
-                    value = newFolderName,
-                    onValueChange = { newFolderName = it },
-                    label = { Text("Folder name") },
-                    singleLine = true,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newFolderName,
+                        onValueChange = { newFolderName = it },
+                        label = { Text("Folder name") },
+                        singleLine = true,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("E2EE Privacy Vault Folder", style = MaterialTheme.typography.bodySmall)
+                        Switch(
+                            checked = newFolderIsVault,
+                            onCheckedChange = { newFolderIsVault = it },
+                        )
+                    }
+                }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        onCreateFolder(newFolderName)
+                        onCreateFolder(newFolderName, newFolderIsVault)
                         newFolderName = ""
+                        newFolderIsVault = false
                         showNewFolderDialog = false
                     }
                 ) {
@@ -185,7 +253,12 @@ fun SidebarPane(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showNewFolderDialog = false }) {
+                TextButton(
+                    onClick = {
+                        showNewFolderDialog = false
+                        newFolderIsVault = false
+                    }
+                ) {
                     Text("Cancel")
                 }
             },
@@ -429,6 +502,7 @@ fun EditorPane(
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
     onToggleInspector: () -> Unit,
+    onOpenVaultUnlock: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -507,11 +581,21 @@ fun EditorPane(
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = "This item is stored in the E2EE Privacy Vault and is currently locked.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.fgSecondary,
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Icon(Icons.Default.Lock, contentDescription = null, tint = colors.accent)
+                    Text(
+                        text = "This item is stored in the E2EE Privacy Vault and is currently locked.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.fgSecondary,
+                    )
+                    OutlinedButton(onClick = onOpenVaultUnlock) {
+                        Icon(Icons.Default.LockOpen, contentDescription = null)
+                        Text(" Unlock Privacy Vault")
+                    }
+                }
             }
             return
         }

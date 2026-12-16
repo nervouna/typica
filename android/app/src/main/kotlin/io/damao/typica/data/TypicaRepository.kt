@@ -1,5 +1,9 @@
 package io.damao.typica.data
 
+import io.damao.typica.auth.InMemoryPinRateLimitStore
+import io.damao.typica.auth.LocalPinGate
+import io.damao.typica.auth.PinRateLimitStore
+import io.damao.typica.share.EndpointValidator
 import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiFolder
@@ -15,11 +19,12 @@ import uniffi.typica_ffi.FfiSearchHit
 import uniffi.typica_ffi.FfiSyncConfig
 import uniffi.typica_ffi.FfiSyncReport
 import uniffi.typica_ffi.FfiTag
+import uniffi.typica_ffi.FfiVaultSetupResult
 import uniffi.typica_ffi.TypicaWorkspace
 import uniffi.typica_ffi.builtinThemePresets
 import uniffi.typica_ffi.listKeymapCommands
+import uniffi.typica_ffi.resolveCustomThemeJson
 import uniffi.typica_ffi.resolveTheme
-import io.damao.typica.share.EndpointValidator
 
 data class ColdStartLoadResult(
     val snapshot: FfiColdStartSnapshot,
@@ -28,22 +33,53 @@ data class ColdStartLoadResult(
 
 class TypicaRepository(
     private val workspace: TypicaWorkspace,
+    val workspaceIdentifier: String = "in-memory",
+    pinRateLimitStore: PinRateLimitStore = InMemoryPinRateLimitStore(),
+    nowMs: () -> Long = { System.currentTimeMillis() },
 ) : AutoCloseable {
+
+    private val pinGate = LocalPinGate(
+        workspaceIdentifier = workspaceIdentifier,
+        rateLimitStore = pinRateLimitStore,
+        nowMs = nowMs,
+    )
 
     companion object {
         const val SYNC_ENDPOINT_CONFIG_KEY = "sync.endpoint"
+        const val ACTIVE_THEME_CONFIG_KEY = "theme.active"
+        const val CUSTOM_THEME_INDEX_CONFIG_KEY = "theme.custom.index"
+        const val KEYMAP_MODE_CONFIG_KEY = "editor.keymap_mode"
+        val BUILTIN_THEME_IDS = setOf("light", "dark", "high-contrast")
         val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
+
+        fun customThemeConfigKey(id: String): String = "theme.custom.$id"
 
         fun open(
             dbPath: String,
             blobsDir: String,
             blobMaxBytes: ULong = DEFAULT_BLOB_CACHE_BYTES,
+            pinRateLimitStore: PinRateLimitStore = InMemoryPinRateLimitStore(),
+            nowMs: () -> Long = { System.currentTimeMillis() },
         ): TypicaRepository {
-            return TypicaRepository(TypicaWorkspace.open(dbPath, blobsDir, blobMaxBytes))
+            return TypicaRepository(
+                workspace = TypicaWorkspace.open(dbPath, blobsDir, blobMaxBytes),
+                workspaceIdentifier = dbPath,
+                pinRateLimitStore = pinRateLimitStore,
+                nowMs = nowMs,
+            )
         }
 
-        fun openInMemory(blobsDir: String): TypicaRepository {
-            return TypicaRepository(TypicaWorkspace.openInMemory(blobsDir))
+        fun openInMemory(
+            blobsDir: String,
+            pinRateLimitStore: PinRateLimitStore = InMemoryPinRateLimitStore(),
+            nowMs: () -> Long = { System.currentTimeMillis() },
+        ): TypicaRepository {
+            return TypicaRepository(
+                workspace = TypicaWorkspace.openInMemory(blobsDir),
+                workspaceIdentifier = "in-memory:$blobsDir",
+                pinRateLimitStore = pinRateLimitStore,
+                nowMs = nowMs,
+            )
         }
     }
 
@@ -313,6 +349,18 @@ class TypicaRepository(
         return workspace.outboxPendingCount()
     }
 
+    fun getConfig(key: String): String? {
+        return workspace.getConfig(key)
+    }
+
+    fun setConfig(
+        key: String,
+        valueJson: String,
+        baseRevision: ULong? = null,
+    ): ULong {
+        return workspace.setConfig(key, valueJson, baseRevision)
+    }
+
     fun listThemePresets(): List<FfiResolvedTheme> {
         return builtinThemePresets()
     }
@@ -321,9 +369,83 @@ class TypicaRepository(
         return resolveTheme(id)
     }
 
+    fun resolveCustomTheme(json: String): FfiResolvedTheme {
+        return resolveCustomThemeJson(json)
+    }
+
+    fun listCustomThemeIds(): List<String> {
+        val raw = workspace.getConfig(CUSTOM_THEME_INDEX_CONFIG_KEY) ?: return emptyList()
+        val parsed = runCatching { TypicaJsonCodec.parse(raw) }.getOrNull() as? JsonValue.Array ?: return emptyList()
+        return parsed.elements.mapNotNull { TypicaJsonCodec.asString(it) }
+    }
+
+    fun loadCustomThemeJson(id: String): String? {
+        return workspace.getConfig(customThemeConfigKey(id))
+    }
+
+    fun loadCustomThemes(): List<FfiResolvedTheme> {
+        val resolved = mutableListOf<FfiResolvedTheme>()
+        for (id in listCustomThemeIds()) {
+            val json = loadCustomThemeJson(id) ?: continue
+            val theme = runCatching { resolveCustomThemeJson(json) }.getOrNull() ?: continue
+            resolved.add(theme)
+        }
+        return resolved
+    }
+
+    fun resolveConfiguredActiveTheme(fallback: FfiResolvedTheme): FfiResolvedTheme {
+        val rawActive = workspace.getConfig(ACTIVE_THEME_CONFIG_KEY) ?: return fallback
+        val parsed = runCatching { TypicaJsonCodec.parse(rawActive) }.getOrNull()
+        val activeId = TypicaJsonCodec.asString(parsed) ?: return fallback
+        if (activeId in BUILTIN_THEME_IDS) {
+            return if (activeId == fallback.id) {
+                fallback
+            } else {
+                runCatching { resolveTheme(activeId) }.getOrDefault(fallback)
+            }
+        }
+        val customJson = loadCustomThemeJson(activeId) ?: return fallback
+        return runCatching { resolveCustomThemeJson(customJson) }.getOrDefault(fallback)
+    }
+
+    fun saveCustomThemeJson(
+        id: String,
+        json: String,
+        activate: Boolean = true,
+    ): FfiResolvedTheme {
+        val resolved = resolveCustomThemeJson(json)
+        val canonicalId = resolved.id
+        require(canonicalId == id) { "Custom theme id mismatch: expected $id, got $canonicalId" }
+        require(canonicalId !in BUILTIN_THEME_IDS) { "Cannot overwrite built-in theme preset $canonicalId" }
+        workspace.setConfig(customThemeConfigKey(canonicalId), json, null)
+        val ids = listCustomThemeIds().toMutableList()
+        if (!ids.contains(canonicalId)) {
+            ids.add(canonicalId)
+            val indexJson = TypicaJsonCodec.encode(
+                JsonValue.Array(ids.map { JsonValue.Str(it) }),
+                pretty = false,
+            )
+            workspace.setConfig(CUSTOM_THEME_INDEX_CONFIG_KEY, indexJson, null)
+        }
+        if (activate) {
+            workspace.setConfig(ACTIVE_THEME_CONFIG_KEY, encodeJsonString(canonicalId), null)
+        }
+        return resolved
+    }
+
     fun setActiveTheme(id: String): FfiResolvedTheme {
-        workspace.setConfig("theme.active", encodeJsonString(id), null)
-        return resolveTheme(id)
+        val resolved = if (id in BUILTIN_THEME_IDS) {
+            resolveTheme(id)
+        } else {
+            val customJson = loadCustomThemeJson(id)
+            if (customJson != null) {
+                resolveCustomThemeJson(customJson)
+            } else {
+                resolveTheme(id)
+            }
+        }
+        workspace.setConfig(ACTIVE_THEME_CONFIG_KEY, encodeJsonString(resolved.id), null)
+        return resolved
     }
 
     fun listCommands(): List<FfiCommandDescriptor> {
@@ -336,8 +458,63 @@ class TypicaRepository(
             FfiKeymapMode.VIM -> "\"vim\""
             FfiKeymapMode.EMACS -> "\"emacs\""
         }
-        workspace.setConfig("editor.keymap_mode", raw, null)
+        workspace.setConfig(KEYMAP_MODE_CONFIG_KEY, raw, null)
         return mode
+    }
+
+    fun setLocalPin(pin: String) {
+        val trimmed = pin.trim()
+        require(trimmed.length >= 4) { "Local PIN must be at least 4 characters" }
+        workspace.setLocalPin(trimmed)
+        pinGate.reset()
+    }
+
+    fun verifyLocalPin(pin: String): Boolean {
+        pinGate.ensureNotLockedOut()
+        val trimmed = pin.trim()
+        if (trimmed.isEmpty()) {
+            return false
+        }
+        val verified = workspace.verifyLocalPin(trimmed)
+        return if (verified) {
+            pinGate.reset()
+            true
+        } else {
+            pinGate.recordFailedAttempt()
+            false
+        }
+    }
+
+    fun resetPinRateLimit() {
+        pinGate.reset()
+    }
+
+    fun pinFailedAttempts(): Int {
+        return pinGate.failedAttempts()
+    }
+
+    fun pinLockoutRemainingSeconds(): Int {
+        return pinGate.lockoutRemainingSeconds()
+    }
+
+    fun setupVault(passphrase: String): FfiVaultSetupResult {
+        return workspace.setupVault(passphrase)
+    }
+
+    fun importVaultParams(vaultKdfSalt: String, vaultKeyCheck: String) {
+        workspace.importVaultParams(vaultKdfSalt, vaultKeyCheck)
+    }
+
+    fun unlockVault(passphrase: String): Boolean {
+        return workspace.unlockVault(passphrase)
+    }
+
+    fun lockVault() {
+        workspace.lockVault()
+    }
+
+    fun isVaultUnlocked(): Boolean {
+        return workspace.isVaultUnlocked()
     }
 
     fun getPersistedSyncEndpoint(): String? {
@@ -365,6 +542,16 @@ class TypicaRepository(
         if (getPersistedSyncEndpoint() != normalizedStr) {
             workspace.setConfig(SYNC_ENDPOINT_CONFIG_KEY, encodeJsonString(normalizedStr), null)
         }
+    }
+
+    fun clearSyncConfiguration() {
+        workspace.configureSync(
+            FfiSyncConfig(
+                baseUrl = "http://127.0.0.1:9",
+                bearerToken = null,
+                deviceId = null,
+            )
+        )
     }
 
     private fun encodeJsonString(value: String): String {
