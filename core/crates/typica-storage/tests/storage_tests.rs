@@ -80,14 +80,16 @@ fn temp_dir_sqlite_wal_cold_open_latency_and_schema() {
         .unwrap()
         .unwrap();
     let elapsed = start.elapsed();
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    println!("MEASURED_COLD_START_MS={:.2}", elapsed_ms);
 
     assert_eq!(reopened.journal_mode().unwrap().to_lowercase(), "wal");
     assert_eq!(item.title, "Cold start note");
     assert!(item.pinned);
     assert!(
-        elapsed.as_millis() < 80,
-        "cold open + read took {}ms (>= 80ms)",
-        elapsed.as_millis()
+        elapsed_ms < 80.0,
+        "cold open + read took {:.2}ms (>= 80ms)",
+        elapsed_ms
     );
 }
 

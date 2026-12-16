@@ -98,20 +98,64 @@ export function parseSwiftTestSummary(output) {
 }
 
 export function parseDotnetTestSummary(output) {
-  const matches = Array.from(
-    String(output ?? "").matchAll(/Failed:\s*(\d+),\s*Passed:\s*(\d+)/g)
+  const text = String(output ?? "");
+  const compactMatches = Array.from(
+    text.matchAll(/Failed:\s*(\d+),\s*Passed:\s*(\d+)/g)
   );
-  if (matches.length === 0) {
+  if (compactMatches.length > 0) {
+    let failed = 0;
+    let passed = 0;
+    for (const m of compactMatches) {
+      failed += Number(m[1]);
+      passed += Number(m[2]);
+    }
+    return {
+      ok: passed > 0 && failed === 0,
+      passed,
+      failed,
+    };
+  }
+
+  const lines = text.split(/\r?\n/);
+  let foundDetailed = false;
+  let total = 0;
+  let passed = 0;
+  let failed = 0;
+  let inDetailedSummary = false;
+
+  for (const line of lines) {
+    const totalMatch = line.match(/^\s*Total tests:\s*(\d+)\s*$/);
+    if (totalMatch) {
+      foundDetailed = true;
+      total += Number(totalMatch[1]);
+      inDetailedSummary = true;
+      continue;
+    }
+    if (!inDetailedSummary) {
+      continue;
+    }
+    const passedMatch = line.match(/^\s*Passed:\s*(\d+)\s*$/);
+    if (passedMatch) {
+      passed += Number(passedMatch[1]);
+      continue;
+    }
+    const failedMatch = line.match(/^\s*Failed:\s*(\d+)\s*$/);
+    if (failedMatch) {
+      failed += Number(failedMatch[1]);
+      continue;
+    }
+    if (/^\s*Skipped:\s*\d+\s*$/.test(line) || line.trim() === "") {
+      continue;
+    }
+    inDetailedSummary = false;
+  }
+
+  if (!foundDetailed) {
     return { ok: false, passed: 0, failed: 0 };
   }
-  let failed = 0;
-  let passed = 0;
-  for (const m of matches) {
-    failed += Number(m[1]);
-    passed += Number(m[2]);
-  }
+
   return {
-    ok: passed > 0 && failed === 0,
+    ok: total > 0 && passed > 0 && failed === 0,
     passed,
     failed,
   };
@@ -240,7 +284,7 @@ function runCoreBenchmark({ root, budgetMs, fileExists, commandExists, runStep }
     step,
     budgetMs,
     command,
-    requireMeasured: false,
+    requireMeasured: true,
     parseTestSummary: parseCargoTestSummary,
   });
 }
@@ -410,8 +454,11 @@ function runWindowsBenchmark({
     "Release",
     "--filter",
     "FullyQualifiedName~ColdStartBenchmarkTests",
+    "--logger",
+    "console;verbosity=detailed",
   ];
-  const command = "dotnet test windows/tests/Typica.Core.Tests/Typica.Core.Tests.csproj -c Release --filter FullyQualifiedName~ColdStartBenchmarkTests";
+  const command =
+    'dotnet test windows/tests/Typica.Core.Tests/Typica.Core.Tests.csproj -c Release --filter FullyQualifiedName~ColdStartBenchmarkTests --logger "console;verbosity=detailed"';
   const hasCoreTests = fileExists(windowsCoreTests);
   const ready = shouldRunWindowsCoreTests({
     hasCoreTests,
@@ -454,7 +501,7 @@ function runWindowsBenchmark({
     step,
     budgetMs,
     command,
-    requireMeasured: false,
+    requireMeasured: true,
     parseTestSummary: parseDotnetTestSummary,
   });
   result.durationMs += prepDuration;
