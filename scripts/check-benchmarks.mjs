@@ -12,6 +12,7 @@ import {
 } from "./check-gates.mjs";
 
 export const COLD_START_BUDGET_MS = 80;
+export const BENCHMARK_PLATFORMS = ["core", "apple", "android", "linux", "windows"];
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MEASURED_MARKER_RE = /MEASURED_COLD_START_MS\s*=\s*(-?\d+(?:\.\d+)?)/g;
@@ -302,6 +303,7 @@ function runAndroidBenchmark({
   const gradlewPath = path.join(androidDir, gradlewName);
   const gradleArgs = [
     "--no-daemon",
+    "--rerun-tasks",
     ":app:testDebugUnitTest",
     "--tests",
     "io.damao.typica.TypicaWorkspaceStateTest.coldStartHydratesPersistedWorkspaceWithoutNetwork",
@@ -459,9 +461,94 @@ function runWindowsBenchmark({
   return result;
 }
 
+const PLATFORM_RUNNERS = {
+  core: runCoreBenchmark,
+  apple: runAppleBenchmark,
+  android: runAndroidBenchmark,
+  linux: runLinuxBenchmark,
+  windows: runWindowsBenchmark,
+};
+
+function normalizePlatforms(platforms) {
+  if (platforms === undefined || platforms === null) {
+    return [...BENCHMARK_PLATFORMS];
+  }
+  const list = Array.isArray(platforms) ? platforms : Array.from(platforms);
+  if (list.length === 0) {
+    throw new Error(`expected at least one platform from: ${BENCHMARK_PLATFORMS.join(", ")}`);
+  }
+  const normalized = [];
+  for (const raw of list) {
+    const name = String(raw ?? "").trim();
+    if (!BENCHMARK_PLATFORMS.includes(name)) {
+      throw new Error(
+        `invalid platform "${name}"; expected one of: ${BENCHMARK_PLATFORMS.join(", ")}`
+      );
+    }
+    if (!normalized.includes(name)) {
+      normalized.push(name);
+    }
+  }
+  return normalized;
+}
+
+export function parseCliArgs(argv = []) {
+  const selected = [];
+  let hasPlatformFlag = false;
+  let help = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      continue;
+    }
+    let rawValue = null;
+    if (arg === "--platform") {
+      if (i + 1 >= argv.length) {
+        throw new Error("missing value for --platform");
+      }
+      rawValue = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith("--platform=")) {
+      rawValue = arg.slice("--platform=".length);
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+
+    hasPlatformFlag = true;
+    if (rawValue.startsWith("-")) {
+      throw new Error("missing value for --platform");
+    }
+    const parts = rawValue
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) {
+      throw new Error("missing value for --platform");
+    }
+    for (const name of parts) {
+      if (!BENCHMARK_PLATFORMS.includes(name)) {
+        throw new Error(
+          `invalid platform "${name}"; expected one of: ${BENCHMARK_PLATFORMS.join(", ")}`
+        );
+      }
+      if (!selected.includes(name)) {
+        selected.push(name);
+      }
+    }
+  }
+
+  return {
+    platforms: hasPlatformFlag ? selected : null,
+    help,
+  };
+}
+
 export function runBenchmarks({
   root = DEFAULT_ROOT,
   platform = process.platform,
+  platforms: requestedPlatforms = null,
   env = process.env,
   budgetMs = COLD_START_BUDGET_MS,
   fileExists = (p) => fs.existsSync(p),
@@ -471,6 +558,9 @@ export function runBenchmarks({
   supportsMinGradle,
   runStep = defaultRunStep,
 } = {}) {
+  const hasExplicitPlatforms = requestedPlatforms !== undefined && requestedPlatforms !== null;
+  const selectedPlatforms = normalizePlatforms(requestedPlatforms);
+
   const ctx = {
     root,
     platform,
@@ -484,13 +574,18 @@ export function runBenchmarks({
     runStep,
   };
 
-  const platforms = {
-    core: runCoreBenchmark(ctx),
-    apple: runAppleBenchmark(ctx),
-    android: runAndroidBenchmark(ctx),
-    linux: runLinuxBenchmark(ctx),
-    windows: runWindowsBenchmark(ctx),
-  };
+  const platforms = {};
+  for (const name of selectedPlatforms) {
+    let result = PLATFORM_RUNNERS[name](ctx);
+    if (hasExplicitPlatforms && result.status === "skipped") {
+      result = {
+        ...result,
+        status: "failed",
+        reason: `requested platform "${name}" skipped: ${result.reason}`,
+      };
+    }
+    platforms[name] = result;
+  }
 
   const counts = { passed: 0, failed: 0, skipped: 0 };
   for (const result of Object.values(platforms)) {
@@ -506,8 +601,22 @@ export function runBenchmarks({
   };
 }
 
-export function main() {
-  const summary = runBenchmarks();
+export function main(argv = process.argv.slice(2)) {
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (err) {
+    console.error(`BENCHMARK CHECK FAIL: ${err.message}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (parsed.help) {
+    console.log(
+      `usage: node scripts/check-benchmarks.mjs [--platform <${BENCHMARK_PLATFORMS.join("|")}>]`
+    );
+    return;
+  }
+  const summary = runBenchmarks({ platforms: parsed.platforms });
   console.log(JSON.stringify(summary, null, 2));
   if (!summary.ok) {
     process.exitCode = 1;

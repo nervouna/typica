@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
+  BENCHMARK_PLATFORMS,
   COLD_START_BUDGET_MS,
   evaluateLatencyBudget,
   parseCargoTestSummary,
+  parseCliArgs,
   parseDotnetTestSummary,
   parseMeasuredColdStartMs,
   parseSwiftTestSummary,
@@ -329,4 +335,197 @@ test("runBenchmarks fails when Linux or Android omits MEASURED_COLD_START_MS", (
   assert.match(summary.platforms.linux.reason, /MEASURED_COLD_START_MS/);
   assert.equal(summary.platforms.android.status, "failed");
   assert.match(summary.platforms.android.reason, /MEASURED_COLD_START_MS/);
+});
+
+test("runBenchmarks passes --rerun-tasks to Android Gradle to prevent UP-TO-DATE caching", () => {
+  const root = "/repo";
+  const fakeFs = makeFakeFs([
+    "/repo/android/settings.gradle.kts",
+    "/repo/android/gradlew",
+    "/repo/android/scripts/build-rust-ffi.sh",
+    "/fake/android-sdk",
+  ]);
+  const calls = [];
+  const summary = runBenchmarks({
+    root,
+    platform: "linux",
+    platforms: ["android"],
+    env: { ANDROID_HOME: "/fake/android-sdk" },
+    ...fakeFs,
+    commandExists: (cmd) => cmd === "cargo",
+    supportsMinDotnet: () => false,
+    runStep: (cmd, args, cwd) => {
+      calls.push({ cmd, args, cwd });
+      if (cmd.endsWith("gradlew")) {
+        return {
+          status: 0,
+          stdout: "BUILD SUCCESSFUL\nMEASURED_COLD_START_MS=11.25\n",
+          stderr: "",
+          durationMs: 250,
+        };
+      }
+      return { status: 0, stdout: "", stderr: "", durationMs: 15 };
+    },
+  });
+
+  assert.equal(summary.ok, true);
+  assert.deepEqual(Object.keys(summary.platforms), ["android"]);
+  const gradleCall = calls.find((c) => c.cmd.endsWith("gradlew"));
+  assert.ok(gradleCall);
+  assert.ok(
+    gradleCall.args.includes("--rerun-tasks") || gradleCall.args.includes("--rerun"),
+    `expected Gradle rerun flag in ${JSON.stringify(gradleCall.args)}`
+  );
+  assert.ok(gradleCall.args.includes(":app:testDebugUnitTest"));
+  assert.match(summary.platforms.android.command, /--rerun(?:-tasks)?/);
+});
+
+test("parseCliArgs parses default, single, comma-separated, and repeated --platform flags and rejects invalid inputs", () => {
+  assert.deepEqual(BENCHMARK_PLATFORMS, ["core", "apple", "android", "linux", "windows"]);
+  assert.deepEqual(parseCliArgs([]), { platforms: null, help: false });
+  assert.deepEqual(parseCliArgs(["--help"]), { platforms: null, help: true });
+  assert.deepEqual(parseCliArgs(["--platform", "core"]), {
+    platforms: ["core"],
+    help: false,
+  });
+  assert.deepEqual(
+    parseCliArgs(["--platform", "core,apple", "--platform=linux", "--platform", "apple"]),
+    {
+      platforms: ["core", "apple", "linux"],
+      help: false,
+    }
+  );
+
+  assert.throws(() => parseCliArgs(["--platform"]), /missing value/);
+  assert.throws(() => parseCliArgs(["--platform="]), /missing value/);
+  assert.throws(() => parseCliArgs(["--platform", " , "]), /missing value/);
+  assert.throws(() => parseCliArgs(["--platform", "--help"]), /missing value/);
+  assert.throws(() => parseCliArgs(["--platform", "ios"]), /invalid platform/);
+  assert.throws(() => parseCliArgs(["--platform", "core,bogus"]), /invalid platform/);
+  assert.throws(() => parseCliArgs(["--unknown-flag"]), /unknown argument/);
+});
+
+test("runBenchmarks filters to requested platforms and fails if a requested platform is invalid or skipped", () => {
+  const root = "/repo";
+  const fakeFs = makeFakeFs([
+    "/repo/core/Cargo.toml",
+    "/repo/apple/Package.swift",
+    "/repo/linux/Cargo.toml",
+  ]);
+  const executedCwds = [];
+  const filtered = runBenchmarks({
+    root,
+    platform: "darwin",
+    platforms: ["core", "linux"],
+    env: {},
+    ...fakeFs,
+    commandExists: (cmd) => cmd === "cargo" || cmd === "swift",
+    supportsMinDotnet: () => false,
+    runStep: (_cmd, _args, cwd) => {
+      executedCwds.push(cwd);
+      return {
+        status: 0,
+        stdout: cwd.endsWith("linux")
+          ? "test result: ok. 1 passed; 0 failed; 0 ignored\nMEASURED_COLD_START_MS=4.20\n"
+          : "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+        stderr: "",
+        durationMs: 20,
+      };
+    },
+  });
+
+  assert.equal(filtered.ok, true);
+  assert.deepEqual(Object.keys(filtered.platforms), ["core", "linux"]);
+  assert.deepEqual(filtered.summary, { passed: 2, failed: 0, skipped: 0 });
+  assert.deepEqual(executedCwds, ["/repo/core", "/repo/linux"]);
+
+  assert.throws(
+    () =>
+      runBenchmarks({
+        root,
+        platform: "darwin",
+        platforms: ["invalid"],
+        ...fakeFs,
+      }),
+    /invalid platform/
+  );
+
+  assert.throws(
+    () =>
+      runBenchmarks({
+        root,
+        platform: "darwin",
+        platforms: [],
+        ...fakeFs,
+      }),
+    /at least one platform/
+  );
+
+  const skippedRequested = runBenchmarks({
+    root,
+    platform: "darwin",
+    platforms: ["windows"],
+    env: {},
+    ...fakeFs,
+    commandExists: () => false,
+    supportsMinDotnet: () => false,
+  });
+  assert.equal(skippedRequested.ok, false);
+  assert.deepEqual(skippedRequested.summary, { passed: 0, failed: 1, skipped: 0 });
+  assert.equal(skippedRequested.platforms.windows.status, "failed");
+  assert.match(skippedRequested.platforms.windows.reason, /skipped/i);
+});
+
+test("check-benchmarks CLI rejects invalid --platform and accepts --help", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const scriptPath = path.join(repoRoot, "scripts", "check-benchmarks.mjs");
+
+  const invalidRes = spawnSync(process.execPath, [scriptPath, "--platform", "bogus"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.notEqual(invalidRes.status, 0);
+  assert.match(invalidRes.stderr, /invalid platform/i);
+
+  const helpRes = spawnSync(process.execPath, [scriptPath, "--help"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /--platform/);
+});
+
+test(".github/workflows/ci.yml enforces cold-start benchmarks across all five platforms", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const ciPath = path.join(repoRoot, ".github", "workflows", "ci.yml");
+  const yml = fs.readFileSync(ciPath, "utf8");
+
+  const expectedJobPlatforms = [
+    ["rust-core", "core"],
+    ["apple-native", "apple"],
+    ["android-native", "android"],
+    ["linux-native", "linux"],
+    ["windows-native", "windows"],
+  ];
+
+  const jobMatches = Array.from(yml.matchAll(/^  ([a-z0-9-]+):\s*$/gm));
+  assert.ok(jobMatches.length >= expectedJobPlatforms.length);
+
+  for (const [jobId, platformName] of expectedJobPlatforms) {
+    const idx = jobMatches.findIndex((m) => m[1] === jobId);
+    assert.notEqual(idx, -1, `missing job ${jobId} in .github/workflows/ci.yml`);
+    const start = jobMatches[idx].index;
+    const end = idx + 1 < jobMatches.length ? jobMatches[idx + 1].index : yml.length;
+    const jobBlock = yml.slice(start, end);
+    assert.match(
+      jobBlock,
+      /actions\/setup-node@v4/,
+      `${jobId} must set up Node.js before running scripts/check-benchmarks.mjs`
+    );
+    assert.match(
+      jobBlock,
+      new RegExp(`node scripts/check-benchmarks\\.mjs --platform ${platformName}\\b`),
+      `${jobId} must run node scripts/check-benchmarks.mjs --platform ${platformName}`
+    );
+  }
 });
