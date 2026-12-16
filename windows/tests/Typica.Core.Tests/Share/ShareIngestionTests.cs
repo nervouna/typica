@@ -164,4 +164,53 @@ public sealed class ShareIngestionTests : IDisposable
         Assert.Contains(expectedSha, transport.CommittedShas);
         Assert.Empty(_coordinator.PendingStagedBlobs());
     }
+
+    [Fact]
+    public void SelectPayloadsDeduplicatesAlternativeFormatsWhilePreservingDistinctItems()
+    {
+        var webLinkAndDupText = SharePayloadClassifier.SelectPayloads(new ExtractedShareFormats(
+            WebLink: new Uri("https://typica.dev/spec"),
+            Text: "https://typica.dev/spec/",
+            HtmlFragment: "<a href=\"https://typica.dev/spec\">Typica Spec</a>",
+            Title: "Typica Spec"));
+        Assert.Single(webLinkAndDupText);
+        var urlPayload = Assert.IsType<ShareIngestionPayload.UrlPayload>(webLinkAndDupText[0]);
+        Assert.Equal("https://typica.dev/spec", urlPayload.Url.AbsoluteUri);
+
+        var htmlAndMatchingText = SharePayloadClassifier.SelectPayloads(new ExtractedShareFormats(
+            Text: "Hello world\nSecond paragraph",
+            HtmlFragment: "<p>Hello <b>world</b></p><p>Second paragraph</p>",
+            Title: "Selection"));
+        Assert.Single(htmlAndMatchingText);
+        var htmlPayload = Assert.IsType<ShareIngestionPayload.FilePayload>(htmlAndMatchingText[0]);
+        Assert.Equal("shared.html", htmlPayload.Filename);
+        Assert.Equal("text/html", htmlPayload.MimeType);
+
+        var distinctItems = SharePayloadClassifier.SelectPayloads(new ExtractedShareFormats(
+            WebLink: new Uri("https://typica.dev/spec"),
+            Text: "Separate commentary note",
+            HtmlFragment: "<p>Different HTML snippet</p>",
+            Title: "Bundle",
+            Bitmap: new ShareIngestionPayload.ImagePayload([1, 2, 3], "clip.png", "image/png"),
+            StorageItems:
+            [
+                new ShareIngestionPayload.FilePayload([4, 5], "notes.pdf", "application/pdf")
+            ]));
+        Assert.Equal(5, distinctItems.Count);
+        Assert.Contains(distinctItems, p => p is ShareIngestionPayload.UrlPayload);
+        Assert.Contains(distinctItems, p => p is ShareIngestionPayload.TextPayload);
+        Assert.Contains(distinctItems, p => p is ShareIngestionPayload.FilePayload f && f.Filename == "shared.html");
+        Assert.Contains(distinctItems, p => p is ShareIngestionPayload.FilePayload f && f.Filename == "notes.pdf");
+        Assert.Contains(distinctItems, p => p is ShareIngestionPayload.ImagePayload);
+
+        var storageImageWithBitmap = SharePayloadClassifier.SelectPayloads(new ExtractedShareFormats(
+            Bitmap: new ShareIngestionPayload.ImagePayload([1, 2, 3], "shared-image.png", "image/png"),
+            StorageItems:
+            [
+                new ShareIngestionPayload.ImagePayload([9, 8, 7], "photo.png", "image/png")
+            ]));
+        Assert.Single(storageImageWithBitmap);
+        var img = Assert.IsType<ShareIngestionPayload.ImagePayload>(storageImageWithBitmap[0]);
+        Assert.Equal("photo.png", img.Filename);
+    }
 }

@@ -30,38 +30,40 @@ public sealed class ShareTargetHandler
     public async Task<IReadOnlyList<ShareIngestionPayload>> ExtractPayloadsAsync(DataPackageView data)
     {
         ArgumentNullException.ThrowIfNull(data);
-        var results = new List<ShareIngestionPayload>();
         var title = data.Properties.Title;
+        var description = data.Properties.Description;
 
+        Uri? webLink = null;
         if (data.Contains(StandardDataFormats.WebLink))
         {
-            var uri = await data.GetWebLinkAsync();
-            if (uri is not null)
-            {
-                results.Add(new ShareIngestionPayload.UrlPayload(uri, title, data.Properties.Description));
-            }
+            webLink = await data.GetWebLinkAsync();
         }
 
+        string? text = null;
         if (data.Contains(StandardDataFormats.Text))
         {
-            var text = await data.GetTextAsync();
-            if (!string.IsNullOrWhiteSpace(text))
+            var rawText = await data.GetTextAsync();
+            if (!string.IsNullOrWhiteSpace(rawText))
             {
-                results.Add(SharePayloadClassifier.DetectQuickCapturePayload(text, explicitKind: null, titleOverride: title));
+                text = rawText;
             }
         }
 
+        string? htmlFragment = null;
         if (data.Contains(StandardDataFormats.Html))
         {
             var html = await data.GetHtmlFormatAsync();
             if (!string.IsNullOrWhiteSpace(html))
             {
                 var fragment = HtmlFormatHelper.GetStaticFragment(html);
-                var bytes = System.Text.Encoding.UTF8.GetBytes(fragment);
-                results.Add(new ShareIngestionPayload.FilePayload(bytes, "shared.html", "text/html", title));
+                if (!string.IsNullOrWhiteSpace(fragment))
+                {
+                    htmlFragment = fragment;
+                }
             }
         }
 
+        ShareIngestionPayload.ImagePayload? bitmap = null;
         if (data.Contains(StandardDataFormats.Bitmap))
         {
             var streamRef = await data.GetBitmapAsync();
@@ -70,13 +72,15 @@ public sealed class ShareTargetHandler
                 using var stream = await streamRef.OpenReadAsync();
                 var buf = new byte[stream.Size];
                 await stream.ReadAsync(buf.AsBuffer(), (uint)buf.Length, Windows.Storage.Streams.InputStreamOptions.None);
-                results.Add(new ShareIngestionPayload.ImagePayload(buf, "shared-image.png", "image/png", title));
+                bitmap = new ShareIngestionPayload.ImagePayload(buf, "shared-image.png", "image/png", title);
             }
         }
 
+        List<ShareIngestionPayload>? storagePayloads = null;
         if (data.Contains(StandardDataFormats.StorageItems))
         {
             var items = await data.GetStorageItemsAsync();
+            storagePayloads = new List<ShareIngestionPayload>();
             foreach (var storageItem in items)
             {
                 if (storageItem is StorageFile file)
@@ -88,7 +92,7 @@ public sealed class ShareTargetHandler
                         : file.ContentType;
                     var kind = SharePayloadClassifier.ClassifyKind(mime, file.Name);
 
-                    results.Add(kind switch
+                    storagePayloads.Add(kind switch
                     {
                         FfiItemKind.Image => new ShareIngestionPayload.ImagePayload(bytes, file.Name, mime, title),
                         FfiItemKind.Audio => new ShareIngestionPayload.AudioPayload(bytes, file.Name, mime, title),
@@ -99,7 +103,14 @@ public sealed class ShareTargetHandler
             }
         }
 
-        return results;
+        return SharePayloadClassifier.SelectPayloads(new ExtractedShareFormats(
+            WebLink: webLink,
+            Text: text,
+            HtmlFragment: htmlFragment,
+            Title: title,
+            Description: description,
+            Bitmap: bitmap,
+            StorageItems: storagePayloads));
     }
 
     public async Task<IReadOnlyList<ShareIngestionResult>> HandleShareOperationAsync(

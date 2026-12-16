@@ -1,3 +1,5 @@
+using System.Net;
+using System.Text;
 using Typica.Core.Ffi;
 
 namespace Typica.Core.Share;
@@ -57,6 +59,16 @@ public sealed record ShareIngestionResult(
     StagedShareBlobDescriptor? StagedBlob,
     double ElapsedMilliseconds,
     ulong OutboxPendingCount
+);
+
+public sealed record ExtractedShareFormats(
+    Uri? WebLink = null,
+    string? Text = null,
+    string? HtmlFragment = null,
+    string? Title = null,
+    string? Description = null,
+    ShareIngestionPayload.ImagePayload? Bitmap = null,
+    IReadOnlyList<ShareIngestionPayload>? StorageItems = null
 );
 
 public static class SharePayloadClassifier
@@ -155,5 +167,193 @@ public static class SharePayloadClassifier
         }
 
         return new ShareIngestionPayload.TextPayload(text, titleOverride);
+    }
+
+    public static IReadOnlyList<ShareIngestionPayload> SelectPayloads(ExtractedShareFormats formats)
+    {
+        ArgumentNullException.ThrowIfNull(formats);
+        var results = new List<ShareIngestionPayload>();
+
+        if (formats.WebLink is { } webLink)
+        {
+            results.Add(new ShareIngestionPayload.UrlPayload(webLink, formats.Title, formats.Description));
+        }
+
+        var hasText = !string.IsNullOrWhiteSpace(formats.Text);
+        var hasHtml = !string.IsNullOrWhiteSpace(formats.HtmlFragment);
+
+        if (webLink is not null && hasText && IsDuplicateTextOfWebLink(formats.Text!, webLink, formats.Title, formats.Description))
+        {
+            hasText = false;
+        }
+
+        if (webLink is not null && hasHtml && IsDuplicateHtmlOfWebLink(formats.HtmlFragment!, webLink, formats.Title, formats.Description))
+        {
+            hasHtml = false;
+        }
+
+        if (hasHtml && hasText)
+        {
+            var htmlPlain = StripHtmlToPlainText(formats.HtmlFragment!);
+            var normalizedText = CollapseWhitespace(formats.Text!);
+            if (!string.IsNullOrEmpty(htmlPlain) &&
+                string.Equals(htmlPlain, normalizedText, StringComparison.Ordinal))
+            {
+                hasText = false;
+            }
+        }
+
+        if (hasText)
+        {
+            results.Add(DetectQuickCapturePayload(formats.Text!, explicitKind: null, titleOverride: formats.Title));
+        }
+
+        if (hasHtml)
+        {
+            var bytes = Encoding.UTF8.GetBytes(formats.HtmlFragment!);
+            results.Add(new ShareIngestionPayload.FilePayload(bytes, "shared.html", "text/html", formats.Title));
+        }
+
+        var hasStorageImage = false;
+        if (formats.StorageItems is { Count: > 0 } storageItems)
+        {
+            foreach (var item in storageItems)
+            {
+                if (item is ShareIngestionPayload.ImagePayload)
+                {
+                    hasStorageImage = true;
+                }
+                results.Add(item);
+            }
+        }
+
+        if (formats.Bitmap is { } bitmap && !hasStorageImage)
+        {
+            results.Add(bitmap);
+        }
+
+        return results;
+    }
+
+    private static bool IsDuplicateTextOfWebLink(string text, Uri webLink, string? title, string? description)
+    {
+        var normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal).Trim();
+        var firstLineEnd = normalized.IndexOf('\n');
+        var firstLine = firstLineEnd >= 0 ? normalized[..firstLineEnd].Trim() : normalized;
+        var rest = firstLineEnd >= 0 ? normalized[(firstLineEnd + 1)..].Trim() : string.Empty;
+
+        if (!Uri.TryCreate(firstLine, UriKind.Absolute, out var candidateUri) ||
+            !AreEquivalentUris(webLink, candidateUri))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(rest))
+        {
+            return true;
+        }
+
+        var trimmedTitle = title?.Trim();
+        var trimmedDesc = description?.Trim();
+        return string.Equals(rest, trimmedTitle, StringComparison.Ordinal) ||
+               string.Equals(rest, trimmedDesc, StringComparison.Ordinal);
+    }
+
+    private static bool IsDuplicateHtmlOfWebLink(string htmlFragment, Uri webLink, string? title, string? description)
+    {
+        var plain = StripHtmlToPlainText(htmlFragment);
+        if (string.IsNullOrEmpty(plain))
+        {
+            return false;
+        }
+
+        if (Uri.TryCreate(plain, UriKind.Absolute, out var plainUri) && AreEquivalentUris(webLink, plainUri))
+        {
+            return true;
+        }
+
+        var trimmedTitle = CollapseWhitespace(title);
+        var trimmedDesc = CollapseWhitespace(description);
+        var containsWebLink = htmlFragment.Contains(webLink.AbsoluteUri, StringComparison.OrdinalIgnoreCase) ||
+                              htmlFragment.Contains(webLink.OriginalString, StringComparison.OrdinalIgnoreCase);
+
+        return containsWebLink &&
+               ((!string.IsNullOrEmpty(trimmedTitle) && string.Equals(plain, trimmedTitle, StringComparison.Ordinal)) ||
+                (!string.IsNullOrEmpty(trimmedDesc) && string.Equals(plain, trimmedDesc, StringComparison.Ordinal)) ||
+                string.Equals(plain, webLink.Host, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool AreEquivalentUris(Uri a, Uri b) =>
+        string.Equals(a.AbsoluteUri.TrimEnd('/'), b.AbsoluteUri.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+
+    private static string StripHtmlToPlainText(string html)
+    {
+        var sb = new StringBuilder(html.Length);
+        var i = 0;
+        while (i < html.Length)
+        {
+            if (html[i] == '<')
+            {
+                var close = html.IndexOf('>', i + 1);
+                if (close < 0)
+                {
+                    break;
+                }
+                var tagBody = html.AsSpan(i + 1, close - i - 1).Trim();
+                if (tagBody.StartsWith('/'))
+                {
+                    tagBody = tagBody[1..].TrimStart();
+                }
+                var nameEnd = 0;
+                while (nameEnd < tagBody.Length && char.IsLetterOrDigit(tagBody[nameEnd]))
+                {
+                    nameEnd++;
+                }
+                var tagName = tagBody[..nameEnd].ToString().ToLowerInvariant();
+                if (tagName is "p" or "div" or "br" or "li" or "tr" or "td" or "th" or "blockquote" or "pre" or "hr" or
+                    "h1" or "h2" or "h3" or "h4" or "h5" or "h6" or "section" or "article" or "header" or "footer")
+                {
+                    sb.Append(' ');
+                }
+                i = close + 1;
+                continue;
+            }
+            sb.Append(html[i]);
+            i++;
+        }
+
+        var decoded = WebUtility.HtmlDecode(sb.ToString());
+        return CollapseWhitespace(decoded);
+    }
+
+    private static string CollapseWhitespace(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        var sb = new StringBuilder(value.Length);
+        var pendingSpace = false;
+        foreach (var ch in value)
+        {
+            if (char.IsWhiteSpace(ch) || ch == '\u00A0')
+            {
+                if (sb.Length > 0)
+                {
+                    pendingSpace = true;
+                }
+            }
+            else
+            {
+                if (pendingSpace)
+                {
+                    sb.Append(' ');
+                    pendingSpace = false;
+                }
+                sb.Append(ch);
+            }
+        }
+        return sb.ToString();
     }
 }

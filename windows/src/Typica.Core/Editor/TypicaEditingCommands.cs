@@ -108,6 +108,8 @@ public sealed class TypicaEditingCommandExecutor
 {
     private readonly record struct RegisterValue(string Text, bool Linewise);
 
+    private readonly record struct YankSequenceState(Utf16Range Range, string Text, int ExpectedCursor);
+
     private sealed record RepeatableEdit(
         FfiCommandInvocation Invocation,
         int DeletedBeforeInsert,
@@ -134,7 +136,7 @@ public sealed class TypicaEditingCommandExecutor
     private RepeatableEdit? _lastRepeatableEdit;
     private InsertRecordingSession? _pendingInsertSession;
     private bool _isReplayingRepeat;
-    private Utf16Range? _lastYankRange;
+    private YankSequenceState? _lastYankState;
 
     public TypicaEditingCommandExecutor(Action<string>? onWorkspaceCommand = null)
     {
@@ -154,14 +156,17 @@ public sealed class TypicaEditingCommandExecutor
 
         var prevVimMode = controller.VimMode;
         var outcome = controller.HandleKey(keyEvent);
-        if (outcome.ForwardToIme)
+        if (outcome.ForwardToIme || outcome.Invocations.Count == 0)
         {
+            _lastYankState = null;
             return outcome;
         }
 
         ExecuteAll(outcome.Invocations, target, controller.Mode, prevVimMode, outcome.VimMode);
         return outcome;
     }
+
+    public void InvalidateYankSequence() => _lastYankState = null;
 
     public void ExecuteAll(
         IReadOnlyList<FfiCommandInvocation> invocations,
@@ -187,6 +192,11 @@ public sealed class TypicaEditingCommandExecutor
         var parsedArgs = ParseArgsJson(invocation.ArgsJson);
         var count = Math.Max(1, (int)invocation.Count);
         var commandId = invocation.CommandId;
+
+        if (!string.Equals(commandId, "emacs.yank_pop", StringComparison.Ordinal))
+        {
+            _lastYankState = null;
+        }
 
         if (IsWorkspaceOrExternalCommand(commandId))
         {
@@ -635,22 +645,28 @@ public sealed class TypicaEditingCommandExecutor
                 var text = _killRing.Count > 0 ? _killRing[^1] : target.PasteFromClipboard();
                 if (text is not null)
                 {
-                    var start = target.SelectedUtf16Range.Start;
-                    target.ReplaceUtf16Range(target.SelectedUtf16Range, text);
-                    _lastYankRange = new Utf16Range(start, text.Length);
+                    var sel = ClampRange(target.SelectedUtf16Range, target.BufferText.Length);
+                    target.ReplaceUtf16Range(sel, text);
+                    var cursorAfter = Math.Min(sel.Start + text.Length, target.BufferText.Length);
+                    _lastYankState = new YankSequenceState(new Utf16Range(sel.Start, text.Length), text, cursorAfter);
                 }
                 break;
             }
 
             case "emacs.yank_pop":
-                if (_killRing.Count > 1 && _lastYankRange is { } lastYank)
+                if (_killRing.Count > 1 && IsLastYankValid(target, out var lastYank))
                 {
                     var rotated = _killRing[^1];
                     _killRing.RemoveAt(_killRing.Count - 1);
                     _killRing.Insert(0, rotated);
                     var next = _killRing[^1];
-                    target.ReplaceUtf16Range(lastYank, next);
-                    _lastYankRange = new Utf16Range(lastYank.Start, next.Length);
+                    target.ReplaceUtf16Range(lastYank.Range, next);
+                    var cursorAfter = Math.Min(lastYank.Range.Start + next.Length, target.BufferText.Length);
+                    _lastYankState = new YankSequenceState(new Utf16Range(lastYank.Range.Start, next.Length), next, cursorAfter);
+                }
+                else
+                {
+                    _lastYankState = null;
                 }
                 break;
 
@@ -1155,6 +1171,20 @@ public sealed class TypicaEditingCommandExecutor
         if (op == FfiVimOperator.Change && motion is FfiVimMotion.WordForward or FfiVimMotion.BigWordForward)
         {
             var dest = MoveWordForwardEndForChange(text, start, count, motion is FfiVimMotion.BigWordForward);
+            return (new Utf16Range(start, Math.Max(0, dest - start)), false);
+        }
+
+        if (motion is FfiVimMotion.WordForward or FfiVimMotion.BigWordForward)
+        {
+            var mid = count > 1
+                ? MoveLocation(start, motion, count - 1, text, clampToLineEnd: false)
+                : start;
+            var midLineEnd = LineContentRange(text, mid).End;
+            var dest = MoveLocation(mid, motion, 1, text, clampToLineEnd: false);
+            if (mid < midLineEnd && dest > midLineEnd)
+            {
+                dest = midLineEnd;
+            }
             return (new Utf16Range(start, Math.Max(0, dest - start)), false);
         }
 
@@ -1757,6 +1787,30 @@ public sealed class TypicaEditingCommandExecutor
         var start = FullLineRange(text, lo).Start;
         var end = FullLineRange(text, hi).End;
         return new Utf16Range(start, end - start);
+    }
+
+    private bool IsLastYankValid(ITypicaTextBuffer target, out YankSequenceState state)
+    {
+        if (_lastYankState is not { } current)
+        {
+            state = default;
+            return false;
+        }
+
+        var buffer = target.BufferText;
+        var sel = target.SelectedUtf16Range;
+        if (current.Range.Start < 0 ||
+            current.Range.End > buffer.Length ||
+            sel.Length != 0 ||
+            sel.Start != current.ExpectedCursor ||
+            !string.Equals(buffer.Substring(current.Range.Start, current.Range.Length), current.Text, StringComparison.Ordinal))
+        {
+            state = default;
+            return false;
+        }
+
+        state = current;
+        return true;
     }
 
     private static Utf16Range ClampRange(Utf16Range range, int length)

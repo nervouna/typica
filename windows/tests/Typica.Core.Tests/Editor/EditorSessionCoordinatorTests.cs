@@ -114,7 +114,7 @@ public sealed class EditorSessionCoordinatorTests : IDisposable
             "Source Index",
             $"Reference [[{target.Item.Id}|Alias]] and embed ![[{target.Item.Id}]]")!;
 
-        Assert.Equal(SelectItemOutcome.Switched, _coordinator.SelectItem(source.Item.Id));
+        Assert.Equal(SelectItemOutcome.SameItemPreserved, _coordinator.SelectItem(source.Item.Id));
         var links = _coordinator.GetCurrentOutgoingLinks();
         Assert.Contains(links, l => l.TargetId == target.Item.Id && l.LinkType == FfiLinkType.Reference);
         Assert.Contains(links, l => l.TargetId == target.Item.Id && l.LinkType == FfiLinkType.Embed);

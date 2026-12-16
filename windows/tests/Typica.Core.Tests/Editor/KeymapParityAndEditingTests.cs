@@ -140,4 +140,45 @@ public sealed class KeymapParityAndEditingTests
         executor.HandleKey(new KeyInputEvent("y", Ctrl: true, Shift: true), controller, buffer);
         Assert.Contains("editor.toggle_preview", workspaceCommands);
     }
+
+    [Fact]
+    public void EmacsYankPopOnlyReplacesImmediatelyAfterYankOrYankPop()
+    {
+        var executor = new TypicaEditingCommandExecutor();
+        var buffer = new TestableTextBuffer("first\nsecond\n");
+        using var controller = new TypicaKeymapController(FfiKeymapMode.Emacs, new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+
+        executor.HandleKey(new KeyInputEvent("k", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("d", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("k", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("d", Ctrl: true), controller, buffer);
+        Assert.Equal(string.Empty, buffer.BufferText);
+
+        executor.HandleKey(new KeyInputEvent("y", Ctrl: true), controller, buffer);
+        Assert.Equal("second", buffer.BufferText);
+
+        executor.HandleKey(new KeyInputEvent("y", Alt: true), controller, buffer);
+        Assert.Equal("first", buffer.BufferText);
+
+        executor.HandleKey(new KeyInputEvent("b", Ctrl: true), controller, buffer);
+        executor.HandleKey(new KeyInputEvent("y", Alt: true), controller, buffer);
+        Assert.Equal("first", buffer.BufferText);
+
+        buffer.Reset(string.Empty);
+        executor.HandleKey(new KeyInputEvent("y", Ctrl: true), controller, buffer);
+        Assert.Equal("first", buffer.BufferText);
+
+        var passThrough = executor.HandleKey(new KeyInputEvent("a"), controller, buffer);
+        Assert.False(passThrough.Consumed);
+        executor.HandleKey(new KeyInputEvent("y", Alt: true), controller, buffer);
+        Assert.Equal("first", buffer.BufferText);
+
+        buffer.Reset(string.Empty);
+        executor.HandleKey(new KeyInputEvent("y", Ctrl: true), controller, buffer);
+        Assert.Equal("first", buffer.BufferText);
+
+        buffer.ReplaceUtf16Range(new Utf16Range(buffer.BufferText.Length, 0), "!");
+        executor.HandleKey(new KeyInputEvent("y", Alt: true), controller, buffer);
+        Assert.Equal("first!", buffer.BufferText);
+    }
 }

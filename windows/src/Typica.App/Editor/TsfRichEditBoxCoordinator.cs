@@ -121,6 +121,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
     private bool _livePreviewEnabled = true;
     private bool _isApplyingFormatting;
     private bool _isSyncingText;
+    private bool _isExecutingCommand;
     private bool _disposed;
 
     public TsfRichEditBoxCoordinator(
@@ -194,6 +195,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         {
             _richEditBox.Document.SetText(TextSetOptions.None, next);
             _markdownSession?.Reset(next);
+            _executor.InvalidateYankSequence();
         }
         finally
         {
@@ -205,6 +207,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
 
     private void OnTextCompositionStarted(RichEditBox sender, TextCompositionStartedEventArgs args)
     {
+        _executor.InvalidateYankSequence();
         _keymap.Ime.OnPreeditStart();
         _keymap.Ime.OnPreeditChanged(string.Empty, args.StartIndex, args.Length);
         StateChanged?.Invoke();
@@ -231,7 +234,18 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             ? _keymap.OnImePreeditEnd()
             : _keymap.OnImeCommit(committed);
 
-        _executor.ExecuteAll(outcome.Invocations, _buffer, _keymap.Mode, FfiVimMode.Insert, outcome.VimMode);
+        _isExecutingCommand = true;
+        try
+        {
+            _executor.ExecuteAll(outcome.Invocations, _buffer, _keymap.Mode, FfiVimMode.Insert, outcome.VimMode);
+        }
+        finally
+        {
+            _isExecutingCommand = false;
+        }
+
+        _executor.InvalidateYankSequence();
+        SyncCommittedText();
         ApplyDecorationsIfIdle();
         StateChanged?.Invoke();
     }
@@ -243,13 +257,38 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             return;
         }
 
-        var keyInput = TranslateVirtualKey(e.Key);
-        if (keyInput is null)
+        if (IsModifierOrLockKey(e.Key))
         {
             return;
         }
 
-        var outcome = _executor.HandleKey(keyInput, _keymap, _buffer);
+        var ctrl = IsDown(VirtualKey.Control);
+        var alt = IsDown(VirtualKey.Menu);
+        var shift = IsDown(VirtualKey.Shift);
+        var meta = IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows);
+
+        var keyInput = TranslateVirtualKey(e.Key, ctrl, alt, shift, meta);
+        if (keyInput is null)
+        {
+            if (ShouldBlockUnmappedKeyInVimNonInsert(e.Key, ctrl, alt, meta))
+            {
+                _executor.InvalidateYankSequence();
+                e.Handled = true;
+            }
+            return;
+        }
+
+        KeyDispatchOutcome outcome;
+        _isExecutingCommand = true;
+        try
+        {
+            outcome = _executor.HandleKey(keyInput, _keymap, _buffer);
+        }
+        finally
+        {
+            _isExecutingCommand = false;
+        }
+
         foreach (var act in outcome.ImeActions)
         {
             if (act.Kind == TsfImeActionKind.FlushImPreedit && _hwndProvider is not null)
@@ -273,14 +312,17 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             return;
         }
 
+        if (!_isExecutingCommand)
+        {
+            _executor.InvalidateYankSequence();
+        }
+
         if (_keymap.Ime.HasActivePreedit)
         {
             return;
         }
 
-        var current = _buffer.BufferText;
-        _markdownSession?.Reset(current);
-        _onTextCommitted?.Invoke(current);
+        SyncCommittedText();
     }
 
     private void OnTextChanged(object sender, Microsoft.UI.Xaml.RoutedEventArgs e)
@@ -298,7 +340,20 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         {
             return;
         }
+
+        if (!_isExecutingCommand)
+        {
+            _executor.InvalidateYankSequence();
+        }
+
         ApplyDecorationsIfIdle();
+    }
+
+    private void SyncCommittedText()
+    {
+        var current = _buffer.BufferText;
+        _markdownSession?.Reset(current);
+        _onTextCommitted?.Invoke(current);
     }
 
     private void ApplyDecorationsIfIdle()
@@ -427,13 +482,29 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         }
     }
 
-    private static KeyInputEvent? TranslateVirtualKey(VirtualKey key)
+    private bool ShouldBlockUnmappedKeyInVimNonInsert(VirtualKey key, bool ctrl, bool alt, bool meta)
     {
-        var ctrl = IsDown(VirtualKey.Control);
-        var alt = IsDown(VirtualKey.Menu);
-        var shift = IsDown(VirtualKey.Shift);
-        var meta = IsDown(VirtualKey.LeftWindows) || IsDown(VirtualKey.RightWindows);
+        if (_keymap.Mode != FfiKeymapMode.Vim ||
+            _keymap.VimMode == FfiVimMode.Insert ||
+            _keymap.Ime.HasActivePreedit ||
+            ctrl || alt || meta)
+        {
+            return false;
+        }
 
+        var vk = (int)key;
+        return (vk >= 186 && vk <= 226) || vk == 229 || vk == 231;
+    }
+
+    private static bool IsModifierOrLockKey(VirtualKey key) => key is
+        VirtualKey.Shift or VirtualKey.LeftShift or VirtualKey.RightShift or
+        VirtualKey.Control or VirtualKey.LeftControl or VirtualKey.RightControl or
+        VirtualKey.Menu or VirtualKey.LeftMenu or VirtualKey.RightMenu or
+        VirtualKey.LeftWindows or VirtualKey.RightWindows or
+        VirtualKey.CapitalLock or VirtualKey.NumberKeyLock or VirtualKey.Scroll;
+
+    private static KeyInputEvent? TranslateVirtualKey(VirtualKey key, bool ctrl, bool alt, bool shift, bool meta)
+    {
         var name = key switch
         {
             VirtualKey.Escape => "escape",
@@ -452,11 +523,34 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             VirtualKey.PageDown => "pagedown",
             >= VirtualKey.F1 and <= VirtualKey.F12 => $"f{(int)key - (int)VirtualKey.F1 + 1}",
             >= VirtualKey.A and <= VirtualKey.Z => ((char)((shift ? 'A' : 'a') + ((int)key - (int)VirtualKey.A))).ToString(),
-            >= VirtualKey.Number0 and <= VirtualKey.Number9 => ((char)('0' + ((int)key - (int)VirtualKey.Number0))).ToString(),
-            (VirtualKey)219 => "[",
-            (VirtualKey)221 => "]",
-            (VirtualKey)190 => ".",
+            VirtualKey.Number0 => shift ? ")" : "0",
+            VirtualKey.Number1 => shift ? "!" : "1",
+            VirtualKey.Number2 => shift ? "@" : "2",
+            VirtualKey.Number3 => shift ? "#" : "3",
+            VirtualKey.Number4 => shift ? "$" : "4",
+            VirtualKey.Number5 => shift ? "%" : "5",
+            VirtualKey.Number6 => shift ? "^" : "6",
+            VirtualKey.Number7 => shift ? "&" : "7",
+            VirtualKey.Number8 => shift ? "*" : "8",
+            VirtualKey.Number9 => shift ? "(" : "9",
+            >= VirtualKey.NumberPad0 and <= VirtualKey.NumberPad9 => ((char)('0' + ((int)key - (int)VirtualKey.NumberPad0))).ToString(),
+            VirtualKey.Add => "+",
+            VirtualKey.Subtract => "-",
+            VirtualKey.Multiply => "*",
+            VirtualKey.Divide => "/",
+            VirtualKey.Decimal => ".",
             (VirtualKey)186 => shift ? ":" : ";",
+            (VirtualKey)187 => shift ? "+" : "=",
+            (VirtualKey)188 => shift ? "<" : ",",
+            (VirtualKey)189 => shift ? "_" : "-",
+            (VirtualKey)190 => shift ? ">" : ".",
+            (VirtualKey)191 => shift ? "?" : "/",
+            (VirtualKey)192 => shift ? "~" : "`",
+            (VirtualKey)219 => shift ? "{" : "[",
+            (VirtualKey)220 => shift ? "|" : "\\",
+            (VirtualKey)221 => shift ? "}" : "]",
+            (VirtualKey)222 => shift ? "\"" : "'",
+            (VirtualKey)226 => shift ? ">" : "<",
             _ => null
         };
 
