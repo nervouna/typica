@@ -207,6 +207,10 @@ public struct WorkspaceCommandDispatcher {
                     store.lastError = error.localizedDescription
                 }
             }
+        case "item.share":
+            if store.selectedItemDetail != nil {
+                layout.isShareSheetPresented = true
+            }
         case "sync.trigger":
             let storeRef = store
             let authRef = authStore

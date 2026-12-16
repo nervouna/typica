@@ -18,6 +18,7 @@ public final class TypicaAuthStore {
     public let workspaceStore: TypicaWorkspaceStore
     public let keychain: any KeychainStoring
     public let biometrics: any TypicaBiometricEvaluating
+    public let transport: any AuthHTTPTransport
     private let apiClient: TypicaAuthAPIClient
     private let passkeyCoordinator: PasskeyCoordinator
     private let defaults: UserDefaults
@@ -54,6 +55,7 @@ public final class TypicaAuthStore {
         self.workspaceStore = workspaceStore
         self.keychain = keychain
         self.biometrics = biometrics
+        self.transport = transport
         let client = TypicaAuthAPIClient(transport: transport)
         self.apiClient = client
         self.passkeyCoordinator = PasskeyCoordinator(apiClient: client, authorizer: passkeyAuthorizer)
@@ -513,6 +515,16 @@ public final class TypicaAuthStore {
             defaults.removeObject(forKey: DefaultsKeys.pendingVaultSalt)
             defaults.removeObject(forKey: DefaultsKeys.pendingVaultKeyCheck)
         }
+    }
+
+    public func makeShareAPIClient() -> TypicaShareAPIClient {
+        TypicaShareAPIClient(transport: transport)
+    }
+
+    public func authenticatedEndpointAndToken() throws -> (endpoint: URL, token: String) {
+        let token = try requireBearerToken()
+        let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
+        return (endpoint, token)
     }
 
     private func requireBearerToken() throws -> String {
