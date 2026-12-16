@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -7,12 +8,13 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_item_blob, hash_pin,
-    setup_vault_credentials, unwrap_dek, verify_pin,
+    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_conflict_copy_inline_item,
+    decrypt_item_blob, encrypt_inline_item, hash_pin, setup_vault_credentials, unwrap_dek,
+    unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check, wrap_dek,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate,
-    ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES,
+    ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES, SyncEntityType,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -21,9 +23,10 @@ use typica_sync::{SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient
 
 use crate::config::{
     CliError, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT,
-    SavedConfig, decrypt_item_fields, encrypt_item_fields, enqueue_item_upsert, is_vault_folder,
-    list_all_items, load_config, new_uuid, now_ms, parse_item_kind, resolve_or_create_tag_ids,
-    resolve_paths, save_config, sync_links_for_item, unlock_vault_context,
+    SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig, decrypt_item_fields, encrypt_item_fields,
+    enqueue_item_upsert, is_vault_folder, list_all_items, load_config, new_uuid, now_ms,
+    parse_item_kind, parse_recovery_key, resolve_or_create_tag_ids, resolve_paths, save_config,
+    sync_links_for_item, unlock_vault_context_with_credentials, unlock_vmk_with_credentials,
 };
 use crate::mcp::{McpServerConfig, run_stdio};
 use crate::query::{ContentEditSpec, SliceRequest, apply_content_edit, slice_item};
@@ -62,6 +65,7 @@ pub enum Command {
     Sync(SyncArgs),
     Push(PushArgs),
     Export(ExportArgs),
+    Cache(CacheArgs),
     Share(ShareArgs),
     Auth(AuthArgs),
 }
@@ -76,6 +80,8 @@ pub struct McpArgs {
     pub vault_passphrase: Option<String>,
     #[arg(long)]
     pub vault_passphrase_file: Option<PathBuf>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
     #[arg(long)]
     pub folder_scope: Option<String>,
 }
@@ -104,6 +110,8 @@ pub struct NewArgs {
     #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
     pub vault_passphrase: Option<String>,
     #[arg(long)]
+    pub recovery_key: Option<String>,
+    #[arg(long)]
     pub id: Option<String>,
 }
 
@@ -124,10 +132,14 @@ pub struct GetArgs {
     pub max_chars: Option<usize>,
     #[arg(long, default_value_t = 0)]
     pub offset: usize,
+    #[arg(short = 'o', long)]
+    pub output: Option<PathBuf>,
     #[arg(long)]
     pub unlock_vault: bool,
     #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
     pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
     #[arg(long)]
     pub remote: bool,
 }
@@ -169,6 +181,8 @@ pub struct EditArgs {
     pub unpin: bool,
     #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
     pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -221,6 +235,8 @@ pub struct SearchArgs {
     #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
     pub vault_passphrase: Option<String>,
     #[arg(long)]
+    pub recovery_key: Option<String>,
+    #[arg(long)]
     pub remote: bool,
 }
 
@@ -232,6 +248,12 @@ pub struct SyncArgs {
     pub push_only: bool,
     #[arg(long, default_value_t = 256)]
     pub blob_max_mb: u64,
+    #[arg(long)]
+    pub unlock_vault: bool,
+    #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
+    pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -269,6 +291,32 @@ pub struct ExportArgs {
     pub unlock_vault: bool,
     #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
     pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CacheArgs {
+    #[command(subcommand)]
+    pub command: CacheCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheCommand {
+    Stats,
+    Evict {
+        #[arg(long)]
+        max_bytes: Option<u64>,
+    },
+    Pin {
+        sha256: String,
+        #[arg(long)]
+        unpin: bool,
+    },
+    Clear {
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -346,6 +394,40 @@ pub enum AuthCommand {
         overwrite: bool,
     },
     VaultSync,
+    VaultVerifyRecovery {
+        #[arg(long)]
+        recovery_key: Option<String>,
+        #[arg(long)]
+        recovery_key_file: Option<PathBuf>,
+    },
+    VaultRecoveryExport {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    VaultRecoveryImport {
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        wrapped_vmk: Option<String>,
+        #[arg(long)]
+        vault_kdf_salt: Option<String>,
+        #[arg(long)]
+        vault_key_check: Option<String>,
+    },
+    VaultRotate {
+        #[arg(long)]
+        old_passphrase: Option<String>,
+        #[arg(long)]
+        recovery_key: Option<String>,
+        #[arg(long)]
+        recovery_key_file: Option<PathBuf>,
+        #[arg(long)]
+        new_passphrase: String,
+        #[arg(long)]
+        interactive_kdf: bool,
+        #[arg(long)]
+        sync_remote: bool,
+    },
     SetPin {
         #[arg(long)]
         pin: String,
@@ -392,21 +474,15 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                     "pass --stdio to start the stdio MCP server".to_string(),
                 ));
             }
-            let passphrase = if let Some(path) = args.vault_passphrase_file {
-                Some(
-                    fs::read_to_string(path)?
-                        .trim_end_matches(['\r', '\n'])
-                        .to_string(),
-                )
-            } else {
-                args.vault_passphrase
-            };
+            let passphrase =
+                resolve_file_or_inline_secret(args.vault_passphrase, args.vault_passphrase_file)?;
             let storage = Storage::open(&paths.db_path)?;
             run_stdio(
                 storage,
                 McpServerConfig {
                     unlock_vault: args.unlock_vault,
                     vault_passphrase: passphrase,
+                    recovery_key: args.recovery_key,
                     folder_scope: args.folder_scope,
                 },
             )
@@ -418,9 +494,10 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             print_output(cli.json, &out)
         }
         Command::Get(args) => {
-            let storage = Storage::open(&paths.db_path)?;
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
             let out = cmd_get(
-                &storage,
+                storage,
+                &paths.blobs_dir,
                 args,
                 server_override.as_deref(),
                 token_override.as_deref(),
@@ -494,10 +571,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 cmd_share(args, server_override.as_deref(), token_override.as_deref()).await?;
             print_output(cli.json, &out)
         }
-        Command::Auth(args) => {
+        Command::Cache(args) => {
             let storage = Storage::open(&paths.db_path)?;
+            let out = cmd_cache(&storage, &paths.blobs_dir, args)?;
+            print_output(cli.json, &out)
+        }
+        Command::Auth(args) => {
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
             let out = cmd_auth(
-                &storage,
+                storage,
+                &paths.blobs_dir,
                 &paths.config_file,
                 saved_cfg,
                 args,
@@ -508,6 +591,46 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             print_output(cli.json, &out)
         }
     }
+}
+
+fn resolve_file_or_inline_secret(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+) -> Result<Option<String>, CliError> {
+    if let Some(path) = file {
+        Ok(Some(
+            fs::read_to_string(path)?
+                .trim_end_matches(['\r', '\n'])
+                .to_string(),
+        ))
+    } else {
+        Ok(inline)
+    }
+}
+
+fn resolve_exclusive_secret(
+    inline: Option<String>,
+    file: Option<PathBuf>,
+    flag_name: &str,
+) -> Result<Option<String>, CliError> {
+    if inline.is_some() && file.is_some() {
+        return Err(CliError::InvalidInput(format!(
+            "pass either {flag_name} or {flag_name}-file, not both"
+        )));
+    }
+    resolve_file_or_inline_secret(inline, file)
+}
+
+fn collect_conflict_item_ids(push: &typica_sync::OutboxPushReport) -> Vec<String> {
+    push.outcomes
+        .iter()
+        .filter_map(|outcome| match &outcome.kind {
+            typica_sync::PushOutcomeKind::Conflict {
+                conflict_item_id, ..
+            } => conflict_item_id.clone(),
+            _ => None,
+        })
+        .collect()
 }
 
 fn print_output(as_json: bool, value: &Value) -> Result<(), CliError> {
@@ -571,10 +694,16 @@ fn cmd_new(storage: &Storage, args: NewArgs) -> Result<Value, CliError> {
     let encrypt = args.encrypt || folder_is_vault;
 
     let (stored_title, stored_content, encryption_mode, encryption_meta, stored_tags) = if encrypt {
-        let pass = args.vault_passphrase.as_deref().ok_or_else(|| {
-            CliError::VaultLocked("creating an E2EE item requires --vault-passphrase".to_string())
-        })?;
-        let (vmk, _) = unlock_vault_context(storage, pass)?;
+        if args.vault_passphrase.is_none() && args.recovery_key.is_none() {
+            return Err(CliError::VaultLocked(
+                "creating an E2EE item requires --vault-passphrase or --recovery-key".to_string(),
+            ));
+        }
+        let vmk = unlock_vmk_with_credentials(
+            storage,
+            args.vault_passphrase.as_deref(),
+            args.recovery_key.as_deref(),
+        )?;
         let (ph, enc_content, meta) =
             encrypt_item_fields(&vmk, &item_id, &title, content_opt.as_deref())?;
         (
@@ -631,12 +760,18 @@ fn cmd_new(storage: &Storage, args: NewArgs) -> Result<Value, CliError> {
 }
 
 async fn cmd_get(
-    storage: &Storage,
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
     args: GetArgs,
     server: Option<&str>,
     token: Option<&str>,
 ) -> Result<Value, CliError> {
     if args.remote {
+        if args.output.is_some() {
+            return Err(CliError::InvalidInput(
+                "--remote cannot be combined with --output".to_string(),
+            ));
+        }
         let (client, base) = authed_http_client(server, token)?;
         let url = format!("{base}/v1/items/{}", args.id);
         let resp = client.get(&url).send().await?;
@@ -647,15 +782,78 @@ async fn cmd_get(
         .get_item_detail(&args.id)?
         .ok_or_else(|| CliError::NotFound(format!("item not found: {}", args.id)))?;
 
-    let vmk = if let Some(pass) = args.vault_passphrase.as_deref()
+    let vmk = if (args.vault_passphrase.is_some() || args.recovery_key.is_some())
         && (args.unlock_vault || detail.item.encryption_mode == EncryptionMode::E2eeV1)
     {
-        Some(unlock_vault_context(storage, pass)?.0)
+        Some(unlock_vmk_with_credentials(
+            storage.as_ref(),
+            args.vault_passphrase.as_deref(),
+            args.recovery_key.as_deref(),
+        )?)
     } else {
         None
     };
 
-    let dec = decrypt_item_fields(storage, vmk.as_ref(), &detail.item, None)?;
+    let mut dec = decrypt_item_fields(storage.as_ref(), vmk.as_ref(), &detail.item, None)?;
+
+    if let Some(out_path) = args.output {
+        if detail.item.encryption_mode == EncryptionMode::E2eeV1 && vmk.is_none() {
+            return Err(CliError::VaultLocked(
+                "exporting an E2EE item requires --vault-passphrase or --recovery-key".to_string(),
+            ));
+        }
+        let bytes = if let Some(sha) = detail.item.blob_sha256.as_deref() {
+            let mut blob_ctx =
+                ExportBlobContext::new(&storage, blobs_dir, server, token, vmk.as_ref(), now_ms())?;
+            blob_ctx
+                .resolve(&detail.item, sha)
+                .await
+                .map_err(|reason| {
+                    CliError::NotFound(format!("failed to resolve blob {sha}: {reason}"))
+                })?
+        } else {
+            dec.content_inline
+                .as_deref()
+                .unwrap_or_default()
+                .as_bytes()
+                .to_vec()
+        };
+        crate::config::ensure_parent_dir(&out_path)?;
+        fs::write(&out_path, &bytes)?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let sha256_hex = hex::encode(hasher.finalize());
+        let mut out = serde_json::to_value(&detail)?;
+        out["title"] = Value::String(dec.title);
+        out["output_path"] = Value::String(out_path.to_string_lossy().to_string());
+        out["bytes_written"] = json!(bytes.len());
+        out["sha256"] = json!(sha256_hex);
+        return Ok(out);
+    }
+
+    let needs_text_body = args.jsonpath.is_some()
+        || args.xpath.is_some()
+        || args.lines.is_some()
+        || args.fields.is_some()
+        || args.filter.is_some();
+    if needs_text_body
+        && dec.content_inline.is_none()
+        && let Some(sha) = detail.item.blob_sha256.as_deref()
+        && is_text_item_kind(detail.item.kind)
+    {
+        let mut blob_ctx =
+            ExportBlobContext::new(&storage, blobs_dir, server, token, vmk.as_ref(), now_ms())?;
+        let bytes = blob_ctx
+            .resolve(&detail.item, sha)
+            .await
+            .map_err(|reason| {
+                CliError::NotFound(format!("failed to resolve blob {sha}: {reason}"))
+            })?;
+        let text = String::from_utf8(bytes).map_err(|_| {
+            CliError::InvalidInput("blob content is not valid UTF-8 text".to_string())
+        })?;
+        dec.content_inline = Some(text);
+    }
 
     if args.jsonpath.is_some()
         || args.xpath.is_some()
@@ -719,14 +917,19 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
     }
 
     let vmk = if should_be_e2ee {
-        let pass = args.vault_passphrase.as_deref().ok_or_else(|| {
-            CliError::VaultLocked(if was_e2ee {
-                "editing an E2EE item requires --vault-passphrase".to_string()
+        if args.vault_passphrase.is_none() && args.recovery_key.is_none() {
+            return Err(CliError::VaultLocked(if was_e2ee {
+                "editing an E2EE item requires --vault-passphrase or --recovery-key".to_string()
             } else {
-                "moving an item into a vault folder requires --vault-passphrase".to_string()
-            })
-        })?;
-        Some(unlock_vault_context(storage, pass)?.0)
+                "moving an item into a vault folder requires --vault-passphrase or --recovery-key"
+                    .to_string()
+            }));
+        }
+        Some(unlock_vmk_with_credentials(
+            storage,
+            args.vault_passphrase.as_deref(),
+            args.recovery_key.as_deref(),
+        )?)
     } else {
         None
     };
@@ -944,10 +1147,15 @@ async fn cmd_search(
 
     let kind = args.kind.as_deref().map(parse_item_kind).transpose()?;
     let vault_index: Option<VaultSearchIndex> = if args.unlock_vault {
-        let pass = args.vault_passphrase.as_deref().ok_or_else(|| {
-            CliError::Auth("--unlock-vault requires --vault-passphrase".to_string())
-        })?;
-        Some(unlock_vault_context(storage, pass)?.1)
+        Some(
+            unlock_vault_context_with_credentials(
+                storage,
+                args.vault_passphrase.as_deref(),
+                args.recovery_key.as_deref(),
+                None,
+            )?
+            .1,
+        )
     } else {
         None
     };
@@ -1006,37 +1214,85 @@ async fn cmd_sync(
     server: Option<&str>,
     token: Option<&str>,
 ) -> Result<Value, CliError> {
+    if args.pull_only && args.push_only {
+        return Err(CliError::InvalidInput(
+            "--pull-only and --push-only cannot be combined".to_string(),
+        ));
+    }
     let engine = build_sync_engine(storage.clone(), blobs_dir, server, token, args.blob_max_mb)?;
-    let (pulled, pushed_acked, pushed_rejected) = if args.pull_only {
-        let p = engine.pull_now().await?;
-        (p.entries_applied, 0usize, 0usize)
-    } else if args.push_only {
-        let ps = engine.push_now().await?;
-        (
-            0usize,
-            ps.applied_count,
-            ps.mutations_processed.saturating_sub(ps.applied_count),
-        )
-    } else {
-        let rep = engine.sync_now().await?;
-        let total_pulled = rep.initial_pull.entries_applied
-            + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
-        (
-            total_pulled,
-            rep.push.applied_count,
-            rep.push
-                .mutations_processed
-                .saturating_sub(rep.push.applied_count),
-        )
-    };
+    if args.unlock_vault {
+        let vmk = unlock_vmk_with_credentials(
+            &storage,
+            args.vault_passphrase.as_deref(),
+            args.recovery_key.as_deref(),
+        )?;
+        if !args.pull_only {
+            let e2ee_items = list_all_items(
+                &storage,
+                ItemFilter {
+                    encryption_mode: Some(EncryptionMode::E2eeV1),
+                    include_deleted: false,
+                    ..Default::default()
+                },
+            )?;
+            let ts = now_ms();
+            for item in e2ee_items {
+                let has_source_id = item
+                    .encryption_meta
+                    .as_ref()
+                    .and_then(|m| m.get("source_item_id"))
+                    .and_then(|v| v.as_str())
+                    .is_some();
+                if has_source_id {
+                    let _ = storage.rekey_verified_conflict_copy_at(&vmk, &item.id, ts)?;
+                }
+            }
+        }
+        engine.set_vault_master_key(Some(vmk));
+    }
+    let (pulled, pushed_acked, pushed_rejected, pushed_conflicts, conflict_item_ids) =
+        if args.pull_only {
+            let p = engine.pull_now().await?;
+            (p.entries_applied, 0usize, 0usize, 0usize, Vec::new())
+        } else if args.push_only {
+            upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
+            let ps = engine.push_now().await?;
+            (
+                0usize,
+                ps.applied_count,
+                ps.mutations_processed.saturating_sub(ps.applied_count),
+                ps.conflict_count,
+                collect_conflict_item_ids(&ps),
+            )
+        } else {
+            upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
+            let rep = engine.sync_now().await?;
+            let total_pulled = rep.initial_pull.entries_applied
+                + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
+            (
+                total_pulled,
+                rep.push.applied_count,
+                rep.push
+                    .mutations_processed
+                    .saturating_sub(rep.push.applied_count),
+                rep.push.conflict_count,
+                collect_conflict_item_ids(&rep.push),
+            )
+        };
+    let eviction = BlobCache::new(blobs_dir, args.blob_max_mb.saturating_mul(1024 * 1024))?
+        .evict_to_budget_for_sync(&storage)?;
     let seq = storage.last_synced_seq()?;
     let pending = storage.count_outbox_pending()?;
     Ok(json!({
         "pulled_changes": pulled,
         "pushed_acked": pushed_acked,
         "pushed_rejected": pushed_rejected,
+        "pushed_conflicts": pushed_conflicts,
+        "conflict_item_ids": conflict_item_ids,
         "last_synced_seq": seq,
-        "outbox_pending": pending
+        "outbox_pending": pending,
+        "cache_evicted_blobs": eviction.evicted_sha256s.len(),
+        "cache_evicted_bytes": eviction.evicted_bytes
     }))
 }
 
@@ -1075,11 +1331,14 @@ async fn cmd_push(
 ) -> Result<Value, CliError> {
     let Some(file_path) = args.file else {
         let engine = build_sync_engine(storage.clone(), blobs_dir, server, token, 256)?;
+        upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
         let pushed = engine.push_now().await?;
         let pending = storage.count_outbox_pending()?;
         return Ok(json!({
             "pushed_acked": pushed.applied_count,
             "pushed_rejected": pushed.mutations_processed.saturating_sub(pushed.applied_count),
+            "pushed_conflicts": pushed.conflict_count,
+            "conflict_item_ids": collect_conflict_item_ids(&pushed),
             "outbox_pending": pending
         }));
     };
@@ -1349,10 +1608,11 @@ async fn cmd_export(
     as_json: bool,
 ) -> Result<Value, CliError> {
     let vmk = if args.unlock_vault {
-        let pass = args.vault_passphrase.as_deref().ok_or_else(|| {
-            CliError::Auth("--unlock-vault requires --vault-passphrase".to_string())
-        })?;
-        Some(unlock_vault_context(&storage, pass)?.0)
+        Some(unlock_vmk_with_credentials(
+            &storage,
+            args.vault_passphrase.as_deref(),
+            args.recovery_key.as_deref(),
+        )?)
     } else {
         None
     };
@@ -1614,8 +1874,65 @@ async fn cmd_share(
     }
 }
 
+fn cmd_cache(storage: &Storage, blobs_dir: &Path, args: CacheArgs) -> Result<Value, CliError> {
+    match args.command {
+        CacheCommand::Stats => {
+            let cache = BlobCache::new(blobs_dir, 512 * 1024 * 1024)?;
+            let stats = cache.stats(storage)?;
+            Ok(serde_json::to_value(stats)?)
+        }
+        CacheCommand::Evict { max_bytes } => {
+            let budget = max_bytes.unwrap_or(512 * 1024 * 1024);
+            let cache = BlobCache::new(blobs_dir, budget)?;
+            let report = cache.evict_to_budget(storage)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        CacheCommand::Pin { sha256, unpin } => {
+            let cache = BlobCache::new(blobs_dir, 512 * 1024 * 1024)?;
+            let pinned = !unpin;
+            let found = cache.pin(storage, &sha256, pinned)?;
+            Ok(json!({
+                "sha256": sha256,
+                "pinned": pinned,
+                "found": found
+            }))
+        }
+        CacheCommand::Clear { all } => {
+            if all {
+                let cache = BlobCache::new(blobs_dir, 512 * 1024 * 1024)?;
+                let entries = cache.list_entries(storage)?;
+                let mut evicted_sha256s = Vec::new();
+                let mut evicted_bytes = 0u64;
+                for entry in entries {
+                    if cache.remove(storage, &entry.sha256)? {
+                        evicted_sha256s.push(entry.sha256);
+                        evicted_bytes = evicted_bytes.saturating_add(entry.byte_size);
+                    }
+                }
+                let remaining = cache.stats(storage)?.total_bytes;
+                Ok(json!({
+                    "cleared_count": evicted_sha256s.len(),
+                    "evicted_sha256s": evicted_sha256s,
+                    "evicted_bytes": evicted_bytes,
+                    "remaining_bytes": remaining
+                }))
+            } else {
+                let cache = BlobCache::new(blobs_dir, 0)?;
+                let report = cache.evict_to_budget(storage)?;
+                Ok(json!({
+                    "cleared_count": report.evicted_sha256s.len(),
+                    "evicted_sha256s": report.evicted_sha256s,
+                    "evicted_bytes": report.evicted_bytes,
+                    "remaining_bytes": report.remaining_bytes
+                }))
+            }
+        }
+    }
+}
+
 async fn cmd_auth(
-    storage: &Storage,
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
     config_file: &Path,
     mut saved_cfg: SavedConfig,
     args: AuthArgs,
@@ -1689,6 +2006,9 @@ async fn cmd_auth(
         AuthCommand::Status => {
             let vault_configured = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?.is_some()
                 && storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?.is_some();
+            let vault_recovery_available = storage
+                .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+                .is_some();
             let pin_configured = storage.get_sync_state(SYNC_STATE_LOCAL_PIN_HASH)?.is_some();
             Ok(json!({
                 "authenticated": token.is_some(),
@@ -1696,6 +2016,7 @@ async fn cmd_auth(
                 "username": saved_cfg.username,
                 "token_id": saved_cfg.token_id,
                 "vault_configured": vault_configured,
+                "vault_recovery_available": vault_recovery_available,
                 "pin_configured": pin_configured
             }))
         }
@@ -1778,7 +2099,7 @@ async fn cmd_auth(
             let bundle = setup_vault_credentials(&passphrase, params)?;
             let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
             let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
-            let _ = VaultSearchIndex::unlock_from_storage(storage, &bundle.vmk)?;
+            let _ = VaultSearchIndex::unlock_from_storage(&storage, &bundle.vmk)?;
 
             if sync_remote {
                 let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
@@ -1797,11 +2118,17 @@ async fn cmd_auth(
             let ts = now_ms();
             storage.set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
             storage.set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
+            storage.set_sync_state(
+                SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                &bundle.wrapped_vmk_by_recovery,
+                ts,
+            )?;
 
             Ok(json!({
                 "configured": true,
                 "vault_kdf_salt": bundle.vault_kdf_salt,
                 "vault_key_check": bundle.vault_key_check,
+                "wrapped_vmk_by_recovery": bundle.wrapped_vmk_by_recovery,
                 "recovery_key_mnemonic": recovery_key_mnemonic,
                 "recovery_key_base32": recovery_key_base32
             }))
@@ -1819,11 +2146,362 @@ async fn cmd_auth(
                     payload["vault_key_check"].as_str(),
                 )
             {
+                let prev_salt = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?;
+                let prev_check = storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?;
+                let params_changed =
+                    prev_salt.as_deref() != Some(salt) || prev_check.as_deref() != Some(check);
                 let ts = now_ms();
                 storage.set_sync_state(SYNC_STATE_VAULT_SALT, salt, ts)?;
                 storage.set_sync_state(SYNC_STATE_VAULT_CHECK, check, ts)?;
+                if params_changed && (prev_salt.is_some() || prev_check.is_some()) {
+                    storage.delete_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?;
+                }
             }
             Ok(payload)
+        }
+        AuthCommand::VaultVerifyRecovery {
+            recovery_key,
+            recovery_key_file,
+        } => {
+            let raw = resolve_exclusive_secret(recovery_key, recovery_key_file, "--recovery-key")?
+                .ok_or_else(|| {
+                    CliError::InvalidInput("pass --recovery-key or --recovery-key-file".to_string())
+                })?;
+            let (rk, format) = parse_recovery_key(&raw)?;
+            let check = storage
+                .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+                .ok_or_else(|| CliError::VaultLocked("vault key check is missing".to_string()))?;
+            let wrapped = storage
+                .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+                .ok_or_else(|| {
+                    CliError::VaultLocked(
+                        "vault wrapped recovery key is missing locally".to_string(),
+                    )
+                })?;
+            let valid = match unwrap_vmk_with_recovery_key(&rk, &wrapped) {
+                Ok(vmk) => verify_vault_key_check(&vmk, &check)?,
+                Err(_) => false,
+            };
+            Ok(json!({
+                "valid": valid,
+                "format": format
+            }))
+        }
+        AuthCommand::VaultRecoveryExport { out } => {
+            let salt = storage
+                .get_sync_state(SYNC_STATE_VAULT_SALT)?
+                .ok_or_else(|| {
+                    CliError::VaultLocked("vault is not configured locally".to_string())
+                })?;
+            let check = storage
+                .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+                .ok_or_else(|| CliError::VaultLocked("vault key check is missing".to_string()))?;
+            let wrapped = storage
+                .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+                .ok_or_else(|| {
+                    CliError::VaultLocked(
+                        "vault wrapped recovery key is missing locally".to_string(),
+                    )
+                })?;
+            let mut payload = json!({
+                "version": "e2ee_v1",
+                "vault_kdf_salt": salt,
+                "vault_key_check": check,
+                "wrapped_vmk_by_recovery": wrapped
+            });
+            if let Some(out_path) = out {
+                crate::config::ensure_parent_dir(&out_path)?;
+                let encoded = serde_json::to_string_pretty(&payload)?;
+                fs::write(&out_path, format!("{encoded}\n"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&out_path, fs::Permissions::from_mode(0o600))?;
+                }
+                payload["exported"] = json!(true);
+                payload["path"] = Value::String(out_path.to_string_lossy().to_string());
+            }
+            Ok(payload)
+        }
+        AuthCommand::VaultRecoveryImport {
+            file,
+            wrapped_vmk,
+            vault_kdf_salt,
+            vault_key_check,
+        } => {
+            if (file.is_some() && wrapped_vmk.is_some())
+                || (file.is_none() && wrapped_vmk.is_none())
+            {
+                return Err(CliError::InvalidInput(
+                    "pass either --file or --wrapped-vmk".to_string(),
+                ));
+            }
+            let (wrapped, imp_salt, imp_check) = if let Some(path) = file {
+                if vault_kdf_salt.is_some() || vault_key_check.is_some() {
+                    return Err(CliError::InvalidInput(
+                        "--vault-kdf-salt and --vault-key-check cannot be combined with --file"
+                            .to_string(),
+                    ));
+                }
+                let raw = fs::read_to_string(path)?;
+                let v: Value = serde_json::from_str(&raw)?;
+                if let Some(ver) = v["version"].as_str()
+                    && ver != "e2ee_v1"
+                {
+                    return Err(CliError::InvalidInput(format!(
+                        "unsupported recovery bundle version: {ver}"
+                    )));
+                }
+                let wrapped = v["wrapped_vmk_by_recovery"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CliError::InvalidInput(
+                            "recovery bundle missing wrapped_vmk_by_recovery".to_string(),
+                        )
+                    })?
+                    .to_string();
+                let s = v["vault_kdf_salt"].as_str().map(str::to_string);
+                let c = v["vault_key_check"].as_str().map(str::to_string);
+                (wrapped, s, c)
+            } else {
+                let w = wrapped_vmk
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        CliError::InvalidInput("--wrapped-vmk cannot be empty".to_string())
+                    })?;
+                (w, vault_kdf_salt, vault_key_check)
+            };
+
+            let local_salt = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?;
+            let local_check = storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?;
+            if let (Some(local_s), Some(imp_s)) = (local_salt.as_deref(), imp_salt.as_deref())
+                && local_s != imp_s
+            {
+                return Err(CliError::Conflict(
+                    "imported vault_kdf_salt does not match local vault params; run `typica auth vault-sync` first"
+                        .to_string(),
+                ));
+            }
+            if let (Some(local_c), Some(imp_c)) = (local_check.as_deref(), imp_check.as_deref())
+                && local_c != imp_c
+            {
+                return Err(CliError::Conflict(
+                    "imported vault_key_check does not match local vault params; run `typica auth vault-sync` first"
+                        .to_string(),
+                ));
+            }
+
+            let effective_salt = imp_salt.or(local_salt).ok_or_else(|| {
+                CliError::InvalidInput(
+                    "vault_kdf_salt is not present locally; supply recovery bundle or run `typica auth vault-sync`"
+                        .to_string(),
+                )
+            })?;
+            let effective_check = imp_check.or(local_check).ok_or_else(|| {
+                CliError::InvalidInput(
+                    "vault_key_check is not present locally; supply recovery bundle or run `typica auth vault-sync`"
+                        .to_string(),
+                )
+            })?;
+
+            let ts = now_ms();
+            storage.set_sync_state(SYNC_STATE_VAULT_SALT, &effective_salt, ts)?;
+            storage.set_sync_state(SYNC_STATE_VAULT_CHECK, &effective_check, ts)?;
+            storage.set_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY, &wrapped, ts)?;
+
+            Ok(json!({
+                "imported": true,
+                "vault_kdf_salt": effective_salt,
+                "vault_key_check": effective_check
+            }))
+        }
+        AuthCommand::VaultRotate {
+            old_passphrase,
+            recovery_key,
+            recovery_key_file,
+            new_passphrase,
+            interactive_kdf,
+            sync_remote,
+        } => {
+            let resolved_recovery =
+                resolve_exclusive_secret(recovery_key, recovery_key_file, "--recovery-key")?;
+            if old_passphrase.is_none() && resolved_recovery.is_none() {
+                return Err(CliError::InvalidInput(
+                    "pass either --old-passphrase or --recovery-key".to_string(),
+                ));
+            }
+            if old_passphrase.is_some() && resolved_recovery.is_some() {
+                return Err(CliError::InvalidInput(
+                    "pass either --old-passphrase or --recovery-key, not both".to_string(),
+                ));
+            }
+            if new_passphrase.trim().is_empty() {
+                return Err(CliError::InvalidInput(
+                    "--new-passphrase cannot be empty".to_string(),
+                ));
+            }
+
+            let old_vmk = unlock_vmk_with_credentials(
+                &storage,
+                old_passphrase.as_deref(),
+                resolved_recovery.as_deref(),
+            )?;
+
+            if sync_remote {
+                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
+                verify_remote_vault_params_match_local(&client, &base, &storage, &old_vmk).await?;
+
+                let engine = build_sync_engine(
+                    storage.clone(),
+                    blobs_dir,
+                    server.as_deref(),
+                    token.as_deref(),
+                    256,
+                )?;
+                engine.set_vault_master_key(Some(old_vmk.clone()));
+                let pre_sync = engine.sync_now().await?;
+                let pre_pending = storage.count_outbox_pending()?;
+                if pre_sync.push.conflict_count > 0
+                    || pre_sync.push.failed_count > 0
+                    || pre_sync.push.retried_count > 0
+                    || pre_pending > 0
+                {
+                    return Err(CliError::Conflict(format!(
+                        "pre-rotation sync did not complete cleanly (conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); resolve and run `typica sync` before rotating",
+                        pre_sync.push.conflict_count,
+                        pre_sync.push.failed_count,
+                        pre_sync.push.retried_count,
+                        pre_pending
+                    )));
+                }
+
+                verify_remote_vault_params_match_local(&client, &base, &storage, &old_vmk).await?;
+            }
+
+            storage.verify_vault_rekeyable(&old_vmk)?;
+
+            let params = if interactive_kdf {
+                KdfParams::interactive()
+            } else {
+                KdfParams::default()
+            };
+            let bundle = setup_vault_credentials(&new_passphrase, params)?;
+            let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
+            let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
+
+            if sync_remote {
+                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
+                let rekeyed_revisions = collect_rekeyed_remote_revisions(
+                    &client,
+                    &base,
+                    &storage,
+                    &old_vmk,
+                    &bundle.vmk,
+                )
+                .await?;
+                let mut setup_body = json!({
+                    "vault_kdf_salt": bundle.vault_kdf_salt,
+                    "vault_key_check": bundle.vault_key_check,
+                    "overwrite": true
+                });
+                if !rekeyed_revisions.is_empty() {
+                    setup_body["rekeyed_revisions"] = Value::Array(rekeyed_revisions);
+                }
+                let resp = client
+                    .put(format!("{base}/v1/auth/vault/setup"))
+                    .json(&setup_body)
+                    .send()
+                    .await?;
+                let _ = parse_json_response(resp).await?;
+            }
+
+            let actor = saved_cfg.username.as_deref().unwrap_or("cli");
+            let rekeyed_items = storage.rotate_vault_key_and_credentials(
+                &old_vmk,
+                &bundle.vmk,
+                &[
+                    (SYNC_STATE_VAULT_SALT, bundle.vault_kdf_salt.as_str()),
+                    (SYNC_STATE_VAULT_CHECK, bundle.vault_key_check.as_str()),
+                    (
+                        SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                        bundle.wrapped_vmk_by_recovery.as_str(),
+                    ),
+                ],
+                actor,
+                now_ms(),
+            )?;
+            let _ = VaultSearchIndex::unlock_from_storage(&storage, &bundle.vmk)?;
+
+            let mut pushed_acked = 0usize;
+            if sync_remote {
+                let engine = build_sync_engine(
+                    storage.clone(),
+                    blobs_dir,
+                    server.as_deref(),
+                    token.as_deref(),
+                    256,
+                )?;
+                engine.set_vault_master_key(Some(bundle.vmk.clone()));
+                match engine.push_now().await {
+                    Ok(push_rep) => {
+                        let post_pending = storage.count_outbox_pending()?;
+                        if push_rep.conflict_count > 0
+                            || push_rep.failed_count > 0
+                            || push_rep.retried_count > 0
+                            || post_pending > 0
+                        {
+                            let payload = build_incomplete_rotation_payload(
+                                rekeyed_items,
+                                post_pending,
+                                &bundle.vault_kdf_salt,
+                                &bundle.vault_key_check,
+                                &bundle.wrapped_vmk_by_recovery,
+                                &recovery_key_mnemonic,
+                                &recovery_key_base32,
+                            );
+                            println!("{}", serde_json::to_string_pretty(&payload)?);
+                            return Err(CliError::Conflict(format!(
+                                "local vault rotation succeeded, but remote rotation is incomplete (applied: {}, conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation",
+                                push_rep.applied_count,
+                                push_rep.conflict_count,
+                                push_rep.failed_count,
+                                push_rep.retried_count,
+                                post_pending
+                            )));
+                        }
+                        pushed_acked = push_rep.applied_count;
+                    }
+                    Err(err) => {
+                        let post_pending = storage.count_outbox_pending().unwrap_or(0);
+                        let payload = build_incomplete_rotation_payload(
+                            rekeyed_items,
+                            post_pending,
+                            &bundle.vault_kdf_salt,
+                            &bundle.vault_key_check,
+                            &bundle.wrapped_vmk_by_recovery,
+                            &recovery_key_mnemonic,
+                            &recovery_key_base32,
+                        );
+                        println!("{}", serde_json::to_string_pretty(&payload)?);
+                        return Err(CliError::Conflict(format!(
+                            "local vault rotation succeeded, but post-rotation push failed ({err}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation"
+                        )));
+                    }
+                }
+            }
+
+            Ok(json!({
+                "rotated": true,
+                "rekeyed_items": rekeyed_items,
+                "synced_remote": sync_remote,
+                "pushed_acked": pushed_acked,
+                "vault_kdf_salt": bundle.vault_kdf_salt,
+                "vault_key_check": bundle.vault_key_check,
+                "wrapped_vmk_by_recovery": bundle.wrapped_vmk_by_recovery,
+                "recovery_key_mnemonic": recovery_key_mnemonic,
+                "recovery_key_base32": recovery_key_base32
+            }))
         }
         AuthCommand::SetPin { pin } => {
             let phc = hash_pin(&pin)?;
@@ -1838,4 +2516,249 @@ async fn cmd_auth(
             Ok(json!({ "valid": valid }))
         }
     }
+}
+
+async fn verify_remote_vault_params_match_local(
+    client: &reqwest::Client,
+    base: &str,
+    storage: &Storage,
+    old_vmk: &VaultMasterKey,
+) -> Result<(), CliError> {
+    let resp = client
+        .get(format!("{base}/v1/auth/vault/params"))
+        .send()
+        .await?;
+    let payload = parse_json_response(resp).await?;
+    match payload["configured"].as_bool() {
+        Some(false) => return Ok(()),
+        Some(true) => {}
+        None => {
+            return Err(CliError::Conflict(
+                "unexpected response from /v1/auth/vault/params".to_string(),
+            ));
+        }
+    }
+    let remote_salt = payload["vault_kdf_salt"].as_str().ok_or_else(|| {
+        CliError::Conflict("remote vault parameters are missing vault_kdf_salt".to_string())
+    })?;
+    let remote_check = payload["vault_key_check"].as_str().ok_or_else(|| {
+        CliError::Conflict("remote vault parameters are missing vault_key_check".to_string())
+    })?;
+    let local_salt = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?;
+    let local_check = storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?;
+    if local_salt.as_deref() != Some(remote_salt)
+        || local_check.as_deref() != Some(remote_check)
+        || !verify_vault_key_check(old_vmk, remote_check)?
+    {
+        return Err(CliError::Conflict(
+            "remote vault parameters do not match local vault credentials; run `typica auth vault-sync` and `typica sync` before rotating"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn upload_pending_outbox_blobs(
+    engine: &SyncEngine,
+    storage: &Storage,
+    blobs_dir: &Path,
+) -> Result<(), CliError> {
+    let pending = storage.peek_outbox(10_000, i64::MAX)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let cache = BlobCache::new(blobs_dir, 512 * 1024 * 1024)?;
+    let mut uploaded = HashSet::new();
+    let ts = now_ms();
+    for entry in pending {
+        if entry.entity_type != SyncEntityType::Item {
+            continue;
+        }
+        let sha_opt = entry
+            .data
+            .as_ref()
+            .and_then(|d| d.get("blob_sha256"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                entry
+                    .entity_id
+                    .as_deref()
+                    .and_then(|id| storage.get_item(id).ok().flatten())
+                    .and_then(|item| item.blob_sha256)
+            });
+        let Some(sha) = sha_opt else {
+            continue;
+        };
+        if !uploaded.insert(sha.clone()) {
+            continue;
+        }
+        if let Some(bytes) = cache.get(storage, &sha, ts)? {
+            let meta = storage.get_blob_meta(&sha)?;
+            let mime = meta
+                .as_ref()
+                .map_or("application/octet-stream", |m| m.mime_type.as_str());
+            let is_encrypted = meta.as_ref().is_some_and(|m| m.is_encrypted);
+            let thumb_r2_key = meta.as_ref().and_then(|m| m.thumb_r2_key.as_deref());
+            let _ = engine
+                .upload_blob(&bytes, mime, is_encrypted, thumb_r2_key)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn collect_rekeyed_remote_revisions(
+    client: &reqwest::Client,
+    base: &str,
+    storage: &Storage,
+    old_vmk: &VaultMasterKey,
+    new_vmk: &VaultMasterKey,
+) -> Result<Vec<Value>, CliError> {
+    let e2ee_items = list_all_items(
+        storage,
+        ItemFilter {
+            encryption_mode: Some(EncryptionMode::E2eeV1),
+            include_deleted: true,
+            ..Default::default()
+        },
+    )?;
+    let mut rekeyed = Vec::new();
+    for item in e2ee_items {
+        let resp = client
+            .get(format!("{base}/v1/items/{}/revisions", item.id))
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+        let payload = parse_json_response(resp).await?;
+        let revisions = payload["revisions"].as_array().ok_or_else(|| {
+            CliError::Conflict(format!(
+                "unexpected response from /v1/items/{}/revisions",
+                item.id
+            ))
+        })?;
+        for rev in revisions {
+            if rev["encryption_mode"].as_str() != Some("e2ee_v1") {
+                continue;
+            }
+            let rev_id = rev["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CliError::Conflict(format!(
+                        "remote encrypted revision for {} is missing id",
+                        item.id
+                    ))
+                })?;
+            let rev_item_id = rev["item_id"].as_str().ok_or_else(|| {
+                CliError::Conflict(format!(
+                    "remote encrypted revision {rev_id} is missing item_id"
+                ))
+            })?;
+            if rev_item_id != item.id {
+                return Err(CliError::Conflict(format!(
+                    "remote encrypted revision {rev_id} item_id mismatch ({rev_item_id} != {})",
+                    item.id
+                )));
+            }
+            let rev_num = rev["revision"]
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| {
+                    CliError::Conflict(format!(
+                        "remote encrypted revision {rev_id} ({}) has invalid revision",
+                        item.id
+                    ))
+                })?;
+            let raw_meta = rev.get("encryption_meta").cloned().unwrap_or(Value::Null);
+            let mut meta: EncryptionMeta = serde_json::from_value(raw_meta).map_err(|_| {
+                CliError::Conflict(format!(
+                    "remote encrypted revision {rev_id} ({}) is missing valid encryption_meta",
+                    item.id
+                ))
+            })?;
+            if let Some(src) = meta.source_item_id.as_deref()
+                && src != item.id
+            {
+                if rev.get("blob_sha256").and_then(Value::as_str).is_some() {
+                    return Err(CliError::Conflict(format!(
+                        "remote blob-backed encrypted conflict revision {rev_id} ({}) cannot be rekeyed",
+                        item.id
+                    )));
+                }
+                let content_inline = rev.get("content_inline").and_then(Value::as_str);
+                let decrypted = decrypt_conflict_copy_inline_item(
+                    old_vmk,
+                    &item.id,
+                    src,
+                    content_inline,
+                    &meta,
+                )
+                .map_err(|_| {
+                    CliError::Conflict(format!(
+                        "remote encrypted conflict revision {rev_id} ({}) cannot be decrypted with current vault key",
+                        item.id
+                    ))
+                })?;
+                let reencrypted = encrypt_inline_item(
+                    new_vmk,
+                    &meta.key_id,
+                    &item.id,
+                    &decrypted.title,
+                    decrypted.content_inline.as_deref(),
+                )?;
+                let meta_json = serde_json::to_string(&reencrypted.encryption_meta)?;
+                rekeyed.push(json!({
+                    "id": rev_id,
+                    "item_id": item.id,
+                    "revision": rev_num,
+                    "encryption_meta_json": meta_json,
+                    "content_inline": reencrypted.content_inline
+                }));
+            } else {
+                let dek = unwrap_dek(old_vmk, &meta.wrapped_dek, &item.id).map_err(|_| {
+                    CliError::Conflict(format!(
+                        "remote encrypted revision {rev_id} ({}) cannot be unwrapped with current vault key",
+                        item.id
+                    ))
+                })?;
+                meta.wrapped_dek = wrap_dek(new_vmk, &dek, &item.id)?;
+                meta.source_item_id = None;
+                let meta_json = serde_json::to_string(&meta)?;
+                rekeyed.push(json!({
+                    "id": rev_id,
+                    "item_id": item.id,
+                    "revision": rev_num,
+                    "encryption_meta_json": meta_json
+                }));
+            }
+        }
+    }
+    Ok(rekeyed)
+}
+
+fn build_incomplete_rotation_payload(
+    rekeyed_items: usize,
+    pending_outbox: usize,
+    vault_kdf_salt: &str,
+    vault_key_check: &str,
+    wrapped_vmk_by_recovery: &str,
+    recovery_key_mnemonic: &str,
+    recovery_key_base32: &str,
+) -> Value {
+    json!({
+        "rotated": true,
+        "local_rotated": true,
+        "synced_remote": false,
+        "incomplete_remote_rotation": true,
+        "rekeyed_items": rekeyed_items,
+        "pending_outbox": pending_outbox,
+        "vault_kdf_salt": vault_kdf_salt,
+        "vault_key_check": vault_key_check,
+        "wrapped_vmk_by_recovery": wrapped_vmk_by_recovery,
+        "recovery_key_mnemonic": recovery_key_mnemonic,
+        "recovery_key_base32": recovery_key_base32
+    })
 }

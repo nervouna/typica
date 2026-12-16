@@ -242,6 +242,17 @@ paths:
                 vault_kdf_salt: { type: string }
                 vault_key_check: { type: string }
                 overwrite: { type: boolean }
+                rekeyed_revisions:
+                  type: array
+                  items:
+                    type: object
+                    required: [id, item_id, revision, encryption_meta_json]
+                    properties:
+                      id: { type: string }
+                      item_id: { type: string }
+                      revision: { type: integer }
+                      encryption_meta_json: { type: string }
+                      content_inline: { type: string, nullable: true }
       responses:
         "200":
           description: Vault parameters stored

@@ -36,6 +36,7 @@ import {
   verifyPasswordConstantTime,
   type AppEnv,
 } from "../auth/index";
+import { MAX_INLINE_CONTENT_BYTES, utf8ByteLength } from "../lib/http";
 
 const setupSchema = z.object({
   username: z.string().trim().min(1).max(128),
@@ -106,10 +107,31 @@ const loginVerifySchema = z.object({
   response: authenticationResponseSchema,
 });
 
+const rekeyedRevisionSchema = z.object({
+  id: z.string().trim().min(1).max(128),
+  item_id: z.string().trim().min(1).max(128),
+  revision: z.number().int().min(1),
+  encryption_meta_json: z
+    .string()
+    .trim()
+    .min(2)
+    .max(16_384)
+    .refine((raw) => {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+      } catch {
+        return false;
+      }
+    }, "encryption_meta_json must be a valid JSON object"),
+  content_inline: z.string().nullable().optional(),
+});
+
 const vaultSetupSchema = z.object({
   vault_kdf_salt: z.string().trim().min(16).max(512),
   vault_key_check: z.string().trim().min(16).max(2048),
   overwrite: z.boolean().optional(),
+  rekeyed_revisions: z.array(rekeyedRevisionSchema).max(5000).optional(),
 });
 
 async function parseJsonBody<T>(
@@ -831,17 +853,50 @@ authRoutes.put("/vault/setup", requireAuth(), requireScopes("owner"), async (c) 
   if (!bodyResult.ok) {
     return bodyResult.response;
   }
-  const { vault_kdf_salt, vault_key_check, overwrite } = bodyResult.data;
+  const { vault_kdf_salt, vault_key_check, overwrite, rekeyed_revisions } = bodyResult.data;
+  if (rekeyed_revisions && rekeyed_revisions.length > 0 && overwrite !== true) {
+    return c.json({ error: "rekeyed_revisions requires overwrite: true" }, 400);
+  }
+  for (const rev of rekeyed_revisions ?? []) {
+    if (typeof rev.content_inline === "string") {
+      const bytes = utf8ByteLength(rev.content_inline);
+      if (bytes > MAX_INLINE_CONTENT_BYTES) {
+        return c.json({ error: "Inline content exceeds 256 KB limit" }, 413);
+      }
+    }
+  }
   const updatedAt = Date.now();
+  let rekeyedRevisionsCount = 0;
 
   if (overwrite === true) {
-    const res = await c.env.DB.prepare(
+    const ownerStmt = c.env.DB.prepare(
       "UPDATE auth_owner SET vault_kdf_salt = ?, vault_key_check = ?, updated_at = ? WHERE id = 1",
-    )
-      .bind(vault_kdf_salt, vault_key_check, updatedAt)
-      .run();
-    if (res.meta.changes !== 1) {
-      return c.json({ error: "Owner not initialized" }, 404);
+    ).bind(vault_kdf_salt, vault_key_check, updatedAt);
+
+    if (rekeyed_revisions && rekeyed_revisions.length > 0) {
+      const revisionStmts = rekeyed_revisions.map((rev) =>
+        c.env.DB.prepare(
+          "UPDATE item_revisions SET encryption_meta_json = ?, content_inline = COALESCE(?, content_inline) WHERE id = ? AND item_id = ? AND revision = ? AND encryption_mode = 'e2ee_v1'",
+        ).bind(
+          rev.encryption_meta_json,
+          rev.content_inline ?? null,
+          rev.id,
+          rev.item_id,
+          rev.revision,
+        ),
+      );
+      const batchResults = await c.env.DB.batch([ownerStmt, ...revisionStmts]);
+      if (batchResults[0].meta.changes !== 1) {
+        return c.json({ error: "Owner not initialized" }, 404);
+      }
+      for (let i = 1; i < batchResults.length; i += 1) {
+        rekeyedRevisionsCount += batchResults[i].meta.changes ?? 0;
+      }
+    } else {
+      const res = await ownerStmt.run();
+      if (res.meta.changes !== 1) {
+        return c.json({ error: "Owner not initialized" }, 404);
+      }
     }
   } else {
     const res = await c.env.DB.prepare(
@@ -866,5 +921,6 @@ authRoutes.put("/vault/setup", requireAuth(), requireScopes("owner"), async (c) 
     vault_kdf_salt,
     vault_key_check,
     updated_at: updatedAt,
+    rekeyed_revisions: rekeyedRevisionsCount,
   });
 });

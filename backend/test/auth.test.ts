@@ -1585,5 +1585,169 @@ describe("E2EE Privacy Vault parameters", () => {
     }>();
     expect(overwriteBody.vault_kdf_salt).toBe("cm90YXRlZC1zYWx0LW92ZXJ3cml0ZS0xMjM0");
     expect(overwriteBody.vault_key_check).toBe("cm90YXRlZC1rZXktY2hlY2stb3ZlcndyaXRlLTEyMzQ");
+
+    const vaultFolderRes = await exports.default.fetch("http://localhost:8787/v1/folders", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({ name: "AuthVaultRev", is_vault: true }),
+    });
+    expect(vaultFolderRes.status).toBe(201);
+    const vaultFolder = await vaultFolderRes.json<{ id: string }>();
+
+    const createdItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: vaultFolder.id,
+        kind: "markdown",
+        title: "[Encrypted]",
+        content_inline: "old-cipher-rev1",
+        encryption_mode: "e2ee_v1",
+        encryption_meta: { version: "e2ee_v1", wrapped_dek: "old-wrapped-dek-rev1" },
+      }),
+    });
+    expect(createdItemRes.status).toBe(201);
+    const createdItem = await createdItemRes.json<{ id: string }>();
+
+    const plainItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        kind: "markdown",
+        title: "Plain Note",
+        content_inline: "plain-body-rev1",
+        encryption_mode: "none",
+      }),
+    });
+    expect(plainItemRes.status).toBe(201);
+    const plainItem = await plainItemRes.json<{ id: string }>();
+
+    const revsRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${createdItem.id}/revisions`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(revsRes.status).toBe(200);
+    const revsBody = await revsRes.json<{
+      revisions: Array<{ id: string; item_id: string; revision: number }>;
+    }>();
+    expect(revsBody.revisions.length).toBe(1);
+    const rev1 = revsBody.revisions[0];
+
+    const plainRevsRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${plainItem.id}/revisions`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(plainRevsRes.status).toBe(200);
+    const plainRev1 = (
+      await plainRevsRes.json<{
+        revisions: Array<{ id: string; item_id: string; revision: number }>;
+      }>()
+    ).revisions[0];
+
+    const rejectNoOverwrite = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/vault/setup",
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          vault_kdf_salt: "cm90YXRlZC1zYWx0LW92ZXJ3cml0ZS0xMjM0",
+          vault_key_check: "cm90YXRlZC1rZXktY2hlY2stb3ZlcndyaXRlLTEyMzQ",
+          rekeyed_revisions: [
+            {
+              id: rev1.id,
+              item_id: rev1.item_id,
+              revision: rev1.revision,
+              encryption_meta_json: JSON.stringify({
+                version: "e2ee_v1",
+                wrapped_dek: "new-wrapped-dek-rev1",
+              }),
+            },
+          ],
+        }),
+      },
+    );
+    expect(rejectNoOverwrite.status).toBe(400);
+
+    const atomicRotateRes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/vault/setup",
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          vault_kdf_salt: "cm90YXRlZC1zYWx0LXYyLTEyMzQ1Njc4OTA",
+          vault_key_check: "cm90YXRlZC1jaGVjay12Mi0xMjM0NTY3ODkw",
+          overwrite: true,
+          rekeyed_revisions: [
+            {
+              id: rev1.id,
+              item_id: rev1.item_id,
+              revision: rev1.revision,
+              encryption_meta_json: JSON.stringify({
+                version: "e2ee_v1",
+                wrapped_dek: "new-wrapped-dek-rev1",
+              }),
+            },
+            {
+              id: plainRev1.id,
+              item_id: plainRev1.item_id,
+              revision: plainRev1.revision,
+              encryption_meta_json: JSON.stringify({
+                version: "e2ee_v1",
+                wrapped_dek: "should-not-apply-to-plain",
+              }),
+              content_inline: "tampered",
+            },
+          ],
+        }),
+      },
+    );
+    expect(atomicRotateRes.status).toBe(200);
+    const atomicRotateBody = await atomicRotateRes.json<{ rekeyed_revisions: number }>();
+    expect(atomicRotateBody.rekeyed_revisions).toBe(1);
+
+    const revsAfterRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${createdItem.id}/revisions`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(revsAfterRes.status).toBe(200);
+    const revsAfter = await revsAfterRes.json<{
+      revisions: Array<{
+        content_inline: string | null;
+        encryption_meta: { wrapped_dek?: string } | null;
+      }>;
+    }>();
+    expect(revsAfter.revisions[0].content_inline).toBe("old-cipher-rev1");
+    expect(revsAfter.revisions[0].encryption_meta).toEqual({
+      version: "e2ee_v1",
+      wrapped_dek: "new-wrapped-dek-rev1",
+    });
+
+    const plainRevsAfterRes = await exports.default.fetch(
+      `http://localhost:8787/v1/items/${plainItem.id}/revisions`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    const plainRevsAfter = await plainRevsAfterRes.json<{
+      revisions: Array<{
+        content_inline: string | null;
+        encryption_meta: unknown;
+      }>;
+    }>();
+    expect(plainRevsAfter.revisions[0].content_inline).toBe("plain-body-rev1");
+    expect(plainRevsAfter.revisions[0].encryption_meta).toBeNull();
   });
 });
