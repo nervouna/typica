@@ -10,6 +10,7 @@ security:
 tags:
   - name: Health
   - name: Auth
+  - name: OAuth
   - name: Folders
   - name: Tags
   - name: Items
@@ -822,6 +823,218 @@ paths:
           description: Blob not found
         "416":
           description: Range Not Satisfiable
+  /.well-known/oauth-protected-resource:
+    get:
+      tags: [OAuth]
+      summary: OAuth 2.0 Protected Resource Metadata (RFC 9728)
+      security: []
+      responses:
+        "200":
+          description: Protected resource metadata
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      tags: [OAuth]
+      summary: OAuth 2.0 Protected Resource Metadata for MCP endpoint (RFC 9728)
+      security: []
+      responses:
+        "200":
+          description: Protected resource metadata for /mcp
+  /.well-known/oauth-authorization-server:
+    get:
+      tags: [OAuth]
+      summary: OAuth 2.0 Authorization Server Metadata (RFC 8414)
+      security: []
+      responses:
+        "200":
+          description: Authorization server metadata
+  /oauth/register:
+    post:
+      tags: [OAuth]
+      summary: OAuth 2.1 Dynamic Client Registration (RFC 7591)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [redirect_uris]
+              properties:
+                client_name: { type: string }
+                redirect_uris:
+                  type: array
+                  items: { type: string }
+                grant_types:
+                  type: array
+                  items: { type: string, enum: [authorization_code, refresh_token] }
+                response_types:
+                  type: array
+                  items: { type: string, enum: [code] }
+                token_endpoint_auth_method:
+                  type: string
+                  enum: [none, client_secret_post, client_secret_basic]
+                scope: { type: string }
+                client_uri: { type: string }
+      responses:
+        "201":
+          description: OAuth client registered
+        "400":
+          description: Invalid client metadata or redirect URI
+  /oauth/authorize:
+    get:
+      tags: [OAuth]
+      summary: Render OAuth 2.1 HTML consent form (PKCE S256 required)
+      security: []
+      parameters:
+        - name: response_type
+          in: query
+          required: true
+          schema: { type: string, enum: [code] }
+        - name: client_id
+          in: query
+          required: true
+          schema: { type: string }
+        - name: redirect_uri
+          in: query
+          required: true
+          schema: { type: string }
+        - name: code_challenge
+          in: query
+          required: true
+          schema: { type: string }
+        - name: code_challenge_method
+          in: query
+          required: true
+          schema: { type: string, enum: [S256] }
+        - name: scope
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { type: string }
+        - name: resource
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: HTML consent form
+        "400":
+          description: Invalid authorization request
+    post:
+      tags: [OAuth]
+      summary: Authenticate owner consent and issue single-use PKCE S256 authorization code
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [response_type, client_id, redirect_uri, code_challenge, code_challenge_method]
+              properties:
+                response_type: { type: string, enum: [code] }
+                client_id: { type: string }
+                redirect_uri: { type: string }
+                code_challenge: { type: string }
+                code_challenge_method: { type: string, enum: [S256] }
+                scope: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string, enum: ["items:read", "items:write", "search", "ai:read"] }
+                folder_scope:
+                  type: array
+                  items: { type: string }
+                state: { type: string }
+                resource: { type: string }
+                username: { type: string }
+                password: { type: string }
+                decision: { type: string, enum: [approve, deny] }
+          application/json:
+            schema:
+              type: object
+              required: [response_type, client_id, redirect_uri, code_challenge, code_challenge_method]
+              properties:
+                response_type: { type: string, enum: [code] }
+                client_id: { type: string }
+                redirect_uri: { type: string }
+                code_challenge: { type: string }
+                code_challenge_method: { type: string, enum: [S256] }
+                scope: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string, enum: ["items:read", "items:write", "search", "ai:read"] }
+                folder_scope:
+                  type: array
+                  items: { type: string }
+                state: { type: string }
+                resource: { type: string }
+                username: { type: string }
+                password: { type: string }
+                decision: { type: string, enum: [approve, deny] }
+      responses:
+        "302":
+          description: Redirect to client redirect_uri with code or error
+        "400":
+          description: Invalid authorization request
+        "401":
+          description: Invalid owner credentials or session
+        "403":
+          description: Owner scope required
+        "429":
+          description: Rate limited
+  /oauth/token:
+    post:
+      tags: [OAuth]
+      summary: Exchange PKCE authorization code or rotate refresh token for scoped bearer token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type]
+              properties:
+                grant_type: { type: string, enum: [authorization_code, refresh_token] }
+                client_id: { type: string }
+                client_secret: { type: string }
+                code: { type: string }
+                redirect_uri: { type: string }
+                code_verifier: { type: string }
+                refresh_token: { type: string }
+                scope: { type: string }
+                resource: { type: string }
+      responses:
+        "200":
+          description: Issued scoped access token and refresh token
+        "400":
+          description: Invalid grant, verifier, scope, or unsupported grant_type
+        "401":
+          description: Client authentication failed
+  /oauth/revoke:
+    post:
+      tags: [OAuth]
+      summary: Revoke OAuth access or refresh token (RFC 7009)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+                token_type_hint: { type: string, enum: [access_token, refresh_token] }
+                client_id: { type: string }
+                client_secret: { type: string }
+      responses:
+        "200":
+          description: Token revoked or unrecognized per RFC 7009
+        "400":
+          description: Missing token
+        "401":
+          description: Client authentication failed
 components:
   securitySchemes:
     bearerAuth:

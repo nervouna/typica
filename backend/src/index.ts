@@ -9,6 +9,7 @@ import { folderRoutes } from "./routes/folders";
 import { graphRoutes } from "./routes/graph";
 import { itemRoutes } from "./routes/items";
 import { mcpRoutes } from "./routes/mcp";
+import { oauthRoutes, oauthWellKnownRoutes } from "./routes/oauth";
 import { searchRoutes } from "./routes/search";
 import { publicShareRoutes, shareApiRoutes } from "./routes/shares";
 import { syncRoutes } from "./routes/sync";
@@ -52,6 +53,8 @@ async function handleHealth(c: Context<AppEnv>) {
 app.get("/health", handleHealth);
 app.get("/v1/health", handleHealth);
 
+app.route("/.well-known", oauthWellKnownRoutes);
+app.route("/oauth", oauthRoutes);
 app.route("/v1/auth", authRoutes);
 app.route("/v1/folders", folderRoutes);
 app.route("/v1/tags", tagRoutes);

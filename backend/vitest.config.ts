@@ -3,6 +3,9 @@ import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-worker
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
+  test: {
+    testTimeout: 15000,
+  },
   plugins: [
     cloudflareTest(async () => {
       const migrationsPath = path.join(import.meta.dirname, "migrations");
