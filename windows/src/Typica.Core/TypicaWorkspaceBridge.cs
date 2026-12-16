@@ -347,6 +347,12 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return _workspace.IsVaultUnlocked();
     }
 
+    public byte[] DeriveVaultDraftKey()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _workspace.DeriveVaultDraftKey();
+    }
+
     public void ImportVaultParams(string vaultKdfSalt, string vaultKeyCheck)
     {
         ThrowIfDisposed();

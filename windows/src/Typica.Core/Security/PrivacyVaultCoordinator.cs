@@ -363,7 +363,7 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         var state = _recoveryStore.Load() ?? _cachedState;
         if (state is null)
         {
-            SetActiveVmk(DeriveFallbackDraftKeyFromPassphrase(passphrase));
+            SetActiveVmk(_bridge.DeriveVaultDraftKey());
             return true;
         }
 
@@ -387,7 +387,7 @@ public sealed class PrivacyVaultCoordinator : IDisposable
             ZeroAndClear(ref candidateVmk);
         }
 
-        SetActiveVmk(DeriveFallbackDraftKeyFromPassphrase(passphrase));
+        SetActiveVmk(_bridge.DeriveVaultDraftKey());
         return true;
     }
 
@@ -437,7 +437,7 @@ public sealed class PrivacyVaultCoordinator : IDisposable
                 }
             }
 
-            SetActiveVmk(DeriveFallbackDraftKeyFromRecoveryKey(recoveryBytes));
+            SetActiveVmk(_bridge.DeriveVaultDraftKey());
             return true;
         }
         catch (Exception ex) when (ex is ArgumentException or CryptographicVaultException)
@@ -661,43 +661,6 @@ public sealed class PrivacyVaultCoordinator : IDisposable
     {
         ZeroActiveVmk();
         _activeVmk = vmk;
-    }
-
-    private byte[] DeriveFallbackDraftKeyFromPassphrase(string passphrase)
-    {
-        var salt = SHA256.HashData(
-            Encoding.UTF8.GetBytes($"typica:fallback-passphrase-draft-salt:v1:{_bridge.WorkspaceIdentifier}"));
-        var aad = Encoding.ASCII.GetBytes("typica:fallback-passphrase-draft-key:v1");
-        var passBytes = Encoding.UTF8.GetBytes(passphrase);
-        try
-        {
-            return E2eeVaultCrypto.DeriveArgon2idRaw(
-                passBytes,
-                salt[..E2eeVaultCrypto.SaltLength],
-                aad,
-                null,
-                E2eeVaultCrypto.DefaultMemoryCostKib,
-                E2eeVaultCrypto.DefaultTimeCost,
-                E2eeVaultCrypto.DefaultParallelism,
-                E2eeVaultCrypto.KeyLength);
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(passBytes);
-        }
-    }
-
-    private byte[] DeriveFallbackDraftKeyFromRecoveryKey(byte[] recoveryBytes)
-    {
-        var salt = SHA256.HashData(
-            Encoding.UTF8.GetBytes($"typica:fallback-recovery-draft-salt:v1:{_bridge.WorkspaceIdentifier}"));
-        var info = Encoding.ASCII.GetBytes("typica:fallback-recovery-draft-key:v1");
-        return HKDF.DeriveKey(
-            HashAlgorithmName.SHA256,
-            recoveryBytes,
-            E2eeVaultCrypto.KeyLength,
-            salt,
-            info);
     }
 
     private void ZeroActiveVmk()

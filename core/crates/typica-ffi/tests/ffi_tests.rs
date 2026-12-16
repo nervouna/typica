@@ -2547,3 +2547,61 @@ fn ffi_vault_recovery_unlock_and_rotation_rekeys_persisted_items_and_revisions()
         .expect("search rekeyed item");
     assert_eq!(hits.len(), 1);
 }
+
+#[test]
+fn ffi_derive_vault_draft_key_matches_across_passphrase_and_recovery_unlock() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("vault-draft-key.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws = TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    assert!(matches!(
+        ws.derive_vault_draft_key(),
+        Err(FfiError::VaultLocked { .. })
+    ));
+
+    let setup = ws
+        .setup_vault("draft-key-pass-123".to_string())
+        .expect("setup vault");
+    let setup_key = ws.derive_vault_draft_key().expect("derive key after setup");
+    assert_eq!(setup_key.len(), 32);
+
+    ws.lock_vault();
+    assert!(matches!(
+        ws.derive_vault_draft_key(),
+        Err(FfiError::VaultLocked { .. })
+    ));
+
+    assert!(
+        ws.unlock_vault("draft-key-pass-123".to_string())
+            .expect("unlock with passphrase")
+    );
+    let pass_key = ws
+        .derive_vault_draft_key()
+        .expect("derive key after passphrase unlock");
+    assert_eq!(pass_key, setup_key);
+
+    ws.lock_vault();
+    assert!(
+        ws.unlock_vault_with_recovery_key(setup.recovery_key_mnemonic.clone())
+            .expect("unlock with mnemonic recovery key")
+    );
+    let mnemonic_key = ws
+        .derive_vault_draft_key()
+        .expect("derive key after mnemonic recovery unlock");
+    assert_eq!(mnemonic_key, setup_key);
+
+    ws.lock_vault();
+    assert!(
+        ws.unlock_vault_with_recovery_key(setup.recovery_key_base32)
+            .expect("unlock with base32 recovery key")
+    );
+    let base32_key = ws
+        .derive_vault_draft_key()
+        .expect("derive key after base32 recovery unlock");
+    assert_eq!(base32_key, setup_key);
+}

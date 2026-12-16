@@ -1437,6 +1437,17 @@ impl TypicaWorkspace {
         self.vault_vmk.lock().expect("vmk lock").is_some()
     }
 
+    pub fn derive_vault_draft_key(&self) -> Result<Vec<u8>, FfiError> {
+        let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+        let vmk = vmk_guard.as_ref().ok_or_else(|| FfiError::VaultLocked {
+            message: "vault is locked".to_string(),
+        })?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"typica:pending-draft-key:v1:");
+        hasher.update(vmk.as_bytes());
+        Ok(hasher.finalize().to_vec())
+    }
+
     pub fn set_local_pin(&self, pin: String) -> Result<(), FfiError> {
         let phc = hash_pin(&pin)?;
         self.storage
