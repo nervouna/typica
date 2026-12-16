@@ -66,7 +66,16 @@ public enum ShareExtensionItemLoader {
 
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
            !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            if let url = await loadURL(from: provider, typeIdentifier: UTType.url.identifier),
+            var skipURLForMultilineText = false
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+               let plainText = await loadText(from: provider, typeIdentifier: UTType.plainText.identifier) {
+                let trimmed = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.contains(where: \.isWhitespace) {
+                    skipURLForMultilineText = true
+                }
+            }
+            if !skipURLForMultilineText,
+               let url = await loadURL(from: provider, typeIdentifier: UTType.url.identifier),
                url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" {
                 return .url(url, title: titleHint, notes: bodyHint)
             }
@@ -156,16 +165,7 @@ public enum ShareExtensionItemLoader {
                 } else {
                     candidate = nil
                 }
-                if let candidate {
-                    let abs = candidate.absoluteString.lowercased()
-                    if abs.contains("%0a") || abs.contains("%0d") {
-                        continuation.resume(returning: nil)
-                    } else {
-                        continuation.resume(returning: candidate)
-                    }
-                } else {
-                    continuation.resume(returning: nil)
-                }
+                continuation.resume(returning: candidate)
             }
         }
     }

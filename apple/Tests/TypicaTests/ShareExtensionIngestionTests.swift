@@ -711,6 +711,23 @@ final class ShareExtensionIngestionTests: XCTestCase {
         let multilineTextItem = NSExtensionItem()
         multilineTextItem.attachments = [NSItemProvider(object: "https://typica.dev/a\nsecond line" as NSString)]
 
+        let encodedNewlineURLItem = NSExtensionItem()
+        encodedNewlineURLItem.attachments = [
+            NSItemProvider(object: URL(string: "https://example.com/search?q=first%0Asecond")! as NSURL)
+        ]
+
+        let dualProvider = NSItemProvider()
+        dualProvider.registerDataRepresentation(forTypeIdentifier: UTType.url.identifier, visibility: .all) { completion in
+            completion(Data("https://typica.dev/a".utf8), nil)
+            return nil
+        }
+        dualProvider.registerDataRepresentation(forTypeIdentifier: UTType.plainText.identifier, visibility: .all) { completion in
+            completion(Data("https://typica.dev/a\nsecond line".utf8), nil)
+            return nil
+        }
+        let dualMultilineItem = NSExtensionItem()
+        dualMultilineItem.attachments = [dualProvider]
+
         let mdFileURL = containerBaseURL.appendingPathComponent("ipad-capture.md")
         try "# iPad Capture\n\nContent".write(to: mdFileURL, atomically: true, encoding: .utf8)
         let mdProvider = try XCTUnwrap(NSItemProvider(contentsOf: mdFileURL))
@@ -718,9 +735,9 @@ final class ShareExtensionIngestionTests: XCTestCase {
         mdItem.attachments = [mdProvider]
 
         let loaded = await ShareExtensionItemLoader.loadPayloads(
-            from: [fallbackItem, urlTextItem, multilineTextItem, mdItem]
+            from: [fallbackItem, urlTextItem, multilineTextItem, encodedNewlineURLItem, dualMultilineItem, mdItem]
         )
-        XCTAssertEqual(loaded.count, 4)
+        XCTAssertEqual(loaded.count, 6)
 
         if case .text(let body, let title) = loaded[0] {
             XCTAssertEqual(title, "iPhone Selection")
@@ -742,10 +759,22 @@ final class ShareExtensionIngestionTests: XCTestCase {
             XCTFail("Expected multiline text payload, got \(loaded[2])")
         }
 
-        if case .markdown(let body, _) = loaded[3] {
+        if case .url(let url, _, _) = loaded[3] {
+            XCTAssertEqual(url.absoluteString, "https://example.com/search?q=first%0Asecond")
+        } else {
+            XCTFail("Expected URL payload preserving percent-encoded newline, got \(loaded[3])")
+        }
+
+        if case .text(let body, _) = loaded[4] {
+            XCTAssertEqual(body, "https://typica.dev/a\nsecond line")
+        } else {
+            XCTFail("Expected dual-provider multiline text to fall back to .text, got \(loaded[4])")
+        }
+
+        if case .markdown(let body, _) = loaded[5] {
             XCTAssertTrue(body.contains("# iPad Capture"))
         } else {
-            XCTFail("Expected markdown payload from file URL provider, got \(loaded[3])")
+            XCTFail("Expected markdown payload from file URL provider, got \(loaded[5])")
         }
     }
 }
