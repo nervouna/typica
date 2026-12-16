@@ -636,7 +636,7 @@ impl AppContext {
                 });
                 true
             }
-            CommandId::AppOpenSettings => {
+            CommandId::AppSettings => {
                 Self::open_theme_studio(ctx);
                 true
             }

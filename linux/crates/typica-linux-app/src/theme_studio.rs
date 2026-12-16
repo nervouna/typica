@@ -51,7 +51,7 @@ pub fn present_theme_studio<FP, FS, FR>(
     status_label.set_wrap(true);
     body.append(&status_label);
 
-    let mut all_choices: Vec<ResolvedTheme> = builtin_presets();
+    let mut all_choices: Vec<ResolvedTheme> = builtin_presets().to_vec();
     for custom in custom_themes {
         if !all_choices.iter().any(|t| t.id == custom.id) {
             all_choices.push(custom);
@@ -367,7 +367,9 @@ pub fn present_theme_studio<FP, FS, FR>(
 
     {
         let dialog_ref = dialog.clone();
-        close_btn.connect_clicked(move |_| dialog_ref.close());
+        close_btn.connect_clicked(move |_| {
+            dialog_ref.close();
+        });
     }
 
     dialog.present(Some(parent));

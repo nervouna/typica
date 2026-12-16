@@ -430,7 +430,9 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
 
     {
         let dlg = dialog.clone();
-        close_btn.connect_clicked(move |_| dlg.close());
+        close_btn.connect_clicked(move |_| {
+            dlg.close();
+        });
     }
 
     dialog.present(Some(parent));
