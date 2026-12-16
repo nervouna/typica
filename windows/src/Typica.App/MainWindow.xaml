@@ -2,7 +2,8 @@
 <Window
     x:Class="Typica.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:viewers="using:Typica.App.Viewers">
 
     <Grid
         x:Name="RootGrid"
@@ -208,14 +209,9 @@
                     <Button x:Name="DeleteButton" Grid.Column="3" Content="Delete" Click="OnDeleteClick" />
                 </Grid>
 
-                <TextBox
-                    x:Name="ContentTextBox"
-                    Grid.Row="2"
-                    AcceptsReturn="True"
-                    TextWrapping="Wrap"
-                    ScrollViewer.VerticalScrollBarVisibility="Auto"
-                    PlaceholderText="Start writing..."
-                    TextChanged="OnDraftChanged" />
+                <viewers:ViewerHostControl
+                    x:Name="ContentViewerHost"
+                    Grid.Row="2" />
             </Grid>
 
             <Grid
@@ -238,6 +234,7 @@
                         <TextBlock x:Name="InspectorTagsText" Text="Tags: --" TextWrapping="Wrap" />
                         <TextBlock x:Name="InspectorBacklinksText" Text="Backlinks: 0" />
                         <TextBlock x:Name="InspectorOutboxText" Text="Outbox pending: 0" />
+                        <viewers:BacklinksRevisionsControl x:Name="BacklinksRevisionsPanel" />
                     </StackPanel>
                 </ScrollViewer>
             </Grid>

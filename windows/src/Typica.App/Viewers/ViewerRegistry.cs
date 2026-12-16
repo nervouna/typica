@@ -10,6 +10,18 @@ namespace Typica.App.Viewers;
 public interface ITypicaItemViewerControl
 {
     void BindItem(FfiItemDetail detail, string draftContent, TypicaWorkspaceBridge bridge, Action<string>? onDraftChanged);
+
+    void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default)
+    {
+    }
+
+    void SetTheme(FfiResolvedTheme theme)
+    {
+    }
 }
 
 public sealed class ViewerRegistry
@@ -48,25 +60,91 @@ public sealed class ViewerRegistry
     public IReadOnlyCollection<FfiItemKind> RegisteredKinds => _factories.Keys;
 }
 
-public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewerControl
+public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewerControl, IDisposable
 {
     private readonly MarkdownEditorControl _editor = new();
     private bool _attached;
+    private FfiResolvedTheme? _theme;
+    private Action<string>? _onWorkspaceCommand;
+    private Func<IntPtr>? _hwndProvider;
+    private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
+    private Action<string>? _onDraftChanged;
 
     public MarkdownViewerAdapterControl()
     {
         Content = _editor;
     }
 
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default)
+    {
+        if (theme is not null)
+        {
+            _theme = theme;
+        }
+        _onWorkspaceCommand = onWorkspaceCommand;
+        _hwndProvider = hwndProvider;
+        _keymapMode = keymapMode;
+
+        if (_attached && theme is not null)
+        {
+            _editor.UpdateTheme(theme);
+        }
+    }
+
+    public void SetTheme(FfiResolvedTheme theme)
+    {
+        _theme = theme ?? throw new ArgumentNullException(nameof(theme));
+        if (_attached)
+        {
+            _editor.UpdateTheme(theme);
+        }
+    }
+
     public void BindItem(FfiItemDetail detail, string draftContent, TypicaWorkspaceBridge bridge, Action<string>? onDraftChanged)
     {
+        _onDraftChanged = onDraftChanged;
         if (!_attached)
         {
-            var theme = TypicaWorkspaceBridge.ResolveTheme("light");
-            _editor.Attach(theme, FfiKeymapMode.Default, onTextCommitted: onDraftChanged);
+            var theme = _theme ?? TypicaWorkspaceBridge.ResolveTheme("light");
+            _editor.Attach(
+                theme,
+                _keymapMode,
+                OnWorkspaceCommandInvoked,
+                OnEditorTextCommitted,
+                ResolveHwnd);
             _attached = true;
         }
-        _editor.SetText(draftContent);
+        else if (_editor.HasActivePreedit)
+        {
+            return;
+        }
+
+        var nextContent = draftContent ?? string.Empty;
+        if (!string.Equals(_editor.CurrentText, nextContent, StringComparison.Ordinal))
+        {
+            _editor.SetText(nextContent);
+        }
+    }
+
+    private void OnWorkspaceCommandInvoked(string commandId)
+    {
+        _onWorkspaceCommand?.Invoke(commandId);
+    }
+
+    private void OnEditorTextCommitted(string text)
+    {
+        _onDraftChanged?.Invoke(text);
+    }
+
+    private IntPtr ResolveHwnd() => _hwndProvider?.Invoke() ?? IntPtr.Zero;
+
+    public void Dispose()
+    {
+        _editor.Dispose();
     }
 }
 
@@ -128,6 +206,14 @@ public sealed class BacklinksRevisionsControl : UserControl
         Refresh();
     }
 
+    public void Clear()
+    {
+        _outgoingList.Items.Clear();
+        _backlinksList.Items.Clear();
+        _revisionsList.Items.Clear();
+        _restoreButton.IsEnabled = false;
+    }
+
     public void Refresh()
     {
         _outgoingList.Items.Clear();
@@ -179,8 +265,21 @@ public sealed class ViewerHostControl : UserControl
     private readonly ViewerRegistry _registry;
     private readonly ContentPresenter _presenter = new();
     private ITypicaItemViewerControl? _activeViewer;
+    private string? _activeItemId;
+    private FfiItemKind? _activeItemKind;
+    private string? _activeContent;
+    private FfiResolvedTheme? _activeTheme;
+    private Action<string>? _onWorkspaceCommand;
+    private Func<IntPtr>? _hwndProvider;
+    private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
+    private Action<string>? _onDraftChanged;
 
-    public ViewerHostControl(ViewerRegistry? registry = null)
+    public ViewerHostControl()
+        : this(null)
+    {
+    }
+
+    public ViewerHostControl(ViewerRegistry? registry)
     {
         _registry = registry ?? new ViewerRegistry();
         Content = _presenter;
@@ -188,21 +287,90 @@ public sealed class ViewerHostControl : UserControl
 
     public ViewerRegistry Registry => _registry;
 
+    public bool IsDisplayingItem(string itemId, FfiItemKind kind) =>
+        _activeViewer is not null
+        && string.Equals(_activeItemId, itemId, StringComparison.Ordinal)
+        && _activeItemKind == kind;
+
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme = null,
+        Action<string>? onWorkspaceCommand = null,
+        Func<IntPtr>? hwndProvider = null,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default)
+    {
+        if (theme is not null)
+        {
+            _activeTheme = theme;
+        }
+        _onWorkspaceCommand = onWorkspaceCommand;
+        _hwndProvider = hwndProvider;
+        _keymapMode = keymapMode;
+        _activeViewer?.ConfigureEditorHost(_activeTheme, _onWorkspaceCommand, _hwndProvider, _keymapMode);
+    }
+
+    public void SetTheme(FfiResolvedTheme theme)
+    {
+        _activeTheme = theme ?? throw new ArgumentNullException(nameof(theme));
+        _activeViewer?.SetTheme(theme);
+    }
+
     public void DisplayItem(
         FfiItemDetail detail,
         string draftContent,
         TypicaWorkspaceBridge bridge,
         Action<string>? onDraftChanged = null)
     {
+        ArgumentNullException.ThrowIfNull(detail);
+        ArgumentNullException.ThrowIfNull(bridge);
+
+        var nextContent = draftContent ?? string.Empty;
+        _onDraftChanged = onDraftChanged;
+
+        if (IsDisplayingItem(detail.Item.Id, detail.Item.Kind) && _activeViewer is not null)
+        {
+            if (string.Equals(_activeContent, nextContent, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _activeContent = nextContent;
+            _activeViewer.BindItem(detail, nextContent, bridge, HandleViewerDraftChanged);
+            return;
+        }
+
+        DisposeActiveViewer();
         var viewer = _registry.CreateViewer(detail.Item.Kind);
+        viewer.ConfigureEditorHost(_activeTheme, _onWorkspaceCommand, _hwndProvider, _keymapMode);
         _activeViewer = viewer;
+        _activeItemId = detail.Item.Id;
+        _activeItemKind = detail.Item.Kind;
+        _activeContent = nextContent;
         _presenter.Content = viewer as UIElement;
-        viewer.BindItem(detail, draftContent, bridge, onDraftChanged);
+        viewer.BindItem(detail, nextContent, bridge, HandleViewerDraftChanged);
     }
 
     public void Clear()
     {
+        DisposeActiveViewer();
         _activeViewer = null;
+        _activeItemId = null;
+        _activeItemKind = null;
+        _activeContent = null;
+        _onDraftChanged = null;
         _presenter.Content = null;
+    }
+
+    private void HandleViewerDraftChanged(string updatedContent)
+    {
+        _activeContent = updatedContent ?? string.Empty;
+        _onDraftChanged?.Invoke(_activeContent);
+    }
+
+    private void DisposeActiveViewer()
+    {
+        if (_activeViewer is IDisposable disposable)
+        {
+            disposable.Dispose();
+        }
     }
 }

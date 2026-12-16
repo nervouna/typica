@@ -3,9 +3,11 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Typica.Core;
+using Typica.Core.Editor;
 using Typica.Core.Ffi;
 using Windows.Graphics;
 using Windows.System;
+using WinRT.Interop;
 
 namespace Typica.App;
 
@@ -16,6 +18,7 @@ public sealed partial class MainWindow : Window
     private readonly WorkspaceLayoutState _layout;
     private readonly SyncHubCoordinator _syncCoordinator;
     private readonly WorkspaceCommandDispatcher _dispatcher;
+    private readonly EditorSessionCoordinator _editorCoordinator;
     private readonly IReadOnlyList<PaletteCommandEntry> _commandCatalog;
 
     private ContentDialog? _activeModalDialog;
@@ -36,6 +39,7 @@ public sealed partial class MainWindow : Window
         _layout = layout ?? throw new ArgumentNullException(nameof(layout));
         _syncCoordinator = syncCoordinator ?? throw new ArgumentNullException(nameof(syncCoordinator));
         _commandCatalog = CommandPaletteEngine.BuildCatalog();
+        _editorCoordinator = new EditorSessionCoordinator(_bridge, _store);
         _dispatcher = new WorkspaceCommandDispatcher(
             _store,
             _layout,
@@ -49,6 +53,10 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         Title = "Typica";
         AppWindow.Resize(new SizeInt32(1320, 840));
+        ContentViewerHost.ConfigureEditorHost(
+            onWorkspaceCommand: commandId => _ = _dispatcher.Execute(commandId),
+            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this));
+        BacklinksRevisionsPanel.AttachCoordinator(_editorCoordinator);
 
         PopulateKindFilters();
         RegisterKeyboardAccelerators();
@@ -216,6 +224,7 @@ public sealed partial class MainWindow : Window
     {
         _isClosed = true;
         _store.SetUiDispatcher(null);
+        ContentViewerHost.Clear();
     }
 
     private void HandleStorePropertyChanged(string? propertyName)
@@ -233,9 +242,13 @@ public sealed partial class MainWindow : Window
                     {
                         TitleTextBox.Text = nextTitle;
                     }
-                    if (!string.Equals(ContentTextBox.Text, nextContent, StringComparison.Ordinal))
+                    if (IsContentProtected || _store.SelectedItemDetail is null)
                     {
-                        ContentTextBox.Text = nextContent;
+                        ContentViewerHost.Clear();
+                    }
+                    else if (_store.SelectedItemDetail is { } detail)
+                    {
+                        ContentViewerHost.DisplayItem(detail, nextContent, _bridge, OnViewerDraftChanged);
                     }
                 }
                 finally
@@ -443,9 +456,9 @@ public sealed partial class MainWindow : Window
         if (IsContentProtected)
         {
             TitleTextBox.Text = string.Empty;
-            ContentTextBox.Text = string.Empty;
             TitleTextBox.IsEnabled = false;
-            ContentTextBox.IsEnabled = false;
+            ContentViewerHost.Clear();
+            ContentViewerHost.IsEnabled = false;
             SaveButton.IsEnabled = false;
             SaveButton.Content = "Save";
             PinButton.IsEnabled = false;
@@ -457,21 +470,19 @@ public sealed partial class MainWindow : Window
             InspectorBacklinksText.Text = "Backlinks: 0";
             InspectorOutboxText.Text = "Outbox pending: --";
             ConflictInfoBar.IsOpen = false;
+            BacklinksRevisionsPanel.Clear();
+            BacklinksRevisionsPanel.Visibility = Visibility.Collapsed;
             return;
         }
 
-        if (!string.Equals(TitleTextBox.Text, _store.DraftTitle, StringComparison.Ordinal))
+        if (!_isUpdatingDraftFromUi && !string.Equals(TitleTextBox.Text, _store.DraftTitle, StringComparison.Ordinal))
         {
             TitleTextBox.Text = _store.DraftTitle;
-        }
-        if (!string.Equals(ContentTextBox.Text, _store.DraftContent, StringComparison.Ordinal))
-        {
-            ContentTextBox.Text = _store.DraftContent;
         }
 
         var hasItem = _store.SelectedItemDetail is not null;
         TitleTextBox.IsEnabled = hasItem;
-        ContentTextBox.IsEnabled = hasItem;
+        ContentViewerHost.IsEnabled = hasItem;
         SaveButton.IsEnabled = hasItem;
         SaveButton.Content = _store.HasUnsavedChanges ? "Save*" : "Save";
         PinButton.IsEnabled = hasItem;
@@ -479,6 +490,10 @@ public sealed partial class MainWindow : Window
 
         if (_store.SelectedItemDetail is { } detail)
         {
+            if (!_isUpdatingDraftFromUi || !ContentViewerHost.IsDisplayingItem(detail.Item.Id, detail.Item.Kind))
+            {
+                ContentViewerHost.DisplayItem(detail, _store.DraftContent, _bridge, OnViewerDraftChanged);
+            }
             PinButton.Content = detail.Item.Pinned ? "Unpin" : "Pin";
             InspectorKindText.Text = $"Kind: {ItemDisplayHelpers.GetKindLabel(detail.Item.Kind)}";
             InspectorRevisionText.Text = $"Revision: {detail.Item.Revision} ({_store.SelectedRevisions.Count} saved)";
@@ -487,14 +502,19 @@ public sealed partial class MainWindow : Window
                 : string.Join(", ", detail.Tags.Select(t => $"#{t.Name}"));
             InspectorTagsText.Text = $"Tags: {tagText}";
             InspectorBacklinksText.Text = $"Backlinks: {detail.Backlinks.Count}";
+            BacklinksRevisionsPanel.Visibility = Visibility.Visible;
+            BacklinksRevisionsPanel.Refresh();
         }
         else
         {
+            ContentViewerHost.Clear();
             PinButton.Content = "Pin";
             InspectorKindText.Text = "Kind: --";
             InspectorRevisionText.Text = "Revision: --";
             InspectorTagsText.Text = "Tags: --";
             InspectorBacklinksText.Text = "Backlinks: 0";
+            BacklinksRevisionsPanel.Clear();
+            BacklinksRevisionsPanel.Visibility = Visibility.Collapsed;
         }
 
         InspectorOutboxText.Text = $"Outbox pending: {_store.OutboxPendingCount}";
@@ -678,7 +698,11 @@ public sealed partial class MainWindow : Window
         }
         if (ItemsListView.SelectedItem is ItemRow row)
         {
-            _store.SelectItem(row.Item.Id);
+            var outcome = _editorCoordinator.SelectItem(row.Item.Id);
+            if (outcome is SelectItemOutcome.AbortedConflict or SelectItemOutcome.AbortedSaveError)
+            {
+                RefreshAllViews();
+            }
         }
     }
 
@@ -690,7 +714,11 @@ public sealed partial class MainWindow : Window
         }
         if (SearchHitsListView.SelectedItem is SearchHitRow row)
         {
-            _store.SelectItem(row.Hit.ItemId);
+            var outcome = _editorCoordinator.SelectItem(row.Hit.ItemId);
+            if (outcome is SelectItemOutcome.AbortedConflict or SelectItemOutcome.AbortedSaveError)
+            {
+                RefreshAllViews();
+            }
         }
     }
 
@@ -703,7 +731,24 @@ public sealed partial class MainWindow : Window
         _isUpdatingDraftFromUi = true;
         try
         {
-            _store.UpdateDraft(TitleTextBox.Text, ContentTextBox.Text);
+            _store.UpdateDraft(TitleTextBox.Text, _store.DraftContent);
+        }
+        finally
+        {
+            _isUpdatingDraftFromUi = false;
+        }
+    }
+
+    private void OnViewerDraftChanged(string nextContent)
+    {
+        if (_isSyncingUi)
+        {
+            return;
+        }
+        _isUpdatingDraftFromUi = true;
+        try
+        {
+            _store.UpdateDraft(TitleTextBox.Text, nextContent);
         }
         finally
         {

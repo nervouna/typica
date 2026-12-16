@@ -43,7 +43,10 @@ public sealed class PlaintextViewerControl : UserControl, ITypicaItemViewerContr
         {
             _model.Load(draftContent, detail.Item.MimeType);
             _metaLabel.Text = $"{_model.LanguageLabel} · {_model.LineCount} lines · {_model.CharacterCount} chars";
-            _editor.Text = draftContent;
+            if (!string.Equals(_editor.Text, draftContent, StringComparison.Ordinal))
+            {
+                _editor.Text = draftContent;
+            }
         }
         finally
         {

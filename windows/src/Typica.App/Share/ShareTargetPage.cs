@@ -41,6 +41,11 @@ public sealed class ShareTargetPage : Page
         _handler = handler ?? throw new ArgumentNullException(nameof(handler));
     }
 
+    public void SetStatus(string message)
+    {
+        _statusText.Text = message ?? string.Empty;
+    }
+
     public ShareIngestionResult? SubmitQuickCapture()
     {
         if (_handler is null || string.IsNullOrWhiteSpace(_bodyBox.Text))

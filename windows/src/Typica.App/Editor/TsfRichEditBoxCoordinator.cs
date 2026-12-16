@@ -283,6 +283,10 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
 
     public TypicaKeymapController Keymap => _keymap;
 
+    public string CurrentText => _buffer.BufferText;
+
+    public bool HasActivePreedit => _keymap.Ime.HasActivePreedit;
+
     public bool LivePreviewEnabled
     {
         get => _livePreviewEnabled;

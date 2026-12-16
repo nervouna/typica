@@ -39,9 +39,7 @@ public sealed partial class MainWindow
             return;
         }
         WinUiThemeResourceManager.ApplyToWindow(this, RootGrid, theme);
-        ContentTextBox.FontSize = theme.Typography.FontSize;
-        ContentTextBox.FontFamily = new FontFamily(
-            CustomThemeDraft.ResolveWindowsFontFamilyName(theme.Typography.ProseFont, "Segoe UI Variable Text"));
+        ContentViewerHost.SetTheme(theme);
         TitleTextBox.FontFamily = new FontFamily(
             CustomThemeDraft.ResolveWindowsFontFamilyName(theme.Typography.UiFont, "Segoe UI Variable Text"));
     }

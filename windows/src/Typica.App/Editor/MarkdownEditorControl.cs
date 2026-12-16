@@ -79,6 +79,10 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
 
     public RichEditBox EditorBox => _editorBox;
 
+    public string CurrentText => _coordinator?.CurrentText ?? string.Empty;
+
+    public bool HasActivePreedit => _coordinator?.HasActivePreedit == true;
+
     public void Attach(
         FfiResolvedTheme theme,
         FfiKeymapMode keymapMode,
