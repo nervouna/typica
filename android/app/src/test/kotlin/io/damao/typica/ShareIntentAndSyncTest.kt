@@ -639,7 +639,7 @@ class ShareIntentAndSyncTest {
         assertEquals(0, spyAccess.pinFailedAttempts())
         val readyAfterPin = pinGateAfterBio.load { ShareIntentLoader.extractPayloads(payloadSnapshot) }
         assertTrue(readyAfterPin is ShareLoadState.Ready)
-        pinGateAfterPin as ShareLoadState.Ready
+        readyAfterPin as ShareLoadState.Ready
         pinGateAfterBio.savePayloads(
             payloads = readyAfterPin.payloads,
             titleOverride = "Pin Save",
