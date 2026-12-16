@@ -1,16 +1,20 @@
+using System.Globalization;
 using Typica.Core;
 using Typica.Core.Ffi;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Typica.Core.Tests;
 
 public sealed class ColdStartBenchmarkTests : IDisposable
 {
+    private readonly ITestOutputHelper _output;
     private readonly string _tempRoot;
     private readonly StorageLocations _locations;
 
-    public ColdStartBenchmarkTests()
+    public ColdStartBenchmarkTests(ITestOutputHelper output)
     {
+        _output = output;
         _tempRoot = Path.Combine(Path.GetTempPath(), $"typica-coldstart-{Guid.NewGuid():N}");
         _locations = TypicaWorkspaceBridge.DefaultStorageLocations(_tempRoot);
 
@@ -66,6 +70,7 @@ public sealed class ColdStartBenchmarkTests : IDisposable
             Assert.NotNull(snapshot.LastOpenItem);
             Assert.Equal("dark", snapshot.Theme.Id);
             Assert.True(snapshot.OutboxPending >= 200);
+            EmitMeasuredColdStart(elapsedMs);
             Assert.True(elapsedMs < 80.0, $"Cold start took {elapsedMs:F2} ms, exceeding 80 ms budget.");
         }
     }
@@ -87,7 +92,15 @@ public sealed class ColdStartBenchmarkTests : IDisposable
         Assert.Equal(50, store.Items.Count);
         Assert.NotNull(store.SelectedItemDetail);
         Assert.True(metrics.OutboxPending >= 200);
+        EmitMeasuredColdStart(metrics.ElapsedMs);
         Assert.True(metrics.ElapsedMs < 80.0, $"Store cold start took {metrics.ElapsedMs:F2} ms, exceeding 80 ms budget.");
+    }
+
+    private void EmitMeasuredColdStart(double elapsedMs)
+    {
+        var line = string.Format(CultureInfo.InvariantCulture, "MEASURED_COLD_START_MS={0:F2}", elapsedMs);
+        _output.WriteLine(line);
+        Console.WriteLine(line);
     }
 
     private sealed class ValueDisposableWrapper(SyncHubCoordinator coordinator) : IDisposable
