@@ -10,8 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
 use typica_model::{
-    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, ItemCreate, ItemKind,
-    SyncOp,
+    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, ItemCreate,
+    ItemKind, SyncOp,
 };
 use typica_storage::{LocalSearchQuery, Storage};
 
@@ -2670,4 +2670,311 @@ fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() 
     assert!(!ok, "cli export must reject cross-folder spoof");
     assert!(!export_raw.contains("ExfilTargetToken991"));
     assert!(!export_raw.contains("SecretTitleFromB"));
+}
+
+#[test]
+fn mcp_stdio_vault_create_item_rejects_plaintext_blob() {
+    let env = TestEnv::new();
+    let passphrase = "vault-blob-reject-pass";
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let bundle =
+        setup_vault_credentials(passphrase, KdfParams::interactive()).expect("vault setup");
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle.vault_kdf_salt, 100)
+        .expect("salt");
+    storage
+        .set_sync_state("vault_key_check", &bundle.vault_key_check, 100)
+        .expect("check");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("vault-blob-folder".to_string()),
+                parent_id: None,
+                name: "Private Vault".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("vault folder");
+
+    let blob_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: blob_sha.to_string(),
+            r2_key: format!("blobs/{blob_sha}"),
+            mime_type: "application/octet-stream".to_string(),
+            byte_size: 42,
+            is_encrypted: false,
+            thumb_r2_key: None,
+            created_at: 100,
+        })
+        .expect("upsert blob");
+    drop(storage);
+
+    let mut mcp = McpSession::spawn(
+        &env,
+        &["--unlock-vault", "--vault-passphrase", passphrase],
+        &[],
+    );
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, res) = mcp.call_tool(
+        2,
+        "create_item",
+        json!({
+            "kind": "file",
+            "title": "Plaintext Blob In Vault",
+            "folder_id": "vault-blob-folder",
+            "blob_sha256": blob_sha
+        }),
+    );
+    assert!(
+        is_err,
+        "unlocked vault create_item must reject plaintext blob_sha256: {res}"
+    );
+    mcp.close();
+}
+
+#[test]
+fn mcp_stdio_read_item_slice_bounds_default_lines_max_lines_and_chars() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+
+    let lines_65: String = (1..=65)
+        .map(|i| format!("line-{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-lines-65".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some("Sixty Five Lines".to_string()),
+                content_inline: Some(lines_65),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("65-line item");
+
+    let lines_550: String = (1..=550)
+        .map(|i| format!("row-{i:03}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-lines-550".to_string()),
+                kind: ItemKind::Plaintext,
+                title: Some("Five Fifty Lines".to_string()),
+                content_inline: Some(lines_550),
+                blob_sha256: None,
+                mime_type: Some("text/plain".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("550-line item");
+
+    let long_line_1 = "x".repeat(10_000);
+    let long_line_2 = "y".repeat(10_000);
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-long-lines".to_string()),
+                kind: ItemKind::Plaintext,
+                title: Some("Long Lines".to_string()),
+                content_inline: Some(format!("{long_line_1}\n{long_line_2}")),
+                blob_sha256: None,
+                mime_type: Some("text/plain".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .expect("long-lines item");
+    drop(storage);
+
+    let mut mcp = McpSession::spawn(&env, &[], &[]);
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, default_slice) =
+        mcp.call_tool(2, "read_item_slice", json!({ "id": "item-lines-65" }));
+    assert!(!is_err, "default slice failed: {default_slice}");
+    assert_eq!(default_slice["total_lines"], 65);
+    assert_eq!(default_slice["start_line"], 1);
+    assert_eq!(default_slice["end_line"], 50);
+    assert_eq!(default_slice["lines"].as_array().map(Vec::len), Some(50));
+    assert_eq!(default_slice["truncated"], true);
+    assert_eq!(default_slice["next_line"], 51);
+
+    let (is_err, tail_slice) = mcp.call_tool(
+        3,
+        "read_item_slice",
+        json!({ "id": "item-lines-65", "start_line": 51 }),
+    );
+    assert!(!is_err, "tail slice failed: {tail_slice}");
+    assert_eq!(tail_slice["start_line"], 51);
+    assert_eq!(tail_slice["end_line"], 65);
+    assert_eq!(tail_slice["lines"].as_array().map(Vec::len), Some(15));
+    assert_eq!(tail_slice["truncated"], false);
+    assert!(tail_slice["next_line"].is_null());
+
+    let (is_err, capped_slice) = mcp.call_tool(
+        4,
+        "read_item_slice",
+        json!({ "id": "item-lines-550", "mode": "lines", "max_lines": 1000 }),
+    );
+    assert!(!is_err, "max_lines cap failed: {capped_slice}");
+    assert_eq!(capped_slice["end_line"], 500);
+    assert_eq!(capped_slice["lines"].as_array().map(Vec::len), Some(500));
+    assert_eq!(capped_slice["truncated"], true);
+    assert_eq!(capped_slice["next_line"], 501);
+
+    let (is_err, char_capped_slice) = mcp.call_tool(
+        5,
+        "read_item_slice",
+        json!({ "id": "item-long-lines", "mode": "lines" }),
+    );
+    assert!(!is_err, "char cap failed: {char_capped_slice}");
+    assert_eq!(char_capped_slice["end_line"], 1);
+    assert_eq!(char_capped_slice["lines"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        char_capped_slice["text"].as_str().map(str::len),
+        Some(10_000)
+    );
+    assert_eq!(char_capped_slice["truncated"], true);
+    assert_eq!(char_capped_slice["next_line"], 2);
+
+    mcp.close();
+}
+
+#[test]
+fn mcp_stdio_search_date_range_preserves_fractional_seconds() {
+    let env = TestEnv::new();
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let base_ms = 1_767_225_600_000_i64;
+
+    for (id, offset_ms) in [
+        ("item-ms-000", 0_i64),
+        ("item-ms-500", 500_i64),
+        ("item-ms-999", 999_i64),
+    ] {
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(id.to_string()),
+                    kind: ItemKind::Markdown,
+                    title: Some(format!("Subsecond {id}")),
+                    content_inline: Some("SubSecondFilterProbeToken".to_string()),
+                    blob_sha256: None,
+                    mime_type: Some("text/markdown".to_string()),
+                    metadata: None,
+                    extracted_text: None,
+                    folder_id: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(false),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                base_ms + offset_ms,
+            )
+            .expect("subsecond item");
+    }
+    drop(storage);
+
+    let mut mcp = McpSession::spawn(&env, &[], &[]);
+    let _ = mcp.request(1, "initialize", Some(json!({})));
+
+    let (is_err, exact_000) = mcp.call_tool(
+        2,
+        "search_items",
+        json!({
+            "query": "SubSecondFilterProbeToken",
+            "date_range": {
+                "field": "updated_at",
+                "from": "2026-01-01T00:00:00.000Z",
+                "to": "2026-01-01T00:00:00.000Z"
+            }
+        }),
+    );
+    assert!(!is_err, "search .000Z failed: {exact_000}");
+    assert_eq!(exact_000["total"], 1);
+    assert_eq!(exact_000["results"][0]["item_id"], "item-ms-000");
+
+    let (is_err, exact_999) = mcp.call_tool(
+        3,
+        "search_items",
+        json!({
+            "query": "SubSecondFilterProbeToken",
+            "date_range": {
+                "field": "updated_at",
+                "from": "2026-01-01T00:00:00.999Z",
+                "to": "2026-01-01T00:00:00.999Z"
+            }
+        }),
+    );
+    assert!(!is_err, "search .999Z failed: {exact_999}");
+    assert_eq!(exact_999["total"], 1);
+    assert_eq!(exact_999["results"][0]["item_id"], "item-ms-999");
+
+    let (is_err, upper_half) = mcp.call_tool(
+        4,
+        "search_items",
+        json!({
+            "query": "SubSecondFilterProbeToken",
+            "date_range": {
+                "field": "updated_at",
+                "from": "2026-01-01T00:00:00.5Z",
+                "to": "2026-01-01T00:00:00.999Z"
+            }
+        }),
+    );
+    assert!(!is_err, "search .5Z..999Z failed: {upper_half}");
+    assert_eq!(upper_half["total"], 2);
+    let ids: Vec<&str> = upper_half["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .filter_map(|r| r["item_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"item-ms-500"));
+    assert!(ids.contains(&"item-ms-999"));
+    assert!(!ids.contains(&"item-ms-000"));
+
+    mcp.close();
 }

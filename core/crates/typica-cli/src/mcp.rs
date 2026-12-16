@@ -21,7 +21,7 @@ use crate::config::{
     into_decrypted_data, is_vault_folder, list_all_items, new_uuid, now_ms, parse_item_kind,
     resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context_in_scope,
 };
-use crate::query::truncate_chars;
+use crate::query::{DEFAULT_GET_MAX_CHARS, truncate_chars};
 
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SERVER_NAME: &str = "typica";
@@ -538,15 +538,63 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn parse_tz_offset_ms(tz: &str) -> Option<i64> {
+    let sign: i64 = if tz.starts_with('-') {
+        -1
+    } else if tz.starts_with('+') {
+        1
+    } else {
+        return None;
+    };
+    let rest = &tz[1..];
+    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
+        if m.contains(':') {
+            return None;
+        }
+        (h, m)
+    } else if rest.len() == 4 {
+        (&rest[..2], &rest[2..])
+    } else if rest.len() == 2 {
+        (rest, "0")
+    } else {
+        return None;
+    };
+    if !h_str.bytes().all(|b| b.is_ascii_digit()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h: i64 = h_str.parse().ok()?;
+    let m: i64 = m_str.parse().ok()?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60) * 1000)
+}
+
+fn parse_fractional_ms(frac: &str) -> Option<i64> {
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = frac.as_bytes();
+    let d0 = (bytes[0] - b'0') as i64;
+    let d1 = bytes.get(1).map_or(0, |b| (b - b'0') as i64);
+    let d2 = bytes.get(2).map_or(0, |b| (b - b'0') as i64);
+    Some(d0 * 100 + d1 * 10 + d2)
+}
+
 fn parse_iso_timestamp_ms(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
     if let Ok(num) = trimmed.parse::<i64>() {
         return Some(num);
     }
-    let clean = trimmed.strip_suffix('Z').unwrap_or(trimmed);
-    let (date_part, time_part) = match clean.split_once('T') {
+    let (date_part, time_part) = match trimmed.split_once(['T', 't']) {
         Some((d, t)) => (d, Some(t)),
-        None => (clean, None),
+        None => (
+            trimmed
+                .strip_suffix('Z')
+                .or_else(|| trimmed.strip_suffix('z'))
+                .unwrap_or(trimmed),
+            None,
+        ),
     };
     let mut date_parts = date_part.split('-');
     let year: i64 = date_parts.next()?.parse().ok()?;
@@ -555,21 +603,49 @@ fn parse_iso_timestamp_ms(raw: &str) -> Option<i64> {
     if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let (hour, min, sec) = if let Some(tp) = time_part {
-        let sec_body = tp.split('.').next().unwrap_or(tp);
-        let mut tparts = sec_body.split(':');
+    let (hour, min, sec, ms, tz_offset_ms) = if let Some(tp) = time_part {
+        let (time_body, tz_offset_ms) =
+            if let Some(stripped) = tp.strip_suffix('Z').or_else(|| tp.strip_suffix('z')) {
+                (stripped, 0)
+            } else if let Some(pos) = tp.find(['+', '-']) {
+                let (body, tz) = tp.split_at(pos);
+                (body, parse_tz_offset_ms(tz)?)
+            } else {
+                (tp, 0)
+            };
+        let (hms_body, frac_part) = match time_body.split_once('.') {
+            Some((hms, frac)) => (hms, Some(frac)),
+            None => (time_body, None),
+        };
+        let mut tparts = hms_body.split(':');
         let h: i64 = tparts.next()?.parse().ok()?;
         let mi: i64 = tparts.next()?.parse().ok()?;
-        let s: i64 = tparts.next().unwrap_or("0").parse().ok()?;
-        if tparts.next().is_some() || h > 23 || mi > 59 || s > 59 {
+        let s: i64 = match tparts.next() {
+            Some(sec_str) => sec_str.parse().ok()?,
+            None => {
+                if frac_part.is_some() {
+                    return None;
+                }
+                0
+            }
+        };
+        if tparts.next().is_some()
+            || !(0..=23).contains(&h)
+            || !(0..=59).contains(&mi)
+            || !(0..=59).contains(&s)
+        {
             return None;
         }
-        (h, mi, s)
+        let ms = match frac_part {
+            Some(frac) => parse_fractional_ms(frac)?,
+            None => 0,
+        };
+        (h, mi, s, ms, tz_offset_ms)
     } else {
-        (0, 0, 0)
+        (0, 0, 0, 0, 0)
     };
     let days = days_from_civil(year, month, day);
-    Some(((days * 86_400) + (hour * 3600) + (min * 60) + sec) * 1000)
+    Some(((days * 86_400) + (hour * 3600) + (min * 60) + sec) * 1000 + ms - tz_offset_ms)
 }
 
 fn parse_date_bound(val: Option<&Value>, label: &str) -> Result<Option<i64>, ToolDispatchError> {
@@ -985,29 +1061,53 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
                     "end_line must be greater than or equal to start_line".to_string(),
                 ));
             }
+            let effective_max_lines = match (end_line, max_lines) {
+                (None, None) => Some(DEFAULT_SLICE_LIMIT),
+                (_, Some(m)) => Some(m.clamp(1, MAX_SLICE_LIMIT)),
+                (Some(_), None) => None,
+            };
             let mut end = end_line.unwrap_or(total_lines);
             if end_line.is_none()
-                && let Some(m) = max_lines
+                && let Some(m) = effective_max_lines
             {
                 end = total_lines.min(start.saturating_add(m).saturating_sub(1));
             }
-            if let Some(m) = max_lines
+            if let Some(m) = effective_max_lines
                 && end >= start
                 && end - start + 1 > m
             {
-                end = start + m - 1;
+                end = start.saturating_add(m).saturating_sub(1);
             }
-            let clamped_end = end.min(total_lines);
-            let sliced: Vec<String> =
-                if total_lines == 0 || start > total_lines || clamped_end < start {
-                    Vec::new()
-                } else {
-                    all_lines[(start - 1)..clamped_end]
-                        .iter()
-                        .map(|s| (*s).to_string())
-                        .collect()
-                };
+            let mut clamped_end = end.min(total_lines);
+            let mut sliced: Vec<String> = Vec::new();
+            let mut char_truncated = false;
+            if total_lines > 0 && start <= total_lines && clamped_end >= start {
+                let mut used_chars = 0usize;
+                let mut included = 0usize;
+                for line in &all_lines[(start - 1)..clamped_end] {
+                    let line_chars = line.chars().count();
+                    let sep_chars = if included == 0 { 0 } else { 1 };
+                    if included > 0 && used_chars + sep_chars + line_chars > DEFAULT_GET_MAX_CHARS {
+                        char_truncated = true;
+                        break;
+                    }
+                    if included == 0 && line_chars > DEFAULT_GET_MAX_CHARS {
+                        let (prefix, _, _, _) = truncate_chars(line, 0, DEFAULT_GET_MAX_CHARS);
+                        sliced.push(prefix);
+                        included = 1;
+                        char_truncated = true;
+                        break;
+                    }
+                    sliced.push((*line).to_string());
+                    used_chars += sep_chars + line_chars;
+                    included += 1;
+                }
+                clamped_end = start + included - 1;
+            }
             let text = sliced.join("\n");
+            let has_more_lines = clamped_end < total_lines;
+            let truncated = char_truncated || has_more_lines;
+            let next_line = has_more_lines.then_some(clamped_end + 1);
             Ok(json!({
                 "item_id": item.id,
                 "kind": item.kind,
@@ -1016,7 +1116,9 @@ fn tool_read_item_slice(state: &McpState, args: &Value) -> Result<Value, ToolDis
                 "start_line": start,
                 "end_line": clamped_end,
                 "lines": sliced,
-                "text": text
+                "text": text,
+                "truncated": truncated,
+                "next_line": next_line
             }))
         }
     }
@@ -1148,12 +1250,19 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
     if state.folder_scope.is_some() || folder_id.is_some() {
         state.ensure_folder_accessible(folder_id.as_deref())?;
     }
+    let encrypt_to_vault = is_vault_folder(&state.storage, folder_id.as_deref())?;
     let blob_sha256 = args
         .get("blob_sha256")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if encrypt_to_vault && blob_sha256.is_some() {
+        return Err(CliError::InvalidInput(
+            "cannot attach plaintext blob_sha256 to a Privacy Vault item".to_string(),
+        )
+        .into());
+    }
     if let Some(sha) = blob_sha256.as_deref() {
         let blob_meta = state
             .storage
@@ -1207,7 +1316,6 @@ fn tool_create_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
 
     let ts = now_ms();
     let tag_ids = resolve_or_create_tag_ids(&state.storage, &tag_names, ts)?;
-    let encrypt_to_vault = is_vault_folder(&state.storage, folder_id.as_deref())?;
 
     let (stored_title, stored_content, encryption_mode, encryption_meta, stored_tag_names) =
         if encrypt_to_vault {
@@ -2105,4 +2213,46 @@ pub fn tool_definitions() -> Vec<Value> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_iso_timestamp_ms;
+
+    #[test]
+    fn parse_iso_timestamp_ms_preserves_fractional_seconds_and_offsets() {
+        let base = 1_767_225_600_000_i64;
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00Z"), Some(base));
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.000Z"),
+            Some(base)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.5Z"),
+            Some(base + 500)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.05Z"),
+            Some(base + 50)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.999Z"),
+            Some(base + 999)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T00:00:00.123456Z"),
+            Some(base + 123)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2026-01-01T02:00:00.999+02:00"),
+            Some(base + 999)
+        );
+        assert_eq!(
+            parse_iso_timestamp_ms("2025-12-31T18:30:00.250-05:30"),
+            Some(base + 250)
+        );
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00.Z"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00.abcZ"), None);
+        assert_eq!(parse_iso_timestamp_ms("2026-01-01T00:00:00+25:00"), None);
+    }
 }
