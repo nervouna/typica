@@ -4,6 +4,7 @@ use std::time::Instant;
 use tempfile::tempdir;
 use typica_crypto::{
     KdfParams, derive_vault_master_key, encrypt_inline_item, generate_vault_salt_with_params,
+    setup_vault_credentials,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode,
@@ -2267,5 +2268,206 @@ fn vault_search_index_rejects_cross_folder_and_unauthenticated_conflict_aliases(
             .unwrap()
             .total,
         1
+    );
+}
+
+#[test]
+fn rotate_vault_key_and_credentials_is_atomic_on_sql_failure() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("rotate-atomic.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    let old_bundle = setup_vault_credentials("old-pass-123", KdfParams::interactive()).unwrap();
+    let new_bundle = setup_vault_credentials("new-pass-456", KdfParams::interactive()).unwrap();
+
+    storage
+        .set_sync_state("vault_kdf_salt", &old_bundle.vault_kdf_salt, 10)
+        .unwrap();
+    storage
+        .set_sync_state("vault_key_check", &old_bundle.vault_key_check, 10)
+        .unwrap();
+    storage
+        .set_sync_state(
+            "vault_wrapped_vmk_recovery",
+            &old_bundle.wrapped_vmk_by_recovery,
+            10,
+        )
+        .unwrap();
+
+    let active_id = "01JROTATEACTIVE0000000001";
+    let enc_active = encrypt_inline_item(
+        &old_bundle.vmk,
+        "vk_1",
+        active_id,
+        "Active Secret",
+        Some("Active Body"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(active_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: enc_active.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc_active.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            20,
+        )
+        .unwrap();
+
+    let deleted_id = "01JROTATEDEL0000000000002";
+    let enc_deleted = encrypt_inline_item(
+        &old_bundle.vmk,
+        "vk_1",
+        deleted_id,
+        "Deleted Secret",
+        Some("Deleted Body"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(deleted_id.to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: enc_deleted.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc_deleted.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            25,
+        )
+        .unwrap();
+    storage.delete_item(deleted_id, false, "owner", 30).unwrap();
+
+    let active_before = storage.get_item(active_id).unwrap().unwrap();
+    let deleted_before = storage.get_item(deleted_id).unwrap().unwrap();
+    let deleted_revs_before = storage.list_item_revisions(deleted_id).unwrap();
+
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_sync_state_update
+                 BEFORE UPDATE ON sync_state
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated crash');
+                 END;",
+            )
+            .unwrap();
+    }
+
+    let err = storage
+        .rotate_vault_key_and_credentials(
+            &old_bundle.vmk,
+            &new_bundle.vmk,
+            &[
+                ("vault_kdf_salt", &new_bundle.vault_kdf_salt),
+                ("vault_key_check", &new_bundle.vault_key_check),
+                (
+                    "vault_wrapped_vmk_recovery",
+                    &new_bundle.wrapped_vmk_by_recovery,
+                ),
+            ],
+            "owner",
+            40,
+        )
+        .unwrap_err();
+    assert!(matches!(err, StorageError::Sqlite(_)));
+
+    assert_eq!(
+        storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
+        Some(old_bundle.vault_kdf_salt.as_str())
+    );
+    assert_eq!(
+        storage
+            .get_sync_state("vault_key_check")
+            .unwrap()
+            .as_deref(),
+        Some(old_bundle.vault_key_check.as_str())
+    );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+    let active_after = storage.get_item(active_id).unwrap().unwrap();
+    assert_eq!(active_after.revision, active_before.revision);
+    assert_eq!(active_after.encryption_meta, active_before.encryption_meta);
+    let deleted_after = storage.get_item(deleted_id).unwrap().unwrap();
+    assert_eq!(
+        deleted_after.encryption_meta,
+        deleted_before.encryption_meta
+    );
+    assert_eq!(
+        storage.list_item_revisions(deleted_id).unwrap(),
+        deleted_revs_before
+    );
+
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch("DROP TRIGGER fail_sync_state_update;")
+            .unwrap();
+    }
+
+    let count = storage
+        .rotate_vault_key_and_credentials(
+            &old_bundle.vmk,
+            &new_bundle.vmk,
+            &[
+                ("vault_kdf_salt", &new_bundle.vault_kdf_salt),
+                ("vault_key_check", &new_bundle.vault_key_check),
+                (
+                    "vault_wrapped_vmk_recovery",
+                    &new_bundle.wrapped_vmk_by_recovery,
+                ),
+            ],
+            "owner",
+            50,
+        )
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+    assert_eq!(
+        storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
+        Some(new_bundle.vault_kdf_salt.as_str())
+    );
+    let rotated_deleted = storage.get_item(deleted_id).unwrap().unwrap();
+    assert!(rotated_deleted.deleted_at.is_some());
+    assert_eq!(
+        storage
+            .decrypt_e2ee_inline_item(&new_bundle.vmk, &rotated_deleted, None)
+            .unwrap()
+            .title,
+        "Deleted Secret"
+    );
+    let restored = storage
+        .restore_item_revision(deleted_id, 1, "owner", 60)
+        .unwrap();
+    assert!(restored.item.deleted_at.is_none());
+    assert_eq!(
+        storage
+            .decrypt_e2ee_inline_item(&new_bundle.vmk, &restored.item, None)
+            .unwrap()
+            .title,
+        "Deleted Secret"
     );
 }

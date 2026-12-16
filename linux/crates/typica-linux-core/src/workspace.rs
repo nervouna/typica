@@ -8,9 +8,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    DecryptedItemData, EncryptedItemData, KdfParams, VaultMasterKey, decrypt_inline_item,
-    derive_vault_master_key, encrypt_inline_item, hash_pin, setup_vault_credentials, verify_pin,
-    verify_vault_key_check,
+    DecryptedItemData, EncryptedItemData, KdfParams, RecoveryKey, VaultMasterKey,
+    decrypt_inline_item, derive_vault_master_key, encrypt_inline_item, hash_pin,
+    setup_vault_credentials, unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check,
 };
 use typica_formats::{MarkdownDocument, extract_links_from_text};
 use typica_keymap::KeymapMode;
@@ -26,20 +26,31 @@ use typica_storage::{
 use typica_sync::{
     DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
 };
-use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets};
+use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets, resolve_custom_theme_json};
 
+use crate::auth::{
+    AuthHttpClient, AuthSessionResponse, EndpointValidator, PinRateLimitState, VaultSetupOutput,
+};
 use crate::error::LinuxCoreError;
-use crate::keyring::{KEYRING_ACCOUNT_SYNC_TOKEN, KEYRING_ACCOUNT_VAULT_PASSPHRASE, SecretKeyring};
+use crate::keyring::{
+    KEYRING_ACCOUNT_LOCAL_PIN, KEYRING_ACCOUNT_SYNC_TOKEN, KEYRING_ACCOUNT_VAULT_PASSPHRASE,
+    SecretKeyring,
+};
 use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
-use crate::theme_css::generate_gtk_css;
+use crate::theme_css::{ThemeStudioDraft, generate_gtk_css};
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
 const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
 const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
+const SYNC_STATE_VAULT_WRAPPED_RECOVERY: &str = "vault_wrapped_vmk_recovery";
 const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
+const SYNC_STATE_PIN_RATE_LIMIT: &str = "local_pin_rate_limit";
+const SYNC_STATE_AUTH_ENDPOINT: &str = "auth_endpoint_url";
+const SYNC_STATE_AUTH_USERNAME: &str = "auth_username";
 const DEFAULT_VAULT_KEY_ID: &str = "vk_1";
 
 const CONFIG_THEME_ACTIVE: &str = "theme.active";
+const CONFIG_THEME_CUSTOM_PREFIX: &str = "theme.custom.";
 const CONFIG_KEYMAP_MODE: &str = "editor.keymap_mode";
 const CONFIG_KEYMAP_OVERRIDES: &str = "keymap.overrides";
 
@@ -207,6 +218,11 @@ pub struct LinuxWorkspaceState {
     vault_configured: bool,
     vault_unlocked: bool,
     pin_configured: bool,
+    app_locked: bool,
+    pin_rate_limit: PinRateLimitState,
+    auth_endpoint_url: Option<String>,
+    signed_in_username: Option<String>,
+    is_signed_in: bool,
     outbox_pending: u64,
     last_synced_seq: u64,
     cold_start_latency_ms: Option<f64>,
@@ -281,6 +297,11 @@ impl LinuxWorkspaceState {
             vault_configured: false,
             vault_unlocked: false,
             pin_configured: false,
+            app_locked: false,
+            pin_rate_limit: PinRateLimitState::default(),
+            auth_endpoint_url: None,
+            signed_in_username: None,
+            is_signed_in: false,
             outbox_pending: 0,
             last_synced_seq: 0,
             cold_start_latency_ms: None,
@@ -333,6 +354,34 @@ impl LinuxWorkspaceState {
 
     pub fn pin_configured(&self) -> bool {
         self.pin_configured
+    }
+
+    pub fn is_app_locked(&self) -> bool {
+        self.app_locked
+    }
+
+    pub fn pin_failed_attempts(&self) -> u32 {
+        self.pin_rate_limit.failed_attempts
+    }
+
+    pub fn pin_lockout_remaining_seconds(&self) -> u64 {
+        self.pin_rate_limit.remaining_lockout_seconds(now_ms())
+    }
+
+    pub fn auth_endpoint_url(&self) -> Option<&str> {
+        self.auth_endpoint_url.as_deref()
+    }
+
+    pub fn signed_in_username(&self) -> Option<&str> {
+        self.signed_in_username.as_deref()
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.is_signed_in
+    }
+
+    pub fn is_sync_configured(&self) -> bool {
+        self.sync_config.lock().expect("sync config lock").is_some()
     }
 
     pub fn outbox_pending(&self) -> u64 {
@@ -393,6 +442,9 @@ impl LinuxWorkspaceState {
             .storage
             .get_sync_state(SYNC_STATE_LOCAL_PIN_HASH)?
             .is_some();
+        let pin_rate_limit = self.load_pin_rate_limit_state()?;
+        let auth_endpoint_url = self.storage.get_sync_state(SYNC_STATE_AUTH_ENDPOINT)?;
+        let signed_in_username = self.storage.get_sync_state(SYNC_STATE_AUTH_USERNAME)?;
         let outbox_pending = self.storage.count_outbox_pending()? as u64;
         let last_synced_seq = self.storage.last_synced_seq()?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -405,6 +457,13 @@ impl LinuxWorkspaceState {
         self.vault_configured = vault_configured;
         self.vault_unlocked = vault_unlocked;
         self.pin_configured = pin_configured;
+        self.pin_rate_limit = pin_rate_limit;
+        if pin_configured {
+            self.app_locked = true;
+        }
+        self.auth_endpoint_url = auth_endpoint_url;
+        self.signed_in_username = signed_in_username;
+        self.load_persisted_session_if_unlocked();
         self.outbox_pending = outbox_pending;
         self.last_synced_seq = last_synced_seq;
         self.cold_start_latency_ms = Some(elapsed_ms);
@@ -1155,8 +1214,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn set_active_theme(&mut self, theme_id: &str) -> Result<ResolvedTheme, LinuxCoreError> {
-        let registry = ThemeRegistry::new();
-        let resolved = registry.resolve(theme_id)?;
+        let resolved = self.resolve_theme_by_id(theme_id)?;
         let ts = now_ms();
         let existing_rev = self
             .storage
@@ -1172,6 +1230,71 @@ impl LinuxWorkspaceState {
         self.active_theme = resolved.clone();
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         Ok(resolved)
+    }
+
+    pub fn preview_theme(&mut self, theme: ResolvedTheme) {
+        self.active_theme = theme;
+    }
+
+    pub fn save_custom_theme_draft(
+        &mut self,
+        draft: &ThemeStudioDraft,
+        activate: bool,
+    ) -> Result<ResolvedTheme, LinuxCoreError> {
+        let json = draft.to_json()?;
+        let resolved = resolve_custom_theme_json(&json)?;
+        let key = format!("{CONFIG_THEME_CUSTOM_PREFIX}{}", resolved.id);
+        let ts = now_ms();
+        let existing_rev = self.storage.get_config(&key)?.map(|e| e.revision);
+        let value = serde_json::from_str::<Value>(&json)?;
+        let entry = self.storage.set_config(&key, value, existing_rev, ts)?;
+        self.enqueue_config_upsert(&key, existing_rev, &entry, ts)?;
+        if activate {
+            let active_rev = self
+                .storage
+                .get_config(CONFIG_THEME_ACTIVE)?
+                .map(|e| e.revision);
+            let active_entry = self.storage.set_config(
+                CONFIG_THEME_ACTIVE,
+                Value::String(resolved.id.clone()),
+                active_rev,
+                ts,
+            )?;
+            self.enqueue_config_upsert(CONFIG_THEME_ACTIVE, active_rev, &active_entry, ts)?;
+            self.active_theme = resolved.clone();
+        }
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        Ok(resolved)
+    }
+
+    pub fn list_custom_themes(&self) -> Result<Vec<ResolvedTheme>, LinuxCoreError> {
+        let entries = self
+            .storage
+            .list_configs(Some(CONFIG_THEME_CUSTOM_PREFIX))?;
+        let mut themes = Vec::new();
+        for entry in entries {
+            let raw = serde_json::to_string(&entry.value)?;
+            if let Ok(resolved) = resolve_custom_theme_json(&raw) {
+                themes.push(resolved);
+            }
+        }
+        themes.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(themes)
+    }
+
+    fn resolve_theme_by_id(&self, theme_id: &str) -> Result<ResolvedTheme, LinuxCoreError> {
+        let registry = ThemeRegistry::new();
+        if let Ok(theme) = registry.resolve(theme_id) {
+            return Ok(theme);
+        }
+        let custom_key = format!("{CONFIG_THEME_CUSTOM_PREFIX}{theme_id}");
+        if let Some(entry) = self.storage.get_config(&custom_key)? {
+            let raw = serde_json::to_string(&entry.value)?;
+            return Ok(resolve_custom_theme_json(&raw)?);
+        }
+        Err(LinuxCoreError::NotFound(format!(
+            "unknown theme: {theme_id}"
+        )))
     }
 
     pub fn set_keymap_mode(&mut self, mode: KeymapMode) -> Result<(), LinuxCoreError> {
@@ -1198,6 +1321,19 @@ impl LinuxWorkspaceState {
     }
 
     pub fn setup_vault(&mut self, passphrase: &str) -> Result<(), LinuxCoreError> {
+        let _ = self.setup_vault_with_recovery(passphrase)?;
+        Ok(())
+    }
+
+    pub fn setup_vault_with_recovery(
+        &mut self,
+        passphrase: &str,
+    ) -> Result<VaultSetupOutput, LinuxCoreError> {
+        if passphrase.chars().count() < 8 {
+            return Err(LinuxCoreError::InvalidInput(
+                "vault passphrase must be at least 8 characters".to_string(),
+            ));
+        }
         let has_salt = self
             .storage
             .get_sync_state(SYNC_STATE_VAULT_SALT)?
@@ -1212,15 +1348,178 @@ impl LinuxWorkspaceState {
             ));
         }
         let bundle = setup_vault_credentials(passphrase, KdfParams::interactive())?;
+        let recovery_words: Vec<String> = bundle
+            .recovery_key
+            .to_words()?
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let recovery_base32_grouped = bundle.recovery_key.to_base32_grouped();
         let ts = now_ms();
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle.vault_kdf_salt, ts)?;
         self.storage
             .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle.vault_key_check, ts)?;
+        self.storage.set_sync_state(
+            SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+            &bundle.wrapped_vmk_by_recovery,
+            ts,
+        )?;
         self.install_vault_index(Some(bundle.vmk))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
-        Ok(())
+        Ok(VaultSetupOutput {
+            vault_kdf_salt: bundle.vault_kdf_salt,
+            vault_key_check: bundle.vault_key_check,
+            wrapped_vmk_by_recovery: bundle.wrapped_vmk_by_recovery,
+            recovery_words,
+            recovery_base32_grouped,
+        })
+    }
+
+    pub fn has_recovery_bundle(&self) -> Result<bool, LinuxCoreError> {
+        Ok(self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+            .is_some())
+    }
+
+    pub fn unlock_vault_with_recovery_key(
+        &mut self,
+        recovery_input: &str,
+    ) -> Result<bool, LinuxCoreError> {
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| LinuxCoreError::VaultLocked("vault is not configured".to_string()))?;
+        let wrapped = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+            .ok_or_else(|| {
+                LinuxCoreError::VaultLocked("vault recovery payload is missing".to_string())
+            })?;
+        let rk = Self::parse_recovery_key(recovery_input)?;
+        let vmk = match unwrap_vmk_with_recovery_key(&rk, &wrapped) {
+            Ok(k) => k,
+            Err(_) => return Ok(false),
+        };
+        if !verify_vault_key_check(&vmk, &check)? {
+            return Ok(false);
+        }
+        self.install_vault_index(Some(vmk.clone()))?;
+        self.vault_unlocked = true;
+        if !self.restore_sealed_pending_draft(&vmk)?
+            && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+        {
+            let detail = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(detail.as_ref());
+        }
+        self.reload_filtered_items()?;
+        Ok(true)
+    }
+
+    pub fn recover_vault_with_recovery_key(
+        &mut self,
+        recovery_input: &str,
+        new_passphrase: &str,
+    ) -> Result<VaultSetupOutput, LinuxCoreError> {
+        if new_passphrase.chars().count() < 8 {
+            return Err(LinuxCoreError::InvalidInput(
+                "new vault passphrase must be at least 8 characters".to_string(),
+            ));
+        }
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| LinuxCoreError::VaultLocked("vault is not configured".to_string()))?;
+        let wrapped = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+            .ok_or_else(|| {
+                LinuxCoreError::VaultLocked("vault recovery payload is missing".to_string())
+            })?;
+        let rk = Self::parse_recovery_key(recovery_input)?;
+        let old_vmk = unwrap_vmk_with_recovery_key(&rk, &wrapped)?;
+        if !verify_vault_key_check(&old_vmk, &check)? {
+            return Err(LinuxCoreError::Auth(
+                "recovery key does not match configured vault".to_string(),
+            ));
+        }
+
+        let new_bundle = setup_vault_credentials(new_passphrase, KdfParams::interactive())?;
+        let recovery_words: Vec<String> = new_bundle
+            .recovery_key
+            .to_words()?
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let recovery_base32_grouped = new_bundle.recovery_key.to_base32_grouped();
+        let next_sealed_draft = match self.sealed_pending_draft.as_ref() {
+            Some(sealed) => {
+                let decrypted = decrypt_inline_item(
+                    &old_vmk,
+                    &sealed.item_id,
+                    sealed.encrypted.content_inline.as_deref(),
+                    &sealed.encrypted.encryption_meta,
+                )?;
+                let reencrypted = encrypt_inline_item(
+                    &new_bundle.vmk,
+                    &sealed.encrypted.encryption_meta.key_id,
+                    &sealed.item_id,
+                    &decrypted.title,
+                    decrypted.content_inline.as_deref(),
+                )?;
+                Some(SealedPendingDraft {
+                    item_id: sealed.item_id.clone(),
+                    base_revision: sealed.base_revision,
+                    encrypted: reencrypted,
+                })
+            }
+            None => None,
+        };
+
+        let ts = now_ms();
+        self.storage.rotate_vault_key_and_credentials(
+            &old_vmk,
+            &new_bundle.vmk,
+            &[
+                (SYNC_STATE_VAULT_SALT, &new_bundle.vault_kdf_salt),
+                (SYNC_STATE_VAULT_CHECK, &new_bundle.vault_key_check),
+                (
+                    SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                    &new_bundle.wrapped_vmk_by_recovery,
+                ),
+            ],
+            "owner",
+            ts,
+        )?;
+        self.sealed_pending_draft = next_sealed_draft;
+        self.install_vault_index(Some(new_bundle.vmk.clone()))?;
+        self.vault_configured = true;
+        self.vault_unlocked = true;
+        if !self.restore_sealed_pending_draft(&new_bundle.vmk)?
+            && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+        {
+            let detail = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(detail.as_ref());
+        }
+        self.reload_filtered_items()?;
+        Ok(VaultSetupOutput {
+            vault_kdf_salt: new_bundle.vault_kdf_salt,
+            vault_key_check: new_bundle.vault_key_check,
+            wrapped_vmk_by_recovery: new_bundle.wrapped_vmk_by_recovery,
+            recovery_words,
+            recovery_base32_grouped,
+        })
+    }
+
+    fn parse_recovery_key(raw: &str) -> Result<RecoveryKey, LinuxCoreError> {
+        let trimmed = raw.trim();
+        if trimmed.split_whitespace().count() == 24 {
+            Ok(RecoveryKey::from_mnemonic(trimmed)?)
+        } else {
+            Ok(RecoveryKey::from_base32(trimmed)?)
+        }
     }
 
     pub fn unlock_vault(&mut self, passphrase: &str) -> Result<bool, LinuxCoreError> {
@@ -1282,6 +1581,12 @@ impl LinuxWorkspaceState {
             .store_secret(KEYRING_ACCOUNT_VAULT_PASSPHRASE, passphrase)?)
     }
 
+    pub fn delete_vault_passphrase_from_keyring(&self) -> Result<bool, LinuxCoreError> {
+        Ok(self
+            .keyring
+            .delete_secret(KEYRING_ACCOUNT_VAULT_PASSPHRASE)?)
+    }
+
     pub fn unlock_vault_from_keyring(&mut self) -> Result<bool, LinuxCoreError> {
         let Some(passphrase) = self.keyring.load_secret(KEYRING_ACCOUNT_VAULT_PASSPHRASE)? else {
             return Ok(false);
@@ -1290,10 +1595,18 @@ impl LinuxWorkspaceState {
     }
 
     pub fn set_local_pin(&mut self, pin: &str) -> Result<(), LinuxCoreError> {
-        let phc = hash_pin(pin)?;
+        let trimmed = pin.trim();
+        if trimmed.chars().count() < 4 {
+            return Err(LinuxCoreError::InvalidInput(
+                "local PIN must be at least 4 characters".to_string(),
+            ));
+        }
+        let phc = hash_pin(trimmed)?;
         self.storage
             .set_sync_state(SYNC_STATE_LOCAL_PIN_HASH, &phc, now_ms())?;
+        self.reset_pin_rate_limit_state()?;
         self.pin_configured = true;
+        self.app_locked = false;
         Ok(())
     }
 
@@ -1303,6 +1616,54 @@ impl LinuxWorkspaceState {
             .get_sync_state(SYNC_STATE_LOCAL_PIN_HASH)?
             .ok_or_else(|| LinuxCoreError::NotFound("local PIN is not configured".to_string()))?;
         Ok(verify_pin(pin, &phc)?)
+    }
+
+    pub fn lock_app(&mut self) -> Result<(), LinuxCoreError> {
+        if !self.pin_configured {
+            return Err(LinuxCoreError::InvalidInput(
+                "configure a local PIN before locking the workspace".to_string(),
+            ));
+        }
+        let _ = self.save_dirty_draft("owner");
+        self.app_locked = true;
+        Ok(())
+    }
+
+    pub fn unlock_app_with_pin(&mut self, pin: &str) -> Result<bool, LinuxCoreError> {
+        let now = now_ms();
+        self.pin_rate_limit = self.load_pin_rate_limit_state()?;
+        let remaining = self.pin_rate_limit.remaining_lockout_seconds(now);
+        if remaining > 0 {
+            let unit = if remaining == 1 { "second" } else { "seconds" };
+            return Err(LinuxCoreError::Auth(format!(
+                "Too many failed PIN attempts. Try again in {remaining} {unit}."
+            )));
+        }
+        let trimmed = pin.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let verified = self.verify_local_pin(trimmed)?;
+        if !verified {
+            self.pin_rate_limit.record_failure(now);
+            self.persist_pin_rate_limit_state(now)?;
+            return Ok(false);
+        }
+        self.reset_pin_rate_limit_state()?;
+        self.app_locked = false;
+        self.load_persisted_session_if_unlocked();
+        Ok(true)
+    }
+
+    pub fn store_local_pin_in_keyring(&self, pin: &str) -> Result<(), LinuxCoreError> {
+        Ok(self.keyring.store_secret(KEYRING_ACCOUNT_LOCAL_PIN, pin)?)
+    }
+
+    pub fn unlock_app_from_keyring(&mut self) -> Result<bool, LinuxCoreError> {
+        let Some(pin) = self.keyring.load_secret(KEYRING_ACCOUNT_LOCAL_PIN)? else {
+            return Ok(false);
+        };
+        self.unlock_app_with_pin(&pin)
     }
 
     pub fn store_sync_token_in_keyring(&self, token: &str) -> Result<(), LinuxCoreError> {
@@ -1315,16 +1676,147 @@ impl LinuxWorkspaceState {
         Ok(self.keyring.load_secret(KEYRING_ACCOUNT_SYNC_TOKEN)?)
     }
 
+    pub fn delete_sync_token_from_keyring(&self) -> Result<bool, LinuxCoreError> {
+        Ok(self.keyring.delete_secret(KEYRING_ACCOUNT_SYNC_TOKEN)?)
+    }
+
     pub fn configure_sync(
         &self,
         base_url: &str,
         bearer_token: Option<String>,
     ) -> Result<(), LinuxCoreError> {
-        url::Url::parse(base_url).map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+        let normalized = EndpointValidator::normalize(base_url)?;
         *self.sync_config.lock().expect("sync config lock") = Some(SyncConfiguration {
-            base_url: base_url.to_string(),
+            base_url: normalized,
             bearer_token,
         });
+        Ok(())
+    }
+
+    pub fn configure_pat(&mut self, endpoint: &str, token: &str) -> Result<(), LinuxCoreError> {
+        let normalized = EndpointValidator::normalize(endpoint)?;
+        let trimmed_tok = token.trim();
+        if trimmed_tok.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "bearer token must not be empty".to_string(),
+            ));
+        }
+        self.apply_authenticated_session(&normalized, trimmed_tok, "PAT Owner")
+    }
+
+    pub fn login_with_password(
+        &mut self,
+        endpoint: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<AuthSessionResponse, LinuxCoreError> {
+        let normalized = EndpointValidator::normalize(endpoint)?;
+        let client = AuthHttpClient::new();
+        let session = self.runtime.block_on(client.login_with_password(
+            &normalized,
+            username,
+            password,
+            Some("Typica Linux"),
+        ))?;
+        self.apply_authenticated_session(&normalized, &session.token, &session.owner.username)?;
+        Ok(session)
+    }
+
+    pub fn setup_owner(
+        &mut self,
+        endpoint: &str,
+        username: &str,
+        password: &str,
+        bootstrap_secret: Option<&str>,
+    ) -> Result<AuthSessionResponse, LinuxCoreError> {
+        let normalized = EndpointValidator::normalize(endpoint)?;
+        let client = AuthHttpClient::new();
+        let session = self.runtime.block_on(client.setup_owner(
+            &normalized,
+            username,
+            password,
+            bootstrap_secret,
+            Some("Typica Linux"),
+        ))?;
+        self.apply_authenticated_session(&normalized, &session.token, &session.owner.username)?;
+        Ok(session)
+    }
+
+    pub fn logout_sync(&mut self) -> Result<(), LinuxCoreError> {
+        if let Some(endpoint) = self.auth_endpoint_url.clone()
+            && let Ok(Some(token)) = self.load_sync_token_from_keyring()
+        {
+            let client = AuthHttpClient::new();
+            let _ = self.runtime.block_on(client.logout(&endpoint, &token));
+        }
+        let _ = self.delete_sync_token_from_keyring()?;
+        *self.sync_config.lock().expect("sync config lock") = None;
+        let _ = self.storage.delete_sync_state(SYNC_STATE_AUTH_USERNAME)?;
+        self.signed_in_username = None;
+        self.is_signed_in = false;
+        Ok(())
+    }
+
+    pub fn get_cached_blob(&self, sha256: &str) -> Result<Option<Vec<u8>>, LinuxCoreError> {
+        let guard = self.blob_cache.lock().expect("blob cache lock");
+        Ok(guard.get(&self.storage, sha256, now_ms())?)
+    }
+
+    fn apply_authenticated_session(
+        &mut self,
+        normalized_endpoint: &str,
+        token: &str,
+        username: &str,
+    ) -> Result<(), LinuxCoreError> {
+        self.store_sync_token_in_keyring(token)?;
+        let ts = now_ms();
+        self.storage
+            .set_sync_state(SYNC_STATE_AUTH_ENDPOINT, normalized_endpoint, ts)?;
+        self.storage
+            .set_sync_state(SYNC_STATE_AUTH_USERNAME, username, ts)?;
+        self.auth_endpoint_url = Some(normalized_endpoint.to_string());
+        self.signed_in_username = Some(username.to_string());
+        self.is_signed_in = true;
+        self.configure_sync(normalized_endpoint, Some(token.to_string()))
+    }
+
+    fn load_persisted_session_if_unlocked(&mut self) {
+        if self.app_locked {
+            self.is_signed_in = false;
+            return;
+        }
+        let Some(endpoint) = self.auth_endpoint_url.clone() else {
+            self.is_signed_in = false;
+            return;
+        };
+        if let Ok(normalized) = EndpointValidator::normalize(&endpoint)
+            && let Ok(Some(token)) = self.load_sync_token_from_keyring()
+            && !token.trim().is_empty()
+        {
+            self.is_signed_in = true;
+            let _ = self.configure_sync(&normalized, Some(token));
+        } else {
+            self.is_signed_in = false;
+        }
+    }
+
+    fn load_pin_rate_limit_state(&self) -> Result<PinRateLimitState, LinuxCoreError> {
+        let Some(raw) = self.storage.get_sync_state(SYNC_STATE_PIN_RATE_LIMIT)? else {
+            return Ok(PinRateLimitState::default());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    fn persist_pin_rate_limit_state(&self, ts: i64) -> Result<(), LinuxCoreError> {
+        let json = serde_json::to_string(&self.pin_rate_limit)?;
+        self.storage
+            .set_sync_state(SYNC_STATE_PIN_RATE_LIMIT, &json, ts)?;
+        Ok(())
+    }
+
+    fn reset_pin_rate_limit_state(&mut self) -> Result<(), LinuxCoreError> {
+        self.pin_rate_limit.reset();
+        let _ = self.storage.delete_sync_state(SYNC_STATE_PIN_RATE_LIMIT)?;
         Ok(())
     }
 
@@ -1403,10 +1895,9 @@ impl LinuxWorkspaceState {
     }
 
     fn resolve_active_theme(&self) -> Result<ResolvedTheme, LinuxCoreError> {
-        let registry = ThemeRegistry::new();
         if let Some(entry) = self.storage.get_config(CONFIG_THEME_ACTIVE)?
             && let Some(id) = entry.value.as_str()
-            && let Ok(theme) = registry.resolve(id)
+            && let Ok(theme) = self.resolve_theme_by_id(id)
         {
             return Ok(theme);
         }

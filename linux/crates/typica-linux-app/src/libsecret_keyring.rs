@@ -50,7 +50,7 @@ impl SecretKeyring for LibsecretKeyring {
         libsecret::password_store_sync(
             Some(&self.schema),
             self.attributes(trimmed),
-            Some(&collection),
+            Some(collection),
             &label,
             secret,
             gtk4::gio::Cancellable::NONE,

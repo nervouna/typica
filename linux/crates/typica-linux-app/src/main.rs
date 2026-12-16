@@ -1,8 +1,12 @@
 mod app;
+mod auth_dialog;
+mod editor;
 mod libsecret_keyring;
 mod palette;
 mod quick_capture;
 mod theme;
+mod theme_studio;
+mod viewers;
 
 use libadwaita::prelude::*;
 
