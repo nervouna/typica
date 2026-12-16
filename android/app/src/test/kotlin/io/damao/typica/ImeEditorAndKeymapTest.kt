@@ -16,9 +16,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.typica_ffi.FfiCommandInvocation
+import uniffi.typica_ffi.FfiCommandTarget
 import uniffi.typica_ffi.FfiImeSignal
 import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiVimMode
+import uniffi.typica_ffi.FfiVimMotion
 import uniffi.typica_ffi.resolveTheme
 
 class ImeEditorAndKeymapTest {
@@ -339,6 +342,144 @@ class ImeEditorAndKeymapTest {
             HardwareKeyInput("s", ctrl = true),
         )
         assertEquals(listOf("emacs.save_buffer"), fallbackCommands)
+
+        bridge.close()
+    }
+
+    @Test
+    fun upwardOperatorDeleteClampsToActualLinesMoved() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        var buffer = TextBufferState(
+            text = "alpha\nbeta\ngamma\ndelta",
+            cursor = 7,
+        )
+
+        fun sendKeys(vararg keys: HardwareKeyInput) {
+            for (key in keys) {
+                val res = bridge.processKey(key, hasActiveComposition = false)
+                buffer = KeymapInvocationDispatcher.dispatch(
+                    initialState = buffer,
+                    result = res,
+                )
+            }
+        }
+
+        sendKeys(HardwareKeyInput("d"), HardwareKeyInput("3"), HardwareKeyInput("k"))
+        assertEquals("gamma\ndelta", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        buffer = TextBufferState(
+            text = "alpha\nbeta\ngamma\ndelta",
+            cursor = 2,
+        )
+        sendKeys(HardwareKeyInput("d"), HardwareKeyInput("3"), HardwareKeyInput("k"))
+        assertEquals("beta\ngamma\ndelta", buffer.text)
+        assertEquals(0, buffer.cursor)
+
+        bridge.close()
+    }
+
+    @Test
+    fun characterMotionsAndDeletesRespectUnicodeCodePoints() {
+        fun assertNoUnpairedSurrogates(value: String) {
+            var index = 0
+            while (index < value.length) {
+                val ch = value[index]
+                if (Character.isHighSurrogate(ch)) {
+                    assertTrue(index + 1 < value.length)
+                    assertTrue(Character.isLowSurrogate(value[index + 1]))
+                    index += 2
+                } else {
+                    assertFalse(Character.isLowSurrogate(ch))
+                    index += 1
+                }
+            }
+        }
+
+        fun invoke(
+            commandId: String,
+            state: TextBufferState,
+            count: UInt = 1u,
+            target: FfiCommandTarget? = null,
+        ): TextBufferState {
+            val outcome = KeymapInvocationDispatcher.applyInvocation(
+                state,
+                FfiCommandInvocation(
+                    commandId = commandId,
+                    count = count,
+                    register = null,
+                    operator = null,
+                    target = target,
+                    charArg = null,
+                    textArg = null,
+                    argsJson = null,
+                ),
+            )
+            assertTrue(outcome.handled)
+            assertNoUnpairedSurrogates(outcome.state.text)
+            return outcome.state
+        }
+
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        var buffer = TextBufferState(text = "😀abc", cursor = 0)
+        val xRes = bridge.processKey(HardwareKeyInput("x"), hasActiveComposition = false)
+        val afterX = KeymapInvocationDispatcher.dispatch(buffer, xRes)
+        assertEquals("abc", afterX.text)
+        assertEquals(0, afterX.cursor)
+        assertNoUnpairedSurrogates(afterX.text)
+
+        val afterDeleteChar = invoke("vim.delete_char", buffer)
+        assertEquals("abc", afterDeleteChar.text)
+        assertEquals(0, afterDeleteChar.cursor)
+
+        val afterForward = invoke("emacs.delete_forward_char", buffer)
+        assertEquals("abc", afterForward.text)
+        assertEquals(0, afterForward.cursor)
+
+        val afterEditorForward = invoke("editor.delete_forward", buffer)
+        assertEquals("abc", afterEditorForward.text)
+        assertEquals(0, afterEditorForward.cursor)
+
+        val afterEmojiCursor = TextBufferState(text = "😀abc", cursor = 2)
+        val afterVimBack = invoke("vim.delete_char_backward", afterEmojiCursor)
+        assertEquals("abc", afterVimBack.text)
+        assertEquals(0, afterVimBack.cursor)
+
+        val afterEditorBack = invoke("editor.delete_backward", afterEmojiCursor)
+        assertEquals("abc", afterEditorBack.text)
+        assertEquals(0, afterEditorBack.cursor)
+
+        val afterMotionRight = invoke(
+            "vim.delete_motion",
+            buffer,
+            target = FfiCommandTarget.Motion(FfiVimMotion.Right),
+        )
+        assertEquals("abc", afterMotionRight.text)
+        assertEquals(0, afterMotionRight.cursor)
+
+        val afterMotionLeft = invoke(
+            "vim.delete_motion",
+            afterEmojiCursor,
+            target = FfiCommandTarget.Motion(FfiVimMotion.Left),
+        )
+        assertEquals("abc", afterMotionLeft.text)
+        assertEquals(0, afterMotionLeft.cursor)
+
+        val movedRight = invoke("vim.move_right", buffer)
+        assertEquals(2, movedRight.cursor)
+        val movedLeft = invoke("vim.move_left", movedRight)
+        assertEquals(0, movedLeft.cursor)
+
+        val insertAfter = invoke("vim.enter_insert_after", buffer)
+        assertEquals(2, insertAfter.cursor)
+
+        val afterWordEnd = invoke(
+            "vim.delete_motion",
+            TextBufferState(text = "a 😀", cursor = 0),
+            target = FfiCommandTarget.Motion(FfiVimMotion.WordEnd),
+        )
+        assertEquals("", afterWordEnd.text)
+        assertEquals(0, afterWordEnd.cursor)
 
         bridge.close()
     }

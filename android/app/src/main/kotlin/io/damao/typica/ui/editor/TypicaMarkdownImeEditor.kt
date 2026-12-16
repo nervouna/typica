@@ -76,12 +76,6 @@ internal object KeymapInvocationDispatcher {
     )
 
     private val basicBufferCommands = setOf(
-        "emacs.move_forward_char",
-        "vim.move_right",
-        "editor.move_right",
-        "emacs.move_backward_char",
-        "vim.move_left",
-        "editor.move_left",
         "emacs.move_line_start",
         "vim.move_line_start",
         "editor.move_line_start",
@@ -166,6 +160,20 @@ internal object KeymapInvocationDispatcher {
         }
 
         return when (cmdId) {
+            "emacs.move_forward_char", "vim.move_right", "editor.move_right" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                ApplyOutcome(
+                    state.copy(cursor = advanceCodePoints(state.text, cursor, count, state.text.length)),
+                    handled = true,
+                )
+            }
+            "emacs.move_backward_char", "vim.move_left", "editor.move_left" -> {
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                ApplyOutcome(
+                    state.copy(cursor = retreatCodePoints(state.text, cursor, count, 0)),
+                    handled = true,
+                )
+            }
             "vim.move_first_non_blank" ->
                 ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
             "vim.move_line_number" -> {
@@ -191,7 +199,7 @@ internal object KeymapInvocationDispatcher {
             "vim.delete_char" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val lineEnd = lineEndIndex(state.text, cursor)
-                val deleteEnd = (cursor + count).coerceAtMost(lineEnd)
+                val deleteEnd = advanceCodePoints(state.text, cursor, count, lineEnd)
                 val updated = state.text.removeRange(cursor, deleteEnd)
                 ApplyOutcome(
                     TextBufferState(updated, cursor.coerceIn(0, updated.length)),
@@ -200,7 +208,7 @@ internal object KeymapInvocationDispatcher {
             }
             "emacs.delete_forward_char", "editor.delete_forward" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
-                val deleteEnd = (cursor + count).coerceAtMost(state.text.length)
+                val deleteEnd = advanceCodePoints(state.text, cursor, count, state.text.length)
                 val updated = state.text.removeRange(cursor, deleteEnd)
                 ApplyOutcome(
                     TextBufferState(updated, cursor.coerceIn(0, updated.length)),
@@ -210,7 +218,7 @@ internal object KeymapInvocationDispatcher {
             "vim.delete_char_backward", "editor.delete_backward" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val floor = if (cmdId == "vim.delete_char_backward") lineStartIndex(state.text, cursor) else 0
-                val deleteStart = (cursor - count).coerceAtLeast(floor)
+                val deleteStart = retreatCodePoints(state.text, cursor, count, floor)
                 val updated = state.text.removeRange(deleteStart, cursor)
                 ApplyOutcome(
                     TextBufferState(updated, deleteStart.coerceIn(0, updated.length)),
@@ -236,7 +244,7 @@ internal object KeymapInvocationDispatcher {
             "vim.enter_insert_after" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val lineEnd = lineEndIndex(state.text, cursor)
-                ApplyOutcome(state.copy(cursor = (cursor + 1).coerceAtMost(lineEnd)), handled = true)
+                ApplyOutcome(state.copy(cursor = advanceCodePoints(state.text, cursor, 1, lineEnd)), handled = true)
             }
             "vim.enter_insert_line_start" ->
                 ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
@@ -278,12 +286,15 @@ internal object KeymapInvocationDispatcher {
                 ApplyOutcome(next, handled = true)
             }
             FfiVimMotion.Up -> {
-                var topState = state
+                var topLineStart = lineStartIndex(text, cursor)
+                var movedLines = 0
                 for (i in 0 until count) {
-                    topState = TextBufferCommandApplier.apply(topState, "vim.move_up")
+                    if (topLineStart == 0) break
+                    topLineStart = lineStartIndex(text, topLineStart - 1)
+                    movedLines += 1
                 }
-                var next = topState
-                for (i in 0 until count + 1) {
+                var next = TextBufferState(text, topLineStart)
+                for (i in 0 until movedLines + 1) {
                     val after = TextBufferCommandApplier.apply(next, "vim.delete_line")
                     if (after == next) break
                     next = after
@@ -291,12 +302,12 @@ internal object KeymapInvocationDispatcher {
                 ApplyOutcome(next, handled = true)
             }
             FfiVimMotion.Left -> {
-                val start = (cursor - count).coerceAtLeast(lineStartIndex(text, cursor))
+                val start = retreatCodePoints(text, cursor, count, lineStartIndex(text, cursor))
                 val updated = text.removeRange(start, cursor)
                 ApplyOutcome(TextBufferState(updated, start.coerceIn(0, updated.length)), handled = true)
             }
             FfiVimMotion.Right -> {
-                val end = (cursor + count).coerceAtMost(lineEndIndex(text, cursor))
+                val end = advanceCodePoints(text, cursor, count, lineEndIndex(text, cursor))
                 val updated = text.removeRange(cursor, end)
                 ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
             }
@@ -344,7 +355,11 @@ internal object KeymapInvocationDispatcher {
                     if (next == pos) break
                     pos = next
                 }
-                val end = (pos + 1).coerceIn(cursor, text.length)
+                val end = if (text.isEmpty() || pos >= text.length) {
+                    text.length
+                } else {
+                    advanceCodePoints(text, pos, 1, text.length).coerceAtLeast(cursor)
+                }
                 val updated = text.removeRange(cursor, end)
                 ApplyOutcome(TextBufferState(updated, cursor.coerceIn(0, updated.length)), handled = true)
             }
@@ -364,6 +379,28 @@ internal object KeymapInvocationDispatcher {
             current = next
         }
         return current
+    }
+
+    private fun advanceCodePoints(text: String, start: Int, count: Int, ceiling: Int): Int {
+        val bound = ceiling.coerceIn(0, text.length)
+        var index = start.coerceIn(0, bound)
+        for (i in 0 until count) {
+            if (index >= bound) break
+            val cp = Character.codePointAt(text, index)
+            index = (index + Character.charCount(cp)).coerceAtMost(bound)
+        }
+        return index
+    }
+
+    private fun retreatCodePoints(text: String, start: Int, count: Int, floor: Int): Int {
+        val bound = floor.coerceIn(0, text.length)
+        var index = start.coerceIn(bound, text.length)
+        for (i in 0 until count) {
+            if (index <= bound) break
+            val cp = Character.codePointBefore(text, index)
+            index = (index - Character.charCount(cp)).coerceAtLeast(bound)
+        }
+        return index
     }
 
     private fun lineStartIndex(text: String, cursor: Int): Int {
@@ -406,30 +443,58 @@ internal object KeymapInvocationDispatcher {
         return firstNonBlankOnLine(text, index)
     }
 
-    private fun isWordChar(ch: Char): Boolean = ch.isLetterOrDigit() || ch == '_'
+    private fun isWordCodePoint(cp: Int): Boolean = Character.isLetterOrDigit(cp) || cp == '_'.code
 
     private fun moveWordForward(text: String, cursor: Int): Int {
         val len = text.length
         var i = cursor.coerceIn(0, len)
         if (i >= len) return len
-        if (isWordChar(text[i])) {
-            while (i < len && isWordChar(text[i])) i += 1
-        } else if (!text[i].isWhitespace()) {
-            while (i < len && !isWordChar(text[i]) && !text[i].isWhitespace()) i += 1
+        val firstCp = Character.codePointAt(text, i)
+        if (isWordCodePoint(firstCp)) {
+            while (i < len) {
+                val cp = Character.codePointAt(text, i)
+                if (!isWordCodePoint(cp)) break
+                i += Character.charCount(cp)
+            }
+        } else if (!Character.isWhitespace(firstCp)) {
+            while (i < len) {
+                val cp = Character.codePointAt(text, i)
+                if (isWordCodePoint(cp) || Character.isWhitespace(cp)) break
+                i += Character.charCount(cp)
+            }
         }
-        while (i < len && text[i].isWhitespace()) i += 1
+        while (i < len) {
+            val cp = Character.codePointAt(text, i)
+            if (!Character.isWhitespace(cp)) break
+            i += Character.charCount(cp)
+        }
         return i
     }
 
     private fun moveWordBackward(text: String, cursor: Int): Int {
         var i = cursor.coerceIn(0, text.length)
         if (i <= 0) return 0
-        i -= 1
-        while (i > 0 && text[i].isWhitespace()) i -= 1
-        if (isWordChar(text[i])) {
-            while (i > 0 && isWordChar(text[i - 1])) i -= 1
-        } else if (!text[i].isWhitespace()) {
-            while (i > 0 && !isWordChar(text[i - 1]) && !text[i - 1].isWhitespace()) i -= 1
+        var cp = Character.codePointBefore(text, i)
+        i -= Character.charCount(cp)
+        while (i > 0) {
+            cp = Character.codePointAt(text, i)
+            if (!Character.isWhitespace(cp)) break
+            val prevCp = Character.codePointBefore(text, i)
+            i -= Character.charCount(prevCp)
+        }
+        cp = Character.codePointAt(text, i)
+        if (isWordCodePoint(cp)) {
+            while (i > 0) {
+                val prevCp = Character.codePointBefore(text, i)
+                if (!isWordCodePoint(prevCp)) break
+                i -= Character.charCount(prevCp)
+            }
+        } else if (!Character.isWhitespace(cp)) {
+            while (i > 0) {
+                val prevCp = Character.codePointBefore(text, i)
+                if (isWordCodePoint(prevCp) || Character.isWhitespace(prevCp)) break
+                i -= Character.charCount(prevCp)
+            }
         }
         return i
     }
@@ -437,12 +502,30 @@ internal object KeymapInvocationDispatcher {
     private fun moveWordEnd(text: String, cursor: Int): Int {
         val len = text.length
         if (len == 0) return 0
-        var i = (cursor + 1).coerceAtMost(len - 1)
-        while (i < len - 1 && text[i].isWhitespace()) i += 1
-        if (isWordChar(text[i])) {
-            while (i < len - 1 && isWordChar(text[i + 1])) i += 1
-        } else if (!text[i].isWhitespace()) {
-            while (i < len - 1 && !isWordChar(text[i + 1]) && !text[i + 1].isWhitespace()) i += 1
+        val lastCpStart = retreatCodePoints(text, len, 1, 0)
+        var i = advanceCodePoints(text, cursor, 1, lastCpStart)
+        while (i < lastCpStart) {
+            val cp = Character.codePointAt(text, i)
+            if (!Character.isWhitespace(cp)) break
+            i += Character.charCount(cp)
+        }
+        val startCp = Character.codePointAt(text, i)
+        if (isWordCodePoint(startCp)) {
+            while (i < lastCpStart) {
+                val nextIdx = i + Character.charCount(Character.codePointAt(text, i))
+                if (nextIdx >= len) break
+                val nextCp = Character.codePointAt(text, nextIdx)
+                if (!isWordCodePoint(nextCp)) break
+                i = nextIdx
+            }
+        } else if (!Character.isWhitespace(startCp)) {
+            while (i < lastCpStart) {
+                val nextIdx = i + Character.charCount(Character.codePointAt(text, i))
+                if (nextIdx >= len) break
+                val nextCp = Character.codePointAt(text, nextIdx)
+                if (isWordCodePoint(nextCp) || Character.isWhitespace(nextCp)) break
+                i = nextIdx
+            }
         }
         return i
     }
