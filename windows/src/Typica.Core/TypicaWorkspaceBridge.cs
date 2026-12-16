@@ -323,6 +323,18 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return _workspace.UnlockVault(passphrase);
     }
 
+    public bool UnlockVaultWithRecoveryKey(string recoveryKey)
+    {
+        ThrowIfDisposed();
+        return _workspace.UnlockVaultWithRecoveryKey(recoveryKey);
+    }
+
+    public FfiVaultSetupResult RecoverVaultWithRecoveryKey(string recoveryKey, string newPassphrase)
+    {
+        ThrowIfDisposed();
+        return _workspace.RecoverVaultWithRecoveryKey(recoveryKey, newPassphrase);
+    }
+
     public void LockVault()
     {
         ThrowIfDisposed();
@@ -333,6 +345,12 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     {
         ThrowIfDisposed();
         return _workspace.IsVaultUnlocked();
+    }
+
+    public byte[] DeriveVaultDraftKey()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _workspace.DeriveVaultDraftKey();
     }
 
     public void ImportVaultParams(string vaultKdfSalt, string vaultKeyCheck)

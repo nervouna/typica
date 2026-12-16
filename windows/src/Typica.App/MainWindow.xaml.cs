@@ -18,6 +18,7 @@ public sealed partial class MainWindow : Window
     private readonly WorkspaceCommandDispatcher _dispatcher;
     private readonly IReadOnlyList<PaletteCommandEntry> _commandCatalog;
 
+    private ContentDialog? _activeModalDialog;
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
     private bool _dialogOpen;
@@ -27,14 +28,23 @@ public sealed partial class MainWindow : Window
         TypicaWorkspaceBridge bridge,
         WorkspaceStore store,
         WorkspaceLayoutState layout,
-        SyncHubCoordinator syncCoordinator)
+        SyncHubCoordinator syncCoordinator,
+        string? securityConfigDirectory = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _layout = layout ?? throw new ArgumentNullException(nameof(layout));
         _syncCoordinator = syncCoordinator ?? throw new ArgumentNullException(nameof(syncCoordinator));
         _commandCatalog = CommandPaletteEngine.BuildCatalog();
-        _dispatcher = new WorkspaceCommandDispatcher(_store, _layout, FocusSearchBox);
+        _dispatcher = new WorkspaceCommandDispatcher(
+            _store,
+            _layout,
+            FocusSearchBox,
+            () => _ = OpenThemeStudioAsync(),
+            () => _ = OpenSecurityCenterAsync(),
+            () => _securityCoordinator?.LockWorkspace(Typica.Core.Security.LockReason.UserInitiated),
+            () => _securityCoordinator?.LockVault(),
+            () => IsAppLocked);
 
         InitializeComponent();
         Title = "Typica";
@@ -48,6 +58,9 @@ public sealed partial class MainWindow : Window
         _store.FilterUpdated += OnStoreFilterUpdated;
         _layout.PropertyChanged += OnLayoutPropertyChanged;
         Closed += OnWindowClosed;
+
+        InitializeThemeSupport();
+        InitializeSecuritySupport(securityConfigDirectory);
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -84,6 +97,9 @@ public sealed partial class MainWindow : Window
         AddAccelerator(VirtualKey.S, VirtualKeyModifiers.Control, "item.save");
         AddAccelerator(VirtualKey.M, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "folder.new");
         AddAccelerator(VirtualKey.S, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "sync.trigger");
+        AddAccelerator(VirtualKey.T, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "app.theme_studio");
+        AddAccelerator(VirtualKey.U, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "app.security_center");
+        AddAccelerator(VirtualKey.L, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "app.lock_workspace");
     }
 
     private void AddAccelerator(VirtualKey key, VirtualKeyModifiers modifiers, string commandId)
@@ -108,7 +124,7 @@ public sealed partial class MainWindow : Window
 
     private void OnRootCharacterReceived(UIElement sender, CharacterReceivedRoutedEventArgs args)
     {
-        if (args.Character != ':')
+        if (IsAppLocked || args.Character != ':')
         {
             return;
         }
@@ -141,6 +157,39 @@ public sealed partial class MainWindow : Window
             return;
         }
         RefreshAllViews();
+    }
+
+    private Task DispatchToUiThreadAsync(Action action)
+    {
+        if (_isClosed)
+        {
+            return Task.CompletedTask;
+        }
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                if (!_isClosed)
+                {
+                    action();
+                }
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }))
+        {
+            tcs.TrySetResult();
+        }
+        return tcs.Task;
     }
 
     private void DispatchToUiThread(Action action)
@@ -178,8 +227,8 @@ public sealed partial class MainWindow : Window
                 _isSyncingUi = true;
                 try
                 {
-                    var nextTitle = _store.IsVaultLockedScreenActive ? string.Empty : _store.DraftTitle;
-                    var nextContent = _store.IsVaultLockedScreenActive ? string.Empty : _store.DraftContent;
+                    var nextTitle = IsContentProtected ? string.Empty : _store.DraftTitle;
+                    var nextContent = IsContentProtected ? string.Empty : _store.DraftContent;
                     if (!string.Equals(TitleTextBox.Text, nextTitle, StringComparison.Ordinal))
                     {
                         TitleTextBox.Text = nextTitle;
@@ -264,20 +313,29 @@ public sealed partial class MainWindow : Window
         InspectorColumn.Width = _layout.IsInspectorVisible ? new GridLength(280) : new GridLength(0);
     }
 
+    private bool IsContentProtected => IsAppLocked || _store.IsVaultLockedScreenActive;
+
     private void RefreshAllViews()
     {
         _isSyncingUi = true;
         try
         {
-            var isLocked = _store.IsVaultLockedScreenActive;
-            VaultLockedOverlay.Visibility = isLocked ? Visibility.Visible : Visibility.Collapsed;
+            var isAppLocked = IsAppLocked;
+            var isVaultLocked = !isAppLocked && _store.IsVaultLockedScreenActive;
+            var isLocked = IsContentProtected;
+            VaultLockedOverlay.Visibility = isVaultLocked ? Visibility.Visible : Visibility.Collapsed;
             WorkspaceContentGrid.Visibility = isLocked ? Visibility.Collapsed : Visibility.Visible;
             SearchBox.IsEnabled = !isLocked;
             NewNoteButton.IsEnabled = !isLocked;
             QuickCaptureButton.IsEnabled = !isLocked;
             NewFolderButton.IsEnabled = !isLocked;
+            CommandPaletteButton.IsEnabled = !isAppLocked;
+            SyncButton.IsEnabled = !isAppLocked;
+            ThemeStudioButton.IsEnabled = !isAppLocked;
+            SecurityCenterButton.IsEnabled = !isAppLocked;
+            LockWorkspaceButton.IsEnabled = !isAppLocked;
 
-            if (!isLocked)
+            if (!isVaultLocked)
             {
                 VaultUnlockPasswordBox.Password = string.Empty;
                 VaultUnlockErrorText.Text = string.Empty;
@@ -299,7 +357,7 @@ public sealed partial class MainWindow : Window
     {
         FoldersListView.Items.Clear();
         TagsListView.Items.Clear();
-        if (_store.IsVaultLockedScreenActive)
+        if (IsContentProtected)
         {
             return;
         }
@@ -318,7 +376,7 @@ public sealed partial class MainWindow : Window
     private void RefreshItemLists()
     {
         ItemsListView.Items.Clear();
-        if (_store.IsVaultLockedScreenActive)
+        if (IsContentProtected)
         {
             SearchHitsListView.Items.Clear();
             ItemsListView.Visibility = Visibility.Collapsed;
@@ -361,7 +419,7 @@ public sealed partial class MainWindow : Window
 
     private void RefreshSearchList()
     {
-        if (_store.IsVaultLockedScreenActive)
+        if (IsContentProtected)
         {
             SearchHitsListView.Items.Clear();
             ItemsListView.Visibility = Visibility.Collapsed;
@@ -382,7 +440,7 @@ public sealed partial class MainWindow : Window
 
     private void RefreshEditorAndInspector()
     {
-        if (_store.IsVaultLockedScreenActive)
+        if (IsContentProtected)
         {
             TitleTextBox.Text = string.Empty;
             ContentTextBox.Text = string.Empty;
@@ -454,7 +512,11 @@ public sealed partial class MainWindow : Window
 
     private void RefreshStatusChrome()
     {
-        if (_store.IsVaultLockedScreenActive)
+        if (IsAppLocked)
+        {
+            ScopeHeaderText.Text = "Locked";
+        }
+        else if (_store.IsVaultLockedScreenActive)
         {
             ScopeHeaderText.Text = "Vault Locked";
         }
@@ -496,6 +558,15 @@ public sealed partial class MainWindow : Window
     private void OnSyncClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("sync.trigger");
 
+    private void OnThemeStudioClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("app.theme_studio");
+
+    private void OnSecurityCenterClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("app.security_center");
+
+    private void OnLockWorkspaceClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("app.lock_workspace");
+
     private void OnSaveClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("item.save");
 
@@ -510,6 +581,14 @@ public sealed partial class MainWindow : Window
 
     private void OnUnlockVaultClick(object sender, RoutedEventArgs e)
     {
+        if (IsAppLocked)
+        {
+            VaultUnlockPasswordBox.Password = string.Empty;
+            VaultUnlockErrorText.Text = string.Empty;
+            VaultUnlockErrorText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
         var passphrase = VaultUnlockPasswordBox.Password;
         if (string.IsNullOrEmpty(passphrase))
         {
@@ -518,11 +597,16 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (_store.UnlockVault(passphrase))
+        var unlocked = _securityCoordinator is not null
+            ? _securityCoordinator.UnlockVaultWithPassphrase(passphrase)
+            : _store.UnlockVault(passphrase);
+
+        if (unlocked)
         {
             VaultUnlockPasswordBox.Password = string.Empty;
             VaultUnlockErrorText.Text = string.Empty;
             VaultUnlockErrorText.Visibility = Visibility.Collapsed;
+            RefreshAllViews();
         }
         else
         {
@@ -629,7 +713,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowCommandPaletteDialogAsync()
     {
-        if (_dialogOpen || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             _layout.CloseCommandPalette();
             return;
@@ -680,19 +764,21 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Primary
             };
 
+            _activeModalDialog = dialog;
             var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary && commandList.SelectedItem is CommandRow selected)
+            if (!IsAppLocked && result == ContentDialogResult.Primary && commandList.SelectedItem is CommandRow selected)
             {
                 selectedCommandId = selected.Entry.Id;
             }
         }
         finally
         {
+            _activeModalDialog = null;
             _layout.CloseCommandPalette();
             _dialogOpen = false;
         }
 
-        if (selectedCommandId is not null)
+        if (selectedCommandId is not null && !IsAppLocked)
         {
             DispatcherQueue.TryEnqueue(() => _dispatcher.Execute(selectedCommandId));
         }
@@ -700,7 +786,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowQuickCaptureDialogAsync()
     {
-        if (_dialogOpen || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             _layout.CloseQuickCapture();
             return;
@@ -740,14 +826,16 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Primary
             };
 
+            _activeModalDialog = dialog;
             var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary && kindCombo.SelectedItem is CaptureKindOption selectedKind)
+            if (!IsAppLocked && result == ContentDialogResult.Primary && kindCombo.SelectedItem is CaptureKindOption selectedKind)
             {
                 _dispatcher.SubmitQuickCapture(inputBox.Text, selectedKind.Kind);
             }
         }
         finally
         {
+            _activeModalDialog = null;
             _layout.CloseQuickCapture();
             _dialogOpen = false;
         }
@@ -755,7 +843,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowNewFolderDialogAsync()
     {
-        if (_dialogOpen || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             _layout.CloseNewFolderDialog();
             return;
@@ -777,14 +865,16 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Primary
             };
 
+            _activeModalDialog = dialog;
             var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(nameBox.Text))
+            if (!IsAppLocked && result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(nameBox.Text))
             {
                 _store.CreateFolder(nameBox.Text);
             }
         }
         finally
         {
+            _activeModalDialog = null;
             _layout.CloseNewFolderDialog();
             _dialogOpen = false;
         }

@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Typica.App.Security.LockScreenOverlay"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Visibility="Collapsed">
+
+    <Grid>
+        <Grid.Background>
+            <AcrylicBrush TintColor="#18181B" TintOpacity="0.92" />
+        </Grid.Background>
+
+        <Border
+            MaxWidth="420"
+            Padding="28"
+            CornerRadius="12"
+            HorizontalAlignment="Center"
+            VerticalAlignment="Center"
+            BorderThickness="1"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}">
+            <StackPanel Spacing="14">
+                <TextBlock
+                    Text="Typica Locked"
+                    FontSize="22"
+                    FontWeight="SemiBold"
+                    HorizontalAlignment="Center" />
+                <TextBlock
+                    x:Name="ReasonTextBlock"
+                    Text="Enter your local PIN or verify with Windows Hello to unlock."
+                    TextWrapping="Wrap"
+                    TextAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                <PasswordBox
+                    x:Name="PinPasswordBox"
+                    Header="Local PIN"
+                    PlaceholderText="Enter PIN"
+                    KeyDown="OnPinBoxKeyDown" />
+
+                <TextBlock
+                    x:Name="CooldownTextBlock"
+                    Visibility="Collapsed"
+                    TextWrapping="Wrap"
+                    FontWeight="SemiBold"
+                    Foreground="#DC2626" />
+
+                <TextBlock
+                    x:Name="StatusTextBlock"
+                    Visibility="Collapsed"
+                    TextWrapping="Wrap"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+
+                <Button
+                    x:Name="UnlockWithPinButton"
+                    HorizontalAlignment="Stretch"
+                    Style="{ThemeResource AccentButtonStyle}"
+                    Content="Unlock with PIN"
+                    Click="OnUnlockWithPinClick" />
+
+                <Button
+                    x:Name="UnlockWithHelloButton"
+                    HorizontalAlignment="Stretch"
+                    Content="Unlock with Windows Hello"
+                    Click="OnUnlockWithHelloClick" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>
