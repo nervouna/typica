@@ -66,7 +66,16 @@ public enum ShareExtensionItemLoader {
 
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
            !provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            if let url = await loadURL(from: provider, typeIdentifier: UTType.url.identifier),
+            var skipURLForMultilineText = false
+            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+               let plainText = await loadText(from: provider, typeIdentifier: UTType.plainText.identifier) {
+                let trimmed = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.contains(where: \.isWhitespace) {
+                    skipURLForMultilineText = true
+                }
+            }
+            if !skipURLForMultilineText,
+               let url = await loadURL(from: provider, typeIdentifier: UTType.url.identifier),
                url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https" {
                 return .url(url, title: titleHint, notes: bodyHint)
             }
@@ -89,7 +98,7 @@ public enum ShareExtensionItemLoader {
                 if let url = URL(string: trimmed),
                    let scheme = url.scheme?.lowercased(),
                    (scheme == "http" || scheme == "https"),
-                   !trimmed.contains("\n") {
+                   !trimmed.contains(where: \.isWhitespace) {
                     return .url(url, title: titleHint, notes: bodyHint)
                 }
                 return .text(text, title: titleHint)
@@ -143,15 +152,20 @@ public enum ShareExtensionItemLoader {
     private static func loadURL(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {
         await withCheckedContinuation { continuation in
             provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+                let candidate: URL?
                 if let url = item as? URL {
-                    continuation.resume(returning: url)
-                } else if let str = item as? String, let url = URL(string: str) {
-                    continuation.resume(returning: url)
-                } else if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    continuation.resume(returning: url)
+                    candidate = url
+                } else if let str = item as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    candidate = trimmed.contains(where: \.isWhitespace) ? nil : URL(string: trimmed)
+                } else if let data = item as? Data,
+                          let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !str.contains(where: \.isWhitespace) {
+                    candidate = URL(dataRepresentation: Data(str.utf8), relativeTo: nil)
                 } else {
-                    continuation.resume(returning: nil)
+                    candidate = nil
                 }
+                continuation.resume(returning: candidate)
             }
         }
     }

@@ -66,21 +66,33 @@ jobs:
         run: node --test scripts/tests/e2e-http-mcp-shares.test.mjs
 
   apple-native:
-    name: Apple Native (macOS)
+    name: Apple Native (macOS & iOS Simulator)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Build Rust FFI and run Swift tests if present
+      - name: Install iOS Rust targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Build multi-platform Rust FFI and run macOS Swift tests
         run: |
           if [ -f apple/Package.swift ]; then
-            sh apple/scripts/build-rust-ffi.sh
+            TYPICA_FFI_INCLUDE_IOS=1 sh apple/scripts/build-rust-ffi.sh
+            test -d apple/Generated/TypicaFFI.xcframework/macos-arm64
+            test -d apple/Generated/TypicaFFI.xcframework/ios-arm64
+            test -d apple/Generated/TypicaFFI.xcframework/ios-arm64-simulator
             cd apple
             swift test
           else
             echo "apple/ not initialized yet"
+          fi
+      - name: Build Apple targets and tests for iOS / iPadOS Simulator
+        run: |
+          if [ -f apple/Package.swift ]; then
+            cd apple
+            xcodebuild build -scheme Typica-Package -destination 'generic/platform=iOS Simulator' ARCHS=arm64
+            xcodebuild build-for-testing -scheme Typica-Package -destination 'generic/platform=iOS Simulator' ARCHS=arm64
           fi
       - name: Enforce Apple cold-start benchmark
         run: node scripts/check-benchmarks.mjs --platform apple

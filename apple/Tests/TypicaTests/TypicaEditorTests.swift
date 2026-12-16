@@ -1573,4 +1573,25 @@ final class TypicaEditorTests: XCTestCase {
         )
         #endif
     }
+
+    #if canImport(UIKit)
+    func testIOSTextKit2ContainerAndTextViewEditing() {
+        let initial = "# iOS Heading\n\nBody text"
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: initial,
+            theme: .fallbackLight,
+            keymapMode: .vim
+        )
+        let textView = container.textView
+        XCTAssertEqual(textView.bufferText, initial)
+        XCTAssertNil(textView.markedNSRange())
+
+        textView.selectedUTF16Range = NSRange(location: 999, length: 50)
+        XCTAssertEqual(textView.selectedUTF16Range, NSRange(location: (initial as NSString).length, length: 0))
+
+        let targetRange = (initial as NSString).range(of: "Body")
+        textView.replaceUTF16Range(targetRange, with: "Updated")
+        XCTAssertEqual(textView.bufferText, "# iOS Heading\n\nUpdated text")
+    }
+    #endif
 }

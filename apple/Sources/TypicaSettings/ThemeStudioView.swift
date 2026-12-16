@@ -43,44 +43,81 @@ public struct ThemeStudioView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 520, idealWidth: 920, minHeight: 480, idealHeight: 680)
+        #endif
         .background(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.bgPrimary))
     }
 
     private var headerBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Theme & Typography Studio")
-                    .font(.headline)
-                    .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.fgPrimary))
-                Text("Active: \(viewModel.resolvedPreviewTheme.name) (\(viewModel.resolvedPreviewTheme.id))")
-                    .font(.caption)
-                    .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.fgMuted))
-            }
-
-            Spacer()
-
-            Picker("Section", selection: $selectedSection) {
-                ForEach(StudioSection.allCases) { section in
-                    Text(section.rawValue).tag(section)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Theme & Typography Studio")
+                        .font(.headline)
+                        .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.fgPrimary))
+                    Text("Active: \(viewModel.resolvedPreviewTheme.name) (\(viewModel.resolvedPreviewTheme.id))")
+                        .font(.caption)
+                        .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.fgMuted))
                 }
-            }
-            .pickerStyle(.segmented)
-            .frame(maxWidth: 320)
 
-            Button("Reset") {
-                viewModel.resetDraftToCurrentStoreTheme()
-            }
-            .buttonStyle(.bordered)
+                Spacer()
 
-            Button("Save & Sync") {
-                do {
-                    try viewModel.saveAndApplyCustomTheme()
-                } catch {
-                    viewModel.validationError = error.localizedDescription
+                Picker("Section", selection: $selectedSection) {
+                    ForEach(StudioSection.allCases) { section in
+                        Text(section.rawValue).tag(section)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 320)
+
+                Button("Reset") {
+                    viewModel.resetDraftToCurrentStoreTheme()
+                }
+                .buttonStyle(.bordered)
+
+                Button("Save & Sync") {
+                    do {
+                        try viewModel.saveAndApplyCustomTheme()
+                    } catch {
+                        viewModel.validationError = error.localizedDescription
+                    }
+                }
+                .buttonStyle(.borderedProminent)
             }
-            .buttonStyle(.borderedProminent)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Theme & Typography Studio")
+                            .font(.headline)
+                            .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.fgPrimary))
+                        Text("Active: \(viewModel.resolvedPreviewTheme.name) (\(viewModel.resolvedPreviewTheme.id))")
+                            .font(.caption)
+                            .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.fgMuted))
+                    }
+                    Spacer()
+                    Button("Reset") {
+                        viewModel.resetDraftToCurrentStoreTheme()
+                    }
+                    .buttonStyle(.bordered)
+                    Button("Save & Sync") {
+                        do {
+                            try viewModel.saveAndApplyCustomTheme()
+                        } catch {
+                            viewModel.validationError = error.localizedDescription
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                Picker("Section", selection: $selectedSection) {
+                    ForEach(StudioSection.allCases) { section in
+                        Text(section.rawValue).tag(section)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
