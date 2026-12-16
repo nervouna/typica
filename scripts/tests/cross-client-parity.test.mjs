@@ -21,6 +21,8 @@ function listFilesWithExt(relDir, exts) {
         entry.name === "build" ||
         entry.name === ".build" ||
         entry.name === ".gradle" ||
+        entry.name === "bin" ||
+        entry.name === "obj" ||
         entry.name === "Generated"
       ) {
         continue;
@@ -77,6 +79,28 @@ function extractKotlinJsonMapKeys(content, marker) {
   const endIdx = content.indexOf("\n        )", mapIdx);
   const block = endIdx === -1 ? content.slice(mapIdx, mapIdx + 3000) : content.slice(mapIdx, endIdx);
   return Array.from(block.matchAll(/"([A-Za-z0-9_]+)"\s+to\s+JsonValue\./g), (hit) => hit[1]);
+}
+
+function extractCSharpHashSet(content, symbolName) {
+  const re = new RegExp(`${symbolName}\\s*\\{[^}]*\\}\\s*=\\s*new\\s+HashSet<string>\\([^)]*\\)\\s*\\{([\\s\\S]*?)\\};`);
+  const m = content.match(re);
+  assert.ok(m, `Missing C# HashSet ${symbolName}`);
+  return Array.from(m[1].matchAll(/"([^"]+)"/g), (hit) => hit[1]);
+}
+
+function extractCSharpJsonPropertyNames(content, className) {
+  const start = content.indexOf(`class ${className}`);
+  assert.notEqual(start, -1, `Missing C# class ${className}`);
+  const nextClass = content.indexOf("\npublic sealed class ", start + 1);
+  const block = nextClass === -1 ? content.slice(start) : content.slice(start, nextClass);
+  return Array.from(block.matchAll(/\[JsonPropertyName\("([^"]+)"\)\]/g), (hit) => hit[1]);
+}
+
+function extractCSharpConstNumber(content, constName) {
+  const re = new RegExp(`public const (?:double|uint)\\s+${constName}\\s*=\\s*([0-9.-]+)u?;`);
+  const m = content.match(re);
+  assert.ok(m, `Missing C# constant ${constName}`);
+  return Number(m[1]);
 }
 
 export function parseOpenApiSpec(yamlText) {
@@ -276,10 +300,99 @@ export function verifyThemeParity(inputs) {
       `linux ThemeStudioDraft missing typography token ${token}`
     );
   }
+
+  const windowsPresets = extractCSharpHashSet(inputs.windowsThemeMetadata, "BuiltinPresetIds");
+  assert.deepEqual(new Set(windowsPresets), new Set(expectedPresets), "windows BuiltinPresetIds must match theme-schema.json");
+  assert.ok(
+    inputs.windowsThemeService.includes("TypicaWorkspaceBridge.BuiltinThemePresets()"),
+    "windows ThemeStudioService must load BuiltinThemePresets from TypicaWorkspaceBridge"
+  );
+
+  const windowsAppearances = extractCSharpHashSet(inputs.windowsThemeMetadata, "Appearances");
+  assert.deepEqual(new Set(windowsAppearances), new Set(expectedAppearances), "windows Appearances must match theme-schema.json");
+
+  const windowsSemanticCatalog = extractCSharpHashSet(inputs.windowsThemeMetadata, "SemanticTokenNames");
+  assert.deepEqual(new Set(windowsSemanticCatalog), new Set(expectedSemantic), "windows SemanticTokenNames must match theme-schema.json");
+  const windowsSemanticProps = extractCSharpJsonPropertyNames(inputs.windowsThemeModels, "MutableSemanticColors");
+  assert.deepEqual(new Set(windowsSemanticProps), new Set(expectedSemantic), "windows MutableSemanticColors JSON keys must match theme-schema.json");
+
+  const windowsSyntaxCatalog = extractCSharpHashSet(inputs.windowsThemeMetadata, "SyntaxTokenNames");
+  assert.deepEqual(new Set(windowsSyntaxCatalog), new Set(expectedSyntax), "windows SyntaxTokenNames must match theme-schema.json");
+  const windowsSyntaxProps = extractCSharpJsonPropertyNames(inputs.windowsThemeModels, "MutableSyntaxColors");
+  assert.deepEqual(new Set(windowsSyntaxProps), new Set(expectedSyntax), "windows MutableSyntaxColors JSON keys must match theme-schema.json");
+
+  const windowsTypoCatalog = extractCSharpHashSet(inputs.windowsThemeMetadata, "TypographyTokenNames");
+  assert.deepEqual(new Set(windowsTypoCatalog), new Set(expectedTypography), "windows TypographyTokenNames must match theme-schema.json");
+  const windowsTypoProps = extractCSharpJsonPropertyNames(inputs.windowsThemeModels, "MutableTypographyTokens");
+  assert.deepEqual(new Set(windowsTypoProps), new Set(expectedTypography), "windows MutableTypographyTokens JSON keys must match theme-schema.json");
+
+  for (const token of expectedSemantic) {
+    const pascal = token[0].toUpperCase() + token.slice(1);
+    assert.ok(
+      inputs.windowsThemeResourceManager.includes(`tokens.${pascal}`),
+      `windows WinUiThemeResourceManager missing semantic token ${token}`
+    );
+  }
+  for (const token of expectedSyntax) {
+    const pascal = token[0].toUpperCase() + token.slice(1);
+    assert.ok(
+      inputs.windowsThemeResourceManager.includes(`syntax.${pascal}`),
+      `windows WinUiThemeResourceManager missing syntax token ${token}`
+    );
+  }
+  for (const token of expectedTypography) {
+    const pascal = token[0].toUpperCase() + token.slice(1);
+    assert.ok(
+      inputs.windowsThemeResourceManager.includes(`typo.${pascal}`),
+      `windows WinUiThemeResourceManager missing typography token ${token}`
+    );
+  }
+
+  assert.equal(extractCSharpConstNumber(inputs.windowsThemeMetadata, "MinFontSize"), typoProps.fontSize.minimum);
+  assert.equal(extractCSharpConstNumber(inputs.windowsThemeMetadata, "MaxFontSize"), typoProps.fontSize.maximum);
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MinLineHeightMultiple"),
+    typoProps.lineHeightMultiple.minimum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MaxLineHeightMultiple"),
+    typoProps.lineHeightMultiple.maximum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MinParagraphSpacing"),
+    typoProps.paragraphSpacing.minimum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MaxParagraphSpacing"),
+    typoProps.paragraphSpacing.maximum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MinLetterSpacing"),
+    typoProps.letterSpacing.minimum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MaxLetterSpacing"),
+    typoProps.letterSpacing.maximum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MinMaxLineWidthChars"),
+    typoProps.maxLineWidthChars.minimum
+  );
+  assert.equal(
+    extractCSharpConstNumber(inputs.windowsThemeMetadata, "MaxMaxLineWidthChars"),
+    typoProps.maxLineWidthChars.maximum
+  );
 }
 
-const CONFIG_ENTRY_KEYS = new Set(["editor.keymap_mode", "sync.endpoint"]);
-const UI_ONLY_APP_COMMANDS = new Set(["app.auth", "app.lock_app"]);
+const CONFIG_ENTRY_KEYS = new Set(["editor.keymap_mode", "sync.endpoint", "sync.device_id"]);
+const UI_ONLY_APP_COMMANDS = new Set([
+  "app.auth",
+  "app.lock_app",
+  "item.quick_capture",
+  "app.theme_studio",
+  "app.security_center",
+  "app.lock_workspace",
+]);
 
 export function verifyKeymapParity(inputs) {
   const schema = inputs.keymapSchema;
@@ -308,6 +421,10 @@ export function verifyKeymapParity(inputs) {
       inputs.linuxApp.includes(`"keymap:${mode}"`),
       `linux app.rs sidebar must include keymap:${mode}`
     );
+    assert.ok(
+      inputs.windowsMarkdownEditor.includes(`FfiKeymapMode.${pascal}`),
+      `windows MarkdownEditorControl must support FfiKeymapMode.${pascal}`
+    );
   }
 
   for (const vmode of expectedVimModes) {
@@ -323,12 +440,25 @@ export function verifyKeymapParity(inputs) {
       new RegExp(`pub enum FfiVimMode[\\s\\S]*?\\b${pascal}\\b`).test(inputs.coreFfiKeymap),
       `core FfiVimMode must include ${pascal}`
     );
+    if (vmode === "command") {
+      assert.ok(
+        inputs.windowsEditingCommands.includes('"vim.enter_command"') &&
+          inputs.windowsEditingCommands.includes('"vim.ex_command"'),
+        "windows TypicaEditingCommands must handle Vim command mode"
+      );
+    } else {
+      assert.ok(
+        inputs.windowsEditingCommands.includes(`FfiVimMode.${pascal}`),
+        `windows TypicaEditingCommands must handle FfiVimMode.${pascal}`
+      );
+    }
   }
 
   for (const [clientName, fileMap] of [
     ["apple", inputs.appleSources],
     ["android", inputs.androidSources],
     ["linux", inputs.linuxSources],
+    ["windows", inputs.windowsSources],
   ]) {
     for (const [relPath, content] of Object.entries(fileMap)) {
       for (const m of content.matchAll(/"((?:nav|item|sync|app|editor|vim|emacs)\.[a-z0-9_]+)"/g)) {
@@ -375,19 +505,35 @@ export function verifyKeymapParity(inputs) {
       inputs.linuxApp.includes(`CommandId::${rustVariant}`),
       `linux app.rs missing shared command CommandId::${rustVariant}`
     );
+    assert.ok(
+      inputs.windowsDispatcher.includes(`"${cmdId}"`),
+      `windows WorkspaceCommandDispatcher missing shared command ${cmdId}`
+    );
   }
 
   assert.ok(inputs.appleDispatcher.includes("guard !store.isAppLocked"), "apple dispatcher must enforce app lock gate");
   assert.ok(inputs.androidWorkspaceState.includes("if (_uiState.value.isAppLocked)"), "android dispatcher must enforce app lock gate");
   assert.ok(inputs.linuxApp.includes("is_app_locked()"), "linux app must enforce app lock gate");
+  assert.ok(inputs.windowsDispatcher.includes("_isAppLocked?.Invoke() == true"), "windows dispatcher must enforce app lock gate");
+  assert.ok(
+    inputs.windowsWorkspaceBridge.includes("ListKeymapCommands()") &&
+      inputs.windowsWorkspaceBridge.includes("FfiKeymapEngine.New(mode)"),
+    "windows TypicaWorkspaceBridge must expose ListKeymapCommands and FfiKeymapEngine"
+  );
 }
 
 function assertLoopbackAllowlistParity(content, label) {
   for (const host of ["localhost", "127.0.0.1", "::1", "[::1]"]) {
     assert.ok(content.includes(`"${host}"`), `${label} must include loopback host "${host}"`);
   }
-  assert.ok(content.includes('"https"'), `${label} must explicitly allow https scheme`);
-  assert.ok(content.includes('"http"'), `${label} must explicitly handle http scheme`);
+  assert.ok(
+    content.includes('"https"') || content.includes("Uri.UriSchemeHttps"),
+    `${label} must explicitly allow https scheme`
+  );
+  assert.ok(
+    content.includes('"http"') || content.includes("Uri.UriSchemeHttp"),
+    `${label} must explicitly handle http scheme`
+  );
 }
 
 function extractSwiftSendJsonCalls(content) {
@@ -425,6 +571,16 @@ function extractLinuxAuthCalls(content) {
     const bearerAuthMatch = body.match(/\.bearer_auth\(token\)/);
     const tokenExpr = sendMatch ? sendMatch[1].trim() : bearerAuthMatch ? "Some(token)" : "unknown";
     calls.push({ path: urlMatch[1], method: methodMatch[1], tokenExpr });
+  }
+  return calls;
+}
+
+function extractWindowsSendJsonCalls(content) {
+  const calls = [];
+  const re = /(?:SendJsonAsync<[^>]+>|SendEmptyAsync)\(\s*HttpMethod\.(Get|Post|Put|Patch|Delete),\s*\$"\{baseUrl\}(\/v1\/[^"]+)",\s*(?:bearerToken:\s*)?([^,\n)]+)/g;
+  for (const m of content.matchAll(re)) {
+    const rawPath = m[2].replace(/\{Uri\.EscapeDataString\([^}]+\)\}/g, "{id}");
+    calls.push({ path: rawPath, method: m[1].toUpperCase(), tokenExpr: m[3].trim() });
   }
   return calls;
 }
@@ -504,6 +660,18 @@ export function verifyOpenApiParity(inputs) {
     }
   }
 
+  const windowsCalls = extractWindowsSendJsonCalls(inputs.windowsAuthClient);
+  assert.ok(windowsCalls.length >= 10, "windows auth client must expose full OpenAPI auth operations");
+  for (const call of windowsCalls) {
+    const op = operations.get(`${call.method} ${call.path}`);
+    assert.ok(op, `windows auth client calls unknown OpenAPI endpoint ${call.method} ${call.path}`);
+    if (op.security.length === 0) {
+      assert.equal(call.tokenExpr, "null", `windows ${call.method} ${call.path} is public and must pass null token`);
+    } else {
+      assert.notEqual(call.tokenExpr, "null", `windows ${call.method} ${call.path} requires bearerAuth token`);
+    }
+  }
+
   assert.ok(
     inputs.appleShareCoordinator.includes("v1/blobs/presign") &&
       inputs.appleShareCoordinator.includes("v1/blobs/upload/") &&
@@ -523,10 +691,40 @@ export function verifyOpenApiParity(inputs) {
       inputs.coreSyncClient.includes("self.same_origin(&target)"),
     "core SyncHttpClient must call OpenAPI blob endpoints and guard Bearer header with same_origin"
   );
+  assert.ok(
+    inputs.windowsShareUploader.includes("v1/blobs/presign") &&
+      inputs.windowsShareUploader.includes("v1/blobs/upload/") &&
+      inputs.windowsShareUploader.includes("v1/blobs/commit"),
+    "windows ShareBackgroundUploader must call OpenAPI blob endpoints"
+  );
+
+  const getConfigOp = operations.get("GET /v1/config/{key}");
+  const putConfigOp = operations.get("PUT /v1/config/{key}");
+  assert.ok(getConfigOp && getConfigOp.security.includes("bearerAuth"), "GET /v1/config/{key} must require bearerAuth");
+  assert.ok(putConfigOp && putConfigOp.security.includes("bearerAuth"), "PUT /v1/config/{key} must require bearerAuth");
+  assert.ok(
+    inputs.windowsThemeConfigClient.includes("/v1/config/") &&
+      inputs.windowsThemeConfigClient.includes("HttpMethod.Get") &&
+      inputs.windowsThemeConfigClient.includes("HttpMethod.Put") &&
+      inputs.windowsThemeConfigClient.includes('new AuthenticationHeaderValue("Bearer"'),
+    "windows ThemeConfigSyncClient must call /v1/config/{key} with Bearer authorization"
+  );
 
   assertLoopbackAllowlistParity(inputs.appleAppEnvironment, "apple TypicaEndpointValidator");
   assertLoopbackAllowlistParity(inputs.androidEndpointValidator, "android EndpointValidator");
   assertLoopbackAllowlistParity(inputs.linuxAuth, "linux EndpointValidator");
+  assertLoopbackAllowlistParity(inputs.windowsEndpointValidator, "windows EndpointValidator");
+
+  assert.ok(
+    inputs.windowsEndpointValidator.includes("!IsLoopbackHost(uri.Host)") &&
+      inputs.windowsEndpointValidator.includes("uri.UserInfo") &&
+      inputs.windowsEndpointValidator.includes("uri.Query") &&
+      inputs.windowsEndpointValidator.includes("uri.Fragment") &&
+      inputs.windowsEndpointValidator.includes('"/v1/sync/ws"') &&
+      inputs.windowsEndpointValidator.includes('"wss"') &&
+      inputs.windowsEndpointValidator.includes('"ws"'),
+    "windows EndpointValidator must enforce HTTPS/loopback/ws security rules"
+  );
 
   assert.ok(
     inputs.appleAuthClient.includes("TypicaEndpointValidator.normalizedEndpointURL"),
@@ -543,6 +741,15 @@ export function verifyOpenApiParity(inputs) {
       inputs.linuxWorkspace.includes("EndpointValidator::normalize"),
     "linux auth and workspace sync must validate endpoints via EndpointValidator"
   );
+  assert.ok(
+    inputs.windowsAuthClient.includes("EndpointValidator.NormalizeOrThrow") &&
+      inputs.windowsShareUploader.includes("EndpointValidator.NormalizeOrThrow") &&
+      inputs.windowsThemeConfigClient.includes("EndpointValidator.NormalizeOrThrow") &&
+      inputs.windowsSyncCoordinator.includes("EndpointValidator.NormalizeOrThrow") &&
+      inputs.windowsSyncCoordinator.includes("EndpointValidator.BuildWebSocketUri") &&
+      inputs.windowsWorkspaceBridge.includes("EndpointValidator.NormalizeOrThrow"),
+    "windows auth, config sync, share uploader, and sync clients must validate endpoints via EndpointValidator"
+  );
 }
 
 function loadActualRepoInputs() {
@@ -554,6 +761,9 @@ function loadActualRepoInputs() {
   );
   const linuxSources = Object.fromEntries(
     listFilesWithExt("linux/crates", new Set([".rs"])).map((p) => [p, readRepoFile(p)])
+  );
+  const windowsSources = Object.fromEntries(
+    listFilesWithExt("windows/src", new Set([".cs"])).map((p) => [p, readRepoFile(p)])
   );
 
   return {
@@ -583,21 +793,35 @@ function loadActualRepoInputs() {
     linuxApp: readRepoFile("linux/crates/typica-linux-app/src/app.rs"),
     linuxAuth: readRepoFile("linux/crates/typica-linux-core/src/auth.rs"),
     linuxWorkspace: readRepoFile("linux/crates/typica-linux-core/src/workspace.rs"),
+    windowsThemeMetadata: readRepoFile("windows/src/Typica.Core/Theme/ThemeSchemaMetadata.cs"),
+    windowsThemeModels: readRepoFile("windows/src/Typica.Core/Theme/ThemeStudioModels.cs"),
+    windowsThemeService: readRepoFile("windows/src/Typica.Core/Theme/ThemeStudioService.cs"),
+    windowsThemeResourceManager: readRepoFile("windows/src/Typica.App/Theme/WinUiThemeResourceManager.cs"),
+    windowsDispatcher: readRepoFile("windows/src/Typica.Core/WorkspaceCommandDispatcher.cs"),
+    windowsMarkdownEditor: readRepoFile("windows/src/Typica.App/Editor/MarkdownEditorControl.cs"),
+    windowsEditingCommands: readRepoFile("windows/src/Typica.Core/Editor/TypicaEditingCommands.cs"),
+    windowsWorkspaceBridge: readRepoFile("windows/src/Typica.Core/TypicaWorkspaceBridge.cs"),
+    windowsAuthClient: readRepoFile("windows/src/Typica.Core/Security/AuthModelsAndClient.cs"),
+    windowsEndpointValidator: readRepoFile("windows/src/Typica.Core/EndpointValidator.cs"),
+    windowsShareUploader: readRepoFile("windows/src/Typica.Core/Share/ShareBackgroundUploader.cs"),
+    windowsThemeConfigClient: readRepoFile("windows/src/Typica.Core/Theme/ThemeConfigSyncClient.cs"),
+    windowsSyncCoordinator: readRepoFile("windows/src/Typica.Core/SyncHubCoordinator.cs"),
     appleSources,
     androidSources,
     linuxSources,
+    windowsSources,
   };
 }
 
-test("theme-schema.json presets and tokens match across core, apple, android, and linux", () => {
+test("theme-schema.json presets and tokens match across core, apple, android, linux, and windows", () => {
   verifyThemeParity(loadActualRepoInputs());
 });
 
-test("keymap-schema.json command IDs and modes match across core, apple, android, and linux", () => {
+test("keymap-schema.json command IDs and modes match across core, apple, android, linux, and windows", () => {
   verifyKeymapParity(loadActualRepoInputs());
 });
 
-test("openapi.yaml endpoints and security rules match across core, apple, android, and linux", () => {
+test("openapi.yaml endpoints and security rules match across core, apple, android, linux, and windows", () => {
   verifyOpenApiParity(loadActualRepoInputs());
 });
 
@@ -619,6 +843,13 @@ test("parity verifiers fail when intentional mismatches are introduced", () => {
   }, /linux sidebar theme presets/);
 
   assert.throws(() => {
+    verifyThemeParity({
+      ...base,
+      windowsThemeMetadata: base.windowsThemeMetadata.replace('"high-contrast"', '"solarized"'),
+    });
+  }, /BuiltinPresetIds/);
+
+  assert.throws(() => {
     verifyKeymapParity({
       ...base,
       androidSources: {
@@ -636,6 +867,23 @@ test("parity verifiers fail when intentional mismatches are introduced", () => {
   }, /NavToggleSidebar/);
 
   assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsSources: {
+        ...base.windowsSources,
+        "windows/src/Typica.Core/Fake.cs": 'const string bad = "vim.nonexistent_command";',
+      },
+    });
+  }, /unknown command ID/);
+
+  assert.throws(() => {
+    verifyKeymapParity({
+      ...base,
+      windowsDispatcher: base.windowsDispatcher.replace('case "nav.toggle_inspector":', 'case "nav.back":'),
+    });
+  }, /nav\.toggle_inspector/);
+
+  assert.throws(() => {
     verifyOpenApiParity({
       ...base,
       androidAuthClient: base.androidAuthClient.replace(
@@ -649,6 +897,23 @@ test("parity verifiers fail when intentional mismatches are introduced", () => {
     verifyOpenApiParity({
       ...base,
       linuxAuth: base.linuxAuth.replace('"[::1]"', '"10.0.0.1"'),
+    });
+  }, /loopback host/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      windowsAuthClient: base.windowsAuthClient.replace(
+        '            $"{baseUrl}/v1/auth/login/password",\n            bearerToken: null,',
+        '            $"{baseUrl}/v1/auth/login/password",\n            bearerToken: "leaked_token",'
+      ),
+    });
+  }, /public and must pass null token/);
+
+  assert.throws(() => {
+    verifyOpenApiParity({
+      ...base,
+      windowsEndpointValidator: base.windowsEndpointValidator.replace('"[::1]"', '"10.0.0.1"'),
     });
   }, /loopback host/);
 });
