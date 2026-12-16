@@ -97,8 +97,8 @@ private class FakeAuthHttpTransport(
 private class FakePasskeyAuthorizer : PasskeyAuthorizer {
     var lastCreateRequestJson: String? = null
     var lastGetRequestJson: String? = null
-    var createResult: Result<String> = Result.failure(AuthFlowException.PasskeyCancelled)
-    var getResult: Result<String> = Result.failure(AuthFlowException.PasskeyCancelled)
+    var createResult: Result<String> = Result.failure(AuthFlowException.PasskeyCancelled())
+    var getResult: Result<String> = Result.failure(AuthFlowException.PasskeyCancelled())
 
     override suspend fun createPasskey(requestJson: String): String {
         lastCreateRequestJson = requestJson
