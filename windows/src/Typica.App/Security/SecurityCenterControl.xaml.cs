@@ -16,11 +16,46 @@ public sealed partial class SecurityCenterControl : UserControl
         RefreshSummary();
     }
 
+    public event EventHandler? LockWorkspaceRequested;
+
+    public void ClearSensitiveState()
+    {
+        ClearSensitiveInputs();
+        CreatedTokenSecretBox.Text = string.Empty;
+        TokensListView.Items.Clear();
+        SecurityFeedbackText.Text = string.Empty;
+    }
+
+    private void ClearSensitiveInputs()
+    {
+        PasswordInputBox.Password = string.Empty;
+        ManualPatBox.Password = string.Empty;
+        NewPinBox.Password = string.Empty;
+        ConfirmPinBox.Password = string.Empty;
+        VaultPassphraseBox.Password = string.Empty;
+        RecoveryKeyBox.Text = string.Empty;
+        RotatedVaultPassphraseBox.Password = string.Empty;
+    }
+
     private void RefreshSummary()
     {
         _isBinding = true;
         try
         {
+            if (_coordinator.IsAppLocked)
+            {
+                ClearSensitiveInputs();
+                CreatedTokenSecretBox.Text = string.Empty;
+                TokensListView.Items.Clear();
+                EndpointTextBox.Text = string.Empty;
+                SessionStatusText.Text = "Workspace locked.";
+                LockStatusText.Text = _coordinator.PinConfigured
+                    ? $"Local PIN configured. Failed attempts: {_coordinator.PinFailedAttempts}, lockout: {_coordinator.PinLockoutRemainingSeconds}s."
+                    : "Local PIN is not configured.";
+                VaultStatusText.Text = "Privacy Vault locked.";
+                return;
+            }
+
             EndpointTextBox.Text = _coordinator.EndpointUrl ?? string.Empty;
             SessionStatusText.Text = _coordinator.IsSignedIn
                 ? $"Signed in to {_coordinator.EndpointUrl}"
@@ -41,10 +76,7 @@ public sealed partial class SecurityCenterControl : UserControl
                 TokensListView.Items.Add(new TokenListItem(tok.Id, $"{tok.Name} [{tok.TokenType}] ({scopeSummary})"));
             }
 
-            if (!string.IsNullOrEmpty(_coordinator.LastCreatedRawToken))
-            {
-                CreatedTokenSecretBox.Text = _coordinator.LastCreatedRawToken;
-            }
+            CreatedTokenSecretBox.Text = _coordinator.LastCreatedRawToken ?? string.Empty;
         }
         finally
         {
@@ -52,8 +84,25 @@ public sealed partial class SecurityCenterControl : UserControl
         }
     }
 
+    private bool EnsureUnlockedForAction()
+    {
+        if (!_coordinator.IsAppLocked)
+        {
+            return true;
+        }
+
+        ClearSensitiveState();
+        RefreshSummary();
+        SecurityFeedbackText.Text = "Workspace is locked. Unlock Typica before performing security actions.";
+        return false;
+    }
+
     private async void OnPasswordLoginClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             var res = await _coordinator.LoginWithPasswordAsync(
@@ -72,6 +121,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnPasskeyLoginClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             var res = await _coordinator.LoginWithPasskeyAsync(EndpointTextBox.Text);
@@ -86,6 +139,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnRegisterPasskeyClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             var res = await _coordinator.RegisterPasskeyAsync("Windows Hello");
@@ -100,9 +157,14 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnLogoutClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             await _coordinator.LogoutAsync();
+            ClearSensitiveState();
             RefreshSummary();
             SecurityFeedbackText.Text = "Signed out and cleared local bearer credential.";
         }
@@ -114,6 +176,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private void OnConfigureManualPatClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             _coordinator.ConfigureManualPat(EndpointTextBox.Text, ManualPatBox.Password);
@@ -129,6 +195,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnCreateScopedTokenClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             var tokenType = TokenTypeCombo.SelectedIndex == 0 ? AuthTokenType.Pat : AuthTokenType.Mcp;
@@ -151,7 +221,7 @@ public sealed partial class SecurityCenterControl : UserControl
                 folderScope,
                 expiresSeconds);
             RefreshSummary();
-            CreatedTokenSecretBox.Text = created.Token;
+            CreatedTokenSecretBox.Text = _coordinator.IsAppLocked ? string.Empty : created.Token;
             SecurityFeedbackText.Text = $"Created {created.TokenType} token '{created.Name}'.";
         }
         catch (Exception ex)
@@ -162,6 +232,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnRefreshTokensClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             await _coordinator.RefreshTokensAsync();
@@ -176,6 +250,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnRevokeSelectedTokenClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         if (TokensListView.SelectedItem is not TokenListItem item)
         {
             SecurityFeedbackText.Text = "Select a token to revoke.";
@@ -196,6 +274,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private void OnSetPinClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             _coordinator.SetLocalPin(NewPinBox.Password, ConfirmPinBox.Password);
@@ -212,9 +294,11 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private void OnLockWorkspaceClick(object sender, RoutedEventArgs e)
     {
+        ClearSensitiveState();
         _coordinator.LockWorkspace(LockReason.UserInitiated);
         RefreshSummary();
         SecurityFeedbackText.Text = "Workspace locked.";
+        LockWorkspaceRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnIdleTimeoutChanged(object sender, SelectionChangedEventArgs e)
@@ -223,13 +307,24 @@ public sealed partial class SecurityCenterControl : UserControl
         {
             return;
         }
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
 
         if (int.TryParse(raw, out var minutes))
         {
-            _coordinator.ConfigureIdleLockTimeout(minutes > 0 ? TimeSpan.FromMinutes(minutes) : null);
-            SecurityFeedbackText.Text = minutes > 0
-                ? $"Idle auto-lock set to {minutes} minute(s)."
-                : "Idle auto-lock disabled.";
+            try
+            {
+                _coordinator.ConfigureIdleLockTimeout(minutes > 0 ? TimeSpan.FromMinutes(minutes) : null);
+                SecurityFeedbackText.Text = minutes > 0
+                    ? $"Idle auto-lock set to {minutes} minute(s)."
+                    : "Idle auto-lock disabled.";
+            }
+            catch (Exception ex)
+            {
+                SecurityFeedbackText.Text = ex.Message;
+            }
         }
     }
 
@@ -239,14 +334,29 @@ public sealed partial class SecurityCenterControl : UserControl
         {
             return;
         }
-        _coordinator.SetScreenCaptureExcluded(ScreenCaptureExclusionToggle.IsOn);
-        SecurityFeedbackText.Text = ScreenCaptureExclusionToggle.IsOn
-            ? "Screen capture exclusion enabled."
-            : "Screen capture exclusion disabled.";
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
+        try
+        {
+            _coordinator.SetScreenCaptureExcluded(ScreenCaptureExclusionToggle.IsOn);
+            SecurityFeedbackText.Text = ScreenCaptureExclusionToggle.IsOn
+                ? "Screen capture exclusion enabled."
+                : "Screen capture exclusion disabled.";
+        }
+        catch (Exception ex)
+        {
+            SecurityFeedbackText.Text = ex.Message;
+        }
     }
 
     private void OnSetupVaultClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             var outcome = _coordinator.SetupVault(VaultPassphraseBox.Password);
@@ -263,6 +373,10 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private void OnUnlockVaultPassphraseClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         var ok = _coordinator.UnlockVaultWithPassphrase(VaultPassphraseBox.Password);
         VaultPassphraseBox.Password = string.Empty;
         RefreshSummary();
@@ -271,9 +385,13 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private async void OnProtectVaultBiometricClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
-            await _coordinator.BiometricProtector.SaveProtectedVaultPassphraseAsync(VaultPassphraseBox.Password);
+            await _coordinator.SaveProtectedVaultPassphraseAsync(VaultPassphraseBox.Password);
             VaultPassphraseBox.Password = string.Empty;
             SecurityFeedbackText.Text = "Saved vault unlock secret protected by Windows Hello.";
         }
@@ -285,6 +403,11 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private void OnLockVaultClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
+        ClearSensitiveInputs();
         _coordinator.LockVault();
         RefreshSummary();
         SecurityFeedbackText.Text = "Privacy Vault locked and dirty encrypted drafts sealed.";
@@ -292,13 +415,22 @@ public sealed partial class SecurityCenterControl : UserControl
 
     private void OnUnlockVaultRecoveryClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         var ok = _coordinator.UnlockVaultWithRecoveryKey(RecoveryKeyBox.Text);
+        RecoveryKeyBox.Text = string.Empty;
         RefreshSummary();
         SecurityFeedbackText.Text = ok ? "Privacy Vault unlocked via recovery key." : "Invalid recovery key.";
     }
 
     private void OnRotateVaultPassphraseClick(object sender, RoutedEventArgs e)
     {
+        if (!EnsureUnlockedForAction())
+        {
+            return;
+        }
         try
         {
             var rotated = _coordinator.RecoverAndRotateVaultPassphrase(

@@ -15,6 +15,8 @@ public sealed partial class MainWindow
     private LockScreenOverlay? _lockScreenOverlay;
     private Win32WindowPrivacyShield? _windowPrivacyShield;
     private DispatcherQueueTimer? _securityTimer;
+    private SecurityCenterControl? _activeSecurityCenterControl;
+    private ContentDialog? _activeSecurityCenterDialog;
     private string? _lockStatusMessage;
 
     public event EventHandler? AppUnlocked;
@@ -37,7 +39,8 @@ public sealed partial class MainWindow
         _windowPrivacyShield = new Win32WindowPrivacyShield(
             hwndProvider,
             WorkspaceContentGrid,
-            _lockScreenOverlay);
+            _lockScreenOverlay,
+            DispatcherQueue);
 
         var secretStore = new CredentialLockerSecretStore(
             Path.Combine(localDir, "secrets"),
@@ -57,12 +60,17 @@ public sealed partial class MainWindow
             pinRateLimitStore: pinRateLimitStore,
             recoveryStateStore: recoveryStore,
             envelopeStore: new InMemoryVaultEnvelopeStore(),
-            privacyShield: _windowPrivacyShield);
+            privacyShield: _windowPrivacyShield,
+            uiDispatcher: DispatchToUiThreadAsync);
 
         _securityCoordinator.PropertyChanged += (_, e) =>
         {
             DispatchToUiThread(() =>
             {
+                if (_securityCoordinator.IsAppLocked)
+                {
+                    DismissDialogsOnLock();
+                }
                 RefreshLockOverlayVisuals();
                 if (e.PropertyName is nameof(WorkspaceSecurityCoordinator.IsAppLocked)
                     or nameof(WorkspaceSecurityCoordinator.IsVaultUnlocked)
@@ -114,6 +122,7 @@ public sealed partial class MainWindow
         Closed += (_, _) =>
         {
             _securityTimer?.Stop();
+            DismissDialogsOnLock();
             _securityCoordinator?.Dispose();
         };
 
@@ -130,16 +139,18 @@ public sealed partial class MainWindow
 
     public async Task OpenSecurityCenterAsync()
     {
-        if (_dialogOpen || _isClosed || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             return;
         }
 
         _dialogOpen = true;
+        SecurityCenterControl? control = null;
         try
         {
             var coordinator = EnsureSecurityCoordinator();
-            var control = new SecurityCenterControl(coordinator);
+            control = new SecurityCenterControl(coordinator);
+            control.LockWorkspaceRequested += (_, _) => DismissDialogsOnLock();
             var dialog = new ContentDialog
             {
                 Title = "Security Center",
@@ -147,13 +158,43 @@ public sealed partial class MainWindow
                 CloseButtonText = "Close",
                 XamlRoot = RootGrid.XamlRoot
             };
+            _activeSecurityCenterControl = control;
+            _activeSecurityCenterDialog = dialog;
             await dialog.ShowAsync();
         }
         finally
         {
+            control?.ClearSensitiveState();
+            _securityCoordinator?.ClearLastCreatedRawToken();
+            _activeSecurityCenterControl = null;
+            _activeSecurityCenterDialog = null;
             _dialogOpen = false;
             RefreshLockOverlayVisuals();
             RefreshAllViews();
+        }
+    }
+
+    private void DismissDialogsOnLock()
+    {
+        _activeSecurityCenterControl?.ClearSensitiveState();
+        _securityCoordinator?.ClearLastCreatedRawToken();
+        TryHideDialog(_activeSecurityCenterDialog);
+        TryHideDialog(_activeThemeStudioDialog);
+        TryHideDialog(_activeModalDialog);
+    }
+
+    private static void TryHideDialog(ContentDialog? dialog)
+    {
+        if (dialog is null)
+        {
+            return;
+        }
+        try
+        {
+            dialog.Hide();
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -216,9 +257,23 @@ public sealed partial class MainWindow
             {
                 return;
             }
-            var ok = await _securityCoordinator.UnlockWithWindowsHelloAsync();
-            _lockStatusMessage = ok ? null : "Windows Hello verification did not complete.";
-            RefreshLockOverlayVisuals();
+            try
+            {
+                var ok = await _securityCoordinator.UnlockWithWindowsHelloAsync();
+                DispatchToUiThread(() =>
+                {
+                    _lockStatusMessage = ok ? null : "Windows Hello verification did not complete.";
+                    RefreshLockOverlayVisuals();
+                });
+            }
+            catch (Exception ex)
+            {
+                DispatchToUiThread(() =>
+                {
+                    _lockStatusMessage = ex.Message;
+                    RefreshLockOverlayVisuals();
+                });
+            }
         };
     }
 

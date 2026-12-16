@@ -363,7 +363,7 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         var state = _recoveryStore.Load() ?? _cachedState;
         if (state is null)
         {
-            SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
+            SetActiveVmk(DeriveFallbackDraftKeyFromPassphrase(passphrase));
             return true;
         }
 
@@ -387,7 +387,7 @@ public sealed class PrivacyVaultCoordinator : IDisposable
             ZeroAndClear(ref candidateVmk);
         }
 
-        SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
+        SetActiveVmk(DeriveFallbackDraftKeyFromPassphrase(passphrase));
         return true;
     }
 
@@ -413,38 +413,42 @@ public sealed class PrivacyVaultCoordinator : IDisposable
             return false;
         }
 
-        var state = _recoveryStore.Load() ?? _cachedState;
-        if (state is null)
-        {
-            SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
-            return true;
-        }
-
         byte[]? recoveryBytes = null;
         byte[]? vmk = null;
         try
         {
             recoveryBytes = RecoveryKeyCodec.Parse(recoveryKeyInput);
-            vmk = E2eeVaultCrypto.UnwrapVmkWithRecoveryKey(recoveryBytes, state.WrappedVmkByRecovery);
-            if (E2eeVaultCrypto.VerifyVaultKeyCheck(vmk, state.VaultKeyCheck))
+            var state = _recoveryStore.Load() ?? _cachedState;
+            if (state is not null)
             {
-                _cachedState = state;
-                SetActiveVmk(vmk);
-                vmk = null;
-                return true;
+                try
+                {
+                    vmk = E2eeVaultCrypto.UnwrapVmkWithRecoveryKey(recoveryBytes, state.WrappedVmkByRecovery);
+                    if (E2eeVaultCrypto.VerifyVaultKeyCheck(vmk, state.VaultKeyCheck))
+                    {
+                        _cachedState = state;
+                        SetActiveVmk(vmk);
+                        vmk = null;
+                        return true;
+                    }
+                }
+                catch (Exception ex) when (ex is ArgumentException or CryptographicVaultException)
+                {
+                }
             }
+
+            SetActiveVmk(DeriveFallbackDraftKeyFromRecoveryKey(recoveryBytes));
+            return true;
         }
         catch (Exception ex) when (ex is ArgumentException or CryptographicVaultException)
         {
+            return false;
         }
         finally
         {
             ZeroAndClear(ref recoveryBytes);
             ZeroAndClear(ref vmk);
         }
-
-        SetActiveVmk(E2eeVaultCrypto.GenerateRandomKey());
-        return true;
     }
 
     public void SealPendingDraft(SealedPendingDraft draft)
@@ -657,6 +661,43 @@ public sealed class PrivacyVaultCoordinator : IDisposable
     {
         ZeroActiveVmk();
         _activeVmk = vmk;
+    }
+
+    private byte[] DeriveFallbackDraftKeyFromPassphrase(string passphrase)
+    {
+        var salt = SHA256.HashData(
+            Encoding.UTF8.GetBytes($"typica:fallback-passphrase-draft-salt:v1:{_bridge.WorkspaceIdentifier}"));
+        var aad = Encoding.ASCII.GetBytes("typica:fallback-passphrase-draft-key:v1");
+        var passBytes = Encoding.UTF8.GetBytes(passphrase);
+        try
+        {
+            return E2eeVaultCrypto.DeriveArgon2idRaw(
+                passBytes,
+                salt[..E2eeVaultCrypto.SaltLength],
+                aad,
+                null,
+                E2eeVaultCrypto.DefaultMemoryCostKib,
+                E2eeVaultCrypto.DefaultTimeCost,
+                E2eeVaultCrypto.DefaultParallelism,
+                E2eeVaultCrypto.KeyLength);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(passBytes);
+        }
+    }
+
+    private byte[] DeriveFallbackDraftKeyFromRecoveryKey(byte[] recoveryBytes)
+    {
+        var salt = SHA256.HashData(
+            Encoding.UTF8.GetBytes($"typica:fallback-recovery-draft-salt:v1:{_bridge.WorkspaceIdentifier}"));
+        var info = Encoding.ASCII.GetBytes("typica:fallback-recovery-draft-key:v1");
+        return HKDF.DeriveKey(
+            HashAlgorithmName.SHA256,
+            recoveryBytes,
+            E2eeVaultCrypto.KeyLength,
+            salt,
+            info);
     }
 
     private void ZeroActiveVmk()

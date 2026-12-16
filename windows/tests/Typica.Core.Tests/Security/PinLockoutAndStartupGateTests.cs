@@ -1,3 +1,6 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text.Json;
 using Typica.Core;
 using Typica.Core.Ffi;
 using Typica.Core.Security;
@@ -324,6 +327,248 @@ public sealed class PinLockoutAndStartupGateTests : IDisposable
         Assert.True(store.ResolveConflictKeepLocalDraft());
         Assert.Null(store.ActiveConflict);
         Assert.Equal("Conflicting ordinary body", bridge.GetItem(created.Item.Id)?.Item.ContentInline);
+    }
+
+    [Fact]
+    public async Task WindowsHelloUnlockMarshalsCompletionAndShieldClearToUiThread()
+    {
+        using var uiThreadDispatcher = new DedicatedUiThreadDispatcher();
+        using var bridge = TypicaWorkspaceBridge.Open(_locations);
+        var store = new WorkspaceStore(bridge, uiDispatcher: action => uiThreadDispatcher.EnqueueFireAndForget(action));
+        var shield = new ThreadAssertingPrivacyShield(uiThreadDispatcher.UiThreadId);
+        var asyncHello = new AsyncBackgroundWindowsHelloProvider();
+
+        var coordinator = new WorkspaceSecurityCoordinator(
+            bridge,
+            workspaceStore: store,
+            windowsHelloProvider: asyncHello,
+            pinRateLimitStore: new FilePinRateLimitStore(_locations.ConfigDirectory),
+            privacyShield: shield,
+            uiDispatcher: uiThreadDispatcher.DispatchAsync);
+
+        coordinator.SetLocalPin("4242");
+        await uiThreadDispatcher.DispatchAsync(() => coordinator.LockWorkspace(LockReason.UserInitiated));
+        Assert.True(coordinator.IsAppLocked);
+        Assert.Equal(uiThreadDispatcher.UiThreadId, shield.LastApplyThreadId);
+
+        int? propertyChangedThreadId = null;
+        coordinator.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsAppLocked))
+            {
+                propertyChangedThreadId = Environment.CurrentManagedThreadId;
+            }
+        };
+
+        var unlocked = await coordinator.UnlockWithWindowsHelloAsync();
+        Assert.True(unlocked);
+        Assert.False(coordinator.IsAppLocked);
+        Assert.Equal(1, shield.ClearCallCount);
+        Assert.Equal(uiThreadDispatcher.UiThreadId, shield.LastClearThreadId);
+        Assert.Equal(uiThreadDispatcher.UiThreadId, propertyChangedThreadId);
+    }
+
+    [Fact]
+    public async Task LockedWorkspaceClearsSensitiveTokensAndGuardsPrivilegedOperations()
+    {
+        using var bridge = TypicaWorkspaceBridge.Open(_locations);
+        var store = new WorkspaceStore(bridge);
+        var tokens = new List<AuthTokenRecord>();
+        var transport = new StubAuthHttpTransport(async req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/v1/auth/tokens" && req.Method == HttpMethod.Post)
+            {
+                var now = 1700000000000L;
+                var rec = new AuthTokenRecord("tok-1", "CI Token", "mcp", ["items:read"], null, now + 3600000, null, null, now);
+                tokens.Add(rec);
+                return (HttpStatusCode.Created, JsonSerializer.Serialize(new
+                {
+                    id = rec.Id,
+                    name = rec.Name,
+                    token = "secret-one-time-token-value",
+                    token_type = "mcp",
+                    scopes = rec.Scopes,
+                    folder_scope = (string[]?)null,
+                    expires_at = rec.ExpiresAt,
+                    created_at = now
+                }));
+            }
+            if (path == "/v1/auth/tokens" && req.Method == HttpMethod.Get)
+            {
+                return (HttpStatusCode.OK, JsonSerializer.Serialize(new { tokens }));
+            }
+            return (HttpStatusCode.NotFound, "{}");
+        });
+
+        var coordinator = new WorkspaceSecurityCoordinator(
+            bridge,
+            workspaceStore: store,
+            secretStore: new InMemorySecretStore(),
+            authClient: new TypicaAuthApiClient(transport),
+            pinRateLimitStore: new FilePinRateLimitStore(_locations.ConfigDirectory),
+            recoveryStateStore: new FileVaultRecoveryStore(_locations.ConfigDirectory));
+
+        coordinator.SetLocalPin("4242");
+        coordinator.ConfigureManualPat("https://notes.example.com", "owner-pat-secret");
+        var createdToken = await coordinator.CreateScopedTokenAsync("CI Token", AuthTokenType.Mcp, [AuthTokenScope.ItemsRead]);
+        Assert.Equal("secret-one-time-token-value", coordinator.LastCreatedRawToken);
+        Assert.Single(coordinator.Tokens);
+
+        var setup = coordinator.SetupVault("vault-guard-pass-1");
+        Assert.True(coordinator.IsVaultUnlocked);
+
+        coordinator.LockWorkspace(LockReason.UserInitiated);
+
+        Assert.True(coordinator.IsAppLocked);
+        Assert.Null(coordinator.LastCreatedRawToken);
+        Assert.Empty(coordinator.Tokens);
+        Assert.Null(coordinator.ActiveBearerToken);
+        Assert.False(coordinator.IsSignedIn);
+        Assert.False(coordinator.IsVaultUnlocked);
+
+        Assert.Throws<InvalidOperationException>(() => coordinator.SetLocalPin("9999"));
+        Assert.Throws<InvalidOperationException>(() => coordinator.SetupVault("other-pass"));
+        Assert.False(coordinator.UnlockVaultWithPassphrase("vault-guard-pass-1"));
+        Assert.False(coordinator.UnlockVaultWithRecoveryKey(setup.RecoveryKeyMnemonic));
+        Assert.False(coordinator.IsVaultUnlocked);
+        Assert.Throws<InvalidOperationException>(() =>
+            coordinator.RecoverAndRotateVaultPassphrase(setup.RecoveryKeyMnemonic, "new-pass"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            coordinator.SaveProtectedVaultPassphraseAsync("vault-guard-pass-1"));
+        Assert.Throws<InvalidOperationException>(() =>
+            coordinator.ConfigureManualPat("https://evil.example.com", "attacker-pat"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            coordinator.LoginWithPasswordAsync("https://evil.example.com", "u", "p"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            coordinator.LoginWithPasskeyAsync("https://evil.example.com"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.LogoutAsync());
+        await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.CreateScopedTokenAsync("Evil", AuthTokenType.Pat, [AuthTokenScope.ItemsRead]));
+        await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshTokensAsync());
+        await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RevokeTokenAsync(createdToken.Id));
+        await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RegisterPasskeyAsync());
+        Assert.Throws<InvalidOperationException>(() => coordinator.ConfigureIdleLockTimeout(TimeSpan.FromMinutes(1)));
+        Assert.Throws<InvalidOperationException>(() => coordinator.SetScreenCaptureExcluded(false));
+
+        Assert.False(coordinator.VerifyPinAndUnlock("9999"));
+        Assert.True(coordinator.VerifyPinAndUnlock("4242"));
+        Assert.False(coordinator.IsAppLocked);
+        Assert.Null(coordinator.LastCreatedRawToken);
+        Assert.Empty(coordinator.Tokens);
+    }
+
+    private sealed class AsyncBackgroundWindowsHelloProvider : IWindowsHelloProvider
+    {
+        public Task<WindowsHelloAvailability> CheckAvailabilityAsync(CancellationToken cancellationToken = default) =>
+            Task.Run(() => WindowsHelloAvailability.Available, cancellationToken);
+
+        public Task<WindowsHelloVerificationStatus> RequestVerificationAsync(
+            string promptMessage,
+            CancellationToken cancellationToken = default) =>
+            Task.Run(() => WindowsHelloVerificationStatus.Verified, cancellationToken);
+    }
+
+    private sealed class ThreadAssertingPrivacyShield(int uiThreadId) : IWindowPrivacyShield
+    {
+        public int ClearCallCount { get; private set; }
+        public int? LastApplyThreadId { get; private set; }
+        public int? LastClearThreadId { get; private set; }
+
+        public void ApplyLockedShield()
+        {
+            Assert.Equal(uiThreadId, Environment.CurrentManagedThreadId);
+            LastApplyThreadId = Environment.CurrentManagedThreadId;
+        }
+
+        public void ClearLockedShield()
+        {
+            Assert.Equal(uiThreadId, Environment.CurrentManagedThreadId);
+            ClearCallCount++;
+            LastClearThreadId = Environment.CurrentManagedThreadId;
+        }
+
+        public void SetScreenCaptureExcluded(bool excluded)
+        {
+        }
+    }
+
+    private sealed class DedicatedUiThreadDispatcher : IDisposable
+    {
+        private readonly BlockingCollection<Action> _queue = new();
+        private readonly TaskCompletionSource<int> _threadIdTcs = new();
+        private readonly Thread _thread;
+
+        public DedicatedUiThreadDispatcher()
+        {
+            _thread = new Thread(() =>
+            {
+                _threadIdTcs.SetResult(Environment.CurrentManagedThreadId);
+                foreach (var action in _queue.GetConsumingEnumerable())
+                {
+                    action();
+                }
+            })
+            {
+                IsBackground = true
+            };
+            _thread.Start();
+            UiThreadId = _threadIdTcs.Task.GetAwaiter().GetResult();
+        }
+
+        public int UiThreadId { get; }
+
+        public void EnqueueFireAndForget(Action action)
+        {
+            if (Environment.CurrentManagedThreadId == UiThreadId)
+            {
+                action();
+                return;
+            }
+            _queue.Add(action);
+        }
+
+        public Task DispatchAsync(Action action)
+        {
+            if (Environment.CurrentManagedThreadId == UiThreadId)
+            {
+                action();
+                return Task.CompletedTask;
+            }
+            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _queue.Add(() =>
+            {
+                try
+                {
+                    action();
+                    tcs.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    tcs.TrySetException(ex);
+                }
+            });
+            return tcs.Task;
+        }
+
+        public void Dispose()
+        {
+            _queue.CompleteAdding();
+            _thread.Join();
+            _queue.Dispose();
+        }
+    }
+
+    private sealed class StubAuthHttpTransport(
+        Func<HttpRequestMessage, Task<(HttpStatusCode Status, string Body)>> handler) : IAuthHttpTransport
+    {
+        public async Task<(HttpStatusCode StatusCode, string Body, IReadOnlyDictionary<string, string> Headers)> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken = default)
+        {
+            var (status, body) = await handler(request);
+            return (status, body, new Dictionary<string, string>());
+        }
     }
 
     private sealed class RecordingPrivacyShield : IWindowPrivacyShield

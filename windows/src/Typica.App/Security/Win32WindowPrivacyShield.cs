@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Typica.Core.Security;
 
@@ -14,17 +15,20 @@ public sealed class Win32WindowPrivacyShield : IWindowPrivacyShield
     private readonly Func<IntPtr> _hwndProvider;
     private readonly UIElement? _protectedContent;
     private readonly UIElement? _lockOverlay;
+    private readonly DispatcherQueue? _dispatcherQueue;
     private bool _screenCaptureExcludedByUser;
     private bool _isLocked;
 
     public Win32WindowPrivacyShield(
         Func<IntPtr> hwndProvider,
         UIElement? protectedContent = null,
-        UIElement? lockOverlay = null)
+        UIElement? lockOverlay = null,
+        DispatcherQueue? dispatcherQueue = null)
     {
         _hwndProvider = hwndProvider ?? throw new ArgumentNullException(nameof(hwndProvider));
         _protectedContent = protectedContent;
         _lockOverlay = lockOverlay;
+        _dispatcherQueue = dispatcherQueue;
     }
 
     public bool IsScreenCaptureExcluded => _isLocked || _screenCaptureExcludedByUser;
@@ -32,36 +36,53 @@ public sealed class Win32WindowPrivacyShield : IWindowPrivacyShield
     public void ApplyLockedShield()
     {
         _isLocked = true;
-        ApplyDisplayAffinity(excluded: true);
-        if (_protectedContent is not null)
+        DispatchToUiThread(() =>
         {
-            _protectedContent.Visibility = Visibility.Collapsed;
-        }
-        if (_lockOverlay is not null)
-        {
-            _lockOverlay.Visibility = Visibility.Visible;
-        }
+            ApplyDisplayAffinity(excluded: true);
+            if (_protectedContent is not null)
+            {
+                _protectedContent.Visibility = Visibility.Collapsed;
+            }
+            if (_lockOverlay is not null)
+            {
+                _lockOverlay.Visibility = Visibility.Visible;
+            }
+        });
     }
 
     public void ClearLockedShield()
     {
         _isLocked = false;
-        SetWindowCloaked(false);
-        if (_lockOverlay is not null)
+        DispatchToUiThread(() =>
         {
-            _lockOverlay.Visibility = Visibility.Collapsed;
-        }
-        if (_protectedContent is not null)
-        {
-            _protectedContent.Visibility = Visibility.Visible;
-        }
-        ApplyDisplayAffinity(_screenCaptureExcludedByUser);
+            SetWindowCloaked(false);
+            if (_lockOverlay is not null)
+            {
+                _lockOverlay.Visibility = Visibility.Collapsed;
+            }
+            if (_protectedContent is not null)
+            {
+                _protectedContent.Visibility = Visibility.Visible;
+            }
+            ApplyDisplayAffinity(_screenCaptureExcludedByUser);
+        });
     }
 
     public void SetScreenCaptureExcluded(bool excluded)
     {
         _screenCaptureExcludedByUser = excluded;
-        ApplyDisplayAffinity(_isLocked || excluded);
+        DispatchToUiThread(() => ApplyDisplayAffinity(_isLocked || excluded));
+    }
+
+    private void DispatchToUiThread(Action action)
+    {
+        var queue = _dispatcherQueue ?? _protectedContent?.DispatcherQueue ?? _lockOverlay?.DispatcherQueue;
+        if (queue is not null && !queue.HasThreadAccess)
+        {
+            _ = queue.TryEnqueue(() => action());
+            return;
+        }
+        action();
     }
 
     public void SetWindowCloaked(bool cloaked)

@@ -177,6 +177,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private readonly IWindowPrivacyShield _privacyShield;
     private readonly IdleLockMonitor _idleMonitor;
     private readonly Func<DateTimeOffset> _utcNow;
+    private readonly Func<Action, Task>? _uiDispatcher;
 
     private string? _endpointUrl;
     private string? _activeBearerToken;
@@ -200,7 +201,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         IVaultRecoveryStateStore? recoveryStateStore = null,
         IVaultEnvelopeStore? envelopeStore = null,
         IWindowPrivacyShield? privacyShield = null,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        Func<Action, Task>? uiDispatcher = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _workspaceStore = workspaceStore;
@@ -210,6 +212,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _windowsHelloProvider = windowsHelloProvider ?? new StubWindowsHelloProvider(WindowsHelloAvailability.NotSupported);
         _biometricProtector = new VaultBiometricProtector(_secretStore, _windowsHelloProvider);
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+        _uiDispatcher = uiDispatcher;
         _pinGate = new LocalPinGate(pinRateLimitStore, _utcNow);
         _privacyVault = new PrivacyVaultCoordinator(_bridge, recoveryStateStore, envelopeStore);
         _privacyShield = privacyShield ?? new NoOpWindowPrivacyShield();
@@ -238,8 +241,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     public bool IsSignedIn => !IsAppLocked && !string.IsNullOrWhiteSpace(_activeBearerToken);
     public string? EndpointUrl => _endpointUrl;
     public string? ActiveBearerToken => IsAppLocked ? null : _activeBearerToken;
-    public string? LastCreatedRawToken => _lastCreatedRawToken;
-    public IReadOnlyList<AuthTokenRecord> Tokens => _tokens;
+    public string? LastCreatedRawToken => IsAppLocked ? null : _lastCreatedRawToken;
+    public IReadOnlyList<AuthTokenRecord> Tokens => IsAppLocked ? [] : _tokens;
 
     public bool IsAppLocked => StartupGate.IsLocked;
     public bool PinConfigured => _bridge.ColdStartSnapshot(0).PinConfigured;
@@ -262,6 +265,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public void ConfigureManualPat(string endpointUrl, string token)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before configuring an access token.");
         var normalized = EndpointValidator.NormalizeOrThrow(endpointUrl);
         if (string.IsNullOrWhiteSpace(token))
         {
@@ -278,6 +282,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         string deviceName = "Windows Desktop",
         CancellationToken cancellationToken = default)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before signing in.");
         var normalized = EndpointValidator.NormalizeOrThrow(endpointUrl);
         var session = await _authClient.LoginWithPasswordAsync(
             normalized,
@@ -292,6 +297,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public async Task LogoutAsync(CancellationToken cancellationToken = default)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before signing out.");
         var token = _activeBearerToken ?? _secretStore.ReadString(SecretAccountKeys.BearerToken);
         var endpoint = _endpointUrl ?? ReadPersistedEndpoint();
 
@@ -301,6 +307,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         }
 
         _activeBearerToken = null;
+        _lastCreatedRawToken = null;
         _tokens = [];
         _secretStore.DeleteSecret(SecretAccountKeys.BearerToken);
         RaiseSessionChanged();
@@ -322,10 +329,21 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         string endpointUrl,
         CancellationToken cancellationToken = default)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before signing in.");
         var normalized = EndpointValidator.NormalizeOrThrow(endpointUrl);
         var verified = await _passkeyCoordinator.AuthenticateAsync(normalized, cancellationToken).ConfigureAwait(false);
         ApplySignedInSession(normalized, verified.Token);
         return verified;
+    }
+
+    public void ClearLastCreatedRawToken()
+    {
+        if (_lastCreatedRawToken is null)
+        {
+            return;
+        }
+        _lastCreatedRawToken = null;
+        OnPropertyChanged(nameof(LastCreatedRawToken));
     }
 
     public async Task<CreatedAuthTokenResponse> CreateScopedTokenAsync(
@@ -401,6 +419,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public void SetLocalPin(string pin, string? confirmPin = null)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before configuring the local PIN.");
         if (string.IsNullOrEmpty(pin))
         {
             throw new ArgumentException("PIN must not be empty.", nameof(pin));
@@ -421,6 +440,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     {
         SealDirtyDraftIfNeeded();
         _activeBearerToken = null;
+        _lastCreatedRawToken = null;
+        _tokens = [];
         StartupGate.Lock(reason);
         _privacyShield.ApplyLockedShield();
         _privacyVault.LockVault();
@@ -454,7 +475,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public async Task<bool> UnlockWithWindowsHelloAsync(CancellationToken cancellationToken = default)
     {
-        var availability = await _windowsHelloProvider.CheckAvailabilityAsync(cancellationToken).ConfigureAwait(false);
+        var availability = await _windowsHelloProvider.CheckAvailabilityAsync(cancellationToken);
         if (availability != WindowsHelloAvailability.Available)
         {
             return false;
@@ -462,28 +483,32 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
         var status = await _windowsHelloProvider.RequestVerificationAsync(
             "Verify your identity with Windows Hello to unlock Typica.",
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken);
         if (status != WindowsHelloVerificationStatus.Verified)
         {
             return false;
         }
 
-        _pinGate.Reset();
-        OnPropertyChanged(nameof(PinFailedAttempts));
-        OnPropertyChanged(nameof(PinLockoutRemainingSeconds));
-
         var protectedPassphrase = _secretStore.ReadString(SecretAccountKeys.VaultPassphrase);
-        if (!string.IsNullOrEmpty(protectedPassphrase) && _privacyVault.IsVaultUnlocked == false)
+        await DispatchToUiThreadAsync(() =>
         {
-            _privacyVault.UnlockVaultWithPassphrase(protectedPassphrase);
-        }
+            _pinGate.Reset();
+            OnPropertyChanged(nameof(PinFailedAttempts));
+            OnPropertyChanged(nameof(PinLockoutRemainingSeconds));
 
-        CompleteVerifiedAppUnlock();
+            if (!string.IsNullOrEmpty(protectedPassphrase) && !_privacyVault.IsVaultUnlocked)
+            {
+                _privacyVault.UnlockVaultWithPassphrase(protectedPassphrase);
+            }
+
+            CompleteVerifiedAppUnlock();
+        });
         return true;
     }
 
     public void ConfigureIdleLockTimeout(TimeSpan? timeout)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before configuring the idle lock timeout.");
         _idleMonitor.ConfigureTimeout(timeout);
     }
 
@@ -509,6 +534,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public PrivacyVaultSetupOutcome SetupVault(string passphrase)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before setting up the Privacy Vault.");
         var outcome = _privacyVault.SetupVault(passphrase);
         SyncStoreAfterVaultStateChange();
         RaiseVaultChanged();
@@ -527,6 +553,10 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public bool UnlockVaultWithPassphrase(string passphrase)
     {
+        if (IsAppLocked)
+        {
+            return false;
+        }
         var ok = _privacyVault.UnlockVaultWithPassphrase(passphrase);
         if (ok)
         {
@@ -538,6 +568,10 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public bool UnlockVaultWithRecoveryKey(string recoveryKey)
     {
+        if (IsAppLocked)
+        {
+            return false;
+        }
         var ok = _privacyVault.UnlockVaultWithRecoveryKey(recoveryKey);
         if (ok)
         {
@@ -549,6 +583,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public PrivacyVaultSetupOutcome RecoverAndRotateVaultPassphrase(string recoveryKey, string newPassphrase)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before recovering or rotating the Privacy Vault.");
         var outcome = _privacyVault.RecoverAndRotateVaultPassphrase(recoveryKey, newPassphrase);
         if (_biometricProtector.HasProtectedVaultPassphrase())
         {
@@ -559,8 +594,15 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         return outcome;
     }
 
+    public Task SaveProtectedVaultPassphraseAsync(string passphrase, CancellationToken cancellationToken = default)
+    {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before protecting a Privacy Vault passphrase.");
+        return _biometricProtector.SaveProtectedVaultPassphraseAsync(passphrase, cancellationToken);
+    }
+
     public void SetScreenCaptureExcluded(bool excluded)
     {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before changing screen capture exclusion.");
         _privacyShield.SetScreenCaptureExcluded(excluded);
     }
 
@@ -799,6 +841,24 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         }
     }
 
+    private Task DispatchToUiThreadAsync(Action action)
+    {
+        if (_uiDispatcher is not null)
+        {
+            return _uiDispatcher(action);
+        }
+        action();
+        return Task.CompletedTask;
+    }
+
+    private void RequireWorkspaceUnlocked(string message)
+    {
+        if (IsAppLocked)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
     private (string Endpoint, string BearerToken) RequireSignedInCredentials()
     {
         if (IsAppLocked)
@@ -816,6 +876,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     {
         OnPropertyChanged(nameof(IsSignedIn));
         OnPropertyChanged(nameof(EndpointUrl));
+        OnPropertyChanged(nameof(LastCreatedRawToken));
+        OnPropertyChanged(nameof(Tokens));
     }
 
     private void RaiseLockAndHydrationChanged()

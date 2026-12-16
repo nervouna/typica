@@ -18,6 +18,7 @@ public sealed partial class MainWindow : Window
     private readonly WorkspaceCommandDispatcher _dispatcher;
     private readonly IReadOnlyList<PaletteCommandEntry> _commandCatalog;
 
+    private ContentDialog? _activeModalDialog;
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
     private bool _dialogOpen;
@@ -156,6 +157,39 @@ public sealed partial class MainWindow : Window
             return;
         }
         RefreshAllViews();
+    }
+
+    private Task DispatchToUiThreadAsync(Action action)
+    {
+        if (_isClosed)
+        {
+            return Task.CompletedTask;
+        }
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            action();
+            return Task.CompletedTask;
+        }
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                if (!_isClosed)
+                {
+                    action();
+                }
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }))
+        {
+            tcs.TrySetResult();
+        }
+        return tcs.Task;
     }
 
     private void DispatchToUiThread(Action action)
@@ -547,6 +581,14 @@ public sealed partial class MainWindow : Window
 
     private void OnUnlockVaultClick(object sender, RoutedEventArgs e)
     {
+        if (IsAppLocked)
+        {
+            VaultUnlockPasswordBox.Password = string.Empty;
+            VaultUnlockErrorText.Text = string.Empty;
+            VaultUnlockErrorText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
         var passphrase = VaultUnlockPasswordBox.Password;
         if (string.IsNullOrEmpty(passphrase))
         {
@@ -671,7 +713,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowCommandPaletteDialogAsync()
     {
-        if (_dialogOpen || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             _layout.CloseCommandPalette();
             return;
@@ -722,19 +764,21 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Primary
             };
 
+            _activeModalDialog = dialog;
             var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary && commandList.SelectedItem is CommandRow selected)
+            if (!IsAppLocked && result == ContentDialogResult.Primary && commandList.SelectedItem is CommandRow selected)
             {
                 selectedCommandId = selected.Entry.Id;
             }
         }
         finally
         {
+            _activeModalDialog = null;
             _layout.CloseCommandPalette();
             _dialogOpen = false;
         }
 
-        if (selectedCommandId is not null)
+        if (selectedCommandId is not null && !IsAppLocked)
         {
             DispatcherQueue.TryEnqueue(() => _dispatcher.Execute(selectedCommandId));
         }
@@ -742,7 +786,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowQuickCaptureDialogAsync()
     {
-        if (_dialogOpen || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             _layout.CloseQuickCapture();
             return;
@@ -782,14 +826,16 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Primary
             };
 
+            _activeModalDialog = dialog;
             var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary && kindCombo.SelectedItem is CaptureKindOption selectedKind)
+            if (!IsAppLocked && result == ContentDialogResult.Primary && kindCombo.SelectedItem is CaptureKindOption selectedKind)
             {
                 _dispatcher.SubmitQuickCapture(inputBox.Text, selectedKind.Kind);
             }
         }
         finally
         {
+            _activeModalDialog = null;
             _layout.CloseQuickCapture();
             _dialogOpen = false;
         }
@@ -797,7 +843,7 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowNewFolderDialogAsync()
     {
-        if (_dialogOpen || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             _layout.CloseNewFolderDialog();
             return;
@@ -819,14 +865,16 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Primary
             };
 
+            _activeModalDialog = dialog;
             var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(nameBox.Text))
+            if (!IsAppLocked && result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(nameBox.Text))
             {
                 _store.CreateFolder(nameBox.Text);
             }
         }
         finally
         {
+            _activeModalDialog = null;
             _layout.CloseNewFolderDialog();
             _dialogOpen = false;
         }

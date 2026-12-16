@@ -369,4 +369,92 @@ public sealed class PrivacyVaultTests : IDisposable
         Assert.True(reopenedCoordinator.UnlockVaultWithRecoveryKey(rotatedSetup.RecoveryKeyBase32));
         Assert.True(reopenedCoordinator.IsVaultUnlocked);
     }
+
+    [Fact]
+    public void ExistingOrImportedVaultWithoutRecoveryJsonUnsealsSealedDraftAcrossLockAndPassphraseUnlock()
+    {
+        FfiVaultSetupResult setup;
+        using (var bridge = TypicaWorkspaceBridge.Open(_locations))
+        {
+            setup = bridge.SetupVault("existing-vault-pass-1");
+            var store = new WorkspaceStore(bridge);
+            var emptyRecoveryStore = new InMemoryVaultRecoveryStore();
+            var coordinator = new WorkspaceSecurityCoordinator(
+                bridge,
+                workspaceStore: store,
+                recoveryStateStore: emptyRecoveryStore);
+
+            Assert.Null(emptyRecoveryStore.Load());
+            Assert.True(coordinator.UnlockVaultWithPassphrase("existing-vault-pass-1"));
+            store.BootstrapColdStart();
+
+            var created = store.CreateItem(
+                title: "Existing Vault Item",
+                content: "Initial body",
+                kind: FfiItemKind.Markdown,
+                encrypt: true);
+            Assert.NotNull(created);
+
+            store.UpdateDraft("Unsaved Without Recovery Json", "Confidential body without recovery json");
+            Assert.True(store.HasUnsavedChanges);
+
+            coordinator.LockVault();
+            Assert.False(coordinator.IsVaultUnlocked);
+            Assert.True(coordinator.HasSealedPendingDraft);
+            Assert.Equal(string.Empty, store.DraftTitle);
+            Assert.Equal(string.Empty, store.DraftContent);
+
+            Assert.True(coordinator.UnlockVaultWithPassphrase("existing-vault-pass-1"));
+            Assert.True(coordinator.IsVaultUnlocked);
+            Assert.False(coordinator.HasSealedPendingDraft);
+            Assert.Equal("Unsaved Without Recovery Json", store.DraftTitle);
+            Assert.Equal("Confidential body without recovery json", store.DraftContent);
+            Assert.True(store.HasUnsavedChanges);
+
+            coordinator.LockVault();
+            Assert.True(coordinator.UnlockVaultWithRecoveryKey(setup.RecoveryKeyMnemonic));
+            coordinator.PrivacyVault.SealPendingDraft(new SealedPendingDraft(
+                created.Item.Id,
+                "Recovery Draft Title",
+                "Recovery Draft Body",
+                true,
+                null));
+            coordinator.LockVault();
+
+            Assert.True(coordinator.UnlockVaultWithRecoveryKey(setup.RecoveryKeyBase32));
+            var unsealedRecoveryDraft = coordinator.PrivacyVault.ConsumeUnsealedPendingDraft();
+            Assert.NotNull(unsealedRecoveryDraft);
+            Assert.Equal("Recovery Draft Title", unsealedRecoveryDraft.Title);
+            Assert.Equal("Recovery Draft Body", unsealedRecoveryDraft.Content);
+        }
+
+        var importedRoot = Path.Combine(_tempRoot, "imported-vault");
+        var importedLocations = TypicaWorkspaceBridge.DefaultStorageLocations(importedRoot);
+        using var importedBridge = TypicaWorkspaceBridge.Open(importedLocations);
+        importedBridge.ImportVaultParams(setup.VaultKdfSalt, setup.VaultKeyCheck);
+
+        var importedRecoveryStore = new FileVaultRecoveryStore(importedLocations.ConfigDirectory);
+        Assert.Null(importedRecoveryStore.Load());
+
+        var importedCoordinator = new WorkspaceSecurityCoordinator(
+            importedBridge,
+            recoveryStateStore: importedRecoveryStore);
+
+        Assert.True(importedCoordinator.UnlockVaultWithPassphrase("existing-vault-pass-1"));
+        importedCoordinator.PrivacyVault.SealPendingDraft(new SealedPendingDraft(
+            "imported-item-1",
+            "Imported Draft Title",
+            "Imported Draft Content",
+            true,
+            null));
+        importedCoordinator.LockVault();
+        Assert.False(importedCoordinator.IsVaultUnlocked);
+        Assert.True(importedCoordinator.HasSealedPendingDraft);
+
+        Assert.True(importedCoordinator.UnlockVaultWithPassphrase("existing-vault-pass-1"));
+        var unsealedImportedDraft = importedCoordinator.PrivacyVault.ConsumeUnsealedPendingDraft();
+        Assert.NotNull(unsealedImportedDraft);
+        Assert.Equal("Imported Draft Title", unsealedImportedDraft.Title);
+        Assert.Equal("Imported Draft Content", unsealedImportedDraft.Content);
+    }
 }

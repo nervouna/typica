@@ -9,6 +9,7 @@ namespace Typica.App;
 public sealed partial class MainWindow
 {
     private ThemeStudioService? _themeStudioService;
+    private ContentDialog? _activeThemeStudioDialog;
 
     public ThemeStudioService EnsureThemeStudioService()
     {
@@ -47,7 +48,7 @@ public sealed partial class MainWindow
 
     public async Task OpenThemeStudioAsync()
     {
-        if (_dialogOpen || _isClosed || RootGrid.XamlRoot is null)
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
         {
             return;
         }
@@ -67,10 +68,12 @@ public sealed partial class MainWindow
                 XamlRoot = RootGrid.XamlRoot
             };
 
+            _activeThemeStudioDialog = dialog;
             await dialog.ShowAsync();
         }
         finally
         {
+            _activeThemeStudioDialog = null;
             _dialogOpen = false;
         }
     }
