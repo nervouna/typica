@@ -2012,4 +2012,168 @@ describe("OAuth 2.1 Authorization, PKCE S256, Rotation, Revocation, and Isolatio
     expect(directMcpDeltaBody.entities.items.map((i) => i.id)).not.toContain(vaultInVaultId);
     expect(directMcpDeltaBody.entities.folders.map((f) => f.id)).not.toContain(vaultFolder.id);
   });
+
+  it("preserves moved_out delete tombstones on /v1/sync/delta when an item moves from an allowed folder into a vault folder", async () => {
+    const ownerToken = await setupOwnerAndToken();
+
+    const normalFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Allowed Folder", is_vault: false }),
+    });
+    expect(normalFolderRes.status).toBe(201);
+    const normalFolder = await normalFolderRes.json<{ id: string }>();
+
+    const vaultFolderRes = await exports.default.fetch(`${BASE_URL}/v1/folders`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Target Vault", is_vault: true }),
+    });
+    expect(vaultFolderRes.status).toBe(201);
+    const vaultFolder = await vaultFolderRes.json<{ id: string }>();
+
+    const itemRes = await exports.default.fetch(`${BASE_URL}/v1/items`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        folder_id: normalFolder.id,
+        kind: "markdown",
+        title: "Soon Vaulted Note",
+        content_inline: "Plaintext before moving to vault",
+      }),
+    });
+    expect(itemRes.status).toBe(201);
+    const item = await itemRes.json<{ id: string; revision: number }>();
+
+    const redirectUri = "http://127.0.0.1:43013/cb";
+    const reg = await registerOAuthClient({
+      client_name: "MovedOutDeltaClient",
+      redirect_uris: [redirectUri],
+      scope: "items:read",
+    });
+    expect(reg.status).toBe(201);
+    const clientId = reg.data.client_id as string;
+
+    const pkce = await generatePkcePair();
+    const authRes = await postForm(
+      `${BASE_URL}/oauth/authorize`,
+      {
+        response_type: "code",
+        client_id: clientId,
+        redirect_uri: redirectUri,
+        code_challenge: pkce.challenge,
+        code_challenge_method: "S256",
+        scope: "items:read",
+        folder_scope: [normalFolder.id],
+      },
+      { Authorization: `Bearer ${ownerToken}` },
+    );
+    expect(authRes.status).toBe(302);
+    const code = new URL(authRes.headers.get("Location")!).searchParams.get("code")!;
+    const tokenRes = await postForm(`${BASE_URL}/oauth/token`, {
+      grant_type: "authorization_code",
+      client_id: clientId,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: pkce.verifier,
+    });
+    expect(tokenRes.status).toBe(200);
+    const scopedOAuthToken = (await tokenRes.json<{ access_token: string }>()).access_token;
+
+    const initialDeltaRes = await exports.default.fetch(`${BASE_URL}/v1/sync/delta?since_seq=0`, {
+      headers: { Authorization: `Bearer ${scopedOAuthToken}` },
+    });
+    expect(initialDeltaRes.status).toBe(200);
+    const initialDelta = await initialDeltaRes.json<{
+      latest_seq: number;
+      entities: { items: Array<{ id: string }>; folders: Array<{ id: string }> };
+    }>();
+    expect(initialDelta.entities.items.map((i) => i.id)).toEqual([item.id]);
+    expect(initialDelta.entities.folders.map((f) => f.id)).toEqual([normalFolder.id]);
+
+    const moveRes = await exports.default.fetch(`${BASE_URL}/v1/items/${item.id}`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        base_revision: item.revision,
+        folder_id: vaultFolder.id,
+      }),
+    });
+    expect(moveRes.status).toBe(200);
+
+    const afterMoveRes = await exports.default.fetch(
+      `${BASE_URL}/v1/sync/delta?since_seq=${initialDelta.latest_seq}`,
+      { headers: { Authorization: `Bearer ${scopedOAuthToken}` } },
+    );
+    expect(afterMoveRes.status).toBe(200);
+    const afterMoveDelta = await afterMoveRes.json<{
+      latest_seq: number;
+      entries: Array<{
+        seq: number;
+        entity_type: string;
+        entity_id: string;
+        op: string;
+        payload: Record<string, unknown> | null;
+      }>;
+      entities: {
+        items: Array<{ id: string }>;
+        folders: Array<{ id: string }>;
+      };
+    }>();
+
+    expect(afterMoveDelta.latest_seq).toBeGreaterThan(initialDelta.latest_seq);
+    expect(afterMoveDelta.entries).toHaveLength(1);
+    expect(afterMoveDelta.entries[0]).toMatchObject({
+      entity_type: "item",
+      entity_id: item.id,
+      op: "delete",
+      payload: { moved_out: true },
+    });
+    expect(afterMoveDelta.entities.items).toHaveLength(0);
+    expect(afterMoveDelta.entities.folders).toHaveLength(0);
+
+    const scopedFolderDeltaRes = await exports.default.fetch(
+      `${BASE_URL}/v1/sync/delta?since_seq=${initialDelta.latest_seq}&folder_id=${normalFolder.id}`,
+      { headers: { Authorization: `Bearer ${scopedOAuthToken}` } },
+    );
+    expect(scopedFolderDeltaRes.status).toBe(200);
+    const scopedFolderDelta = await scopedFolderDeltaRes.json<{
+      entries: Array<{
+        entity_type: string;
+        entity_id: string;
+        op: string;
+        payload: Record<string, unknown> | null;
+      }>;
+      entities: { items: Array<{ id: string }>; folders: Array<{ id: string }> };
+    }>();
+    expect(scopedFolderDelta.entries).toHaveLength(1);
+    expect(scopedFolderDelta.entries[0]).toMatchObject({
+      entity_type: "item",
+      entity_id: item.id,
+      op: "delete",
+      payload: { moved_out: true },
+    });
+    expect(scopedFolderDelta.entities.items).toHaveLength(0);
+    expect(scopedFolderDelta.entities.folders).toHaveLength(0);
+
+    expect(
+      (
+        await exports.default.fetch(`${BASE_URL}/v1/items/${item.id}`, {
+          headers: { Authorization: `Bearer ${scopedOAuthToken}` },
+        })
+      ).status,
+    ).toBe(403);
+  });
 });

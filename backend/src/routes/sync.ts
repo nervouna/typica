@@ -297,7 +297,10 @@ async function queryVaultFilteredSyncDelta(
       if (entry.entity_type === "folder" && vaultFolderIds.has(entry.entity_id)) {
         continue;
       }
-      if (entry.entity_type === "item") {
+      if (
+        entry.entity_type === "item" &&
+        !(entry.op === "delete" && entry.payload?.moved_out === true)
+      ) {
         const meta = itemMetaMap.get(entry.entity_id);
         if (meta) {
           if (
