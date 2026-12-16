@@ -413,12 +413,8 @@ public sealed class PrivacyVaultTests : IDisposable
 
             coordinator.LockVault();
             Assert.True(coordinator.UnlockVaultWithRecoveryKey(setup.RecoveryKeyMnemonic));
-            coordinator.PrivacyVault.SealPendingDraft(new SealedPendingDraft(
-                created.Item.Id,
-                "Recovery Draft Title",
-                "Recovery Draft Body",
-                true,
-                null));
+            store.UpdateDraft("Recovery Draft Title", "Recovery Draft Body");
+            Assert.True(store.HasUnsavedChanges);
             coordinator.LockVault();
 
             Assert.True(coordinator.UnlockVaultWithRecoveryKey(setup.RecoveryKeyBase32));
