@@ -4,9 +4,9 @@ use tempfile::TempDir;
 use typica_crypto::{derive_vault_master_key, encrypt_inline_item};
 use typica_linux_core::{
     EndpointValidator, HtmlSanitizer, HtmlViewerModel, InMemoryKeyring, JsonTreeModel,
-    JsonlFilterOperator, JsonlTableModel, LinkViewerModel, LinuxCoreError, LinuxWorkspaceState,
-    MarkdownDecoratorPlan, MarkdownTagKind, PinRateLimitPolicy, SecretKeyring, ThemeStudioDraft,
-    XmlTreeModel, generate_gtk_css,
+    JsonlFilterOperator, JsonlTableModel, LinkViewerModel, LinuxCoreError, LinuxItemCreate,
+    LinuxItemPatch, LinuxWorkspaceState, MarkdownDecoratorPlan, MarkdownTagKind,
+    PinRateLimitPolicy, SecretKeyring, ThemeStudioDraft, XmlTreeModel, generate_gtk_css,
 };
 use typica_model::{
     AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -385,4 +385,335 @@ fn vault_recovery_rekeys_encrypted_conflict_copy_with_own_aad() {
         after_reunlock.item.content_inline.as_deref(),
         Some("Conflict Copy Body Payload")
     );
+}
+
+#[test]
+fn vault_recovery_preserves_deleted_items_and_encrypted_revisions() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    let setup = ws
+        .setup_vault_with_recovery("initial-passphrase-99")
+        .expect("setup vault");
+
+    let active_v1 = ws
+        .create_item(LinuxItemCreate {
+            title: "Active v1".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Active secret payload v1".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec!["history".to_string()],
+            encrypt: true,
+        })
+        .expect("create active");
+    let active_v2 = ws
+        .patch_item(
+            &active_v1.item.id,
+            LinuxItemPatch {
+                base_revision: active_v1.item.revision,
+                title: Some("Active v2".to_string()),
+                content_inline: Some("Active secret payload v2".to_string()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .expect("patch active");
+    assert_eq!(active_v2.item.revision, 2);
+
+    let deleted_v1 = ws
+        .create_item(LinuxItemCreate {
+            title: "Deleted v1".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Deleted secret payload v1".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create deleted");
+    let deleted_v2 = ws
+        .patch_item(
+            &deleted_v1.item.id,
+            LinuxItemPatch {
+                base_revision: deleted_v1.item.revision,
+                title: Some("Deleted v2".to_string()),
+                content_inline: Some("Deleted secret payload v2".to_string()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .expect("patch deleted");
+    ws.delete_item(&deleted_v2.item.id, false, "owner")
+        .expect("soft delete item");
+
+    let old_vmk = derive_vault_master_key("initial-passphrase-99", &setup.vault_kdf_salt)
+        .expect("derive old vmk");
+    let enc_conflict = encrypt_inline_item(
+        &old_vmk,
+        "vk_1",
+        &active_v1.item.id,
+        "Conflict Deleted Title",
+        Some("Conflict Deleted Body"),
+    )
+    .expect("encrypt conflict");
+    let mut conflict_meta = enc_conflict.encryption_meta.clone();
+    conflict_meta.source_item_id = Some(active_v1.item.id.clone());
+    let conflict_id = "01JCONFLICTDEL00000000001".to_string();
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(conflict_id.clone()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc_conflict.content_inline,
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": active_v1.item.id })),
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_meta).expect("meta json")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1000,
+        )
+        .expect("insert conflict copy");
+    storage
+        .delete_item(&conflict_id, false, "sync", 2000)
+        .expect("soft delete conflict copy");
+
+    ws.lock_vault().expect("lock vault");
+
+    let mnemonic = setup.recovery_words.join(" ");
+    let rotated = ws
+        .recover_vault_with_recovery_key(&mnemonic, "rotated-passphrase-100")
+        .expect("recover vault");
+
+    ws.lock_vault().expect("lock after recovery");
+    assert!(!ws.unlock_vault("initial-passphrase-99").expect("old fails"));
+    assert!(
+        ws.unlock_vault("rotated-passphrase-100")
+            .expect("new works")
+    );
+
+    let new_vmk = derive_vault_master_key("rotated-passphrase-100", &rotated.vault_kdf_salt)
+        .expect("derive new vmk");
+    let raw_deleted = storage
+        .get_item(&deleted_v1.item.id)
+        .expect("get raw deleted")
+        .expect("deleted item exists");
+    assert!(raw_deleted.deleted_at.is_some());
+    let decrypted_deleted = storage
+        .decrypt_e2ee_inline_item(&new_vmk, &raw_deleted, None)
+        .expect("decrypt soft-deleted item under new vmk");
+    assert_eq!(decrypted_deleted.title, "Deleted v2");
+    assert_eq!(
+        decrypted_deleted.content_inline.as_deref(),
+        Some("Deleted secret payload v2")
+    );
+
+    let restored_active_rev1 = ws
+        .restore_item_revision(&active_v1.item.id, 1, "owner")
+        .expect("restore active rev 1 after recovery");
+    assert_eq!(restored_active_rev1.item.title, "Active v1");
+    assert_eq!(
+        restored_active_rev1.item.content_inline.as_deref(),
+        Some("Active secret payload v1")
+    );
+    let restored_active_rev2 = ws
+        .restore_item_revision(&active_v1.item.id, 2, "owner")
+        .expect("restore active rev 2 after recovery");
+    assert_eq!(restored_active_rev2.item.title, "Active v2");
+
+    let restored_deleted_rev1 = ws
+        .restore_item_revision(&deleted_v1.item.id, 1, "owner")
+        .expect("restore soft-deleted item from rev 1 after recovery");
+    assert!(restored_deleted_rev1.item.deleted_at.is_none());
+    assert_eq!(restored_deleted_rev1.item.title, "Deleted v1");
+    assert_eq!(
+        restored_deleted_rev1.item.content_inline.as_deref(),
+        Some("Deleted secret payload v1")
+    );
+    let hits = ws
+        .search("Deleted secret payload v1", None, None, 10, 0)
+        .expect("search restored deleted item");
+    assert!(hits.iter().any(|h| h.item_id == deleted_v1.item.id));
+
+    let raw_conflict_deleted = storage
+        .get_item(&conflict_id)
+        .expect("get raw deleted conflict")
+        .expect("conflict exists");
+    assert!(raw_conflict_deleted.deleted_at.is_some());
+    assert!(
+        raw_conflict_deleted
+            .encryption_meta
+            .as_ref()
+            .and_then(|v| v.get("source_item_id"))
+            .is_none()
+    );
+    let decrypted_conflict = storage
+        .decrypt_e2ee_inline_item(&new_vmk, &raw_conflict_deleted, None)
+        .expect("decrypt deleted conflict copy under new vmk");
+    assert_eq!(decrypted_conflict.title, "Conflict Deleted Title");
+    assert_eq!(
+        decrypted_conflict.content_inline.as_deref(),
+        Some("Conflict Deleted Body")
+    );
+
+    let restored_conflict_rev1 = ws
+        .restore_item_revision(&conflict_id, 1, "owner")
+        .expect("restore deleted conflict rev 1 after recovery");
+    assert!(restored_conflict_rev1.item.deleted_at.is_none());
+    assert_eq!(restored_conflict_rev1.item.title, "Conflict Deleted Title");
+    assert_eq!(
+        restored_conflict_rev1.item.content_inline.as_deref(),
+        Some("Conflict Deleted Body")
+    );
+}
+
+#[test]
+fn vault_recovery_is_atomic_on_error() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    let setup = ws
+        .setup_vault_with_recovery("initial-passphrase-99")
+        .expect("setup vault");
+
+    let good_v1 = ws
+        .create_item(LinuxItemCreate {
+            title: "Good Item v1".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Good payload v1".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create good item");
+    let good_v2 = ws
+        .patch_item(
+            &good_v1.item.id,
+            LinuxItemPatch {
+                base_revision: good_v1.item.revision,
+                title: Some("Good Item v2".to_string()),
+                content_inline: Some("Good payload v2".to_string()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .expect("patch good item");
+
+    ws.lock_vault().expect("lock vault");
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let bad_id = "zzcorrupt0000000000000001".to_string();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(bad_id.clone()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: Some("corrupt".to_string()),
+                blob_sha256: None,
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(json!({ "corrupt": true })),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1,
+        )
+        .expect("insert corrupt e2ee item");
+    storage
+        .delete_item(&bad_id, false, "sync", 2)
+        .expect("soft delete corrupt item");
+
+    let raw_good_before = storage
+        .get_item(&good_v1.item.id)
+        .expect("get good before")
+        .expect("exists");
+    let good_revs_before = storage
+        .list_item_revisions(&good_v1.item.id)
+        .expect("revs before");
+    let outbox_before = storage.count_outbox_pending().expect("outbox before");
+    let salt_before = storage.get_sync_state("vault_kdf_salt").expect("salt");
+    let check_before = storage.get_sync_state("vault_key_check").expect("check");
+    let wrapped_before = storage
+        .get_sync_state("vault_wrapped_vmk_recovery")
+        .expect("wrapped");
+
+    let mnemonic = setup.recovery_words.join(" ");
+    let err = ws.recover_vault_with_recovery_key(&mnemonic, "rotated-passphrase-100");
+    assert!(err.is_err());
+    assert!(!ws.is_vault_unlocked());
+
+    assert_eq!(
+        storage.get_sync_state("vault_kdf_salt").unwrap(),
+        salt_before
+    );
+    assert_eq!(
+        storage.get_sync_state("vault_key_check").unwrap(),
+        check_before
+    );
+    assert_eq!(
+        storage
+            .get_sync_state("vault_wrapped_vmk_recovery")
+            .unwrap(),
+        wrapped_before
+    );
+    assert_eq!(storage.count_outbox_pending().unwrap(), outbox_before);
+
+    let raw_good_after = storage
+        .get_item(&good_v1.item.id)
+        .expect("get good after")
+        .expect("exists");
+    assert_eq!(raw_good_after.revision, good_v2.item.revision);
+    assert_eq!(
+        raw_good_after.encryption_meta,
+        raw_good_before.encryption_meta
+    );
+    let good_revs_after = storage
+        .list_item_revisions(&good_v1.item.id)
+        .expect("revs after");
+    assert_eq!(good_revs_after.len(), good_revs_before.len());
+    for (before, after) in good_revs_before.iter().zip(good_revs_after.iter()) {
+        assert_eq!(before.encryption_meta, after.encryption_meta);
+    }
+
+    assert!(
+        !ws.unlock_vault("rotated-passphrase-100")
+            .expect("new fails")
+    );
+    assert!(ws.unlock_vault("initial-passphrase-99").expect("old works"));
+    let loaded = ws
+        .get_item(&good_v1.item.id)
+        .expect("get good")
+        .expect("exists");
+    assert_eq!(loaded.item.title, "Good Item v2");
+    let restored_rev1 = ws
+        .restore_item_revision(&good_v1.item.id, 1, "owner")
+        .expect("restore rev 1 under old passphrase");
+    assert_eq!(restored_rev1.item.title, "Good Item v1");
 }

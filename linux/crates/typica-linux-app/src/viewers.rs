@@ -135,6 +135,7 @@ fn build_tree_column_view() -> gtk4::ColumnView {
                 && let Some(label) = expander.child().and_downcast::<gtk4::Label>()
             {
                 label.set_text(&data.label);
+                label.set_tooltip_text(Some(&data.id));
             }
         }
     });
@@ -262,7 +263,6 @@ fn populate_table_column_view(
 
 pub struct MultiFormatViewerPane {
     root: gtk4::Stack,
-    on_content_changed: Rc<dyn Fn(String)>,
     sync_guard: Rc<Cell<bool>>,
     json_pane: JsonPaneWidgets,
     xml_pane: XmlPaneWidgets,
@@ -381,7 +381,6 @@ impl MultiFormatViewerPane {
 
         Rc::new(Self {
             root,
-            on_content_changed,
             sync_guard,
             json_pane,
             xml_pane,
@@ -1927,6 +1926,7 @@ mod tests {
             .and_downcast::<glib::BoxedAnyObject>()
             .expect("boxed");
         let borrowed = first.try_borrow::<TreeRowData>().expect("borrow");
+        assert_eq!(borrowed.id, "$");
         assert_eq!(borrowed.label, "$");
         assert_eq!(borrowed.children.len(), 2);
 

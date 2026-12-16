@@ -9,9 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
     DecryptedItemData, EncryptedItemData, KdfParams, RecoveryKey, VaultMasterKey,
-    decrypt_conflict_copy_inline_item, decrypt_inline_item, derive_vault_master_key,
-    encrypt_inline_item, hash_pin, setup_vault_credentials, unwrap_dek,
-    unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check, wrap_dek,
+    decrypt_inline_item, derive_vault_master_key, encrypt_inline_item, hash_pin,
+    setup_vault_credentials, unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check,
 };
 use typica_formats::{MarkdownDocument, extract_links_from_text};
 use typica_keymap::KeymapMode;
@@ -1448,81 +1447,6 @@ impl LinuxWorkspaceState {
         }
 
         let new_bundle = setup_vault_credentials(new_passphrase, KdfParams::interactive())?;
-        let ts = now_ms();
-        let all_items = self.list_all_items(ItemFilter::default())?;
-        for item in all_items {
-            if item.deleted_at.is_some() || item.encryption_mode != EncryptionMode::E2eeV1 {
-                continue;
-            }
-            let Some(meta_val) = item.encryption_meta.as_ref() else {
-                continue;
-            };
-            let mut meta: typica_crypto::EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-            let (next_content, next_meta) = match meta.source_item_id.as_deref() {
-                Some(src) if src != item.id => {
-                    if item.blob_sha256.is_some()
-                        || self
-                            .storage
-                            .authorize_e2ee_source_item(&item, src, None)
-                            .is_err()
-                    {
-                        continue;
-                    }
-                    let Ok(decrypted) = decrypt_conflict_copy_inline_item(
-                        &old_vmk,
-                        &item.id,
-                        src,
-                        item.content_inline.as_deref(),
-                        &meta,
-                    ) else {
-                        continue;
-                    };
-                    let reencrypted = encrypt_inline_item(
-                        &new_bundle.vmk,
-                        &meta.key_id,
-                        &item.id,
-                        &decrypted.title,
-                        decrypted.content_inline.as_deref(),
-                    )?;
-                    (
-                        Some(reencrypted.content_inline),
-                        serde_json::to_value(&reencrypted.encryption_meta)?,
-                    )
-                }
-                _ => {
-                    let Ok(dek) = unwrap_dek(&old_vmk, &meta.wrapped_dek, &item.id) else {
-                        continue;
-                    };
-                    meta.wrapped_dek = wrap_dek(&new_bundle.vmk, &dek, &item.id)?;
-                    meta.source_item_id = None;
-                    (None, serde_json::to_value(&meta)?)
-                }
-            };
-            let updated = self.storage.patch_item(
-                &item.id,
-                ItemPatch {
-                    base_revision: item.revision,
-                    folder_id: None,
-                    kind: None,
-                    mime_type: None,
-                    title: None,
-                    content_inline: next_content,
-                    blob_sha256: None,
-                    metadata: None,
-                    extracted_text: None,
-                    encryption_mode: None,
-                    encryption_meta: Some(Some(next_meta)),
-                    ai_index_status: None,
-                    pinned: None,
-                    tags: None,
-                    tag_ids: None,
-                },
-                "owner",
-                ts,
-            )?;
-            self.enqueue_item_upsert(&updated, Some(item.revision), ts)?;
-        }
-
         let recovery_words: Vec<String> = new_bundle
             .recovery_key
             .to_words()?
@@ -1530,19 +1454,52 @@ impl LinuxWorkspaceState {
             .map(str::to_string)
             .collect();
         let recovery_base32_grouped = new_bundle.recovery_key.to_base32_grouped();
-        self.storage
-            .set_sync_state(SYNC_STATE_VAULT_SALT, &new_bundle.vault_kdf_salt, ts)?;
-        self.storage
-            .set_sync_state(SYNC_STATE_VAULT_CHECK, &new_bundle.vault_key_check, ts)?;
-        self.storage.set_sync_state(
-            SYNC_STATE_VAULT_WRAPPED_RECOVERY,
-            &new_bundle.wrapped_vmk_by_recovery,
+        let next_sealed_draft = match self.sealed_pending_draft.as_ref() {
+            Some(sealed) => {
+                let decrypted = decrypt_inline_item(
+                    &old_vmk,
+                    &sealed.item_id,
+                    sealed.encrypted.content_inline.as_deref(),
+                    &sealed.encrypted.encryption_meta,
+                )?;
+                let reencrypted = encrypt_inline_item(
+                    &new_bundle.vmk,
+                    &sealed.encrypted.encryption_meta.key_id,
+                    &sealed.item_id,
+                    &decrypted.title,
+                    decrypted.content_inline.as_deref(),
+                )?;
+                Some(SealedPendingDraft {
+                    item_id: sealed.item_id.clone(),
+                    base_revision: sealed.base_revision,
+                    encrypted: reencrypted,
+                })
+            }
+            None => None,
+        };
+
+        let ts = now_ms();
+        self.storage.rotate_vault_key_and_credentials(
+            &old_vmk,
+            &new_bundle.vmk,
+            &[
+                (SYNC_STATE_VAULT_SALT, &new_bundle.vault_kdf_salt),
+                (SYNC_STATE_VAULT_CHECK, &new_bundle.vault_key_check),
+                (
+                    SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                    &new_bundle.wrapped_vmk_by_recovery,
+                ),
+            ],
+            "owner",
             ts,
         )?;
+        self.sealed_pending_draft = next_sealed_draft;
         self.install_vault_index(Some(new_bundle.vmk.clone()))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
-        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+        if !self.restore_sealed_pending_draft(&new_bundle.vmk)?
+            && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+        {
             let detail = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(detail.as_ref());
         }

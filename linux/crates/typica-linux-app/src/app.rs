@@ -519,8 +519,18 @@ impl AppContext {
         ));
     }
 
+    fn is_selected_item_markdown(&self) -> bool {
+        self.workspace
+            .layout()
+            .draft
+            .selected_item_id
+            .as_deref()
+            .and_then(|id| self.workspace.get_item_snapshot(id).ok().flatten())
+            .is_none_or(|d| d.item.kind == ItemKind::Markdown)
+    }
+
     fn apply_theme_and_decorate(ctx: &Rc<RefCell<Self>>, resolved: typica_theme::ResolvedTheme) {
-        let (editor_view, editor_buffer, decorator, width) = {
+        let (editor_view, editor_buffer, decorator, width, is_md) = {
             let mut guard = ctx.borrow_mut();
             guard.css.apply(&resolved);
             guard.workspace.preview_theme(resolved.clone());
@@ -529,16 +539,20 @@ impl AppContext {
             } else {
                 guard.window.default_width()
             };
+            let is_md = guard.is_selected_item_markdown();
             (
                 guard.editor_view.clone(),
                 guard.editor_buffer.clone(),
                 guard.decorator.clone(),
                 w,
+                is_md,
             )
         };
         let mut dec = decorator.borrow_mut();
         dec.apply_typography_to_view(&editor_view, &resolved, width);
-        dec.decorate_if_safe(&editor_buffer, &resolved, true);
+        if is_md {
+            dec.decorate_if_safe(&editor_buffer, &resolved, true);
+        }
     }
 
     fn open_theme_studio(ctx: &Rc<RefCell<Self>>) {
@@ -1547,14 +1561,7 @@ pub fn build_application() -> adw::Application {
                 let (theme, is_md) = {
                     let mut guard = ctx_ref.borrow_mut();
                     guard.workspace.layout_mut().draft.content_draft = text;
-                    let is_md = guard
-                        .workspace
-                        .layout()
-                        .draft
-                        .selected_item_id
-                        .as_deref()
-                        .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten())
-                        .is_none_or(|d| d.item.kind == ItemKind::Markdown);
+                    let is_md = guard.is_selected_item_markdown();
                     (guard.workspace.active_theme().clone(), is_md)
                 };
                 if is_md {
@@ -1574,14 +1581,7 @@ pub fn build_application() -> adw::Application {
                 if mark.name().as_deref() == Some("insert") {
                     let (theme, is_md) = {
                         let guard = ctx_ref.borrow();
-                        let is_md = guard
-                            .workspace
-                            .layout()
-                            .draft
-                            .selected_item_id
-                            .as_deref()
-                            .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten())
-                            .is_none_or(|d| d.item.kind == ItemKind::Markdown);
+                        let is_md = guard.is_selected_item_markdown();
                         (guard.workspace.active_theme().clone(), is_md)
                     };
                     if is_md {
@@ -1624,22 +1624,26 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             let dec_ref = decorator.clone();
             im_context.connect_preedit_end(move |_| {
-                let (outcome, editor_buffer, im_context, theme, has_preedit) = {
+                let (outcome, editor_buffer, im_context, theme, has_preedit, is_md) = {
                     let mut guard = ctx_ref.borrow_mut();
                     let outcome = guard.key_controller.on_ime_preedit_end();
                     guard.update_mode_badge();
+                    let is_md = guard.is_selected_item_markdown();
                     (
                         outcome,
                         guard.editor_buffer.clone(),
                         guard.im_context.clone(),
                         guard.workspace.active_theme().clone(),
                         guard.key_controller.ime().has_active_preedit(),
+                        is_md,
                     )
                 };
                 AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
                 let mut dec = dec_ref.borrow_mut();
                 dec.set_preedit_active(has_preedit);
-                dec.decorate_if_safe(&editor_buffer, &theme, true);
+                if is_md && !dec.is_preedit_active() && dec.has_pending_redecorate() {
+                    dec.decorate_if_safe(&editor_buffer, &theme, true);
+                }
             });
         }
 
@@ -1647,22 +1651,27 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             let dec_ref = decorator.clone();
             im_context.connect_commit(move |_, text| {
-                let (outcome, editor_buffer, im_context, theme, has_preedit) = {
+                let (outcome, editor_buffer, im_context, theme, has_preedit, is_md) = {
                     let mut guard = ctx_ref.borrow_mut();
                     let outcome = guard.key_controller.on_ime_commit(text);
                     guard.update_mode_badge();
+                    let is_md = guard.is_selected_item_markdown();
                     (
                         outcome,
                         guard.editor_buffer.clone(),
                         guard.im_context.clone(),
                         guard.workspace.active_theme().clone(),
                         guard.key_controller.ime().has_active_preedit(),
+                        is_md,
                     )
                 };
                 AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
                 let mut dec = dec_ref.borrow_mut();
                 dec.set_preedit_active(has_preedit);
-                dec.decorate_if_safe(&editor_buffer, &theme, true);
+                if is_md && !dec.is_preedit_active() {
+                    let force = dec.has_pending_redecorate();
+                    dec.decorate_if_safe(&editor_buffer, &theme, force);
+                }
             });
         }
 
