@@ -32,6 +32,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Run Rust gates if present
         run: |
           if [ -f core/Cargo.toml ]; then
@@ -42,6 +45,8 @@ jobs:
           else
             echo "core/ not initialized yet"
           fi
+      - name: Enforce Core cold-start benchmark
+        run: node scripts/check-benchmarks.mjs --platform core
 
   e2e-integration:
     name: Live Worker & CLI E2E Integration
@@ -63,6 +68,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Build Rust FFI and run Swift tests if present
         run: |
           if [ -f apple/Package.swift ]; then
@@ -72,12 +80,17 @@ jobs:
           else
             echo "apple/ not initialized yet"
           fi
+      - name: Enforce Apple cold-start benchmark
+        run: node scripts/check-benchmarks.mjs --platform apple
 
   android-native:
     name: Android Native (Compose)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -116,12 +129,17 @@ jobs:
           else
             echo "android/ not initialized yet"
           fi
+      - name: Enforce Android cold-start benchmark
+        run: node scripts/check-benchmarks.mjs --platform android
 
   linux-native:
     name: Linux Native (GTK4 / Libadwaita)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - name: Install GTK4, Libadwaita, and libsecret development libraries
         run: |
           sudo apt-get update
@@ -136,12 +154,17 @@ jobs:
           else
             echo "linux/ not initialized yet"
           fi
+      - name: Enforce Linux cold-start benchmark
+        run: node scripts/check-benchmarks.mjs --platform linux
 
   windows-native:
     name: Windows Native (WinUI 3 / .NET 8)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
@@ -162,3 +185,6 @@ jobs:
       - name: Build Windows Solution
         shell: pwsh
         run: dotnet build windows/Typica.sln -c Release -p:Platform=x64
+      - name: Enforce Windows cold-start benchmark
+        shell: pwsh
+        run: node scripts/check-benchmarks.mjs --platform windows
