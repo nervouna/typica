@@ -10,13 +10,23 @@ using Windows.UI.Core;
 
 namespace Typica.App.Editor;
 
-public sealed class RichEditBoxTextBufferAdapter : ITypicaTextBuffer
+public sealed class RichEditBoxTextBufferAdapter : ITypicaTextBuffer, IDisposable
 {
     private readonly RichEditBox _richEditBox;
+    private volatile string? _cachedClipboardText;
+    private bool _disposed;
 
     public RichEditBoxTextBufferAdapter(RichEditBox richEditBox)
     {
         _richEditBox = richEditBox ?? throw new ArgumentNullException(nameof(richEditBox));
+        try
+        {
+            Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged += OnClipboardContentChanged;
+            _ = RefreshClipboardCacheAsync();
+        }
+        catch
+        {
+        }
     }
 
     public string BufferText
@@ -73,12 +83,130 @@ public sealed class RichEditBoxTextBufferAdapter : ITypicaTextBuffer
 
     public void CopyToClipboard(string text)
     {
+        var value = text ?? string.Empty;
+        _cachedClipboardText = NormalizeClipboardText(value);
         var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
-        pkg.SetText(text ?? string.Empty);
+        pkg.SetText(value);
         Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
     }
 
-    public string? PasteFromClipboard() => null;
+    public string? PasteFromClipboard() => ReadClipboardText();
+
+    public string? ReadClipboardText()
+    {
+        try
+        {
+            if (!TryStartClipboardTextRead(out var op) || op is null)
+            {
+                return null;
+            }
+
+            if (op.Status == Windows.Foundation.AsyncStatus.Completed)
+            {
+                var text = NormalizeClipboardText(op.GetResults());
+                _cachedClipboardText = text;
+                return text;
+            }
+
+            op.Completed = (asyncOp, status) =>
+            {
+                if (_disposed || status != Windows.Foundation.AsyncStatus.Completed)
+                {
+                    return;
+                }
+                try
+                {
+                    _cachedClipboardText = NormalizeClipboardText(asyncOp.GetResults());
+                }
+                catch
+                {
+                }
+            };
+        }
+        catch
+        {
+        }
+
+        return _cachedClipboardText;
+    }
+
+    private void OnClipboardContentChanged(object? sender, object e)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var dispatcher = _richEditBox.DispatcherQueue;
+        if (dispatcher is not null)
+        {
+            dispatcher.TryEnqueue(() => _ = RefreshClipboardCacheAsync());
+        }
+        else
+        {
+            _ = RefreshClipboardCacheAsync();
+        }
+    }
+
+    private async Task RefreshClipboardCacheAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!TryStartClipboardTextRead(out var op) || op is null)
+            {
+                return;
+            }
+
+            var text = await op;
+            if (!_disposed)
+            {
+                _cachedClipboardText = NormalizeClipboardText(text);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private bool TryStartClipboardTextRead(out Windows.Foundation.IAsyncOperation<string>? op)
+    {
+        op = null;
+        var view = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+        if (view is null || !view.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text))
+        {
+            _cachedClipboardText = null;
+            return false;
+        }
+
+        op = view.GetTextAsync();
+        return true;
+    }
+
+    private static string NormalizeClipboardText(string? raw) =>
+        string.IsNullOrEmpty(raw)
+            ? string.Empty
+            : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        try
+        {
+            Windows.ApplicationModel.DataTransfer.Clipboard.ContentChanged -= OnClipboardContentChanged;
+        }
+        catch
+        {
+        }
+    }
 
     public void ScrollPage(int direction)
     {
@@ -588,6 +716,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         _richEditBox.TextCompositionChanged -= OnTextCompositionChanged;
         _richEditBox.TextCompositionEnded -= OnTextCompositionEnded;
         _markdownSession?.Dispose();
+        _buffer.Dispose();
         _keymap.Dispose();
     }
 }

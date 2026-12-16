@@ -76,6 +76,14 @@ public sealed class EditorSessionCoordinatorTests : IDisposable
         Assert.Equal("Body B Unsaved", _store.DraftContent);
         Assert.NotNull(_store.ActiveConflict);
 
+        var retryConflictOutcome = _coordinator.SelectItem(itemA.Item.Id);
+        Assert.Equal(SelectItemOutcome.AbortedConflict, retryConflictOutcome);
+        Assert.Equal(itemB.Item.Id, _store.SelectedItemDetail?.Item.Id);
+        Assert.Equal("Note B Unsaved", _store.DraftTitle);
+        Assert.Equal("Body B Unsaved", _store.DraftContent);
+        Assert.NotNull(_store.ActiveConflict);
+        Assert.Equal("Remote B", _bridge.GetItem(itemB.Item.Id)!.Item.ContentInline);
+
         var conflictCopy = _coordinator.ResolveConflictAsCopy();
         Assert.NotNull(conflictCopy);
         Assert.NotEqual(itemB.Item.Id, conflictCopy.Item.Id);

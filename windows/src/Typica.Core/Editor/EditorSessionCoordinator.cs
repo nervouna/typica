@@ -39,6 +39,11 @@ public sealed class EditorSessionCoordinator
             return SelectItemOutcome.SameItemPreserved;
         }
 
+        if (_store.ActiveConflict is not null)
+        {
+            return SelectItemOutcome.AbortedConflict;
+        }
+
         if (_store.HasUnsavedChanges && !string.IsNullOrWhiteSpace(currentId))
         {
             var saved = _store.SaveDraft();
