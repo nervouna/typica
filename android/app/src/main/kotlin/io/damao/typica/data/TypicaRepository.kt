@@ -9,13 +9,17 @@ import uniffi.typica_ffi.FfiItemDetail
 import uniffi.typica_ffi.FfiItemFilter
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiItemPatch
+import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiResolvedTheme
 import uniffi.typica_ffi.FfiSearchHit
+import uniffi.typica_ffi.FfiSyncConfig
+import uniffi.typica_ffi.FfiSyncReport
 import uniffi.typica_ffi.FfiTag
 import uniffi.typica_ffi.TypicaWorkspace
 import uniffi.typica_ffi.builtinThemePresets
 import uniffi.typica_ffi.listKeymapCommands
 import uniffi.typica_ffi.resolveTheme
+import io.damao.typica.share.EndpointValidator
 
 data class ColdStartLoadResult(
     val snapshot: FfiColdStartSnapshot,
@@ -168,6 +172,56 @@ class TypicaRepository(
         )
     }
 
+    fun createItemWithBlob(
+        title: String,
+        content: String?,
+        kind: FfiItemKind,
+        blobSha256: String?,
+        mimeType: String?,
+        folderId: String? = null,
+        tagNames: List<String> = emptyList(),
+        pinned: Boolean = false,
+        encrypt: Boolean = false,
+        id: String? = null,
+        actor: String = "android",
+    ): FfiItemDetail {
+        return workspace.createItemWithBlob(
+            FfiItemCreate(
+                id = id,
+                kind = kind,
+                title = title,
+                contentInline = content,
+                folderId = folderId,
+                tagNames = tagNames,
+                pinned = pinned,
+                encrypt = encrypt,
+            ),
+            blobSha256,
+            mimeType,
+            actor,
+        )
+    }
+
+    fun registerLocalBlob(
+        mimeType: String,
+        bytes: ByteArray,
+        pinned: Boolean = true,
+    ): String {
+        return workspace.registerLocalBlob(mimeType, bytes, pinned)
+    }
+
+    fun getCachedBlob(sha256: String): ByteArray? {
+        return workspace.getCachedBlob(sha256)
+    }
+
+    fun putCachedBlob(
+        expectedSha256: String,
+        bytes: ByteArray,
+        pinned: Boolean = false,
+    ) {
+        workspace.putCachedBlob(expectedSha256, bytes, pinned)
+    }
+
     fun patchItem(
         id: String,
         baseRevision: ULong,
@@ -284,6 +338,44 @@ class TypicaRepository(
 
     fun listCommands(): List<FfiCommandDescriptor> {
         return listKeymapCommands()
+    }
+
+    fun setKeymapMode(mode: FfiKeymapMode): FfiKeymapMode {
+        val raw = when (mode) {
+            FfiKeymapMode.DEFAULT -> "\"default\""
+            FfiKeymapMode.VIM -> "\"vim\""
+            FfiKeymapMode.EMACS -> "\"emacs\""
+        }
+        workspace.setConfig("editor.keymap_mode", raw, null)
+        return mode
+    }
+
+    fun configureSync(
+        baseUrl: String,
+        bearerToken: String?,
+        deviceId: String? = "android",
+    ) {
+        val normalized = EndpointValidator.normalizedEndpointUrl(baseUrl)
+            ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are not permitted for sync")
+        workspace.configureSync(
+            FfiSyncConfig(
+                baseUrl = normalized.toString(),
+                bearerToken = bearerToken,
+                deviceId = deviceId,
+            )
+        )
+    }
+
+    fun syncNow(): FfiSyncReport {
+        return workspace.syncNow()
+    }
+
+    fun pushNow(): FfiSyncReport {
+        return workspace.pushNow()
+    }
+
+    fun pullNow(): FfiSyncReport {
+        return workspace.pullNow()
     }
 
     override fun close() {

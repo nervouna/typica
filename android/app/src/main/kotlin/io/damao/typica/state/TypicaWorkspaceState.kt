@@ -663,6 +663,54 @@ class TypicaWorkspaceState(
         }
     }
 
+    fun setKeymapMode(mode: FfiKeymapMode) {
+        try {
+            val applied = repository.setKeymapMode(mode)
+            val outbox = repository.outboxPendingCount()
+            _uiState.update {
+                it.copy(
+                    keymapMode = applied,
+                    outboxPending = outbox,
+                    lastError = null,
+                )
+            }
+        } catch (err: Throwable) {
+            _uiState.update { it.copy(lastError = err.message ?: "Failed to update keymap mode") }
+        }
+    }
+
+    fun updateSelectedItemTags(tagNames: List<String>) {
+        val detail = _uiState.value.selectedItemDetail ?: return
+        if (!saveCurrentDraft()) {
+            return
+        }
+        val latest = repository.getItem(detail.item.id) ?: detail
+        try {
+            val updated = repository.patchItem(
+                id = latest.item.id,
+                baseRevision = latest.item.revision,
+                tagNames = tagNames,
+            )
+            val refreshedTags = repository.listTags()
+            val outbox = repository.outboxPendingCount()
+            _uiState.update {
+                it.copy(
+                    tags = refreshedTags,
+                    selectedItemDetail = updated,
+                    editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
+                    outboxPending = outbox,
+                    lastError = null,
+                )
+            }
+        } catch (err: Throwable) {
+            _uiState.update { it.copy(lastError = err.message ?: "Failed to update tags") }
+        }
+    }
+
+    fun getCachedBlob(sha256: String): ByteArray? {
+        return runCatching { repository.getCachedBlob(sha256) }.getOrNull()
+    }
+
     private fun applyScopeFilter(
         folderId: String?,
         tagName: String?,

@@ -1,0 +1,234 @@
+package io.damao.typica
+
+import io.damao.typica.data.TypicaRepository
+import io.damao.typica.viewers.FilePreviewKind
+import io.damao.typica.viewers.FileViewerModel
+import io.damao.typica.viewers.HtmlSandboxPolicy
+import io.damao.typica.viewers.HtmlViewerModel
+import io.damao.typica.viewers.ImageViewerModel
+import io.damao.typica.viewers.JsonValueKind
+import io.damao.typica.viewers.JsonViewerModel
+import io.damao.typica.viewers.JsonlFilterOperator
+import io.damao.typica.viewers.JsonlViewerModel
+import io.damao.typica.viewers.LinkViewerModel
+import io.damao.typica.viewers.MediaViewerModel
+import io.damao.typica.viewers.XmlViewerModel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import uniffi.typica_ffi.FfiItemKind
+import java.io.File
+
+class MultiFormatViewersTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun jsonViewerBuildsTreeEvaluatesJsonPathAndFormats() {
+        val model = JsonViewerModel()
+        val sample = "{\"project\":\"Typica\",\"items\":[{\"id\":1,\"ok\":true},{\"id\":2,\"ok\":false}],\"empty\":null}"
+        model.load(sample)
+
+        assertTrue(model.isValid)
+        assertNull(model.validationError)
+        assertEquals(1, model.treeNodes.size)
+        val root = model.treeNodes.first()
+        assertEquals(JsonValueKind.OBJECT, root.valueKind)
+        assertEquals(3, root.children.size)
+
+        model.jsonPathQuery = "$.items[0].id"
+        model.evaluateQuery(sample)
+        assertNull(model.jsonPathError)
+        assertTrue(model.jsonPathResult.contains("1"))
+
+        val pretty = model.formatSource(sample, pretty = true)
+        assertNotNull(pretty)
+        assertTrue(pretty!!.contains("\n"))
+
+        model.toggleNode("$.items")
+        assertTrue("$.items" in model.expandedNodeIds)
+        model.collapseAll()
+        assertEquals(setOf("$"), model.expandedNodeIds)
+
+        model.load("{broken")
+        assertFalse(model.isValid)
+        assertNotNull(model.validationError)
+    }
+
+    @Test
+    fun jsonlViewerPaginatesFiltersAndStreamsLargeFilesViaRustByteIndex() {
+        val model = JsonlViewerModel(pageSize = 2uL)
+        val inline = listOf(
+            "{\"id\":1,\"user\":{\"name\":\"Alice\"},\"score\":90}",
+            "{\"id\":2,\"user\":{\"name\":\"Bob\"},\"score\":70}",
+            "{\"id\":3,\"user\":{\"name\":\"Carol\"},\"score\":95}",
+        ).joinToString("\n")
+        model.loadInline(inline)
+
+        assertEquals(3uL, model.totalLines)
+        assertEquals(3uL, model.matchedRows)
+        assertEquals(2, model.rows.size)
+        assertTrue(model.displayedColumns.contains("user.name"))
+        assertTrue(model.canGoNext)
+
+        model.nextPage()
+        assertEquals(1, model.rows.size)
+        assertEquals("Carol", model.rows.first().cells["user.name"])
+        assertTrue(model.canGoPrevious)
+
+        model.applyFilter(field = "score", op = JsonlFilterOperator.GTE, value = "90", projectedFields = listOf("user.name"))
+        assertEquals(2uL, model.matchedRows)
+        assertEquals(listOf("user.name"), model.displayedColumns)
+
+        val jsonlFile = File(tempFolder.newFolder("jsonl"), "events.jsonl")
+        jsonlFile.writeText((1..5).joinToString("\n") { idx -> "{\"seq\":$idx,\"label\":\"row-$idx\"}" })
+        val fileModel = JsonlViewerModel(pageSize = 2uL)
+        fileModel.loadFile(jsonlFile.absolutePath)
+        assertTrue(fileModel.isFileBacked)
+        assertEquals(5uL, fileModel.totalLines)
+        assertEquals(2, fileModel.rows.size)
+        assertEquals(3, fileModel.totalPages)
+    }
+
+    @Test
+    fun xmlViewerBuildsDomTreeQueriesXPathAndDetectsSvg() {
+        val model = XmlViewerModel()
+        val xml = "<workspace name=\"typica\"><note id=\"n1\">Hello</note><note id=\"n2\">World</note></workspace>"
+        model.load(xml, mimeType = "application/xml")
+
+        assertNull(model.parseError)
+        assertNotNull(model.rootNode)
+        assertEquals("workspace", model.rootNode!!.tag)
+        assertEquals(2, model.rootNode!!.children.size)
+        assertFalse(model.isSvg)
+
+        model.xpathQuery = "//note"
+        model.evaluateXPath(xml)
+        assertNull(model.xpathError)
+        assertEquals(2, model.xpathResults.size)
+
+        val svg = "<svg viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></svg>"
+        model.load(svg, mimeType = "image/svg+xml")
+        assertTrue(model.isSvg)
+        val svgHtml = model.svgPreviewDocument(svg)
+        assertTrue(svgHtml.contains("Content-Security-Policy"))
+        assertTrue(svgHtml.contains("<circle"))
+    }
+
+    @Test
+    fun htmlViewerSandboxDisablesJavaScriptAndBlocksExternalNavigationByDefault() {
+        val model = HtmlViewerModel()
+        val policy = model.sandboxPolicy
+        assertFalse(policy.javaScriptEnabled)
+        assertFalse(policy.allowExternalNavigation)
+
+        assertTrue(policy.shouldAllowNavigation(url = "about:blank", hasUserGesture = false))
+        assertTrue(policy.shouldAllowNavigation(url = "data:text/html;charset=utf-8,<h1>Hi</h1>", hasUserGesture = false))
+        assertFalse(policy.shouldAllowNavigation(url = "https://example.com", hasUserGesture = true))
+        assertFalse(policy.shouldAllowNavigation(url = "http://example.com", hasUserGesture = false))
+        assertFalse(policy.shouldAllowNavigation(url = "file:///etc/passwd", hasUserGesture = false))
+        assertFalse(policy.shouldAllowNavigation(url = "javascript:alert(1)", hasUserGesture = false))
+
+        val custom = HtmlSandboxPolicy(javaScriptEnabled = false, allowExternalNavigation = true)
+        assertTrue(custom.shouldAllowNavigation(url = "https://example.com", hasUserGesture = true))
+    }
+
+    @Test
+    fun linkViewerParsesCardSnapshotExtractsLinksAndRoundTripsJson() {
+        val model = LinkViewerModel()
+        val payload = "{\"url\":\"https://typica.dev/docs\",\"site_name\":\"typica.dev\",\"notes\":\"See [[arch-spec]]\",\"snapshot_html\":\"<article><p>Offline</p></article>\",\"custom_flag\":true}"
+        model.load(contentInline = payload, tags = listOf("docs"))
+
+        assertEquals("https://typica.dev/docs", model.urlString)
+        assertEquals("typica.dev", model.siteName)
+        assertTrue(model.hasOfflineSnapshot)
+        assertEquals("https://typica.dev/docs", model.openableUrl)
+        assertEquals(1, model.extractedLinks.size)
+        assertEquals("arch-spec", model.extractedLinks.first().targetId)
+
+        model.addTag("offline")
+        assertEquals(listOf("docs", "offline"), model.tags)
+        val serialized = model.serializedContentInline()
+        assertTrue(serialized.contains("custom_flag"))
+        assertTrue(serialized.contains("snapshot_html"))
+
+        val unsafe = LinkViewerModel()
+        unsafe.load(contentInline = "{\"url\":\"javascript:alert(1)\"}", tags = emptyList())
+        assertNull(unsafe.openableUrl)
+    }
+
+    @Test
+    fun mediaImageAndFileViewersHydrateCachedBlobsAndValidateUrls() {
+        val blobsDir = tempFolder.newFolder("blobs-viewers").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val audioBytes = byteArrayOf(1, 2, 3, 4, 5)
+            val sha = repo.registerLocalBlob("audio/m4a", audioBytes, pinned = true)
+            val audioItem = repo.createItemWithBlob(
+                title = "Voice Memo",
+                content = "{\"url\":\"http://remote.example.com/clip.m4a\",\"transcript\":\"[00:12] First line\"}",
+                kind = FfiItemKind.AUDIO,
+                blobSha256 = sha,
+                mimeType = "audio/m4a",
+            )
+
+            val media = MediaViewerModel(FfiItemKind.AUDIO)
+            media.load(
+                item = audioItem.item,
+                cachedBlobBytes = repo.getCachedBlob(sha),
+                cacheDir = tempFolder.newFolder("media-cache"),
+            )
+            assertTrue(media.isUsingLocalCache)
+            assertNotNull(media.playbackUriString)
+            assertTrue(media.playbackUriString!!.startsWith("file:"))
+            assertEquals(1, media.segments.size)
+            assertEquals(12.0, media.segments.first().timestampSeconds, 0.01)
+
+            media.seek(65.0)
+            media.insertTimestampAtCurrentTime()
+            assertTrue(media.transcriptText.contains("[01:05]"))
+
+            val remoteCleartext = MediaViewerModel(FfiItemKind.VIDEO)
+            val remoteItem = repo.createItem(
+                title = "Remote Video",
+                content = "{\"url\":\"http://untrusted.example.com/video.mp4\"}",
+                kind = FfiItemKind.VIDEO,
+            )
+            remoteCleartext.load(item = remoteItem.item, cachedBlobBytes = null, cacheDir = tempFolder.newFolder("media-cache-2"))
+            assertNull(remoteCleartext.playbackUriString)
+            assertNotNull(remoteCleartext.playbackError)
+
+            val img = ImageViewerModel()
+            val imgItem = repo.createItemWithBlob(
+                title = "Diagram",
+                content = "{\"caption\":\"System overview\",\"alt\":\"Arch\"}",
+                kind = FfiItemKind.IMAGE,
+                blobSha256 = sha,
+                mimeType = "image/png",
+            )
+            img.load(item = imgItem.item, cachedBlobBytes = audioBytes)
+            assertEquals("System overview", img.caption)
+            assertEquals("Arch", img.altText)
+            img.zoomIn()
+            assertTrue(img.zoomScale > 1.0f)
+            img.resetZoom()
+            assertEquals(1.0f, img.zoomScale, 0.001f)
+
+            val fileModel = FileViewerModel()
+            val csvItem = repo.createItem(
+                title = "metrics.csv",
+                content = "name,score\nalpha,10\nbeta,20",
+                kind = FfiItemKind.FILE,
+            )
+            fileModel.load(item = csvItem.item, cachedBlobBytes = "name,score\nalpha,10\nbeta,20".toByteArray(), mimeTypeOverride = "text/csv")
+            assertEquals(FilePreviewKind.CSV, fileModel.previewKind)
+            assertEquals(listOf("name", "score"), fileModel.csvData?.headers)
+            assertEquals(2, fileModel.csvData?.rows?.size)
+        }
+    }
+}

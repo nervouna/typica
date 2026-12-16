@@ -56,10 +56,16 @@ fun TypicaWorkspaceScreen(
             movableContentOf { currentState: io.damao.typica.state.WorkspaceUiState, modifier: Modifier ->
                 EditorPane(
                     state = currentState,
+                    cachedBlobLoader = workspaceState::getCachedBlob,
+                    onKeymapModeChange = workspaceState::setKeymapMode,
                     onTitleChange = workspaceState::updateEditorTitle,
                     onContentChange = workspaceState::updateEditorContent,
+                    onSelectionChange = workspaceState::updateEditorSelection,
                     onScrollChanged = workspaceState::updateEditorScroll,
                     onFocusChanged = workspaceState::updateEditorFocus,
+                    onExecuteCommand = workspaceState::dispatchCommand,
+                    onUpdateTags = workspaceState::updateSelectedItemTags,
+                    onSelectLinkedItem = workspaceState::selectItem,
                     onSave = { workspaceState.saveCurrentDraft() },
                     onTogglePin = workspaceState::togglePinSelectedItem,
                     onDelete = workspaceState::deleteSelectedItem,
