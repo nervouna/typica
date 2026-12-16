@@ -1072,7 +1072,7 @@ class ThemeStudioAndAuthSecurityTest {
                     )
                     req.url.endsWith("/v1/auth/passkey/register/options") -> HttpTransportResponse(
                         200,
-                        "{\"challenge_id\":\"chg_1\",\"expires_at\":9999999,\"options\":{\"challenge\":\"AQIDBA\",\"rp\":{\"id\":\"good.example.com\",\"name\":\"Typica\"}}}".toByteArray(),
+                        "{\"challenge_id\":\"chg_1\",\"expires_at\":9999999,\"options\":{\"challenge\":\"AQIDBA\",\"rp\":{\"id\":\"good.example.com\",\"name\":\"Typica\"},\"user\":{\"id\":\"b3duZXI\",\"name\":\"nervouna\",\"displayName\":\"nervouna\"}}}".toByteArray(),
                     )
                     req.url.endsWith("/v1/auth/passkey/register/verify") -> HttpTransportResponse(
                         201,
