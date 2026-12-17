@@ -957,6 +957,8 @@ public final class TypicaWorkspaceStore {
             guard aiReindexGeneration == gen, !isAppLocked else {
                 return nil
             }
+            aiStatusGeneration &+= 1
+            isLoadingAiStatus = false
             let prev = aiIndexStatus
             aiIndexStatus = WorkspaceAiIndexStatus(
                 itemId: result.itemId,

@@ -815,6 +815,74 @@ final class HybridSearchGraphAiTests: XCTestCase {
     }
 
     @MainActor
+    func testOverlappingStatusRefreshStartedDuringReindexAndFinishingAfterReindexIsIgnored() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_ai_overlap")
+        defer { server.stop() }
+
+        let reindexGate = GraphLoadTestGate()
+        let statusGate = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            aiStatusExecutor: { itemId in
+                let staleStatus = try await bridge.getAiIndexStatusAsync(itemId: itemId)
+                await statusGate.signalArrivalAndWaitForRelease()
+                return staleStatus
+            },
+            aiReindexExecutor: { itemId in
+                await reindexGate.signalArrivalAndWaitForRelease()
+                return try await bridge.triggerAiReindexAsync(itemId: itemId)
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let publicNote = try store.createItem(
+            title: "Overlapping Status Note",
+            content: "Reindex completion invalidates overlapping status refresh.",
+            encrypt: false
+        )
+        store.selectItem(publicNote.item.id)
+        server.setAiStatus(itemId: publicNote.item.id, status: "indexed", aiEnabled: true, revision: 1)
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_ai_overlap",
+                deviceId: "apple-ai-overlap-test"
+            )
+        )
+
+        let reindexTask = Task { @MainActor in
+            await store.triggerAiReindex(for: publicNote.item.id)
+        }
+        await reindexGate.waitForArrival()
+        XCTAssertTrue(store.isReindexingAi)
+
+        let overlapStatusTask = Task { @MainActor in
+            await store.refreshAiIndexStatus(for: publicNote.item.id)
+        }
+        await statusGate.waitForArrival()
+        XCTAssertTrue(store.isLoadingAiStatus)
+        XCTAssertTrue(store.isReindexingAi)
+
+        await reindexGate.release()
+        let reindexResult = await reindexTask.value
+        XCTAssertEqual(reindexResult?.queued, true)
+        XCTAssertEqual(reindexResult?.status, .pending)
+        XCTAssertEqual(store.aiIndexStatus?.status, .pending)
+        XCTAssertEqual(store.aiStatusMessage, "Reindex queued.")
+        XCTAssertFalse(store.isReindexingAi)
+        XCTAssertFalse(store.isLoadingAiStatus)
+
+        await statusGate.release()
+        await overlapStatusTask.value
+        XCTAssertEqual(store.aiIndexStatus?.status, .pending)
+        XCTAssertEqual(store.aiStatusMessage, "Reindex queued.")
+        XCTAssertNil(store.aiStatusError)
+        XCTAssertFalse(store.isLoadingAiStatus)
+        XCTAssertFalse(store.isReindexingAi)
+    }
+
+    @MainActor
     func testKnowledgeGraphUnpulledRemoteNodeResolvesOrShowsInlineErrorWithoutClearingDetailPane() async throws {
         let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_remote_node")
         defer { server.stop() }
