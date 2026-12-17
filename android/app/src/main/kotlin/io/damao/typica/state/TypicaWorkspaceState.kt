@@ -97,6 +97,7 @@ data class WorkspaceUiState(
     val searchFellBackToLocal: Boolean = false,
     val searchTotal: ULong = 0uL,
     val isSearchingRemote: Boolean = false,
+    val isOpeningRemoteItem: Boolean = false,
     val searchStatusMessage: String? = null,
     val isGraphVisible: Boolean = false,
     val graphSource: GraphSource = GraphSource.LOCAL,
@@ -168,10 +169,14 @@ class TypicaWorkspaceState(
     private val activeWatchJob = AtomicReference<Job?>(null)
     private val activeSearchJob = AtomicReference<Job?>(null)
     private val activeGraphJob = AtomicReference<Job?>(null)
-    private val activeAiJob = AtomicReference<Job?>(null)
+    private val activeItemResolutionJob = AtomicReference<Job?>(null)
+    private val activeAiStatusJob = AtomicReference<Job?>(null)
+    private val activeAiReindexJob = AtomicReference<Job?>(null)
     private val searchGeneration = AtomicLong(0L)
     private val graphGeneration = AtomicLong(0L)
-    private val aiGeneration = AtomicLong(0L)
+    private val itemSelectionGeneration = AtomicLong(0L)
+    private val aiStatusGeneration = AtomicLong(0L)
+    private val aiReindexGeneration = AtomicLong(0L)
     private val watchCycleMutex = Mutex()
     private val syncExecutionLock = Any()
     private var detailSyncCounter: Long = 0L
@@ -221,6 +226,8 @@ class TypicaWorkspaceState(
         val lockoutRemaining = repository.pinLockoutRemainingSeconds()
 
         if (shouldLock) {
+            cancelRemoteItemResolution()
+            cancelAiOperations()
             lockedSnapshot = snap
             val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
             _uiState.update { current ->
@@ -243,6 +250,7 @@ class TypicaWorkspaceState(
                     searchFellBackToLocal = false,
                     searchTotal = 0uL,
                     isSearchingRemote = false,
+                    isOpeningRemoteItem = false,
                     searchStatusMessage = null,
                     isGraphVisible = false,
                     graphIncludeVault = false,
@@ -426,17 +434,21 @@ class TypicaWorkspaceState(
     }
 
     fun selectItem(itemId: String?) {
-        if (_uiState.value.isAppLocked) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
             return
         }
         if (itemId == _uiState.value.selectedItemId) {
-            if (itemId != null) {
-                _uiState.update { current ->
-                    when (current.layoutMode) {
-                        AdaptiveLayoutMode.COMPACT -> current.copy(compactRoute = CompactRoute.EDITOR)
-                        AdaptiveLayoutMode.MEDIUM -> current.copy(isSidebarVisible = false)
-                        AdaptiveLayoutMode.EXPANDED -> current
+            cancelRemoteItemResolution()
+            _uiState.update { current ->
+                val updated = current.copy(isOpeningRemoteItem = false)
+                if (itemId != null) {
+                    when (updated.layoutMode) {
+                        AdaptiveLayoutMode.COMPACT -> updated.copy(compactRoute = CompactRoute.EDITOR)
+                        AdaptiveLayoutMode.MEDIUM -> updated.copy(isSidebarVisible = false)
+                        AdaptiveLayoutMode.EXPANDED -> updated
                     }
+                } else {
+                    updated
                 }
             }
             return
@@ -444,55 +456,247 @@ class TypicaWorkspaceState(
         if (!saveCurrentDraft()) {
             return
         }
-        try {
-            repository.setLastOpenItemId(itemId)
-            val detail = itemId?.let { repository.getItem(it) }
-            val nextDraft = draftFromDetail(detail)
-            val isVaultExcluded = detail != null && isDetailVaultExcluded(detail)
-            aiGeneration.incrementAndGet()
-            activeAiJob.getAndSet(null)?.cancel()
-            var shouldFetchAi = false
-            _uiState.update { current ->
-                val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) {
-                    CompactRoute.EDITOR
-                } else {
-                    current.compactRoute
-                }
-                val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && detail != null) {
-                    false
-                } else {
-                    current.isSidebarVisible
-                }
-                shouldFetchAi = current.isInspectorVisible && detail != null && !isVaultExcluded && current.syncConfigured
-                current.copy(
-                    selectedItemId = detail?.item?.id,
-                    selectedItemDetail = detail,
-                    editorDraft = nextDraft,
-                    compactRoute = nextRoute,
-                    isGraphVisible = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) false else current.isGraphVisible,
-                    isSidebarVisible = nextSidebarVisible,
-                    isShareSheetVisible = false,
-                    aiIndexStatus = null,
-                    lastAiReindexResult = null,
-                    isAiStatusLoading = shouldFetchAi,
-                    isAiReindexing = false,
-                    aiExcludedByVault = isVaultExcluded,
-                    aiStatusOfflineFallback = current.isInspectorVisible && detail != null && !isVaultExcluded && !current.syncConfigured,
-                    aiStatusMessage = when {
-                        detail == null -> null
-                        isVaultExcluded -> "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing."
-                        current.isInspectorVisible && !current.syncConfigured -> "Offline: connect sync to load AI index status."
-                        else -> null
-                    },
-                    lastError = null,
-                )
+        if (itemId == null) {
+            cancelRemoteItemResolution()
+            try {
+                applyOpenedItemDetail(null)
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
             }
-            if (shouldFetchAi && detail != null) {
-                launchAiStatusFetch(detail.item.id)
+            return
+        }
+        try {
+            val detail = repository.getItem(itemId)
+            if (detail != null) {
+                cancelRemoteItemResolution()
+                applyOpenedItemDetail(detail)
+                return
+            }
+            if (!_uiState.value.syncConfigured) {
+                cancelRemoteItemResolution()
+                _uiState.update {
+                    it.copy(
+                        isOpeningRemoteItem = false,
+                        lastError = "Remote item is not synced locally. Connect sync to download it before opening.",
+                    )
+                }
+                return
+            }
+            val gen = cancelRemoteItemResolution()
+            _uiState.update { it.copy(isOpeningRemoteItem = true, lastError = null) }
+            val job = stateScope.launch {
+                resolveRemoteItemInternal(itemId, gen)
+            }
+            job.invokeOnCompletion {
+                activeItemResolutionJob.compareAndSet(job, null)
+            }
+            if (!activeItemResolutionJob.compareAndSet(null, job)) {
+                job.cancel()
+            } else if (job.isCompleted || itemSelectionGeneration.get() != gen) {
+                activeItemResolutionJob.compareAndSet(job, null)
+                if (itemSelectionGeneration.get() != gen) {
+                    job.cancel()
+                }
             }
         } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+            _uiState.update {
+                it.copy(
+                    isOpeningRemoteItem = false,
+                    lastError = err.message ?: "Failed to open item",
+                )
+            }
         }
+    }
+
+    suspend fun selectItemNow(itemId: String?): Boolean {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return false
+        }
+        if (itemId == _uiState.value.selectedItemId) {
+            cancelRemoteItemResolution()
+            _uiState.update { current ->
+                val updated = current.copy(isOpeningRemoteItem = false)
+                if (itemId != null) {
+                    when (updated.layoutMode) {
+                        AdaptiveLayoutMode.COMPACT -> updated.copy(compactRoute = CompactRoute.EDITOR)
+                        AdaptiveLayoutMode.MEDIUM -> updated.copy(isSidebarVisible = false)
+                        AdaptiveLayoutMode.EXPANDED -> updated
+                    }
+                } else {
+                    updated
+                }
+            }
+            return true
+        }
+        if (!saveCurrentDraft()) {
+            return false
+        }
+        if (itemId == null) {
+            cancelRemoteItemResolution()
+            return try {
+                applyOpenedItemDetail(null)
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+                false
+            }
+        }
+        val localItem = try {
+            withContext(ioDispatcher) {
+                repository.getItem(itemId)
+            }
+        } catch (err: Throwable) {
+            _uiState.update {
+                it.copy(
+                    isOpeningRemoteItem = false,
+                    lastError = err.message ?: "Failed to open item",
+                )
+            }
+            return false
+        }
+        if (localItem != null) {
+            cancelRemoteItemResolution()
+            return try {
+                applyOpenedItemDetail(localItem)
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+                false
+            }
+        }
+        if (!_uiState.value.syncConfigured) {
+            cancelRemoteItemResolution()
+            _uiState.update {
+                it.copy(
+                    isOpeningRemoteItem = false,
+                    lastError = "Remote item is not synced locally. Connect sync to download it before opening.",
+                )
+            }
+            return false
+        }
+        val gen = cancelRemoteItemResolution()
+        _uiState.update { it.copy(isOpeningRemoteItem = true, lastError = null) }
+        return withContext(ioDispatcher) {
+            resolveRemoteItemInternal(itemId, gen)
+        }
+    }
+
+    private fun applyOpenedItemDetail(
+        detail: FfiItemDetail?,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return false
+        }
+        if (expectedGeneration != null && itemSelectionGeneration.get() != expectedGeneration) {
+            return false
+        }
+        val nextDraft = draftFromDetail(detail)
+        val isVaultExcluded = detail != null && isDetailVaultExcluded(detail)
+        cancelAiOperations()
+        var applied = false
+        var shouldFetchAi = false
+        _uiState.update { current ->
+            if (expectedGeneration != null && itemSelectionGeneration.get() != expectedGeneration) {
+                applied = false
+                shouldFetchAi = false
+                return@update current
+            }
+            applied = true
+            val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) {
+                CompactRoute.EDITOR
+            } else {
+                current.compactRoute
+            }
+            val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && detail != null) {
+                false
+            } else {
+                current.isSidebarVisible
+            }
+            shouldFetchAi = current.isInspectorVisible && detail != null && !isVaultExcluded && current.syncConfigured
+            current.copy(
+                selectedItemId = detail?.item?.id,
+                selectedItemDetail = detail,
+                editorDraft = nextDraft,
+                compactRoute = nextRoute,
+                isGraphVisible = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) false else current.isGraphVisible,
+                isSidebarVisible = nextSidebarVisible,
+                isShareSheetVisible = false,
+                isOpeningRemoteItem = false,
+                aiIndexStatus = null,
+                lastAiReindexResult = null,
+                isAiStatusLoading = shouldFetchAi,
+                isAiReindexing = false,
+                aiExcludedByVault = isVaultExcluded,
+                aiStatusOfflineFallback = current.isInspectorVisible && detail != null && !isVaultExcluded && !current.syncConfigured,
+                aiStatusMessage = when {
+                    detail == null -> null
+                    isVaultExcluded -> "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing."
+                    current.isInspectorVisible && !current.syncConfigured -> "Offline: connect sync to load AI index status."
+                    else -> null
+                },
+                lastError = null,
+            )
+        }
+        if (!applied) {
+            return false
+        }
+        repository.setLastOpenItemId(detail?.item?.id)
+        if (shouldFetchAi && detail != null) {
+            launchAiStatusFetch(detail.item.id)
+        }
+        return true
+    }
+
+    private fun resolveRemoteItemInternal(itemId: String, gen: Long): Boolean {
+        return try {
+            val report = pullRemoteAndRefreshStorageLocked()
+            if (report == null || isClosed.get() || _uiState.value.isAppLocked || itemSelectionGeneration.get() != gen) {
+                if (!isClosed.get() && itemSelectionGeneration.get() == gen) {
+                    _uiState.update { it.copy(isOpeningRemoteItem = false) }
+                }
+                return false
+            }
+            val syncedItem = repository.getItem(itemId)
+            if (syncedItem != null) {
+                if (isClosed.get() || _uiState.value.isAppLocked || itemSelectionGeneration.get() != gen) {
+                    return false
+                }
+                if (!saveCurrentDraft()) {
+                    _uiState.update { it.copy(isOpeningRemoteItem = false) }
+                    return false
+                }
+                applyOpenedItemDetail(syncedItem, expectedGeneration = gen)
+            } else {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && itemSelectionGeneration.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            isOpeningRemoteItem = false,
+                            lastError = "Remote item '$itemId' is not available locally after sync (seq ${report.lastSyncedSeq}).",
+                        )
+                    }
+                }
+                false
+            }
+        } catch (err: CancellationException) {
+            if (!isClosed.get() && itemSelectionGeneration.get() == gen) {
+                _uiState.update { it.copy(isOpeningRemoteItem = false) }
+            }
+            throw err
+        } catch (err: Throwable) {
+            if (!isClosed.get() && !_uiState.value.isAppLocked && itemSelectionGeneration.get() == gen) {
+                _uiState.update {
+                    it.copy(
+                        isOpeningRemoteItem = false,
+                        lastError = err.message ?: "Failed to sync remote item",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    private fun cancelRemoteItemResolution(): Long {
+        activeItemResolutionJob.getAndSet(null)?.cancel()
+        return itemSelectionGeneration.incrementAndGet()
     }
 
     fun createFolder(name: String, parentId: String? = null, isVault: Boolean = false): FfiFolder? {
@@ -576,8 +780,8 @@ class TypicaWorkspaceState(
                     state.isSidebarVisible
                 }
                 val isVaultExcluded = isDetailVaultExcluded(created)
-                aiGeneration.incrementAndGet()
-                activeAiJob.getAndSet(null)?.cancel()
+                cancelRemoteItemResolution()
+                cancelAiOperations()
                 state.copy(
                     items = refresh.items,
                     searchHits = nextHits,
@@ -587,6 +791,7 @@ class TypicaWorkspaceState(
                         state.searchTotal
                     },
                     isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                    isOpeningRemoteItem = false,
                     tags = refreshedTags,
                     selectedItemId = created.item.id,
                     selectedItemDetail = created,
@@ -921,14 +1126,15 @@ class TypicaWorkspaceState(
                 } else {
                     state.compactRoute
                 }
-                aiGeneration.incrementAndGet()
-                activeAiJob.getAndSet(null)?.cancel()
+                cancelRemoteItemResolution()
+                cancelAiOperations()
                 state.copy(
                     items = refresh.items,
                     searchHits = nextHits,
                     remoteSearchHits = nextRemoteHits,
                     searchTotal = nextTotal,
                     isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                    isOpeningRemoteItem = false,
                     selectedItemId = null,
                     selectedItemDetail = null,
                     editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
@@ -1357,6 +1563,7 @@ class TypicaWorkspaceState(
             }
             return
         }
+        cancelRemoteItemResolution()
         activeGraphJob.getAndSet(null)?.cancel()
         val gen = graphGeneration.incrementAndGet()
         _uiState.update { it.copy(isGraphLoading = true, graphError = null) }
@@ -1389,6 +1596,7 @@ class TypicaWorkspaceState(
             }
             return false
         }
+        cancelRemoteItemResolution()
         activeGraphJob.getAndSet(null)?.cancel()
         val gen = graphGeneration.incrementAndGet()
         _uiState.update { it.copy(isGraphLoading = true, graphError = null) }
@@ -1399,21 +1607,7 @@ class TypicaWorkspaceState(
 
     private fun resolveRemoteGraphNodeInternal(nodeId: String, gen: Long): Boolean {
         return try {
-            val report = synchronized(syncExecutionLock) {
-                if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
-                    null
-                } else {
-                    val pullReport = repository.pullNow()
-                    if (!isClosed.get() && !_uiState.value.isAppLocked) {
-                        refreshFromStorageInternal(
-                            outboxPending = pullReport.outboxPending,
-                            lastSyncedSeq = pullReport.lastSyncedSeq,
-                            clearSyncing = false,
-                        )
-                    }
-                    pullReport
-                }
-            }
+            val report = pullRemoteAndRefreshStorageLocked()
             if (report == null || isClosed.get() || _uiState.value.isAppLocked || graphGeneration.get() != gen) {
                 if (!isClosed.get() && graphGeneration.get() == gen) {
                     _uiState.update { it.copy(isGraphLoading = false) }
@@ -1608,13 +1802,34 @@ class TypicaWorkspaceState(
         return FfiGraphSnapshot(nodes = nodes, edges = edges)
     }
 
+    private fun pullRemoteAndRefreshStorageLocked(): FfiSyncReport? {
+        return synchronized(syncExecutionLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+                null
+            } else {
+                val pullReport = repository.pullNow()
+                if (!isClosed.get() && !_uiState.value.isAppLocked) {
+                    refreshFromStorageInternal(
+                        outboxPending = pullReport.outboxPending,
+                        lastSyncedSeq = pullReport.lastSyncedSeq,
+                        clearSyncing = false,
+                    )
+                }
+                pullReport
+            }
+        }
+    }
+
     fun refreshAiIndexStatus() {
-        if (_uiState.value.isAppLocked) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
             return
         }
         val itemId = _uiState.value.selectedItemId ?: return
         val detail = _uiState.value.selectedItemDetail
-        if (detail != null && isDetailVaultExcluded(detail)) {
+        if ((detail != null && detail.item.id == itemId && isDetailVaultExcluded(detail)) ||
+            repository.isItemVaultIsolated(itemId)
+        ) {
+            cancelAiStatusFetch()
             _uiState.update {
                 it.copy(
                     aiIndexStatus = null,
@@ -1634,7 +1849,7 @@ class TypicaWorkspaceState(
             return null
         }
         val targetId = itemId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val gen = aiGeneration.incrementAndGet()
+        val gen = cancelAiStatusFetch()
         val detail = _uiState.value.selectedItemDetail
         if ((detail != null && detail.item.id == targetId && isDetailVaultExcluded(detail)) ||
             repository.isItemVaultIsolated(targetId)
@@ -1645,7 +1860,7 @@ class TypicaWorkspaceState(
                 offlineFallback = false,
                 message = "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing.",
             )
-            if (_uiState.value.selectedItemId == targetId) {
+            if (_uiState.value.selectedItemId == targetId && aiStatusGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
                         aiIndexStatus = null,
@@ -1666,10 +1881,28 @@ class TypicaWorkspaceState(
                 aiStatusMessage = null,
             )
         }
-        val res = withContext(ioDispatcher) {
-            repository.getAiIndexStatus(targetId)
+        val res = try {
+            withContext(ioDispatcher) {
+                repository.getAiIndexStatus(targetId)
+            }
+        } catch (err: CancellationException) {
+            if (!isClosed.get() && aiStatusGeneration.get() == gen) {
+                _uiState.update { it.copy(isAiStatusLoading = false) }
+            }
+            throw err
+        } catch (err: Throwable) {
+            if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+                _uiState.update {
+                    it.copy(
+                        isAiStatusLoading = false,
+                        aiStatusOfflineFallback = true,
+                        aiStatusMessage = err.message ?: "Offline: AI index status unavailable.",
+                    )
+                }
+            }
+            return null
         }
-        if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+        if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
             _uiState.update {
                 it.copy(
                     aiIndexStatus = res.status,
@@ -1684,7 +1917,7 @@ class TypicaWorkspaceState(
     }
 
     fun triggerAiReindex() {
-        if (_uiState.value.isAppLocked) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
             return
         }
         val itemId = _uiState.value.selectedItemId ?: return
@@ -1692,10 +1925,12 @@ class TypicaWorkspaceState(
         if ((detail != null && detail.item.id == itemId && isDetailVaultExcluded(detail)) ||
             repository.isItemVaultIsolated(itemId)
         ) {
+            cancelAiOperations()
             _uiState.update {
                 it.copy(
                     aiIndexStatus = null,
                     lastAiReindexResult = null,
+                    isAiStatusLoading = false,
                     isAiReindexing = false,
                     aiExcludedByVault = true,
                     aiStatusOfflineFallback = false,
@@ -1704,9 +1939,12 @@ class TypicaWorkspaceState(
             }
             return
         }
-        val gen = aiGeneration.incrementAndGet()
+        cancelAiStatusFetch()
+        activeAiReindexJob.getAndSet(null)?.cancel()
+        val gen = aiReindexGeneration.incrementAndGet()
         _uiState.update {
             it.copy(
+                isAiStatusLoading = false,
                 isAiReindexing = true,
                 aiExcludedByVault = false,
                 aiStatusOfflineFallback = false,
@@ -1716,13 +1954,16 @@ class TypicaWorkspaceState(
         val job = stateScope.launch {
             try {
                 val res = repository.triggerAiReindex(itemId)
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     applyAiReindexResult(res)
                 }
             } catch (err: CancellationException) {
+                if (!isClosed.get() && aiReindexGeneration.get() == gen) {
+                    _uiState.update { it.copy(isAiReindexing = false) }
+                }
                 throw err
             } catch (err: Throwable) {
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     _uiState.update {
                         it.copy(
                             isAiReindexing = false,
@@ -1733,7 +1974,17 @@ class TypicaWorkspaceState(
                 }
             }
         }
-        activeAiJob.getAndSet(job)?.cancel()
+        job.invokeOnCompletion {
+            activeAiReindexJob.compareAndSet(job, null)
+        }
+        if (!activeAiReindexJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || aiReindexGeneration.get() != gen) {
+            activeAiReindexJob.compareAndSet(job, null)
+            if (aiReindexGeneration.get() != gen) {
+                job.cancel()
+            }
+        }
     }
 
     suspend fun triggerAiReindexNow(itemId: String? = _uiState.value.selectedItemId): AiReindexActionResult? {
@@ -1741,7 +1992,9 @@ class TypicaWorkspaceState(
             return null
         }
         val targetId = itemId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val gen = aiGeneration.incrementAndGet()
+        cancelAiStatusFetch()
+        activeAiReindexJob.getAndSet(null)?.cancel()
+        val gen = aiReindexGeneration.incrementAndGet()
         val detail = _uiState.value.selectedItemDetail
         if ((detail != null && detail.item.id == targetId && isDetailVaultExcluded(detail)) ||
             repository.isItemVaultIsolated(targetId)
@@ -1752,11 +2005,12 @@ class TypicaWorkspaceState(
                 offlineFallback = false,
                 message = "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing.",
             )
-            if (_uiState.value.selectedItemId == targetId) {
+            if (_uiState.value.selectedItemId == targetId && aiReindexGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
                         aiIndexStatus = null,
                         lastAiReindexResult = null,
+                        isAiStatusLoading = false,
                         isAiReindexing = false,
                         aiExcludedByVault = true,
                         aiStatusOfflineFallback = false,
@@ -1768,22 +2022,42 @@ class TypicaWorkspaceState(
         }
         _uiState.update {
             it.copy(
+                isAiStatusLoading = false,
                 isAiReindexing = true,
                 aiExcludedByVault = false,
                 aiStatusOfflineFallback = false,
                 aiStatusMessage = null,
             )
         }
-        val res = withContext(ioDispatcher) {
-            repository.triggerAiReindex(targetId)
+        val res = try {
+            withContext(ioDispatcher) {
+                repository.triggerAiReindex(targetId)
+            }
+        } catch (err: CancellationException) {
+            if (!isClosed.get() && aiReindexGeneration.get() == gen) {
+                _uiState.update { it.copy(isAiReindexing = false) }
+            }
+            throw err
+        } catch (err: Throwable) {
+            if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+                _uiState.update {
+                    it.copy(
+                        isAiReindexing = false,
+                        aiStatusOfflineFallback = true,
+                        aiStatusMessage = err.message ?: "Offline: AI reindex failed.",
+                    )
+                }
+            }
+            return null
         }
-        if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+        if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
             applyAiReindexResult(res)
         }
         return res
     }
 
     private fun applyAiReindexResult(res: AiReindexActionResult) {
+        cancelAiStatusFetch()
         _uiState.update { current ->
             val updatedStatus = res.result?.let { actionRes ->
                 val existing = current.aiIndexStatus
@@ -1806,6 +2080,7 @@ class TypicaWorkspaceState(
             current.copy(
                 aiIndexStatus = if (res.excludedByVault) null else updatedStatus,
                 lastAiReindexResult = res.result,
+                isAiStatusLoading = false,
                 isAiReindexing = false,
                 aiExcludedByVault = res.excludedByVault,
                 aiStatusOfflineFallback = res.offlineFallback,
@@ -1818,7 +2093,7 @@ class TypicaWorkspaceState(
         if (isClosed.get() || _uiState.value.isAppLocked) {
             return null
         }
-        val gen = aiGeneration.incrementAndGet()
+        val gen = cancelAiStatusFetch()
         _uiState.update {
             it.copy(
                 isAiStatusLoading = true,
@@ -1830,7 +2105,7 @@ class TypicaWorkspaceState(
         val job = stateScope.launch {
             try {
                 val res = repository.getAiIndexStatus(itemId)
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     _uiState.update {
                         it.copy(
                             aiIndexStatus = res.status,
@@ -1842,9 +2117,12 @@ class TypicaWorkspaceState(
                     }
                 }
             } catch (err: CancellationException) {
+                if (!isClosed.get() && aiStatusGeneration.get() == gen) {
+                    _uiState.update { it.copy(isAiStatusLoading = false) }
+                }
                 throw err
             } catch (err: Throwable) {
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     _uiState.update {
                         it.copy(
                             isAiStatusLoading = false,
@@ -1855,8 +2133,30 @@ class TypicaWorkspaceState(
                 }
             }
         }
-        activeAiJob.getAndSet(job)?.cancel()
+        job.invokeOnCompletion {
+            activeAiStatusJob.compareAndSet(job, null)
+        }
+        if (!activeAiStatusJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || aiStatusGeneration.get() != gen) {
+            activeAiStatusJob.compareAndSet(job, null)
+            if (aiStatusGeneration.get() != gen) {
+                job.cancel()
+            }
+        }
         return job
+    }
+
+    private fun cancelAiStatusFetch(): Long {
+        activeAiStatusJob.getAndSet(null)?.cancel()
+        return aiStatusGeneration.incrementAndGet()
+    }
+
+    private fun cancelAiOperations() {
+        aiStatusGeneration.incrementAndGet()
+        aiReindexGeneration.incrementAndGet()
+        activeAiStatusJob.getAndSet(null)?.cancel()
+        activeAiReindexJob.getAndSet(null)?.cancel()
     }
 
     private fun isDetailVaultExcluded(detail: FfiItemDetail): Boolean {
@@ -2183,10 +2483,10 @@ class TypicaWorkspaceState(
         }
         activeSearchJob.getAndSet(null)?.cancel()
         activeGraphJob.getAndSet(null)?.cancel()
-        activeAiJob.getAndSet(null)?.cancel()
         searchGeneration.incrementAndGet()
         graphGeneration.incrementAndGet()
-        aiGeneration.incrementAndGet()
+        cancelRemoteItemResolution()
+        cancelAiOperations()
         hasAuthenticatedPinGateThisSession = false
         lockedSnapshot = null
         val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
@@ -2210,6 +2510,7 @@ class TypicaWorkspaceState(
                 searchFellBackToLocal = false,
                 searchTotal = 0uL,
                 isSearchingRemote = false,
+                isOpeningRemoteItem = false,
                 searchStatusMessage = null,
                 isGraphVisible = false,
                 graphIncludeVault = false,
@@ -3020,7 +3321,9 @@ class TypicaWorkspaceState(
         activeSyncJob.getAndSet(null)?.cancel()
         activeSearchJob.getAndSet(null)?.cancel()
         activeGraphJob.getAndSet(null)?.cancel()
-        activeAiJob.getAndSet(null)?.cancel()
+        activeItemResolutionJob.getAndSet(null)?.cancel()
+        activeAiStatusJob.getAndSet(null)?.cancel()
+        activeAiReindexJob.getAndSet(null)?.cancel()
         pendingUnsavedDraftBeforeLock = null
         pendingLockSaveError = null
         repository.close()

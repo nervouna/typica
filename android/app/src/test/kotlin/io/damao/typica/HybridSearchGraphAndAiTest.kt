@@ -36,6 +36,8 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -54,6 +56,18 @@ private class M13LoopbackMockServer : AutoCloseable {
     val seededSyncItems = CopyOnWriteArrayList<Map<String, Any?>>()
     private val syncSeq = AtomicInteger(0)
     var failAllWithStatus: Int? = null
+    @Volatile
+    var aiStatusRequestStarted: CountDownLatch? = null
+    @Volatile
+    var aiStatusGate: CountDownLatch? = null
+    @Volatile
+    var aiReindexRequestStarted: CountDownLatch? = null
+    @Volatile
+    var aiReindexGate: CountDownLatch? = null
+    @Volatile
+    var syncDeltaRequestStarted: CountDownLatch? = null
+    @Volatile
+    var syncDeltaGate: CountDownLatch? = null
 
     fun seedSyncItem(
         id: String,
@@ -192,6 +206,8 @@ private class M13LoopbackMockServer : AutoCloseable {
 
                 parsed.method == "GET" && pathOnly.startsWith("/v1/ai/reindex/") -> {
                     val itemId = pathOnly.removePrefix("/v1/ai/reindex/")
+                    aiStatusRequestStarted?.countDown()
+                    aiStatusGate?.await(5, TimeUnit.SECONDS)
                     val status = aiStatuses[itemId]
                     if (status == null) {
                         writeJson(output, 404, "{\"error\":\"Item not found\"}")
@@ -202,6 +218,8 @@ private class M13LoopbackMockServer : AutoCloseable {
 
                 parsed.method == "POST" && pathOnly.startsWith("/v1/ai/reindex/") -> {
                     val itemId = pathOnly.removePrefix("/v1/ai/reindex/")
+                    aiReindexRequestStarted?.countDown()
+                    aiReindexGate?.await(5, TimeUnit.SECONDS)
                     val res = aiReindexResponses[itemId]
                     if (res == null) {
                         writeJson(output, 404, "{\"error\":\"Item not found\"}")
@@ -211,6 +229,8 @@ private class M13LoopbackMockServer : AutoCloseable {
                 }
 
                 parsed.method == "GET" && pathOnly == "/v1/sync/delta" -> {
+                    syncDeltaRequestStarted?.countDown()
+                    syncDeltaGate?.await(5, TimeUnit.SECONDS)
                     val sinceSeq = parsed.target.substringAfter("since_seq=", "0").substringBefore('&').toIntOrNull() ?: 0
                     val deltaItems = seededSyncItems.filter { (it["seq"] as Int) > sinceSeq }
                     val entries = deltaItems.map { item ->
@@ -876,6 +896,282 @@ class HybridSearchGraphAndAiTest {
                     fail("Expected VaultIsolationException for vault folder fetchRemoteGraph")
                 } catch (_: VaultIsolationException) {
                 }
+            }
+        }
+    }
+
+    @Test
+    fun remoteSearchHitSelectionResolvesRemoteItemGuardsStaleAndFailedPulls() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-remote-search-open").absolutePath
+        M13LoopbackMockServer().use { server ->
+            TypicaRepository.openInMemory(blobsDir).use { repo ->
+                val state = TypicaWorkspaceState(repo)
+                state.bootstrapColdStart()
+                state.updateWindowGeometry(WindowGeometry(widthDp = 412, heightDp = 915))
+
+                val work = state.createFolder("Work")
+                requireNotNull(work)
+                val localNote = state.createNote(
+                    title = "Local Anchor",
+                    content = "local baseline note",
+                    folderId = work.id,
+                )
+                requireNotNull(localNote)
+                state.selectItem(localNote.item.id)
+
+                server.searchResults = listOf(
+                    mapOf(
+                        "item_id" to "s-remote-only",
+                        "title" to "Remote Search Hit",
+                        "kind" to "markdown",
+                        "mime_type" to "text/markdown",
+                        "folder_id" to work.id,
+                        "snippet" to "remote semantic match",
+                        "score" to 0.95,
+                        "fts_rank" to null,
+                        "vector_rank" to 1,
+                        "vector_score" to 0.95,
+                        "tags" to emptyList<String>(),
+                        "created_at" to 200L,
+                        "updated_at" to 200L,
+                    ),
+                    mapOf(
+                        "item_id" to "s-remote-missing",
+                        "title" to "Missing Remote Hit",
+                        "kind" to "markdown",
+                        "mime_type" to "text/markdown",
+                        "folder_id" to work.id,
+                        "snippet" to "not seeded in sync",
+                        "score" to 0.70,
+                        "fts_rank" to null,
+                        "vector_rank" to 2,
+                        "vector_score" to 0.70,
+                        "tags" to emptyList<String>(),
+                        "created_at" to 201L,
+                        "updated_at" to 201L,
+                    ),
+                )
+
+                state.configureSync(server.baseUrl, "pat_remote_search_open")
+                state.selectSearchMode(SearchMode.SEMANTIC)
+                val searchRes = state.searchNow("remote semantic match", SearchMode.SEMANTIC)
+                assertNotNull(searchRes)
+                assertEquals(
+                    listOf("s-remote-only", "s-remote-missing"),
+                    state.uiState.value.searchHits.map { it.itemId },
+                )
+
+                state.clearSyncConfiguration()
+                val offlineOpen = state.selectItemNow("s-remote-only")
+                assertFalse(offlineOpen)
+                assertFalse(state.uiState.value.isOpeningRemoteItem)
+                assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                assertEquals("Local Anchor", state.uiState.value.editorDraft.title)
+                assertNotNull(state.uiState.value.lastError)
+
+                state.configureSync(server.baseUrl, "pat_remote_search_open")
+                server.failAllWithStatus = 503
+                val failedPullOpen = state.selectItemNow("s-remote-only")
+                assertFalse(failedPullOpen)
+                assertFalse(state.uiState.value.isOpeningRemoteItem)
+                assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                assertNotNull(state.uiState.value.lastError)
+
+                server.failAllWithStatus = null
+                val missingAfterSyncOpen = state.selectItemNow("s-remote-missing")
+                assertFalse(missingAfterSyncOpen)
+                assertFalse(state.uiState.value.isOpeningRemoteItem)
+                assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                assertTrue(state.uiState.value.lastError?.contains("s-remote-missing") == true)
+
+                server.seedSyncItem(
+                    id = "s-remote-stale",
+                    title = "Stale Remote Item",
+                    contentInline = "stale pull should be ignored",
+                    folderId = work.id,
+                )
+                val deltaStarted = CountDownLatch(1)
+                val deltaGate = CountDownLatch(1)
+                server.syncDeltaRequestStarted = deltaStarted
+                server.syncDeltaGate = deltaGate
+                try {
+                    state.selectItem("s-remote-stale")
+                    assertTrue(deltaStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isOpeningRemoteItem)
+
+                    state.selectItem(localNote.item.id)
+                    assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                    assertFalse(state.uiState.value.isOpeningRemoteItem)
+                } finally {
+                    deltaGate.countDown()
+                    server.syncDeltaRequestStarted = null
+                    server.syncDeltaGate = null
+                }
+                delay(100L)
+                assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                assertEquals("Local Anchor", state.uiState.value.editorDraft.title)
+                assertFalse(state.uiState.value.isOpeningRemoteItem)
+                assertNull(state.uiState.value.lastError)
+
+                server.seedSyncItem(
+                    id = "s-remote-only",
+                    title = "Remote Search Hit",
+                    contentInline = "Synced remote search content",
+                    folderId = work.id,
+                )
+                val syncedOpen = state.selectItemNow("s-remote-only")
+                assertTrue(syncedOpen)
+                assertFalse(state.uiState.value.isOpeningRemoteItem)
+                assertNull(state.uiState.value.lastError)
+                assertEquals("s-remote-only", state.uiState.value.selectedItemId)
+                assertEquals("Remote Search Hit", state.uiState.value.editorDraft.title)
+                assertEquals("Synced remote search content", state.uiState.value.editorDraft.content)
+                assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
+            }
+        }
+    }
+
+    @Test
+    fun reopeningInspectorDuringActiveAiReindexIsolatesStatusAndReindexState() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-ai-isolation").absolutePath
+        M13LoopbackMockServer().use { server ->
+            TypicaRepository.openInMemory(blobsDir).use { repo ->
+                val state = TypicaWorkspaceState(repo)
+                state.bootstrapColdStart()
+
+                val work = state.createFolder("Work")
+                requireNotNull(work)
+                val note = state.createNote(
+                    title = "AI Isolation Note",
+                    content = "Concurrent status vs reindex",
+                    folderId = work.id,
+                )
+                requireNotNull(note)
+
+                server.aiStatuses[note.item.id] = mapOf(
+                    "item_id" to note.item.id,
+                    "ai_index_status" to "indexed",
+                    "ai_enabled" to true,
+                    "policy_reason" to null,
+                    "revision" to 1,
+                    "updated_at" to 200L,
+                )
+                server.aiReindexResponses[note.item.id] = mapOf(
+                    "item_id" to note.item.id,
+                    "queued" to true,
+                    "ai_index_status" to "pending",
+                    "reason" to "queued_for_multimodal_pipeline",
+                )
+
+                state.configureSync(server.baseUrl, "pat_ai_isolation")
+                state.selectItem(note.item.id)
+                state.toggleInspector()
+                withTimeout(2_000L) {
+                    while (state.uiState.value.isAiStatusLoading) {
+                        delay(10L)
+                    }
+                }
+                assertEquals(FfiAiIndexStatus.INDEXED, state.uiState.value.aiIndexStatus?.aiIndexStatus)
+
+                val reindexStarted = CountDownLatch(1)
+                val reindexGate = CountDownLatch(1)
+                server.aiReindexRequestStarted = reindexStarted
+                server.aiReindexGate = reindexGate
+                try {
+                    state.triggerAiReindex()
+                    assertTrue(reindexStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isAiReindexing)
+
+                    state.toggleInspector()
+                    assertFalse(state.uiState.value.isInspectorVisible)
+                    state.toggleInspector()
+                    assertTrue(state.uiState.value.isInspectorVisible)
+
+                    withTimeout(2_000L) {
+                        while (state.uiState.value.isAiStatusLoading) {
+                            delay(10L)
+                        }
+                    }
+                    assertTrue(state.uiState.value.isAiReindexing)
+                } finally {
+                    reindexGate.countDown()
+                    server.aiReindexRequestStarted = null
+                    server.aiReindexGate = null
+                }
+
+                withTimeout(2_000L) {
+                    while (state.uiState.value.isAiReindexing) {
+                        delay(10L)
+                    }
+                }
+                assertFalse(state.uiState.value.isAiStatusLoading)
+                assertFalse(state.uiState.value.isAiReindexing)
+                assertEquals(true, state.uiState.value.lastAiReindexResult?.queued)
+                assertEquals(FfiAiIndexStatus.PENDING, state.uiState.value.aiIndexStatus?.aiIndexStatus)
+
+                val staleStatusStarted = CountDownLatch(1)
+                val staleStatusGate = CountDownLatch(1)
+                server.aiStatusRequestStarted = staleStatusStarted
+                server.aiStatusGate = staleStatusGate
+                try {
+                    state.refreshAiIndexStatus()
+                    assertTrue(staleStatusStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isAiStatusLoading)
+
+                    val reindexRes = state.triggerAiReindexNow()
+                    assertNotNull(reindexRes)
+                    assertEquals(FfiAiIndexStatus.PENDING, state.uiState.value.aiIndexStatus?.aiIndexStatus)
+                    assertFalse(state.uiState.value.isAiStatusLoading)
+                    assertFalse(state.uiState.value.isAiReindexing)
+                } finally {
+                    staleStatusGate.countDown()
+                    server.aiStatusRequestStarted = null
+                    server.aiStatusGate = null
+                }
+                delay(100L)
+                assertEquals(FfiAiIndexStatus.PENDING, state.uiState.value.aiIndexStatus?.aiIndexStatus)
+                assertFalse(state.uiState.value.isAiStatusLoading)
+                assertFalse(state.uiState.value.isAiReindexing)
+
+                val overlapReindexStarted = CountDownLatch(1)
+                val overlapReindexGate = CountDownLatch(1)
+                val overlapStatusStarted = CountDownLatch(1)
+                val overlapStatusGate = CountDownLatch(1)
+                server.aiReindexRequestStarted = overlapReindexStarted
+                server.aiReindexGate = overlapReindexGate
+                try {
+                    state.triggerAiReindex()
+                    assertTrue(overlapReindexStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isAiReindexing)
+
+                    server.aiStatusRequestStarted = overlapStatusStarted
+                    server.aiStatusGate = overlapStatusGate
+                    state.toggleInspector()
+                    state.toggleInspector()
+                    assertTrue(overlapStatusStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isAiStatusLoading)
+                    assertTrue(state.uiState.value.isAiReindexing)
+
+                    overlapReindexGate.countDown()
+                    withTimeout(2_000L) {
+                        while (state.uiState.value.isAiReindexing) {
+                            delay(10L)
+                        }
+                    }
+                    assertFalse(state.uiState.value.isAiStatusLoading)
+                    assertEquals(FfiAiIndexStatus.PENDING, state.uiState.value.aiIndexStatus?.aiIndexStatus)
+                } finally {
+                    overlapReindexGate.countDown()
+                    overlapStatusGate.countDown()
+                    server.aiReindexRequestStarted = null
+                    server.aiReindexGate = null
+                    server.aiStatusRequestStarted = null
+                    server.aiStatusGate = null
+                }
+                delay(100L)
+                assertEquals(FfiAiIndexStatus.PENDING, state.uiState.value.aiIndexStatus?.aiIndexStatus)
+                assertFalse(state.uiState.value.isAiStatusLoading)
+                assertFalse(state.uiState.value.isAiReindexing)
             }
         }
     }
