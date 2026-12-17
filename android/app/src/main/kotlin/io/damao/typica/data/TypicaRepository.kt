@@ -72,8 +72,10 @@ class TypicaRepository(
         rateLimitStore = pinRateLimitStore,
         nowMs = nowMs,
     )
+    private val syncTransportConfigLock = Any()
     private val configCacheLock = Any()
     private var activeEndpointKey: String? = null
+    private var persistedSyncEndpoint: String? = null
     private val endpointConfigCaches = linkedMapOf<String, MutableMap<String, FfiConfigEntry>>()
     private val pendingEndpointConfigMutations = linkedMapOf<String, MutableMap<String, PendingConfigMutation>>()
     private val nextPendingMutationId = AtomicLong(1L)
@@ -1263,6 +1265,13 @@ class TypicaRepository(
     }
 
     fun getPersistedSyncEndpoint(): String? {
+        synchronized(configCacheLock) {
+            return getPersistedSyncEndpointLocked()
+        }
+    }
+
+    private fun getPersistedSyncEndpointLocked(): String? {
+        persistedSyncEndpoint?.let { return it }
         val raw = workspace.getConfig(SYNC_ENDPOINT_CONFIG_KEY) ?: return null
         val parsed = runCatching { TypicaJsonCodec.parse(raw) }.getOrNull()
         val endpoint = TypicaJsonCodec.asString(parsed) ?: return null
@@ -1279,63 +1288,65 @@ class TypicaRepository(
         val normalizedStr = normalized.toString()
         val normalizedKey = normalizeEndpointCacheKey(normalizedStr)
             ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are not permitted for sync")
-        synchronized(configCacheLock) {
-            val previousKey = activeEndpointKey
-            if (previousKey == null) {
-                if (endpointConfigCaches.isEmpty()) {
-                    val storageEntries = workspace.listCachedConfigs(null)
-                        .filter { !isInternalLocalConfigKey(it.key) }
-                    val legacyEndpoint = getPersistedSyncEndpoint()
-                        ?.let { normalizeEndpointCacheKey(it) }
-                    if (legacyEndpoint == null || legacyEndpoint == normalizedKey) {
-                        val seeded = linkedMapOf<String, FfiConfigEntry>()
-                        for (entry in storageEntries) {
-                            seeded[entry.key] = entry
+        synchronized(syncTransportConfigLock) {
+            synchronized(configCacheLock) {
+                val previousKey = activeEndpointKey
+                if (previousKey == null) {
+                    if (endpointConfigCaches.isEmpty()) {
+                        val storageEntries = workspace.listCachedConfigs(null)
+                            .filter { !isInternalLocalConfigKey(it.key) }
+                        val legacyEndpoint = getPersistedSyncEndpointLocked()
+                            ?.let { normalizeEndpointCacheKey(it) }
+                        if (legacyEndpoint == null || legacyEndpoint == normalizedKey) {
+                            val seeded = linkedMapOf<String, FfiConfigEntry>()
+                            for (entry in storageEntries) {
+                                seeded[entry.key] = entry
+                            }
+                            endpointConfigCaches[normalizedKey] = seeded
+                        } else {
+                            val legacyCache = linkedMapOf<String, FfiConfigEntry>()
+                            for (entry in storageEntries) {
+                                legacyCache[entry.key] = entry
+                            }
+                            endpointConfigCaches[legacyEndpoint] = legacyCache
+                            endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
                         }
-                        endpointConfigCaches[normalizedKey] = seeded
                     } else {
-                        val legacyCache = linkedMapOf<String, FfiConfigEntry>()
-                        for (entry in storageEntries) {
-                            legacyCache[entry.key] = entry
-                        }
-                        endpointConfigCaches[legacyEndpoint] = legacyCache
                         endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
                     }
-                } else {
+                    activeEndpointKey = normalizedKey
+                } else if (previousKey != normalizedKey) {
+                    configEndpointGeneration.incrementAndGet()
+                    staleConfigMutationEpoch.incrementAndGet()
+                    activeEndpointKey = normalizedKey
                     endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
                 }
-                activeEndpointKey = normalizedKey
-            } else if (previousKey != normalizedKey) {
-                configEndpointGeneration.incrementAndGet()
-                staleConfigMutationEpoch.incrementAndGet()
-                activeEndpointKey = normalizedKey
-                endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
-            }
-            workspace.configureSync(
-                FfiSyncConfig(
-                    baseUrl = normalizedStr,
-                    bearerToken = bearerToken,
-                    deviceId = deviceId,
+                workspace.configureSync(
+                    FfiSyncConfig(
+                        baseUrl = normalizedStr,
+                        bearerToken = bearerToken,
+                        deviceId = deviceId,
+                    )
                 )
-            )
-            if (getPersistedSyncEndpoint() != normalizedStr) {
-                workspace.setConfig(SYNC_ENDPOINT_CONFIG_KEY, encodeJsonString(normalizedStr), null)
+                persistedSyncEndpoint = normalizedStr
+                persistEndpointConfigCachesLocked()
             }
-            persistEndpointConfigCachesLocked()
         }
     }
 
     fun clearSyncConfiguration() {
-        synchronized(configCacheLock) {
-            configEndpointGeneration.incrementAndGet()
-            staleConfigMutationEpoch.incrementAndGet()
-            workspace.configureSync(
-                FfiSyncConfig(
-                    baseUrl = "http://127.0.0.1:9",
-                    bearerToken = null,
-                    deviceId = null,
+        synchronized(syncTransportConfigLock) {
+            synchronized(configCacheLock) {
+                configEndpointGeneration.incrementAndGet()
+                staleConfigMutationEpoch.incrementAndGet()
+                workspace.configureSync(
+                    FfiSyncConfig(
+                        baseUrl = "http://127.0.0.1:9",
+                        bearerToken = null,
+                        deviceId = null,
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -1353,24 +1364,51 @@ class TypicaRepository(
         }
     }
 
+    private fun hasPendingMutationsForActiveEndpoint(): Boolean {
+        synchronized(configCacheLock) {
+            val endpointKey = activeEndpointKey ?: return false
+            return !pendingEndpointConfigMutations[endpointKey].isNullOrEmpty()
+        }
+    }
+
+    private fun pushPreExistingOutboxIfNeeded(): FfiSyncReport? {
+        if (!hasPendingMutationsForActiveEndpoint()) {
+            return null
+        }
+        if (workspace.outboxPendingCount() == 0uL) {
+            return null
+        }
+        return workspace.pushNow()
+    }
+
     fun syncNow(): FfiSyncReport {
-        val flushed = flushPendingEndpointConfigMutations()
         val (ctx, beforeByKey) = captureSyncConfigDiffContext()
+        val prePush = pushPreExistingOutboxIfNeeded()
+        val flushed = flushPendingEndpointConfigMutations()
         val report = workspace.syncNow()
         reconcileConfigDiffAfterSync(ctx, beforeByKey)
         return report.copy(
-            pushedAcked = report.pushedAcked + flushed.acked,
-            pushedRejected = report.pushedRejected + flushed.rejected,
+            pushedAcked = report.pushedAcked + (prePush?.pushedAcked ?: 0uL) + flushed.acked,
+            pushedRejected = report.pushedRejected + (prePush?.pushedRejected ?: 0uL) + flushed.rejected,
             outboxPending = outboxPendingCount(),
         )
     }
 
     fun pushNow(): FfiSyncReport {
+        val (ctx, beforeByKey) = captureSyncConfigDiffContext()
+        val prePush = pushPreExistingOutboxIfNeeded()
         val flushed = flushPendingEndpointConfigMutations()
-        val report = workspace.pushNow()
+        val report = if (prePush == null || workspace.outboxPendingCount() > 0uL) {
+            workspace.pushNow()
+        } else {
+            prePush
+        }
+        val extraAcked = if (prePush != null && report !== prePush) prePush.pushedAcked else 0uL
+        val extraRejected = if (prePush != null && report !== prePush) prePush.pushedRejected else 0uL
+        reconcileConfigDiffAfterSync(ctx, beforeByKey)
         return report.copy(
-            pushedAcked = report.pushedAcked + flushed.acked,
-            pushedRejected = report.pushedRejected + flushed.rejected,
+            pushedAcked = report.pushedAcked + extraAcked + flushed.acked,
+            pushedRejected = report.pushedRejected + extraRejected + flushed.rejected,
             outboxPending = outboxPendingCount(),
         )
     }
@@ -1387,15 +1425,24 @@ class TypicaRepository(
         timeoutSecs: ULong? = null,
         pullOnly: Boolean = false,
     ): FfiWatchReport {
+        val (ctx, beforeByKey) = captureSyncConfigDiffContext()
+        val prePush = if (pullOnly) null else pushPreExistingOutboxIfNeeded()
         val flushed = if (pullOnly) {
             PendingFlushResult(acked = 0uL, rejected = 0uL)
         } else {
             flushPendingEndpointConfigMutations()
         }
-        val (ctx, beforeByKey) = captureSyncConfigDiffContext()
         val report = workspace.watchSyncOnce(maxEvents, timeoutSecs, pullOnly)
         reconcileConfigDiffAfterSync(ctx, beforeByKey)
-        val pushedExtra = if (flushed.acked > 0uL || flushed.rejected > 0uL) 1uL else 0uL
+        val pushedExtra = if (
+            flushed.acked > 0uL ||
+            flushed.rejected > 0uL ||
+            (prePush != null && (prePush.pushedAcked > 0uL || prePush.pushedRejected > 0uL))
+        ) {
+            1uL
+        } else {
+            0uL
+        }
         return report.copy(pushesRun = report.pushesRun + pushedExtra)
     }
 
@@ -1533,6 +1580,11 @@ class TypicaRepository(
             endpointConfigCaches.getOrPut(savedActive) { linkedMapOf() }
             activeEndpointKey = savedActive
         }
+        val savedPersistedEndpoint = TypicaJsonCodec.asString(parsed.entries["persisted_sync_endpoint"])
+            ?.let { EndpointValidator.normalizedEndpointUrl(it)?.toString() }
+        if (savedPersistedEndpoint != null) {
+            persistedSyncEndpoint = savedPersistedEndpoint
+        }
     }
 
     private fun persistEndpointConfigCachesLocked() {
@@ -1581,6 +1633,7 @@ class TypicaRepository(
         val rootObj = linkedMapOf<String, JsonValue>(
             "version" to JsonValue.Num("1"),
             "active_endpoint" to (activeEndpointKey?.let { JsonValue.Str(it) } ?: JsonValue.Null),
+            "persisted_sync_endpoint" to (persistedSyncEndpoint?.let { JsonValue.Str(it) } ?: JsonValue.Null),
             "endpoints" to JsonValue.Object(endpointsObj),
             "pending_mutations" to JsonValue.Object(pendingObj),
         )
@@ -1649,6 +1702,11 @@ class TypicaRepository(
         }
     }
 
+    private sealed interface PendingFlushOutcome {
+        data class Applied(val entry: FfiConfigEntry) : PendingFlushOutcome
+        data class Conflict(val latestResult: Result<FfiConfigEntry?>) : PendingFlushOutcome
+    }
+
     private fun flushPendingEndpointConfigMutations(): PendingFlushResult {
         val (ctx, pendingList) = synchronized(configCacheLock) {
             val endpointKey = activeEndpointKey
@@ -1675,61 +1733,76 @@ class TypicaRepository(
         var acked = 0uL
         var rejected = 0uL
         for (pending in pendingList) {
-            val stillMatchesActiveEndpoint = synchronized(configCacheLock) {
-                ctx.endpointGen == configEndpointGeneration.get() && activeEndpointKey == targetEndpointKey
-            }
-            if (!stillMatchesActiveEndpoint) {
-                break
-            }
-            try {
-                val remoteEntry = workspace.putRemoteConfig(pending.key, pending.valueJson, pending.baseRevision)
-                synchronized(configCacheLock) {
-                    val endpointPending = pendingEndpointConfigMutations[targetEndpointKey]
-                    val currentPending = endpointPending?.get(pending.key)
-                    if (currentPending != null && currentPending.mutationId == pending.mutationId) {
-                        endpointPending.remove(pending.key)
-                        if (endpointPending.isEmpty()) {
-                            pendingEndpointConfigMutations.remove(targetEndpointKey)
-                        }
-                        endpointConfigCaches.getOrPut(targetEndpointKey) { linkedMapOf() }[pending.key] = remoteEntry
-                        persistEndpointConfigCachesLocked()
-                    } else if (currentPending != null) {
-                        endpointPending[pending.key] = currentPending.copy(baseRevision = remoteEntry.revision)
-                        persistEndpointConfigCachesLocked()
-                    } else {
-                        endpointConfigCaches.getOrPut(targetEndpointKey) { linkedMapOf() }[pending.key] = remoteEntry
-                        persistEndpointConfigCachesLocked()
-                    }
+            var abortedForEndpointChange = false
+            synchronized(syncTransportConfigLock) {
+                val stillMatchesActiveEndpoint = synchronized(configCacheLock) {
+                    ctx.endpointGen == configEndpointGeneration.get() && activeEndpointKey == targetEndpointKey
                 }
-                acked += 1uL
-            } catch (_: FfiException.Conflict) {
-                val remoteResult = runCatching { workspace.getRemoteConfig(pending.key) }
+                if (!stillMatchesActiveEndpoint) {
+                    abortedForEndpointChange = true
+                    return@synchronized
+                }
+                val outcome = try {
+                    PendingFlushOutcome.Applied(
+                        workspace.putRemoteConfig(pending.key, pending.valueJson, pending.baseRevision)
+                    )
+                } catch (_: FfiException.Conflict) {
+                    PendingFlushOutcome.Conflict(
+                        runCatching { workspace.getRemoteConfig(pending.key) }
+                    )
+                }
                 synchronized(configCacheLock) {
                     val endpointPending = pendingEndpointConfigMutations[targetEndpointKey]
                     val currentPending = endpointPending?.get(pending.key)
-                    if (currentPending != null && currentPending.mutationId == pending.mutationId) {
-                        endpointPending.remove(pending.key)
-                        if (endpointPending.isEmpty()) {
-                            pendingEndpointConfigMutations.remove(targetEndpointKey)
-                        }
-                        if (remoteResult.isSuccess) {
-                            val cache = endpointConfigCaches.getOrPut(targetEndpointKey) { linkedMapOf() }
-                            val latest = remoteResult.getOrNull()
-                            if (latest != null) {
-                                cache[pending.key] = latest
+                    when (outcome) {
+                        is PendingFlushOutcome.Applied -> {
+                            val remoteEntry = outcome.entry
+                            if (currentPending != null && currentPending.mutationId == pending.mutationId) {
+                                endpointPending.remove(pending.key)
+                                if (endpointPending.isEmpty()) {
+                                    pendingEndpointConfigMutations.remove(targetEndpointKey)
+                                }
+                                endpointConfigCaches.getOrPut(targetEndpointKey) { linkedMapOf() }[pending.key] = remoteEntry
+                                persistEndpointConfigCachesLocked()
+                            } else if (currentPending != null) {
+                                endpointPending[pending.key] = currentPending.copy(baseRevision = remoteEntry.revision)
+                                persistEndpointConfigCachesLocked()
                             } else {
-                                cache.remove(pending.key)
+                                endpointConfigCaches.getOrPut(targetEndpointKey) { linkedMapOf() }[pending.key] = remoteEntry
+                                persistEndpointConfigCachesLocked()
                             }
+                            acked += 1uL
                         }
-                        persistEndpointConfigCachesLocked()
-                    } else if (currentPending != null && remoteResult.isSuccess) {
-                        endpointPending[pending.key] = currentPending.copy(
-                            baseRevision = remoteResult.getOrNull()?.revision
-                        )
-                        persistEndpointConfigCachesLocked()
+                        is PendingFlushOutcome.Conflict -> {
+                            val remoteResult = outcome.latestResult
+                            if (currentPending != null && currentPending.mutationId == pending.mutationId) {
+                                endpointPending.remove(pending.key)
+                                if (endpointPending.isEmpty()) {
+                                    pendingEndpointConfigMutations.remove(targetEndpointKey)
+                                }
+                                if (remoteResult.isSuccess) {
+                                    val cache = endpointConfigCaches.getOrPut(targetEndpointKey) { linkedMapOf() }
+                                    val latest = remoteResult.getOrNull()
+                                    if (latest != null) {
+                                        cache[pending.key] = latest
+                                    } else {
+                                        cache.remove(pending.key)
+                                    }
+                                }
+                                persistEndpointConfigCachesLocked()
+                            } else if (currentPending != null && remoteResult.isSuccess) {
+                                endpointPending[pending.key] = currentPending.copy(
+                                    baseRevision = remoteResult.getOrNull()?.revision
+                                )
+                                persistEndpointConfigCachesLocked()
+                            }
+                            rejected += 1uL
+                        }
                     }
                 }
-                rejected += 1uL
+            }
+            if (abortedForEndpointChange) {
+                break
             }
         }
         return PendingFlushResult(acked = acked, rejected = rejected)
