@@ -13,7 +13,7 @@ use typica_linux_core::{
     JsonlTableModel, JsonlViewportRow, LinkViewerModel, MediaViewerModel, XmlTreeModel,
     XmlTreeNode,
 };
-use typica_model::ItemKind;
+use typica_model::{EncryptionMode, ItemKind};
 
 #[derive(Debug, Clone)]
 pub struct TreeRowData {
@@ -347,6 +347,7 @@ struct LinkPaneWidgets {
 struct ImagePaneWidgets {
     model: Rc<RefCell<ImageViewerModel>>,
     active_sha256: Rc<RefCell<Option<String>>>,
+    active_is_e2ee: Rc<Cell<bool>>,
     cached_bytes: Rc<RefCell<Option<Vec<u8>>>>,
     has_full_blob: Rc<Cell<bool>>,
     picture: gtk4::Picture,
@@ -355,6 +356,7 @@ struct ImagePaneWidgets {
     fetch_blob_btn: gtk4::Button,
     fetch_thumb_btn: gtk4::Button,
     upload_thumb_btn: gtk4::Button,
+    thumb_path_entry: gtk4::Entry,
     caption_entry: gtk4::Entry,
     alt_entry: gtk4::Entry,
     ocr_buffer: gtk4::TextBuffer,
@@ -364,12 +366,14 @@ struct ImagePaneWidgets {
 struct MediaPaneWidgets {
     model: Rc<RefCell<MediaViewerModel>>,
     active_sha256: Rc<RefCell<Option<String>>>,
+    active_is_e2ee: Rc<Cell<bool>>,
     info_label: gtk4::Label,
     blob_status_label: gtk4::Label,
     poster_picture: gtk4::Picture,
     fetch_blob_btn: gtk4::Button,
     fetch_poster_btn: gtk4::Button,
     upload_poster_btn: gtk4::Button,
+    poster_path_entry: gtk4::Entry,
     segments_list: gtk4::ListBox,
     transcript_buffer: gtk4::TextBuffer,
     notes_buffer: gtk4::TextBuffer,
@@ -378,12 +382,14 @@ struct MediaPaneWidgets {
 struct FilePaneWidgets {
     model: Rc<RefCell<FileViewerModel>>,
     active_sha256: Rc<RefCell<Option<String>>>,
+    active_is_e2ee: Rc<Cell<bool>>,
     header_label: gtk4::Label,
     blob_status_label: gtk4::Label,
     thumb_picture: gtk4::Picture,
     fetch_blob_btn: gtk4::Button,
     fetch_thumb_btn: gtk4::Button,
     upload_thumb_btn: gtk4::Button,
+    thumb_path_entry: gtk4::Entry,
     csv_view: gtk4::ColumnView,
     text_buffer: gtk4::TextBuffer,
     notes_buffer: gtk4::TextBuffer,
@@ -610,6 +616,7 @@ impl MultiFormatViewerPane {
                     detail.item.blob_sha256.as_deref(),
                     content_override,
                     cached_blob,
+                    detail.item.encryption_mode == EncryptionMode::E2eeV1,
                 );
                 self.root.set_visible_child_name("image");
             }
@@ -885,12 +892,27 @@ impl MultiFormatViewerPane {
         sha256: Option<&str>,
         content_inline: &str,
         cached_blob: Option<&[u8]>,
+        is_e2ee: bool,
     ) {
         *self.image_pane.active_sha256.borrow_mut() = sha256.map(str::to_string);
+        self.image_pane.active_is_e2ee.set(is_e2ee);
         let has_sha = sha256.is_some();
+        let can_upload_thumb = has_sha && !is_e2ee;
         self.image_pane.fetch_blob_btn.set_sensitive(has_sha);
         self.image_pane.fetch_thumb_btn.set_sensitive(has_sha);
-        self.image_pane.upload_thumb_btn.set_sensitive(has_sha);
+        self.image_pane
+            .upload_thumb_btn
+            .set_sensitive(can_upload_thumb);
+        self.image_pane
+            .thumb_path_entry
+            .set_sensitive(can_upload_thumb);
+        self.image_pane
+            .upload_thumb_btn
+            .set_tooltip_text(if is_e2ee {
+                Some("Thumbnails cannot be uploaded unencrypted for e2ee_v1 vault items")
+            } else {
+                None
+            });
 
         let mut model = self.image_pane.model.borrow_mut();
         model.load(mime_type, sha256, content_inline);
@@ -961,10 +983,25 @@ impl MultiFormatViewerPane {
     ) {
         let sha_opt = detail.item.blob_sha256.as_deref();
         *self.media_pane.active_sha256.borrow_mut() = sha_opt.map(str::to_string);
+        let is_e2ee = detail.item.encryption_mode == EncryptionMode::E2eeV1;
+        self.media_pane.active_is_e2ee.set(is_e2ee);
         let has_sha = sha_opt.is_some();
+        let can_upload_poster = has_sha && !is_e2ee;
         self.media_pane.fetch_blob_btn.set_sensitive(has_sha);
         self.media_pane.fetch_poster_btn.set_sensitive(has_sha);
-        self.media_pane.upload_poster_btn.set_sensitive(has_sha);
+        self.media_pane
+            .upload_poster_btn
+            .set_sensitive(can_upload_poster);
+        self.media_pane
+            .poster_path_entry
+            .set_sensitive(can_upload_poster);
+        self.media_pane
+            .upload_poster_btn
+            .set_tooltip_text(if is_e2ee {
+                Some("Posters cannot be uploaded unencrypted for e2ee_v1 vault items")
+            } else {
+                None
+            });
         self.media_pane
             .poster_picture
             .set_paintable(None::<&gdk::Paintable>);
@@ -1078,10 +1115,25 @@ impl MultiFormatViewerPane {
     fn load_file(&self, detail: &ItemViewDetail, content_inline: &str, cached_blob: Option<&[u8]>) {
         let sha_opt = detail.item.blob_sha256.as_deref();
         *self.file_pane.active_sha256.borrow_mut() = sha_opt.map(str::to_string);
+        let is_e2ee = detail.item.encryption_mode == EncryptionMode::E2eeV1;
+        self.file_pane.active_is_e2ee.set(is_e2ee);
         let has_sha = sha_opt.is_some();
+        let can_upload_thumb = has_sha && !is_e2ee;
         self.file_pane.fetch_blob_btn.set_sensitive(has_sha);
         self.file_pane.fetch_thumb_btn.set_sensitive(has_sha);
-        self.file_pane.upload_thumb_btn.set_sensitive(has_sha);
+        self.file_pane
+            .upload_thumb_btn
+            .set_sensitive(can_upload_thumb);
+        self.file_pane
+            .thumb_path_entry
+            .set_sensitive(can_upload_thumb);
+        self.file_pane
+            .upload_thumb_btn
+            .set_tooltip_text(if is_e2ee {
+                Some("Thumbnails cannot be uploaded unencrypted for e2ee_v1 vault items")
+            } else {
+                None
+            });
         self.file_pane
             .thumb_picture
             .set_paintable(None::<&gdk::Paintable>);
@@ -1936,6 +1988,7 @@ impl MultiFormatViewerPane {
 
         let model = Rc::new(RefCell::new(ImageViewerModel::default()));
         let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let active_is_e2ee = Rc::new(Cell::new(false));
         let cached_bytes: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
         let has_full_blob = Rc::new(Cell::new(false));
         let base_size = Rc::new(Cell::new((0i32, 0i32)));
@@ -1968,12 +2021,17 @@ impl MultiFormatViewerPane {
         }
         {
             let sha_ref = active_sha256.clone();
+            let e2ee_ref = active_is_e2ee.clone();
             let cached_ref = cached_bytes.clone();
             let model_ref = model.clone();
-            let path_ref = thumb_path_entry;
+            let path_ref = thumb_path_entry.clone();
             let cb_ref = blob_callbacks.clone();
             let status_ref = blob_status_label.clone();
             upload_thumb_btn.connect_clicked(move |_| {
+                if e2ee_ref.get() {
+                    status_ref.set_text("Cannot upload unencrypted thumbnail for e2ee_v1 item.");
+                    return;
+                }
                 let Some(sha) = sha_ref.borrow().clone() else {
                     return;
                 };
@@ -2101,6 +2159,7 @@ impl MultiFormatViewerPane {
         let pane = ImagePaneWidgets {
             model,
             active_sha256,
+            active_is_e2ee,
             cached_bytes,
             has_full_blob,
             picture,
@@ -2109,6 +2168,7 @@ impl MultiFormatViewerPane {
             fetch_blob_btn,
             fetch_thumb_btn,
             upload_thumb_btn,
+            thumb_path_entry,
             caption_entry,
             alt_entry,
             ocr_buffer,
@@ -2186,6 +2246,7 @@ impl MultiFormatViewerPane {
 
         let model = Rc::new(RefCell::new(MediaViewerModel::default()));
         let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let active_is_e2ee = Rc::new(Cell::new(false));
         {
             let sha_ref = active_sha256.clone();
             let cb_ref = blob_callbacks.clone();
@@ -2214,10 +2275,15 @@ impl MultiFormatViewerPane {
         }
         {
             let sha_ref = active_sha256.clone();
-            let path_ref = poster_path_entry;
+            let e2ee_ref = active_is_e2ee.clone();
+            let path_ref = poster_path_entry.clone();
             let cb_ref = blob_callbacks.clone();
             let status_ref = blob_status_label.clone();
             upload_poster_btn.connect_clicked(move |_| {
+                if e2ee_ref.get() {
+                    status_ref.set_text("Cannot upload unencrypted poster for e2ee_v1 item.");
+                    return;
+                }
                 let Some(sha) = sha_ref.borrow().clone() else {
                     return;
                 };
@@ -2301,12 +2367,14 @@ impl MultiFormatViewerPane {
         let pane = MediaPaneWidgets {
             model,
             active_sha256,
+            active_is_e2ee,
             info_label,
             blob_status_label,
             poster_picture,
             fetch_blob_btn,
             fetch_poster_btn,
             upload_poster_btn,
+            poster_path_entry,
             segments_list,
             transcript_buffer,
             notes_buffer,
@@ -2383,6 +2451,7 @@ impl MultiFormatViewerPane {
 
         let model = Rc::new(RefCell::new(FileViewerModel::default()));
         let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let active_is_e2ee = Rc::new(Cell::new(false));
         {
             let sha_ref = active_sha256.clone();
             let cb_ref = blob_callbacks.clone();
@@ -2411,10 +2480,15 @@ impl MultiFormatViewerPane {
         }
         {
             let sha_ref = active_sha256.clone();
-            let path_ref = thumb_path_entry;
+            let e2ee_ref = active_is_e2ee.clone();
+            let path_ref = thumb_path_entry.clone();
             let cb_ref = blob_callbacks.clone();
             let status_ref = blob_status_label.clone();
             upload_thumb_btn.connect_clicked(move |_| {
+                if e2ee_ref.get() {
+                    status_ref.set_text("Cannot upload unencrypted thumbnail for e2ee_v1 item.");
+                    return;
+                }
                 let Some(sha) = sha_ref.borrow().clone() else {
                     return;
                 };
@@ -2461,12 +2535,14 @@ impl MultiFormatViewerPane {
         let pane = FilePaneWidgets {
             model,
             active_sha256,
+            active_is_e2ee,
             header_label,
             blob_status_label,
             thumb_picture,
             fetch_blob_btn,
             fetch_thumb_btn,
             upload_thumb_btn,
+            thumb_path_entry,
             csv_view,
             text_buffer,
             notes_buffer,

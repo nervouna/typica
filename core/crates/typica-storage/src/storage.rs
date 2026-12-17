@@ -493,6 +493,32 @@ impl Storage {
         Ok(changed > 0)
     }
 
+    pub fn is_blob_encrypted(&self, sha256: &str) -> Result<bool, StorageError> {
+        if !BlobMeta::is_valid_sha256(sha256) {
+            return Err(StorageError::Model(
+                typica_model::ModelError::InvalidSha256(sha256.to_owned()),
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let meta_encrypted: bool = conn
+            .query_row(
+                "SELECT is_encrypted FROM blobs WHERE sha256 = ?1",
+                [sha256],
+                |row| Ok(row.get::<_, i64>(0)? != 0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if meta_encrypted {
+            return Ok(true);
+        }
+        let item_encrypted: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE blob_sha256 = ?1 AND encryption_mode = 'e2ee_v1')",
+            [sha256],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )?;
+        Ok(item_encrypted)
+    }
+
     pub fn create_tag(
         &self,
         id: Option<&str>,

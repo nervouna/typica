@@ -4212,3 +4212,189 @@ fn ffi_watch_sync_once_refreshes_vault_index_after_partially_failed_multipage_pu
 
     server.shutdown();
 }
+
+#[test]
+fn ffi_upload_blob_thumbnail_rejects_encrypted_blob_meta_and_e2ee_items() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("thumb-e2ee.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir, 16 * 1024 * 1024)
+        .expect("open workspace");
+    let setup = ws
+        .setup_vault("thumb-vault-pass".to_string())
+        .expect("setup vault");
+    let vmk = typica_crypto::derive_vault_master_key("thumb-vault-pass", &setup.vault_kdf_salt)
+        .expect("derive vmk");
+
+    let server = FfiMockServer::start("pat_thumb_e2ee");
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_thumb_e2ee".to_string()),
+        device_id: Some("apple-thumb-e2ee".to_string()),
+    })
+    .expect("configure sync");
+
+    let enc_meta_sha = ws
+        .register_local_blob(
+            "image/png".to_string(),
+            b"encrypted-meta-blob".to_vec(),
+            false,
+        )
+        .expect("register encrypted meta blob");
+    let e2ee_item_sha = ws
+        .register_local_blob("image/png".to_string(), b"e2ee-item-blob".to_vec(), false)
+        .expect("register e2ee item blob");
+    let deleted_e2ee_sha = ws
+        .register_local_blob(
+            "video/mp4".to_string(),
+            b"deleted-e2ee-item-blob".to_vec(),
+            false,
+        )
+        .expect("register deleted e2ee blob");
+    let plain_sha = ws
+        .register_local_blob("image/png".to_string(), b"plain-item-blob".to_vec(), false)
+        .expect("register plain blob");
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let mut enc_meta = storage
+        .get_blob_meta(&enc_meta_sha)
+        .expect("get meta")
+        .expect("meta exists");
+    enc_meta.is_encrypted = true;
+    storage.upsert_blob_meta(&enc_meta).expect("mark encrypted");
+
+    let enc1 = encrypt_inline_item(&vmk, "vk_1", "ffi-e2ee-blob-item", "Secret Photo", None)
+        .expect("encrypt item 1");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("ffi-e2ee-blob-item".to_string()),
+                kind: ItemKind::Image,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc1.content_inline,
+                blob_sha256: Some(e2ee_item_sha.clone()),
+                mime_type: Some("image/png".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc1.encryption_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .expect("create e2ee blob item");
+
+    let enc2 = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "ffi-deleted-e2ee-blob-item",
+        "Deleted Secret Video",
+        None,
+    )
+    .expect("encrypt item 2");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("ffi-deleted-e2ee-blob-item".to_string()),
+                kind: ItemKind::Video,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc2.content_inline,
+                blob_sha256: Some(deleted_e2ee_sha.clone()),
+                mime_type: Some("video/mp4".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc2.encryption_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .expect("create deleted e2ee blob item");
+    storage
+        .delete_item("ffi-deleted-e2ee-blob-item", false, "owner", 1_100)
+        .expect("soft delete e2ee item");
+    drop(storage);
+
+    ws.create_item_with_blob(
+        FfiItemCreate {
+            id: Some("ffi-plain-blob-item".to_string()),
+            kind: FfiItemKind::Image,
+            title: "Public Photo".to_string(),
+            content_inline: None,
+            folder_id: None,
+            tag_names: vec![],
+            pinned: false,
+            encrypt: false,
+        },
+        Some(plain_sha.clone()),
+        Some("image/png".to_string()),
+        "apple".to_string(),
+    )
+    .expect("create plain item");
+
+    let thumb_payload = b"plaintext-thumbnail-bytes".to_vec();
+    let err_meta = ws.upload_blob_thumbnail(
+        enc_meta_sha.clone(),
+        thumb_payload.clone(),
+        "image/webp".to_string(),
+    );
+    assert!(matches!(err_meta, Err(FfiError::InvalidInput { .. })));
+
+    let err_item = ws.upload_blob_thumbnail(
+        e2ee_item_sha.clone(),
+        thumb_payload.clone(),
+        "image/webp".to_string(),
+    );
+    assert!(matches!(err_item, Err(FfiError::InvalidInput { .. })));
+
+    let err_deleted = ws.upload_blob_thumbnail(
+        deleted_e2ee_sha.clone(),
+        thumb_payload.clone(),
+        "image/webp".to_string(),
+    );
+    assert!(matches!(err_deleted, Err(FfiError::InvalidInput { .. })));
+
+    ws.lock_vault();
+    let err_locked = ws.upload_blob_thumbnail(
+        e2ee_item_sha.clone(),
+        thumb_payload.clone(),
+        "image/webp".to_string(),
+    );
+    assert!(matches!(err_locked, Err(FfiError::InvalidInput { .. })));
+
+    ws.upload_blob_thumbnail(plain_sha.clone(), thumb_payload, "image/webp".to_string())
+        .expect("plain blob thumbnail upload succeeds");
+
+    let g = server.state.lock().unwrap();
+    assert!(!g.thumbs.contains_key(&enc_meta_sha));
+    assert!(!g.thumbs.contains_key(&e2ee_item_sha));
+    assert!(!g.thumbs.contains_key(&deleted_e2ee_sha));
+    assert!(g.thumbs.contains_key(&plain_sha));
+    let thumb_puts: Vec<&str> = g
+        .requests
+        .iter()
+        .filter(|(m, p)| m == "PUT" && p.starts_with("/v1/blobs/thumb/"))
+        .map(|(_, p)| p.as_str())
+        .collect();
+    assert_eq!(
+        thumb_puts,
+        vec![format!("/v1/blobs/thumb/{plain_sha}").as_str()]
+    );
+    drop(g);
+
+    server.shutdown();
+}

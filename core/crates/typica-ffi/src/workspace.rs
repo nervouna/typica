@@ -1662,6 +1662,12 @@ impl TypicaWorkspace {
                 message: "thumbnail payload must not be empty".to_string(),
             });
         }
+        if self.storage.is_blob_encrypted(&sha256)? {
+            return Err(FfiError::InvalidInput {
+                message: "cannot upload unencrypted thumbnail for encrypted (e2ee_v1) blob"
+                    .to_string(),
+            });
+        }
         let engine = self.build_sync_engine()?;
         let uploaded = self.runtime.block_on(
             engine
