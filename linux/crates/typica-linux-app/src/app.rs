@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,14 +11,20 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_keymap::{CommandId, CommandInvocation, KeymapMode, VimMode};
 use typica_linux_core::{
-    CreatePublicShareRequest, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController,
-    KeyModifiers, LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState,
-    PublicShareRecord, RevokePublicShareResponse, SaveDraftOutcome, SecretKeyring,
-    ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, ThemeStudioDraft,
+    AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
+    CreatePublicShareRequest, CreatedAuthTokenResponse, ImeAction, ImeCoordinator,
+    KEYRING_APPLICATION_ID, KeyController, KeyModifiers, LayoutMode, LinuxCoreError,
+    LinuxItemCreate, LinuxWorkspaceState, PublicShareRecord, RevokeAuthTokenResponse,
+    RevokePublicShareResponse, SaveDraftOutcome, SecretKeyring, ShareCreateTicket,
+    ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket,
+    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
 };
 use typica_model::ItemKind;
 
-use crate::auth_dialog::{SecurityStatusSnapshot, SecurityUiContext, present_auth_security_dialog};
+use crate::auth_dialog::{
+    SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
+    present_auth_security_dialog,
+};
 use crate::editor::MarkdownLiveDecorator;
 use crate::libsecret_keyring::LibsecretKeyring;
 use crate::palette::present_command_palette;
@@ -235,7 +242,7 @@ impl SecurityUiContext for AppContext {
             .workspace
             .login_with_password(endpoint, user, pass)
             .map_err(|e| e.to_string())?;
-        Ok(session.owner.username)
+        Ok(session.owner.username.clone())
     }
 
     fn logout(&mut self) -> Result<(), String> {
@@ -312,6 +319,92 @@ impl SecurityUiContext for AppContext {
             out.recovery_base32_grouped
         ))
     }
+
+    fn snapshot_tokens(&self) -> TokenDialogSnapshot {
+        let state = self.workspace.token_state();
+        TokenDialogSnapshot {
+            is_signed_in: self.workspace.is_signed_in() || self.workspace.is_sync_configured(),
+            is_loading: state.is_loading,
+            is_creating: state.is_creating,
+            revoking_ids: state.revoking_ids.clone(),
+            draft_name: state.draft_name.clone(),
+            draft_token_type: state.draft_token_type,
+            draft_scopes: state.draft_scopes.clone(),
+            draft_folder_scope_text: state.draft_folder_scope_text.clone(),
+            draft_expiry_preset: state.draft_expiry_preset,
+            status_message: state.status_message.clone(),
+            error_message: state.error_message.clone(),
+            revealed_token: state.revealed_token().cloned(),
+            tokens: build_token_row_snapshots(&state.tokens),
+        }
+    }
+
+    fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.workspace.tokio_handle()
+    }
+
+    fn update_token_inputs(
+        &mut self,
+        name: String,
+        token_type: AuthTokenType,
+        scopes: BTreeSet<AuthTokenScope>,
+        folder_scope_text: String,
+        expiry_preset: TokenExpiryPreset,
+    ) {
+        let state = self.workspace.token_state_mut();
+        state.draft_name = name;
+        state.draft_token_type = token_type;
+        state.draft_scopes = scopes;
+        state.draft_folder_scope_text = folder_scope_text;
+        state.draft_expiry_preset = expiry_preset;
+    }
+
+    fn begin_load_tokens(&mut self) -> Result<TokenLoadTicket, LinuxCoreError> {
+        self.workspace.begin_load_tokens()
+    }
+
+    fn finish_load_tokens(
+        &mut self,
+        ticket: TokenLoadTicket,
+        result: Result<Vec<AuthTokenRecord>, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_load_tokens(ticket, result)
+    }
+
+    fn begin_create_token(
+        &mut self,
+        request: CreateAuthTokenRequest,
+    ) -> Result<TokenCreateTicket, LinuxCoreError> {
+        self.workspace.begin_create_token(request)
+    }
+
+    fn finish_create_token(
+        &mut self,
+        ticket: TokenCreateTicket,
+        result: Result<CreatedAuthTokenResponse, LinuxCoreError>,
+    ) -> Option<CreatedAuthTokenResponse> {
+        self.workspace.finish_create_token(ticket, result)
+    }
+
+    fn begin_revoke_token(&mut self, token_id: &str) -> Result<TokenRevokeTicket, LinuxCoreError> {
+        self.workspace.begin_revoke_token(token_id)
+    }
+
+    fn finish_revoke_token(
+        &mut self,
+        ticket: TokenRevokeTicket,
+        result: Result<RevokeAuthTokenResponse, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_revoke_token(ticket, result)
+    }
+
+    fn copy_revealed_token(&mut self) -> Option<String> {
+        self.workspace.copy_revealed_token()
+    }
+
+    fn clear_revealed_token(&mut self) {
+        self.workspace.clear_revealed_token();
+    }
 }
 
 impl AppContext {
@@ -363,7 +456,7 @@ impl AppContext {
             ("all", "All Items"),
             ("pinned", "Pinned"),
             ("studio", "Open Theme Studio..."),
-            ("security", "Auth, PIN & Vault..."),
+            ("security", "Auth, Tokens & Vault..."),
             ("theme:light", "Theme: Light"),
             ("theme:dark", "Theme: Dark"),
             ("theme:high-contrast", "Theme: High Contrast"),

@@ -44,6 +44,10 @@ use crate::shares::{
     resolve_share_url,
 };
 use crate::theme_css::{ThemeStudioDraft, generate_gtk_css};
+use crate::tokens::{
+    AuthTokenRecord, CreateAuthTokenRequest, CreatedAuthTokenResponse, RevokeAuthTokenResponse,
+    TokenCreateTicket, TokenLoadTicket, TokenManagementState, TokenRevokeTicket,
+};
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
 const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
@@ -611,6 +615,7 @@ pub struct LinuxWorkspaceState {
     keymap_mode: KeymapMode,
     layout: AdaptiveLayoutState,
     share_state: PublicShareState,
+    token_state: TokenManagementState,
     sealed_pending_draft: Option<SealedPendingDraft>,
     vault_configured: bool,
     vault_unlocked: bool,
@@ -692,6 +697,7 @@ impl LinuxWorkspaceState {
             keymap_mode: KeymapMode::Default,
             layout: AdaptiveLayoutState::default(),
             share_state: PublicShareState::default(),
+            token_state: TokenManagementState::default(),
             sealed_pending_draft: None,
             vault_configured: false,
             vault_unlocked: false,
@@ -749,6 +755,14 @@ impl LinuxWorkspaceState {
 
     pub fn share_state_mut(&mut self) -> &mut PublicShareState {
         &mut self.share_state
+    }
+
+    pub fn token_state(&self) -> &TokenManagementState {
+        &self.token_state
+    }
+
+    pub fn token_state_mut(&mut self) -> &mut TokenManagementState {
+        &mut self.token_state
     }
 
     pub fn vault_configured(&self) -> bool {
@@ -2084,6 +2098,7 @@ impl LinuxWorkspaceState {
         let _ = self.save_dirty_draft("owner");
         self.layout.close_share_sheet();
         self.share_state.reset_for_item_change();
+        self.token_state.reset_for_endpoint_or_logout();
         self.app_locked = true;
         Ok(())
     }
@@ -2215,6 +2230,7 @@ impl LinuxWorkspaceState {
         self.is_signed_in = false;
         self.layout.close_share_sheet();
         self.share_state.reset_for_item_change();
+        self.token_state.reset_for_endpoint_or_logout();
         Ok(())
     }
 
@@ -2239,6 +2255,10 @@ impl LinuxWorkspaceState {
             .share_state
             .active_endpoint()
             .and_then(|ep| EndpointValidator::normalize(ep).ok());
+        let active_token_endpoint = self
+            .token_state
+            .active_endpoint()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok());
         self.store_sync_token_in_keyring(token)?;
         let ts = now_ms();
         self.storage
@@ -2249,15 +2269,25 @@ impl LinuxWorkspaceState {
         self.signed_in_username = Some(username.to_string());
         self.is_signed_in = true;
         self.configure_sync(normalized_endpoint, Some(token.to_string()))?;
-        if previous_endpoint
+        let endpoint_changed = previous_endpoint
             .as_deref()
-            .is_some_and(|prev| prev != normalized_endpoint)
+            .is_some_and(|prev| prev != normalized_endpoint);
+        if endpoint_changed
             || active_share_endpoint
                 .as_deref()
                 .is_some_and(|active| active != normalized_endpoint)
         {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
+        }
+        if endpoint_changed
+            || active_token_endpoint
+                .as_deref()
+                .is_some_and(|active| active != normalized_endpoint)
+        {
+            self.token_state.reset_for_endpoint_or_logout();
+        } else {
+            self.token_state.clear_revealed_token();
         }
         Ok(())
     }
@@ -3420,7 +3450,205 @@ impl LinuxWorkspaceState {
         ))
     }
 
+    pub fn clear_revealed_token(&mut self) {
+        self.token_state.clear_revealed_token();
+    }
+
+    pub fn copy_revealed_token(&mut self) -> Option<String> {
+        let token = self.token_state.revealed_token()?.token().to_string();
+        self.token_state.record_copied();
+        Some(token)
+    }
+
+    pub fn begin_load_tokens(&mut self) -> Result<TokenLoadTicket, LinuxCoreError> {
+        let (endpoint, token) = match self.resolve_bearer_credentials(
+            "Sign in or configure an owner bearer token to manage API tokens.",
+        ) {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.token_state.tokens.clear();
+                self.token_state.active_tokens.clear();
+                self.token_state.is_loading = false;
+                self.token_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        Ok(self.token_state.begin_load(endpoint, token))
+    }
+
+    pub fn finish_load_tokens(
+        &mut self,
+        ticket: TokenLoadTicket,
+        result: Result<Vec<AuthTokenRecord>, LinuxCoreError>,
+    ) -> bool {
+        if !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.token_state.invalidate_stale_load(&ticket);
+            return false;
+        }
+        self.token_state.finish_load(ticket, result)
+    }
+
+    pub fn load_tokens(&mut self) -> Result<Vec<AuthTokenRecord>, LinuxCoreError> {
+        let ticket = self.begin_load_tokens()?;
+        let client = AuthHttpClient::new();
+        let res = self.runtime.block_on(client.execute_load_tokens(&ticket));
+        match res {
+            Ok(tokens) => {
+                self.finish_load_tokens(ticket, Ok(tokens));
+                Ok(self.token_state.tokens.clone())
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_load_tokens(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn begin_create_token(
+        &mut self,
+        request: CreateAuthTokenRequest,
+    ) -> Result<TokenCreateTicket, LinuxCoreError> {
+        let normalized_req = match request.normalized() {
+            Ok(req) => req,
+            Err(err) => {
+                self.token_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let (endpoint, token) = match self.resolve_bearer_credentials(
+            "Sign in or configure an owner bearer token to create API tokens.",
+        ) {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.token_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        Ok(self
+            .token_state
+            .begin_create(normalized_req, endpoint, token))
+    }
+
+    pub fn finish_create_token(
+        &mut self,
+        ticket: TokenCreateTicket,
+        result: Result<CreatedAuthTokenResponse, LinuxCoreError>,
+    ) -> Option<CreatedAuthTokenResponse> {
+        if !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.token_state.invalidate_stale_create(&ticket);
+            return None;
+        }
+        self.token_state.finish_create(ticket, result)
+    }
+
+    pub fn create_token(
+        &mut self,
+        request: CreateAuthTokenRequest,
+    ) -> Result<CreatedAuthTokenResponse, LinuxCoreError> {
+        let ticket = self.begin_create_token(request)?;
+        let client = AuthHttpClient::new();
+        let res = self.runtime.block_on(client.execute_create_token(&ticket));
+        match res {
+            Ok(created) => {
+                let ret = created.clone();
+                self.finish_create_token(ticket, Ok(created));
+                Ok(ret)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_create_token(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn create_token_from_inputs(&mut self) -> Result<CreatedAuthTokenResponse, LinuxCoreError> {
+        let request = match self.token_state.build_request_from_inputs() {
+            Ok(req) => req,
+            Err(err) => {
+                self.token_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        self.create_token(request)
+    }
+
+    pub fn begin_revoke_token(
+        &mut self,
+        token_id: &str,
+    ) -> Result<TokenRevokeTicket, LinuxCoreError> {
+        let trimmed = token_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput("Token ID must not be empty.".to_string());
+            self.token_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        let (endpoint, token) = match self.resolve_bearer_credentials(
+            "Sign in or configure an owner bearer token to revoke API tokens.",
+        ) {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.token_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        if let Some(active_ep) = self.token_state.active_endpoint() {
+            let normalized_active = EndpointValidator::normalize(active_ep)?;
+            if normalized_active != endpoint {
+                let err = LinuxCoreError::Conflict(
+                    "Cached tokens belong to a different server endpoint; reload tokens before revoking."
+                        .to_string(),
+                );
+                self.token_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        }
+        Ok(self.token_state.begin_revoke(trimmed, endpoint, token))
+    }
+
+    pub fn finish_revoke_token(
+        &mut self,
+        ticket: TokenRevokeTicket,
+        result: Result<RevokeAuthTokenResponse, LinuxCoreError>,
+    ) -> bool {
+        if !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.token_state.invalidate_stale_revoke(&ticket);
+            return false;
+        }
+        self.token_state.finish_revoke(ticket, result)
+    }
+
+    pub fn revoke_token(
+        &mut self,
+        token_id: &str,
+    ) -> Result<RevokeAuthTokenResponse, LinuxCoreError> {
+        let ticket = self.begin_revoke_token(token_id)?;
+        let client = AuthHttpClient::new();
+        let res = self.runtime.block_on(client.execute_revoke_token(&ticket));
+        match res {
+            Ok(revoked) => {
+                self.finish_revoke_token(ticket, Ok(revoked.clone()));
+                Ok(revoked)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_revoke_token(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
     fn resolve_share_credentials(&self) -> Result<(String, String), LinuxCoreError> {
+        self.resolve_bearer_credentials(
+            "Sign in or configure a bearer token to manage public shares.",
+        )
+    }
+
+    fn resolve_bearer_credentials(
+        &self,
+        unauthenticated_msg: &str,
+    ) -> Result<(String, String), LinuxCoreError> {
         if self.app_locked {
             return Err(LinuxCoreError::Auth("workspace is locked".to_string()));
         }
@@ -3438,9 +3666,7 @@ impl LinuxWorkspaceState {
         {
             return Ok((EndpointValidator::normalize(&cfg.base_url)?, tok.clone()));
         }
-        Err(LinuxCoreError::Auth(
-            "Sign in or configure a bearer token to manage public shares.".to_string(),
-        ))
+        Err(LinuxCoreError::Auth(unauthenticated_msg.to_string()))
     }
 
     fn clone_share_error(err: &LinuxCoreError) -> LinuxCoreError {

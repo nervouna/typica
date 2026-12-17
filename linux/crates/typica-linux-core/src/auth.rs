@@ -1,8 +1,47 @@
+use std::fmt;
+
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use url::Url;
+use zeroize::Zeroize;
 
 use crate::error::LinuxCoreError;
+use crate::tokens::{
+    AuthTokenListResponse, AuthTokenRecord, CreateAuthTokenRequest, CreatedAuthTokenResponse,
+    RevokeAuthTokenResponse, TokenCreateTicket, TokenLoadTicket, TokenRevokeTicket,
+};
+
+pub(crate) fn redact_secret(raw: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    let mut out = if !secret.is_empty() {
+        raw.replace(secret, "[REDACTED]")
+    } else {
+        raw.to_string()
+    };
+    if !trimmed.is_empty() && trimmed != secret {
+        out = out.replace(trimmed, "[REDACTED]");
+    }
+    out
+}
+
+fn redact_opt_secret(raw: &str, secret: Option<&str>) -> String {
+    match secret {
+        Some(s) => redact_secret(raw, s),
+        None => raw.to_string(),
+    }
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
 
 pub struct EndpointValidator;
 
@@ -115,7 +154,7 @@ pub struct AuthOwnerInfo {
     pub username: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthSessionResponse {
     pub owner: AuthOwnerInfo,
     pub token: String,
@@ -123,6 +162,25 @@ pub struct AuthSessionResponse {
     pub token_type: String,
     pub scopes: Vec<String>,
     pub expires_at: Option<i64>,
+}
+
+impl fmt::Debug for AuthSessionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthSessionResponse")
+            .field("owner", &self.owner)
+            .field("token", &"[REDACTED]")
+            .field("token_id", &self.token_id)
+            .field("token_type", &self.token_type)
+            .field("scopes", &self.scopes)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl Drop for AuthSessionResponse {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +233,12 @@ impl AuthHttpClient {
         if let Some(dev) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
             body["device_name"] = serde_json::Value::String(dev.to_string());
         }
-        self.send_json(Method::POST, &url, None, Some(body)).await
+        self.send_json(Method::POST, &url, None, Some(body))
+            .await
+            .map_err(|e| match e {
+                LinuxCoreError::Auth(msg) => LinuxCoreError::Auth(redact_secret(&msg, password)),
+                other => other,
+            })
     }
 
     pub async fn setup_owner(
@@ -198,7 +261,15 @@ impl AuthHttpClient {
         if let Some(secret) = bootstrap_secret.map(str::trim).filter(|s| !s.is_empty()) {
             body["bootstrap_secret"] = serde_json::Value::String(secret.to_string());
         }
-        self.send_json(Method::POST, &url, None, Some(body)).await
+        self.send_json(Method::POST, &url, None, Some(body))
+            .await
+            .map_err(|e| match e {
+                LinuxCoreError::Auth(msg) => {
+                    let msg = redact_secret(&msg, password);
+                    LinuxCoreError::Auth(redact_opt_secret(&msg, bootstrap_secret))
+                }
+                other => other,
+            })
     }
 
     pub async fn logout(&self, endpoint: &str, token: &str) -> Result<(), LinuxCoreError> {
@@ -210,7 +281,9 @@ impl AuthHttpClient {
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| LinuxCoreError::Auth(e.to_string()))?;
+            .map_err(|e| {
+                LinuxCoreError::Auth(redact_secret(&e.without_url().to_string(), token))
+            })?;
         if !resp.status().is_success() {
             return Err(LinuxCoreError::Auth(format!(
                 "logout failed with status {}",
@@ -218,6 +291,92 @@ impl AuthHttpClient {
             )));
         }
         Ok(())
+    }
+
+    pub async fn list_tokens(
+        &self,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<Vec<AuthTokenRecord>, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(LinuxCoreError::Auth(
+                "Bearer token is required to list API tokens.".to_string(),
+            ));
+        }
+        let url = format!("{base}/v1/auth/tokens");
+        let resp: AuthTokenListResponse =
+            self.send_json(Method::GET, &url, Some(token), None).await?;
+        Ok(resp.tokens)
+    }
+
+    pub async fn create_token(
+        &self,
+        endpoint: &str,
+        token: &str,
+        request: &CreateAuthTokenRequest,
+    ) -> Result<CreatedAuthTokenResponse, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(LinuxCoreError::Auth(
+                "Bearer token is required to create API tokens.".to_string(),
+            ));
+        }
+        let payload = request.normalized()?;
+        let body = serde_json::to_value(&payload)?;
+        let url = format!("{base}/v1/auth/tokens");
+        self.send_json(Method::POST, &url, Some(token), Some(body))
+            .await
+    }
+
+    pub async fn revoke_token(
+        &self,
+        endpoint: &str,
+        token: &str,
+        token_id: &str,
+    ) -> Result<RevokeAuthTokenResponse, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed_token = token.trim();
+        if trimmed_token.is_empty() {
+            return Err(LinuxCoreError::Auth(
+                "Bearer token is required to revoke API tokens.".to_string(),
+            ));
+        }
+        let trimmed_id = token_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "Token ID must not be empty.".to_string(),
+            ));
+        }
+        let id = encode_path_segment(trimmed_id);
+        let url = format!("{base}/v1/auth/tokens/{id}");
+        self.send_json(Method::DELETE, &url, Some(token), None)
+            .await
+    }
+
+    pub async fn execute_load_tokens(
+        &self,
+        ticket: &TokenLoadTicket,
+    ) -> Result<Vec<AuthTokenRecord>, LinuxCoreError> {
+        self.list_tokens(&ticket.endpoint, &ticket.token).await
+    }
+
+    pub async fn execute_create_token(
+        &self,
+        ticket: &TokenCreateTicket,
+    ) -> Result<CreatedAuthTokenResponse, LinuxCoreError> {
+        self.create_token(&ticket.endpoint, &ticket.token, &ticket.request)
+            .await
+    }
+
+    pub async fn execute_revoke_token(
+        &self,
+        ticket: &TokenRevokeTicket,
+    ) -> Result<RevokeAuthTokenResponse, LinuxCoreError> {
+        self.revoke_token(&ticket.endpoint, &ticket.token, &ticket.token_id)
+            .await
     }
 
     pub async fn fetch_vault_params(
@@ -261,28 +420,30 @@ impl AuthHttpClient {
             .request(method, url)
             .header("Accept", "application/json");
         if let Some(tok) = token {
-            req = req.bearer_auth(tok);
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                req = req.bearer_auth(trimmed);
+            }
         }
         if let Some(json_body) = body {
             req = req.json(&json_body);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| LinuxCoreError::Auth(e.to_string()))?;
+        let resp = req.send().await.map_err(|e| {
+            LinuxCoreError::Auth(redact_opt_secret(&e.without_url().to_string(), token))
+        })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| LinuxCoreError::Auth(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| {
+            LinuxCoreError::Auth(redact_opt_secret(&e.without_url().to_string(), token))
+        })?;
         if !status.is_success() {
             let msg = serde_json::from_str::<ErrorBody>(&text)
                 .ok()
                 .and_then(|b| b.error.or(b.message))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("HTTP {status}: {text}"));
-            return Err(LinuxCoreError::Auth(msg));
+            return Err(LinuxCoreError::Auth(redact_opt_secret(&msg, token)));
         }
-        serde_json::from_str(&text).map_err(|e| LinuxCoreError::Auth(e.to_string()))
+        serde_json::from_str(&text)
+            .map_err(|e| LinuxCoreError::Auth(redact_opt_secret(&e.to_string(), token)))
     }
 }
