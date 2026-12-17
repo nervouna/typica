@@ -985,6 +985,477 @@ final class HybridSearchGraphAiTests: XCTestCase {
         XCTAssertNil(store.graphError)
         XCTAssertNil(store.resolvingGraphItemId)
     }
+
+    @MainActor
+    func testStoreGlobalAiToggleRemoteConfigConflictAndOfflineCachedFallback() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m15_config")
+        var serverStopped = false
+        defer {
+            if !serverStopped {
+                server.stop()
+            }
+        }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let vaultFolder = try store.createFolder(name: "Private", isVault: true)
+        let publicNote = try store.createItem(
+            title: "Policy Public Note",
+            content: "Indexable content.",
+            encrypt: false
+        )
+        let vaultNote = try store.createItem(
+            title: "Policy Vault Note",
+            content: "Secret content.",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        let offlineDefault = await store.getAiGlobalEnabled()
+        XCTAssertTrue(offlineDefault.enabled)
+        XCTAssertFalse(offlineDefault.configured)
+        XCTAssertTrue(store.aiGlobalPolicyIsCachedFallback)
+        XCTAssertNil(store.aiGlobalPolicyError)
+
+        let localUpdated = await store.setAiGlobalEnabled(false)
+        XCTAssertEqual(localUpdated?.enabled, false)
+        XCTAssertFalse(store.aiGlobalPolicy.enabled)
+        XCTAssertTrue(store.aiGlobalPolicyIsCachedFallback)
+        XCTAssertGreaterThanOrEqual(store.syncStatus.outboxPending, 1)
+
+        server.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: true, revision: 1)
+        server.setConfig(key: "theme.active", value: "dark", revision: 1)
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_config",
+                deviceId: "apple-m15-test"
+            )
+        )
+
+        let remotePolicy = await store.getAiGlobalEnabled()
+        XCTAssertTrue(remotePolicy.enabled)
+        XCTAssertTrue(remotePolicy.configured)
+        XCTAssertEqual(remotePolicy.revision, 1)
+        XCTAssertFalse(store.aiGlobalPolicyIsCachedFallback)
+        XCTAssertNil(store.aiGlobalPolicyError)
+        XCTAssertNil(store.aiGlobalPolicyConflict)
+
+        let toggledOff = await store.setAiGlobalEnabled(false)
+        XCTAssertEqual(toggledOff?.enabled, false)
+        XCTAssertEqual(toggledOff?.revision, 2)
+        XCTAssertFalse(store.aiGlobalPolicy.enabled)
+        XCTAssertEqual(store.aiGlobalPolicy.revision, 2)
+        XCTAssertNil(store.aiGlobalPolicyConflict)
+
+        server.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: true, revision: 3)
+        let conflictResult = await store.setAiGlobalEnabled(false, baseRevision: 2)
+        XCTAssertNil(conflictResult)
+        XCTAssertNotNil(store.aiGlobalPolicyConflict)
+        XCTAssertNotNil(store.aiGlobalPolicyError)
+        XCTAssertEqual(store.aiGlobalPolicy.revision, 2)
+
+        let reloadedPolicy = await store.getAiGlobalEnabled()
+        XCTAssertTrue(reloadedPolicy.enabled)
+        XCTAssertEqual(reloadedPolicy.revision, 3)
+        XCTAssertNil(store.aiGlobalPolicyConflict)
+        XCTAssertNil(store.aiGlobalPolicyError)
+
+        let toggledOffAfterReload = await store.setAiGlobalEnabled(false)
+        XCTAssertEqual(toggledOffAfterReload?.enabled, false)
+        XCTAssertEqual(toggledOffAfterReload?.revision, 4)
+
+        let fetchedTheme = await store.getRemoteConfig(key: "theme.active")
+        XCTAssertEqual(fetchedTheme?.valueJson, "\"dark\"")
+        XCTAssertEqual(fetchedTheme?.revision, 1)
+        XCTAssertFalse(store.inspectedConfigIsCachedFallback)
+
+        let themeConflict = await store.putRemoteConfig(
+            key: "theme.active",
+            valueJson: "\"light\"",
+            baseRevision: 99
+        )
+        XCTAssertNil(themeConflict)
+        XCTAssertNotNil(store.configConflict)
+        XCTAssertNotNil(store.configError)
+
+        let savedTheme = await store.putRemoteConfig(
+            key: "theme.active",
+            valueJson: "\"light\"",
+            baseRevision: 1
+        )
+        XCTAssertEqual(savedTheme?.revision, 2)
+        XCTAssertEqual(savedTheme?.valueJson, "\"light\"")
+        XCTAssertNil(store.configConflict)
+        XCTAssertNil(store.configError)
+
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        layout.bind(to: store)
+        layout.isInspectorPresented = true
+        store.selectItem(publicNote.item.id)
+        let viewWithDisabledGlobalAi = TypicaWorkspaceView(store: store, layout: layout)
+        XCTAssertNotNil(viewWithDisabledGlobalAi.body)
+
+        store.selectItem(vaultNote.item.id)
+        XCTAssertTrue(store.isItemVaultIsolated(vaultNote.item))
+        let vaultReindexBlocked = await store.triggerAiReindex(for: vaultNote.item.id)
+        XCTAssertNil(vaultReindexBlocked)
+        XCTAssertNotNil(store.aiStatusError)
+        let viewWithVaultNote = TypicaWorkspaceView(store: store, layout: layout)
+        XCTAssertNotNil(viewWithVaultNote.body)
+
+        server.stop()
+        serverStopped = true
+
+        let cachedFallbackPolicy = await store.getAiGlobalEnabled()
+        XCTAssertFalse(cachedFallbackPolicy.enabled)
+        XCTAssertTrue(cachedFallbackPolicy.configured)
+        XCTAssertEqual(cachedFallbackPolicy.revision, 4)
+        XCTAssertTrue(store.aiGlobalPolicyIsCachedFallback)
+        XCTAssertNotNil(store.aiGlobalPolicyMessage)
+        XCTAssertNil(store.aiGlobalPolicyError)
+
+        let cachedFallbackConfig = await store.getRemoteConfig(key: "theme.active")
+        XCTAssertEqual(cachedFallbackConfig?.valueJson, "\"light\"")
+        XCTAssertEqual(cachedFallbackConfig?.revision, 2)
+        XCTAssertTrue(store.inspectedConfigIsCachedFallback)
+        XCTAssertNotNil(store.configStatusMessage)
+        XCTAssertNil(store.configError)
+    }
+
+    @MainActor
+    func testStoreConfigAndAiPolicyAppLockIsolationAndEndpointSwitchGuards() async throws {
+        let serverA = try MockSyncHttpAndWsServer(expectedToken: "pat_m15_a")
+        defer { serverA.stop() }
+        let serverB = try MockSyncHttpAndWsServer(expectedToken: "pat_m15_b")
+        defer { serverB.stop() }
+
+        serverA.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: false, revision: 5)
+        serverA.setConfig(key: "theme.active", value: "dark", revision: 2)
+        serverB.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: true, revision: 1)
+
+        let gateA = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            aiGlobalPolicyFetchExecutor: {
+                if serverA.requestCount(method: "GET", path: "/v1/config/ai.global_enabled") == 0 {
+                    await gateA.signalArrivalAndWaitForRelease()
+                }
+                return try await bridge.getAiGlobalEnabledAsync()
+            }
+        )
+        try store.bootstrapColdStart()
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: serverA.baseURL,
+                bearerToken: "pat_m15_a",
+                deviceId: "apple-m15-guard"
+            )
+        )
+
+        let inFlightA = Task { @MainActor in
+            await store.getAiGlobalEnabled()
+        }
+        await gateA.waitForArrival()
+        XCTAssertTrue(store.isLoadingAiGlobalPolicy)
+
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: serverB.baseURL,
+                bearerToken: "pat_m15_b",
+                deviceId: "apple-m15-guard"
+            )
+        )
+        XCTAssertFalse(store.isLoadingAiGlobalPolicy)
+        XCTAssertTrue(store.aiGlobalPolicy.enabled)
+        XCTAssertNil(store.aiGlobalPolicy.revision)
+        XCTAssertNil(store.inspectedConfigEntry)
+
+        await gateA.release()
+        _ = await inFlightA.value
+        XCTAssertTrue(store.aiGlobalPolicy.enabled)
+        XCTAssertNil(store.aiGlobalPolicy.revision)
+
+        let policyB = await store.getAiGlobalEnabled()
+        XCTAssertTrue(policyB.enabled)
+        XCTAssertEqual(policyB.revision, 1)
+
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: serverA.baseURL,
+                bearerToken: "pat_m15_a",
+                deviceId: "apple-m15-guard"
+            )
+        )
+        _ = await store.getAiGlobalEnabled()
+        _ = await store.getRemoteConfig(key: "theme.active")
+        XCTAssertFalse(store.aiGlobalPolicy.enabled)
+        XCTAssertEqual(store.inspectedConfigEntry?.key, "theme.active")
+        XCTAssertFalse(store.cachedConfigs.isEmpty)
+
+        try store.setLocalPin("246810")
+        try store.lockApp()
+        XCTAssertTrue(store.isAppLocked)
+        XCTAssertTrue(store.cachedConfigs.isEmpty)
+        XCTAssertNil(store.inspectedConfigEntry)
+        XCTAssertTrue(store.aiGlobalPolicy.enabled)
+        XCTAssertFalse(store.aiGlobalPolicy.configured)
+        XCTAssertNil(store.aiGlobalPolicy.revision)
+
+        XCTAssertThrowsError(try store.getCachedConfig(key: "theme.active"))
+        XCTAssertThrowsError(try store.listCachedConfigs())
+        XCTAssertThrowsError(try store.getCachedAiGlobalEnabled())
+        XCTAssertThrowsError(try store.setLocalAiGlobalEnabled(true))
+        let lockedRemoteFetch = await store.getRemoteConfig(key: "theme.active")
+        XCTAssertNil(lockedRemoteFetch)
+        let lockedAiToggle = await store.setAiGlobalEnabled(true)
+        XCTAssertNil(lockedAiToggle)
+
+        let reopenedBridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let reopenedStore = TypicaWorkspaceStore(bridge: reopenedBridge)
+        try reopenedStore.bootstrapColdStart()
+        XCTAssertTrue(reopenedStore.isAppLocked)
+        XCTAssertTrue(reopenedStore.cachedConfigs.isEmpty)
+        XCTAssertTrue(reopenedStore.aiGlobalPolicy.enabled)
+        XCTAssertFalse(reopenedStore.aiGlobalPolicy.configured)
+        XCTAssertNil(reopenedStore.aiGlobalPolicy.revision)
+
+        XCTAssertTrue(try reopenedStore.unlockAppWithPin("246810"))
+        XCTAssertFalse(reopenedStore.isAppLocked)
+        XCTAssertFalse(reopenedStore.aiGlobalPolicy.enabled)
+        XCTAssertEqual(reopenedStore.aiGlobalPolicy.revision, 5)
+        XCTAssertTrue(reopenedStore.cachedConfigs.contains(where: { $0.key == "theme.active" }))
+    }
+
+    @MainActor
+    func testAiGlobalPolicyReadAndWriteOverlapDoesNotStrandBusyStateOrClobberWrite() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m15_overlap")
+        defer { server.stop() }
+        server.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: true, revision: 1)
+
+        let writeGate = GraphLoadTestGate()
+        let readGate = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            aiGlobalPolicyFetchExecutor: {
+                await readGate.signalArrivalAndWaitForRelease()
+                return WorkspaceAiGlobalPolicy(enabled: true, configured: true, revision: 1)
+            },
+            aiGlobalPolicyUpdateExecutor: { enabled, baseRevision in
+                await writeGate.signalArrivalAndWaitForRelease()
+                return try await bridge.setAiGlobalEnabledAsync(enabled, baseRevision: baseRevision)
+            }
+        )
+        try store.bootstrapColdStart()
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_overlap",
+                deviceId: "apple-m15-overlap"
+            )
+        )
+
+        let writeTask = Task { @MainActor in
+            await store.setAiGlobalEnabled(false, baseRevision: 1)
+        }
+        await writeGate.waitForArrival()
+        XCTAssertTrue(store.isUpdatingAiGlobalPolicy)
+
+        let overlappingReadTask = Task { @MainActor in
+            await store.getAiGlobalEnabled()
+        }
+        await readGate.waitForArrival()
+        XCTAssertTrue(store.isUpdatingAiGlobalPolicy)
+        XCTAssertTrue(store.isLoadingAiGlobalPolicy)
+
+        await writeGate.release()
+        let updated = await writeTask.value
+        XCTAssertEqual(updated?.enabled, false)
+        XCTAssertEqual(updated?.revision, 2)
+        XCTAssertFalse(store.isUpdatingAiGlobalPolicy)
+        XCTAssertTrue(store.isLoadingAiGlobalPolicy)
+        XCTAssertFalse(store.aiGlobalPolicy.enabled)
+        XCTAssertEqual(store.aiGlobalPolicy.revision, 2)
+
+        await readGate.release()
+        _ = await overlappingReadTask.value
+        XCTAssertFalse(store.isUpdatingAiGlobalPolicy)
+        XCTAssertFalse(store.isLoadingAiGlobalPolicy)
+        XCTAssertFalse(store.aiGlobalPolicy.enabled)
+        XCTAssertEqual(store.aiGlobalPolicy.revision, 2)
+
+        let bridge2 = try TypicaWorkspaceBridge(
+            databaseURL: tempRoot.appendingPathComponent("workspace2.db"),
+            blobsDirectoryURL: tempRoot.appendingPathComponent("blobs2", isDirectory: true)
+        )
+        let earlyReadGate = GraphLoadTestGate()
+        let secondWriteGate = GraphLoadTestGate()
+        let store2 = TypicaWorkspaceStore(
+            bridge: bridge2,
+            aiGlobalPolicyFetchExecutor: {
+                await earlyReadGate.signalArrivalAndWaitForRelease()
+                return WorkspaceAiGlobalPolicy(enabled: true, configured: true, revision: 1)
+            },
+            aiGlobalPolicyUpdateExecutor: { enabled, baseRevision in
+                await secondWriteGate.signalArrivalAndWaitForRelease()
+                return try await bridge2.setAiGlobalEnabledAsync(enabled, baseRevision: baseRevision)
+            }
+        )
+        try store2.bootstrapColdStart()
+        try store2.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_overlap",
+                deviceId: "apple-m15-overlap-2"
+            )
+        )
+
+        server.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: true, revision: 1)
+        let earlyReadTask = Task { @MainActor in
+            await store2.getAiGlobalEnabled()
+        }
+        await earlyReadGate.waitForArrival()
+        XCTAssertTrue(store2.isLoadingAiGlobalPolicy)
+
+        let supersedingWriteTask = Task { @MainActor in
+            await store2.setAiGlobalEnabled(false, baseRevision: 1)
+        }
+        await secondWriteGate.waitForArrival()
+        XCTAssertTrue(store2.isUpdatingAiGlobalPolicy)
+
+        await earlyReadGate.release()
+        _ = await earlyReadTask.value
+        XCTAssertFalse(store2.isLoadingAiGlobalPolicy)
+        XCTAssertTrue(store2.isUpdatingAiGlobalPolicy)
+
+        await secondWriteGate.release()
+        let updated2 = await supersedingWriteTask.value
+        XCTAssertEqual(updated2?.enabled, false)
+        XCTAssertEqual(updated2?.revision, 2)
+        XCTAssertFalse(store2.isUpdatingAiGlobalPolicy)
+        XCTAssertFalse(store2.aiGlobalPolicy.enabled)
+        XCTAssertEqual(store2.aiGlobalPolicy.revision, 2)
+
+        let bridge3 = try TypicaWorkspaceBridge(
+            databaseURL: tempRoot.appendingPathComponent("workspace3.db"),
+            blobsDirectoryURL: tempRoot.appendingPathComponent("blobs3", isDirectory: true)
+        )
+        let writeFirstGate = GraphLoadTestGate()
+        let readFinishesFirstGate = GraphLoadTestGate()
+        let store3 = TypicaWorkspaceStore(
+            bridge: bridge3,
+            aiGlobalPolicyFetchExecutor: {
+                await readFinishesFirstGate.signalArrivalAndWaitForRelease()
+                return WorkspaceAiGlobalPolicy(enabled: true, configured: true, revision: 1)
+            },
+            aiGlobalPolicyUpdateExecutor: { enabled, baseRevision in
+                await writeFirstGate.signalArrivalAndWaitForRelease()
+                return try await bridge3.setAiGlobalEnabledAsync(enabled, baseRevision: baseRevision)
+            }
+        )
+        try store3.bootstrapColdStart()
+        try store3.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_overlap",
+                deviceId: "apple-m15-overlap-3"
+            )
+        )
+
+        server.setConfig(key: TypicaWorkspaceBridge.aiGlobalEnabledConfigKey, value: true, revision: 1)
+        let writeTask3 = Task { @MainActor in
+            await store3.setAiGlobalEnabled(false, baseRevision: 1)
+        }
+        await writeFirstGate.waitForArrival()
+        XCTAssertTrue(store3.isUpdatingAiGlobalPolicy)
+
+        let readTask3 = Task { @MainActor in
+            await store3.getAiGlobalEnabled()
+        }
+        await readFinishesFirstGate.waitForArrival()
+        XCTAssertTrue(store3.isLoadingAiGlobalPolicy)
+
+        await readFinishesFirstGate.release()
+        _ = await readTask3.value
+        XCTAssertFalse(store3.isLoadingAiGlobalPolicy)
+        XCTAssertTrue(store3.isUpdatingAiGlobalPolicy)
+
+        await writeFirstGate.release()
+        let updated3 = await writeTask3.value
+        XCTAssertEqual(updated3?.enabled, false)
+        XCTAssertEqual(updated3?.revision, 2)
+        XCTAssertFalse(store3.isUpdatingAiGlobalPolicy)
+        XCTAssertFalse(store3.aiGlobalPolicy.enabled)
+        XCTAssertEqual(store3.aiGlobalPolicy.revision, 2)
+    }
+
+    @MainActor
+    func testRemoteConfigBaseRevisionValidationBlocksMalformedInput() {
+        XCTAssertEqual(TypicaWorkspaceView.validateConfigBaseRevisionInput(""), .empty)
+        XCTAssertEqual(TypicaWorkspaceView.validateConfigBaseRevisionInput("   \n "), .empty)
+        XCTAssertNil(TypicaWorkspaceView.validateConfigBaseRevisionInput("").baseRevision)
+        XCTAssertTrue(TypicaWorkspaceView.validateConfigBaseRevisionInput("").isValid)
+        XCTAssertNil(TypicaWorkspaceView.validateConfigBaseRevisionInput("").errorMessage)
+
+        XCTAssertEqual(TypicaWorkspaceView.validateConfigBaseRevisionInput("1"), .valid(1))
+        XCTAssertEqual(TypicaWorkspaceView.validateConfigBaseRevisionInput(" 42 "), .valid(42))
+        XCTAssertEqual(
+            TypicaWorkspaceView.validateConfigBaseRevisionInput("\(UInt64.max)"),
+            .valid(UInt64.max)
+        )
+
+        let malformedInputs = [
+            "3x",
+            "0",
+            "-1",
+            "+1",
+            "1_000",
+            "99999999999999999999999999",
+            "١٢"
+        ]
+        for malformed in malformedInputs {
+            let result = TypicaWorkspaceView.validateConfigBaseRevisionInput(malformed)
+            XCTAssertFalse(result.isValid, "Expected malformed revision '\(malformed)' to be invalid")
+            XCTAssertNotNil(result.errorMessage, "Expected inline error for '\(malformed)'")
+            XCTAssertNil(result.baseRevision)
+            XCTAssertFalse(
+                TypicaWorkspaceView.canSaveRemoteConfig(
+                    isAppLocked: false,
+                    isSyncConfigured: true,
+                    isLoadingConfig: false,
+                    isSavingConfig: false,
+                    keyInput: "theme.active",
+                    baseRevisionInput: malformed
+                )
+            )
+        }
+
+        XCTAssertTrue(
+            TypicaWorkspaceView.canSaveRemoteConfig(
+                isAppLocked: false,
+                isSyncConfigured: true,
+                isLoadingConfig: false,
+                isSavingConfig: false,
+                keyInput: "theme.active",
+                baseRevisionInput: ""
+            )
+        )
+        XCTAssertTrue(
+            TypicaWorkspaceView.canSaveRemoteConfig(
+                isAppLocked: false,
+                isSyncConfigured: true,
+                isLoadingConfig: false,
+                isSavingConfig: false,
+                keyInput: "theme.active",
+                baseRevisionInput: "3"
+            )
+        )
+    }
 }
 
 private actor GraphLoadTestGate {

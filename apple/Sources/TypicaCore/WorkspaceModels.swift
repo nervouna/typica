@@ -1387,3 +1387,60 @@ public struct WorkspaceCommand: Identifiable, Hashable, Sendable {
         self.category = ffi.category
     }
 }
+
+public struct WorkspaceConfigEntry: Identifiable, Hashable, Sendable {
+    public var id: String { key }
+    public let key: String
+    public let valueJson: String
+    public let revision: UInt64
+    public let updatedAt: Int64
+
+    public init(
+        key: String,
+        valueJson: String,
+        revision: UInt64,
+        updatedAt: Int64
+    ) {
+        self.key = key
+        self.valueJson = valueJson
+        self.revision = revision
+        self.updatedAt = updatedAt
+    }
+
+    init(ffi: FfiConfigEntry) {
+        self.key = ffi.key
+        self.valueJson = ffi.valueJson
+        self.revision = ffi.revision
+        self.updatedAt = ffi.updatedAt
+    }
+}
+
+public struct WorkspaceAiGlobalPolicy: Equatable, Hashable, Sendable {
+    public let key: String
+    public let enabled: Bool
+    public let configured: Bool
+    public let revision: UInt64?
+    public let updatedAt: Int64?
+
+    public init(
+        key: String = TypicaWorkspaceBridge.aiGlobalEnabledConfigKey,
+        enabled: Bool = true,
+        configured: Bool = false,
+        revision: UInt64? = nil,
+        updatedAt: Int64? = nil
+    ) {
+        self.key = key
+        self.enabled = enabled
+        self.configured = configured
+        self.revision = revision
+        self.updatedAt = updatedAt
+    }
+
+    init(ffi: FfiAiGlobalPolicy) {
+        self.key = ffi.key
+        self.enabled = ffi.enabled
+        self.configured = ffi.configured
+        self.revision = ffi.revision
+        self.updatedAt = ffi.updatedAt
+    }
+}

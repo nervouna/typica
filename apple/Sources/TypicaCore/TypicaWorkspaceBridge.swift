@@ -402,6 +402,72 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public func getCachedConfig(key: String) throws -> WorkspaceConfigEntry? {
+        let entry = try Self.mapFfiCall {
+            try workspace.getCachedConfig(key: key)
+        }
+        return entry.map(WorkspaceConfigEntry.init(ffi:))
+    }
+
+    public func listCachedConfigs(prefix: String? = nil) throws -> [WorkspaceConfigEntry] {
+        let entries = try Self.mapFfiCall {
+            try workspace.listCachedConfigs(prefix: prefix)
+        }
+        return entries.map(WorkspaceConfigEntry.init(ffi:))
+    }
+
+    public func getCachedAiGlobalEnabled() throws -> WorkspaceAiGlobalPolicy {
+        let policy = try Self.mapFfiCall {
+            try workspace.getCachedAiGlobalEnabled()
+        }
+        return WorkspaceAiGlobalPolicy(ffi: policy)
+    }
+
+    public func setLocalAiGlobalEnabled(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceAiGlobalPolicy {
+        let policy = try Self.mapFfiCall {
+            try workspace.setLocalAiGlobalEnabled(enabled: enabled, baseRevision: baseRevision)
+        }
+        return WorkspaceAiGlobalPolicy(ffi: policy)
+    }
+
+    public func getRemoteConfig(key: String) throws -> WorkspaceConfigEntry? {
+        let entry = try Self.mapFfiCall {
+            try workspace.getRemoteConfig(key: key)
+        }
+        return entry.map(WorkspaceConfigEntry.init(ffi:))
+    }
+
+    public func putRemoteConfig(
+        key: String,
+        valueJson: String,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceConfigEntry {
+        let entry = try Self.mapFfiCall {
+            try workspace.putRemoteConfig(key: key, valueJson: valueJson, baseRevision: baseRevision)
+        }
+        return WorkspaceConfigEntry(ffi: entry)
+    }
+
+    public func getAiGlobalEnabled() throws -> WorkspaceAiGlobalPolicy {
+        let policy = try Self.mapFfiCall {
+            try workspace.getAiGlobalEnabled()
+        }
+        return WorkspaceAiGlobalPolicy(ffi: policy)
+    }
+
+    public func setAiGlobalEnabled(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceAiGlobalPolicy {
+        let policy = try Self.mapFfiCall {
+            try workspace.setAiGlobalEnabled(enabled: enabled, baseRevision: baseRevision)
+        }
+        return WorkspaceAiGlobalPolicy(ffi: policy)
+    }
+
     public func registerLocalBlob(
         mimeType: String,
         bytes: Data,
@@ -627,6 +693,64 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }.value
     }
 
+    public func getCachedConfigAsync(key: String) async throws -> WorkspaceConfigEntry? {
+        try await Task.detached(priority: .utility) {
+            try self.getCachedConfig(key: key)
+        }.value
+    }
+
+    public func listCachedConfigsAsync(prefix: String? = nil) async throws -> [WorkspaceConfigEntry] {
+        try await Task.detached(priority: .utility) {
+            try self.listCachedConfigs(prefix: prefix)
+        }.value
+    }
+
+    public func getCachedAiGlobalEnabledAsync() async throws -> WorkspaceAiGlobalPolicy {
+        try await Task.detached(priority: .utility) {
+            try self.getCachedAiGlobalEnabled()
+        }.value
+    }
+
+    public func setLocalAiGlobalEnabledAsync(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) async throws -> WorkspaceAiGlobalPolicy {
+        try await Task.detached(priority: .userInitiated) {
+            try self.setLocalAiGlobalEnabled(enabled, baseRevision: baseRevision)
+        }.value
+    }
+
+    public func getRemoteConfigAsync(key: String) async throws -> WorkspaceConfigEntry? {
+        try await Task.detached(priority: .utility) {
+            try self.getRemoteConfig(key: key)
+        }.value
+    }
+
+    public func putRemoteConfigAsync(
+        key: String,
+        valueJson: String,
+        baseRevision: UInt64? = nil
+    ) async throws -> WorkspaceConfigEntry {
+        try await Task.detached(priority: .userInitiated) {
+            try self.putRemoteConfig(key: key, valueJson: valueJson, baseRevision: baseRevision)
+        }.value
+    }
+
+    public func getAiGlobalEnabledAsync() async throws -> WorkspaceAiGlobalPolicy {
+        try await Task.detached(priority: .utility) {
+            try self.getAiGlobalEnabled()
+        }.value
+    }
+
+    public func setAiGlobalEnabledAsync(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) async throws -> WorkspaceAiGlobalPolicy {
+        try await Task.detached(priority: .userInitiated) {
+            try self.setAiGlobalEnabled(enabled, baseRevision: baseRevision)
+        }.value
+    }
+
     private func cachedThumbnailURL(for sha256: String) throws -> URL {
         guard Self.isValidSha256(sha256) else {
             throw WorkspaceError.invalidInput("invalid sha256: \(sha256)")
@@ -674,6 +798,7 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     public static let customThemeIndexConfigKey = "theme.custom.index"
     public static let activeThemeConfigKey = "theme.active"
     public static let keymapModeConfigKey = "editor.keymap_mode"
+    public static let aiGlobalEnabledConfigKey = "ai.global_enabled"
 
     public static func customThemeConfigKey(id: String) -> String {
         "theme.custom.\(id)"

@@ -20,6 +20,8 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         var searchRequests: [(mode: String, query: String, folderId: String?)] = []
         var aiStatuses: [String: [String: Any]] = [:]
         var aiRequests: [(method: String, itemId: String)] = []
+        var configs: [String: [String: Any]] = [:]
+        var configRequests: [(method: String, key: String)] = []
     }
 
     private let expectedToken: String
@@ -245,6 +247,41 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
 
     func recordedAiRequests() -> [(method: String, itemId: String)] {
         lock.withLock { state.aiRequests }
+    }
+
+    func setConfig(key: String, value: Any, revision: UInt64 = 1, updatedAt: Int64 = 1_000) {
+        lock.withLock {
+            state.seq += 1
+            let nextSeq = state.seq
+            state.configs[key] = [
+                "key": key,
+                "value": value,
+                "revision": revision,
+                "updated_at": updatedAt,
+            ]
+            state.syncLog.append([
+                "seq": nextSeq,
+                "entity_type": "config",
+                "entity_id": key,
+                "op": "upsert",
+                "payload": ["revision": revision],
+                "created_at": updatedAt,
+            ])
+        }
+    }
+
+    func clearConfig(key: String) {
+        lock.withLock {
+            _ = state.configs.removeValue(forKey: key)
+        }
+    }
+
+    func getConfigEntry(key: String) -> [String: Any]? {
+        lock.withLock { state.configs[key] }
+    }
+
+    func recordedConfigRequests() -> [(method: String, key: String)] {
+        lock.withLock { state.configRequests }
     }
 
     private func acceptConnection(_ conn: NWConnection) {
@@ -488,7 +525,9 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
             let payload: [String: Any] = lock.withLock {
                 var entries: [[String: Any]] = []
                 var items: [[String: Any]] = []
+                var configs: [[String: Any]] = []
                 var seenItems: Set<String> = []
+                var seenConfigs: Set<String> = []
                 for entry in state.syncLog {
                     let seq = (entry["seq"] as? UInt64) ?? 0
                     if seq <= sinceSeq {
@@ -502,6 +541,13 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                        let item = state.items[eid] {
                         seenItems.insert(eid)
                         items.append(item)
+                    } else if let etype = entry["entity_type"] as? String,
+                              etype == "config",
+                              let eid = entry["entity_id"] as? String,
+                              !seenConfigs.contains(eid),
+                              let cfg = state.configs[eid] {
+                        seenConfigs.insert(eid)
+                        configs.append(cfg)
                     }
                 }
                 return [
@@ -513,7 +559,7 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                         "items": items,
                         "folders": [Any](),
                         "tags": [Any](),
-                        "config": [Any](),
+                        "config": configs,
                     ],
                 ]
             }
@@ -853,6 +899,105 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
             }
         }
 
+        if path.hasPrefix("/v1/config/") {
+            let rawKey = String(path.dropFirst("/v1/config/".count))
+            let key = (rawKey.removingPercentEncoding ?? rawKey).trimmingCharacters(in: .whitespacesAndNewlines)
+            if key.isEmpty || key.count > 128 {
+                return jsonResponse(status: 400, object: ["error": "Invalid config key"])
+            }
+            lock.withLock {
+                state.configRequests.append((method: method, key: key))
+            }
+            if method == "GET" {
+                let entry: [String: Any]? = lock.withLock { state.configs[key] }
+                guard let entry else {
+                    return jsonResponse(status: 404, object: ["error": "Config entry not found"])
+                }
+                return jsonResponse(status: 200, object: entry)
+            }
+            if method == "PUT" {
+                guard let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+                      let value = parsed["value"] else {
+                    return jsonResponse(status: 400, object: ["error": "Config value is required"])
+                }
+                var baseRevision: UInt64?
+                if let rawBase = parsed["base_revision"], !(rawBase is NSNull) {
+                    guard let num = rawBase as? NSNumber,
+                          CFGetTypeID(num) != CFBooleanGetTypeID(),
+                          num.int64Value >= 1 else {
+                        return jsonResponse(status: 400, object: ["error": "Invalid base_revision"])
+                    }
+                    baseRevision = num.uint64Value
+                }
+                let updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+                let outcome: (status: Int, body: [String: Any]) = lock.withLock {
+                    if let existing = state.configs[key] {
+                        let existingRevision = (existing["revision"] as? UInt64)
+                            ?? (existing["revision"] as? NSNumber)?.uint64Value
+                            ?? 1
+                        if let baseRevision, baseRevision != existingRevision {
+                            return (
+                                409,
+                                [
+                                    "error": "Config revision conflict",
+                                    "current_revision": existingRevision,
+                                    "base_revision": baseRevision,
+                                ]
+                            )
+                        }
+                        let nextRevision = existingRevision + 1
+                        state.seq += 1
+                        let seq = state.seq
+                        let updated: [String: Any] = [
+                            "key": key,
+                            "value": value,
+                            "revision": nextRevision,
+                            "updated_at": updatedAt,
+                        ]
+                        state.configs[key] = updated
+                        state.syncLog.append([
+                            "seq": seq,
+                            "entity_type": "config",
+                            "entity_id": key,
+                            "op": "upsert",
+                            "payload": ["revision": nextRevision],
+                            "created_at": updatedAt,
+                        ])
+                        return (200, updated)
+                    } else {
+                        if let baseRevision {
+                            return (
+                                409,
+                                [
+                                    "error": "Config entry not found for base_revision",
+                                    "base_revision": baseRevision,
+                                ]
+                            )
+                        }
+                        state.seq += 1
+                        let seq = state.seq
+                        let created: [String: Any] = [
+                            "key": key,
+                            "value": value,
+                            "revision": UInt64(1),
+                            "updated_at": updatedAt,
+                        ]
+                        state.configs[key] = created
+                        state.syncLog.append([
+                            "seq": seq,
+                            "entity_type": "config",
+                            "entity_id": key,
+                            "op": "upsert",
+                            "payload": ["revision": 1],
+                            "created_at": updatedAt,
+                        ])
+                        return (200, created)
+                    }
+                }
+                return jsonResponse(status: outcome.status, object: outcome.body)
+            }
+        }
+
         return jsonResponse(status: 404, object: ["error": "Not found"])
     }
 
@@ -866,8 +1011,10 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         switch status {
         case 200: reason = "OK"
         case 201: reason = "Created"
+        case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
         case 404: reason = "Not Found"
+        case 409: reason = "Conflict"
         default: reason = "Status"
         }
         var headerText = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"

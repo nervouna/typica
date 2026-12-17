@@ -13,6 +13,9 @@ public struct TypicaWorkspaceView: View {
     @State private var newFolderName: String = ""
     @State private var isCreatingFolder: Bool = false
     @State private var shareModel = PublicShareSheetModel()
+    @State private var configKeyInput: String = TypicaWorkspaceBridge.aiGlobalEnabledConfigKey
+    @State private var configValueInput: String = "true"
+    @State private var configBaseRevisionInput: String = ""
     private let shareFlushCoordinator: ShareBlobFlushCoordinator
     @FocusState private var isDetailEditorFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -160,6 +163,9 @@ public struct TypicaWorkspaceView: View {
                         selectItem(selectedId)
                     }
                 }
+                .sheet(isPresented: $layout.isConfigPresented) {
+                    workspaceConfigSheetView
+                }
                 .background(
                     Button("") {
                         layout.openCommandPalette()
@@ -184,6 +190,11 @@ public struct TypicaWorkspaceView: View {
             }
         }
         .onChange(of: store.isAppLocked) { wasLocked, locked in
+            if locked {
+                configKeyInput = ""
+                configValueInput = ""
+                configBaseRevisionInput = ""
+            }
             _ = shareFlushCoordinator.handleLockStateChange(
                 wasLocked: wasLocked,
                 isLocked: locked,
@@ -191,6 +202,14 @@ public struct TypicaWorkspaceView: View {
                 layout: layout,
                 authStore: authStore
             )
+        }
+        .onChange(of: store.inspectedConfigEntry) { _, entry in
+            guard !store.isAppLocked, let entry else {
+                return
+            }
+            configKeyInput = entry.key
+            configValueInput = entry.valueJson
+            configBaseRevisionInput = "\(entry.revision)"
         }
         .onChange(of: scenePhase) { _, newPhase in
             _ = shareFlushCoordinator.handleScenePhaseActive(
@@ -282,6 +301,11 @@ public struct TypicaWorkspaceView: View {
                         layout.isSettingsPresented = true
                     } label: {
                         Image(systemName: "paintpalette")
+                    }
+                    Button {
+                        layout.isConfigPresented = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
                     }
                     Button {
                         layout.isAuthPresented = true
@@ -412,6 +436,25 @@ public struct TypicaWorkspaceView: View {
                     layout.isSettingsPresented = true
                 } label: {
                     Label("Theme & Typography Studio", systemImage: "paintpalette")
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    layout.isConfigPresented = true
+                } label: {
+                    HStack {
+                        Label("Workspace Config & AI", systemImage: "slider.horizontal.3")
+                        Spacer()
+                        Text(store.aiGlobalPolicy.enabled ? "AI On" : "AI Off")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(
+                                Color(
+                                    typicaHex: store.aiGlobalPolicy.enabled
+                                        ? store.activeTheme.tokens.success
+                                        : store.activeTheme.tokens.warning
+                                )
+                            )
+                    }
                 }
                 .buttonStyle(.plain)
 
@@ -801,6 +844,21 @@ public struct TypicaWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
                     } else {
+                        if !store.aiGlobalPolicy.enabled {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(
+                                    "AI indexing is disabled by workspace policy (ai.global_enabled = false).",
+                                    systemImage: "pause.circle.fill"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                                if store.aiGlobalPolicyIsCachedFallback {
+                                    Text("Using cached offline workspace policy.")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                                }
+                            }
+                        }
                         if let status = store.aiIndexStatus, status.itemId == detail.item.id {
                             HStack {
                                 Text("Status")
@@ -856,6 +914,7 @@ public struct TypicaWorkspaceView: View {
                             .buttonStyle(.bordered)
                             .disabled(
                                 !store.syncStatus.isConfigured
+                                    || !store.aiGlobalPolicy.enabled
                                     || store.isLoadingAiStatus
                                     || store.isReindexingAi
                                     || detail.item.decryptionLocked
@@ -865,6 +924,7 @@ public struct TypicaWorkspaceView: View {
 
                             Button {
                                 Task {
+                                    _ = await store.getAiGlobalEnabled()
                                     await store.refreshAiIndexStatus(for: detail.item.id)
                                 }
                             } label: {
@@ -877,6 +937,7 @@ public struct TypicaWorkspaceView: View {
                 }
                 .task(id: "\(detail.item.id)-\(layout.isInspectorPresented)-\(store.syncStatus.isConfigured)") {
                     if layout.isInspectorPresented && !store.isItemVaultIsolated(detail.item) {
+                        _ = await store.getAiGlobalEnabled()
                         await store.refreshAiIndexStatus(for: detail.item.id)
                     }
                 }
@@ -957,8 +1018,349 @@ public struct TypicaWorkspaceView: View {
                 Text("Select an item to inspect.")
                     .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
             }
+
+            Section("Global AI & Remote Config") {
+                globalAiPolicyControls
+                remoteConfigInspectorControls
+            }
+            .task(id: "inspector-config-\(layout.isInspectorPresented)-\(store.syncStatus.isConfigured)") {
+                if layout.isInspectorPresented && !store.isAppLocked {
+                    _ = await store.getAiGlobalEnabled()
+                }
+            }
         }
         .navigationTitle("Inspector")
+    }
+
+    private var globalAiEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { store.aiGlobalPolicy.enabled },
+            set: { nextValue in
+                Task {
+                    _ = await store.setAiGlobalEnabled(nextValue)
+                }
+            }
+        )
+    }
+
+    public enum ConfigBaseRevisionParseResult: Equatable, Sendable {
+        case empty
+        case valid(UInt64)
+        case invalid(String)
+
+        public var baseRevision: UInt64? {
+            switch self {
+            case .empty:
+                return nil
+            case .valid(let revision):
+                return revision
+            case .invalid:
+                return nil
+            }
+        }
+
+        public var isValid: Bool {
+            switch self {
+            case .empty, .valid:
+                return true
+            case .invalid:
+                return false
+            }
+        }
+
+        public var errorMessage: String? {
+            switch self {
+            case .empty, .valid:
+                return nil
+            case .invalid(let message):
+                return message
+            }
+        }
+    }
+
+    public static func validateConfigBaseRevisionInput(_ raw: String) -> ConfigBaseRevisionParseResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .empty
+        }
+        guard trimmed.allSatisfy(\.isASCII),
+              trimmed.allSatisfy(\.isNumber),
+              let revision = UInt64(trimmed),
+              revision >= 1 else {
+            return .invalid("Base revision must be a positive integer.")
+        }
+        return .valid(revision)
+    }
+
+    public static func canSaveRemoteConfig(
+        isAppLocked: Bool,
+        isSyncConfigured: Bool,
+        isLoadingConfig: Bool,
+        isSavingConfig: Bool,
+        keyInput: String,
+        baseRevisionInput: String
+    ) -> Bool {
+        !isAppLocked
+            && isSyncConfigured
+            && !isLoadingConfig
+            && !isSavingConfig
+            && !keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && validateConfigBaseRevisionInput(baseRevisionInput).isValid
+    }
+
+    private var configBaseRevisionValidation: ConfigBaseRevisionParseResult {
+        Self.validateConfigBaseRevisionInput(configBaseRevisionInput)
+    }
+
+    private var workspaceConfigSheetView: some View {
+        NavigationStack {
+            List {
+                Section("Global AI Indexing Policy (ai.global_enabled)") {
+                    globalAiPolicyControls
+                }
+                Section("Remote Config (/v1/config/:key)") {
+                    remoteConfigInspectorControls
+                }
+                if !store.cachedConfigs.isEmpty {
+                    Section("Cached Config Entries") {
+                        ForEach(store.cachedConfigs) { entry in
+                            Button {
+                                configKeyInput = entry.key
+                                configValueInput = entry.valueJson
+                                configBaseRevisionInput = "\(entry.revision)"
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text(entry.key)
+                                            .font(.caption.monospaced().weight(.semibold))
+                                        Spacer()
+                                        Text("rev \(entry.revision)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                                    }
+                                    Text(entry.valueJson)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                                        .lineLimit(2)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Workspace Config & AI")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Done") {
+                        layout.isConfigPresented = false
+                    }
+                }
+            }
+            .task(id: "sheet-config-\(layout.isConfigPresented)-\(store.syncStatus.isConfigured)") {
+                if layout.isConfigPresented && !store.isAppLocked {
+                    _ = await store.getAiGlobalEnabled()
+                    let trimmedKey = configKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedKey.isEmpty {
+                        _ = await store.getRemoteConfig(key: trimmedKey)
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 560, minHeight: 420, idealHeight: 560)
+        #endif
+    }
+
+    @ViewBuilder
+    private var globalAiPolicyControls: some View {
+        Toggle("Global AI Indexing", isOn: globalAiEnabledBinding)
+            .disabled(store.isAppLocked || store.isLoadingAiGlobalPolicy || store.isUpdatingAiGlobalPolicy)
+
+        HStack(spacing: 8) {
+            Text(
+                store.aiGlobalPolicy.revision.map { "rev \($0)" } ?? "unconfigured"
+            )
+            .font(.caption2.monospaced())
+            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+
+            if store.aiGlobalPolicyIsCachedFallback {
+                Text("Cached (Offline)")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(typicaHex: store.activeTheme.tokens.warning).opacity(0.16))
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                    .clipShape(Capsule())
+            } else if store.syncStatus.isConfigured {
+                Text("Synced")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color(typicaHex: store.activeTheme.tokens.success).opacity(0.16))
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.success))
+                    .clipShape(Capsule())
+            }
+
+            Spacer()
+
+            if store.isLoadingAiGlobalPolicy || store.isUpdatingAiGlobalPolicy {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Button {
+                    Task {
+                        _ = await store.getAiGlobalEnabled()
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.isAppLocked)
+            }
+        }
+
+        if let conflict = store.aiGlobalPolicyConflict {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Revision Conflict (409): \(conflict)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                Button("Reload Latest Policy") {
+                    Task {
+                        _ = await store.getAiGlobalEnabled()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+            }
+        } else if let error = store.aiGlobalPolicyError {
+            HStack {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                Spacer()
+                Button("Dismiss") {
+                    store.clearAiGlobalPolicyError()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+        } else if let message = store.aiGlobalPolicyMessage {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+        }
+    }
+
+    @ViewBuilder
+    private var remoteConfigInspectorControls: some View {
+        TextField("Config key (e.g. theme.active)", text: $configKeyInput)
+            .textFieldStyle(.roundedBorder)
+            .font(.caption.monospaced())
+
+        TextField("Value JSON (e.g. \"dark\", true)", text: $configValueInput)
+            .textFieldStyle(.roundedBorder)
+            .font(.caption.monospaced())
+
+        TextField("Base revision (optional)", text: $configBaseRevisionInput)
+            .textFieldStyle(.roundedBorder)
+            .font(.caption.monospaced())
+
+        if let revisionError = configBaseRevisionValidation.errorMessage {
+            Text(revisionError)
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+        }
+
+        HStack(spacing: 8) {
+            Button("Fetch") {
+                Task {
+                    _ = await store.getRemoteConfig(key: configKeyInput)
+                }
+            }
+            .buttonStyle(.bordered)
+            .disabled(
+                store.isAppLocked
+                    || store.isLoadingConfig
+                    || store.isSavingConfig
+                    || configKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+
+            Button("Save") {
+                let validation = configBaseRevisionValidation
+                guard validation.isValid else {
+                    return
+                }
+                Task {
+                    _ = await store.putRemoteConfig(
+                        key: configKeyInput,
+                        valueJson: configValueInput,
+                        baseRevision: validation.baseRevision
+                    )
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(
+                !Self.canSaveRemoteConfig(
+                    isAppLocked: store.isAppLocked,
+                    isSyncConfigured: store.syncStatus.isConfigured,
+                    isLoadingConfig: store.isLoadingConfig,
+                    isSavingConfig: store.isSavingConfig,
+                    keyInput: configKeyInput,
+                    baseRevisionInput: configBaseRevisionInput
+                )
+            )
+
+            Spacer()
+
+            if store.isLoadingConfig || store.isSavingConfig {
+                ProgressView()
+                    .controlSize(.small)
+            }
+        }
+
+        if let entry = store.inspectedConfigEntry {
+            HStack {
+                Text("\(entry.key) = \(entry.valueJson)")
+                    .font(.caption2.monospaced())
+                    .lineLimit(2)
+                Spacer()
+                Text(store.inspectedConfigIsCachedFallback ? "cached r\(entry.revision)" : "r\(entry.revision)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            }
+        }
+
+        if let conflict = store.configConflict {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Revision Conflict (409): \(conflict)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                Button("Reload Latest Config") {
+                    Task {
+                        _ = await store.getRemoteConfig(key: configKeyInput)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+            }
+        } else if let error = store.configError {
+            HStack {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                Spacer()
+                Button("Dismiss") {
+                    store.clearConfigError()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+            }
+        } else if let message = store.configStatusMessage {
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+        }
     }
 
     private var quickCaptureBar: some View {
