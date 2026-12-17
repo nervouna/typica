@@ -1,8 +1,13 @@
+use std::str::FromStr;
 use typica_model::{
-    EncryptionMode, Folder, Item, ItemDetail, ItemKind, ItemLinkNeighbor, ItemRevision, LinkType,
-    LinkedItemSummary, Tag, TagSummary,
+    AiIndexStatus, EncryptionMode, Folder, Item, ItemDetail, ItemKind, ItemLinkNeighbor,
+    ItemRevision, LinkType, LinkedItemSummary, Tag, TagSummary,
 };
-use typica_storage::LocalSearchHit;
+use typica_storage::{GraphEdge, GraphNode, GraphSnapshot, LocalSearchHit};
+use typica_sync::{
+    AiIndexStatusResponse, AiReindexResponse, RemoteSearchHit, RemoteSearchMode,
+    RemoteSearchResponse,
+};
 
 use crate::keymap::FfiKeymapMode;
 use crate::theme::FfiResolvedTheme;
@@ -407,4 +412,232 @@ pub struct FfiColdStartSnapshot {
     pub pin_configured: bool,
     pub outbox_pending: u64,
     pub last_synced_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAiIndexStatus {
+    Disabled,
+    Pending,
+    Indexed,
+    Failed,
+}
+
+impl From<AiIndexStatus> for FfiAiIndexStatus {
+    fn from(status: AiIndexStatus) -> Self {
+        match status {
+            AiIndexStatus::Disabled => Self::Disabled,
+            AiIndexStatus::Pending => Self::Pending,
+            AiIndexStatus::Indexed => Self::Indexed,
+            AiIndexStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<FfiAiIndexStatus> for AiIndexStatus {
+    fn from(status: FfiAiIndexStatus) -> Self {
+        match status {
+            FfiAiIndexStatus::Disabled => Self::Disabled,
+            FfiAiIndexStatus::Pending => Self::Pending,
+            FfiAiIndexStatus::Indexed => Self::Indexed,
+            FfiAiIndexStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGraphNode {
+    pub id: String,
+    pub title: String,
+    pub kind: FfiItemKind,
+    pub folder_id: Option<String>,
+    pub pinned: bool,
+    pub updated_at: i64,
+    pub from_vault: bool,
+}
+
+impl From<GraphNode> for FfiGraphNode {
+    fn from(node: GraphNode) -> Self {
+        Self {
+            id: node.id,
+            title: node.title,
+            kind: node.kind.into(),
+            folder_id: node.folder_id,
+            pinned: node.pinned,
+            updated_at: node.updated_at,
+            from_vault: node.from_vault,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGraphEdge {
+    pub source: String,
+    pub target: String,
+    pub link_type: FfiLinkType,
+    pub context_snippet: Option<String>,
+}
+
+impl From<GraphEdge> for FfiGraphEdge {
+    fn from(edge: GraphEdge) -> Self {
+        Self {
+            source: edge.source,
+            target: edge.target,
+            link_type: edge.link_type.into(),
+            context_snippet: edge.context_snippet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGraphSnapshot {
+    pub nodes: Vec<FfiGraphNode>,
+    pub edges: Vec<FfiGraphEdge>,
+}
+
+impl From<GraphSnapshot> for FfiGraphSnapshot {
+    fn from(snapshot: GraphSnapshot) -> Self {
+        Self {
+            nodes: snapshot.nodes.into_iter().map(Into::into).collect(),
+            edges: snapshot.edges.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum FfiRemoteSearchMode {
+    Fts,
+    Semantic,
+    #[default]
+    Hybrid,
+}
+
+impl From<RemoteSearchMode> for FfiRemoteSearchMode {
+    fn from(mode: RemoteSearchMode) -> Self {
+        match mode {
+            RemoteSearchMode::Fts => Self::Fts,
+            RemoteSearchMode::Semantic => Self::Semantic,
+            RemoteSearchMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+impl From<FfiRemoteSearchMode> for RemoteSearchMode {
+    fn from(mode: FfiRemoteSearchMode) -> Self {
+        match mode {
+            FfiRemoteSearchMode::Fts => Self::Fts,
+            FfiRemoteSearchMode::Semantic => Self::Semantic,
+            FfiRemoteSearchMode::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRemoteSearchHit {
+    pub item_id: String,
+    pub title: String,
+    pub kind: FfiItemKind,
+    pub mime_type: String,
+    pub folder_id: Option<String>,
+    pub snippet: String,
+    pub score: f64,
+    pub fts_rank: Option<u32>,
+    pub vector_rank: Option<u32>,
+    pub vector_score: Option<f64>,
+    pub tags: Vec<String>,
+    pub from_vault: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<RemoteSearchHit> for FfiRemoteSearchHit {
+    fn from(hit: RemoteSearchHit) -> Self {
+        Self {
+            item_id: hit.item_id,
+            title: hit.title,
+            kind: hit.kind.into(),
+            mime_type: hit.mime_type,
+            folder_id: hit.folder_id,
+            snippet: hit.snippet,
+            score: hit.score,
+            fts_rank: hit.fts_rank,
+            vector_rank: hit.vector_rank,
+            vector_score: hit.vector_score,
+            tags: hit.tags,
+            from_vault: false,
+            created_at: hit.created_at,
+            updated_at: hit.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiRemoteSearchResult {
+    pub query: String,
+    pub mode_requested: FfiRemoteSearchMode,
+    pub mode_used: String,
+    pub degraded: bool,
+    pub total: u64,
+    pub limit: u32,
+    pub offset: u32,
+    pub results: Vec<FfiRemoteSearchHit>,
+}
+
+impl From<RemoteSearchResponse> for FfiRemoteSearchResult {
+    fn from(resp: RemoteSearchResponse) -> Self {
+        let mode_requested = RemoteSearchMode::from_str(&resp.mode_requested)
+            .unwrap_or_default()
+            .into();
+        Self {
+            query: resp.query,
+            mode_requested,
+            mode_used: resp.mode_used,
+            degraded: resp.degraded,
+            total: resp.total as u64,
+            limit: resp.limit.min(u32::MAX as usize) as u32,
+            offset: resp.offset.min(u32::MAX as usize) as u32,
+            results: resp.results.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAiIndexStatusResult {
+    pub item_id: String,
+    pub ai_index_status: FfiAiIndexStatus,
+    pub ai_enabled: bool,
+    pub policy_reason: Option<String>,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+impl From<AiIndexStatusResponse> for FfiAiIndexStatusResult {
+    fn from(resp: AiIndexStatusResponse) -> Self {
+        Self {
+            item_id: resp.item_id,
+            ai_index_status: resp.ai_index_status.into(),
+            ai_enabled: resp.ai_enabled,
+            policy_reason: resp.policy_reason,
+            revision: resp.revision,
+            updated_at: resp.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAiReindexResult {
+    pub item_id: String,
+    pub queued: bool,
+    pub ai_index_status: FfiAiIndexStatus,
+    pub reason: Option<String>,
+}
+
+impl From<AiReindexResponse> for FfiAiReindexResult {
+    fn from(resp: AiReindexResponse) -> Self {
+        Self {
+            item_id: resp.item_id,
+            queued: resp.queued,
+            ai_index_status: resp.ai_index_status.into(),
+            reason: resp.reason,
+        }
+    }
 }

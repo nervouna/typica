@@ -24,9 +24,11 @@ pub use theme::{
     builtin_theme_presets, resolve_custom_theme_json, resolve_theme,
 };
 pub use types::{
-    FfiColdStartSnapshot, FfiEncryptionMode, FfiFolder, FfiItem, FfiItemCreate, FfiItemDetail,
-    FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiLinkType,
-    FfiLinkedItemSummary, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
+    FfiAiIndexStatus, FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot,
+    FfiEncryptionMode, FfiFolder, FfiGraphEdge, FfiGraphNode, FfiGraphSnapshot, FfiItem,
+    FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch,
+    FfiItemRevision, FfiLinkType, FfiLinkedItemSummary, FfiRemoteSearchHit, FfiRemoteSearchMode,
+    FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
     FfiVaultSetupResult, FfiWatchReport,
 };
 pub use workspace::TypicaWorkspace;

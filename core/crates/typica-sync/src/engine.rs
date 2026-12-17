@@ -4,11 +4,13 @@ use crate::delta::{current_epoch_ms, pull_delta_all_with_vmk};
 use crate::error::SyncError;
 use crate::outbox::push_outbox_all_with_vmk_and_blobs;
 use crate::types::{
-    DeltaPullReport, OutboxPushReport, PushOutcomeKind, SyncCycleReport, SyncNotification,
-    SyncWsMessage, UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
+    AiIndexStatusResponse, AiReindexResponse, DeltaPullReport, OutboxPushReport, PushOutcomeKind,
+    RemoteSearchRequest, RemoteSearchResponse, SyncCycleReport, SyncNotification, SyncWsMessage,
+    UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
 };
 use crate::ws::connect_sync_ws;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use typica_crypto::VaultMasterKey;
-use typica_storage::{BlobCache, Storage, exponential_backoff_ms};
+use typica_storage::{BlobCache, GraphSnapshot, Storage, exponential_backoff_ms};
 
 const MAX_RETRY_SLEEP_MS: u64 = 3_600_000;
 const IN_FLIGHT_POLL_MS: u64 = 200;
@@ -177,6 +179,84 @@ impl SyncEngine {
         self.client
             .download_blob_cached(&self.storage, cache, sha256, pinned, current_epoch_ms())
             .await
+    }
+
+    pub async fn fetch_remote_graph(
+        &self,
+        folder_id: Option<&str>,
+    ) -> Result<GraphSnapshot, SyncError> {
+        let raw = self.client.fetch_remote_graph(folder_id).await?;
+        let mut nodes = Vec::with_capacity(raw.nodes.len());
+        let mut allowed_ids = HashSet::new();
+        for node in raw.nodes {
+            if node.from_vault || self.is_vault_scoped_local(&node.id, node.folder_id.as_deref())? {
+                continue;
+            }
+            allowed_ids.insert(node.id.clone());
+            nodes.push(node);
+        }
+        let edges = raw
+            .edges
+            .into_iter()
+            .filter(|e| allowed_ids.contains(&e.source) && allowed_ids.contains(&e.target))
+            .collect();
+        Ok(GraphSnapshot { nodes, edges })
+    }
+
+    pub async fn remote_search(
+        &self,
+        request: &RemoteSearchRequest,
+    ) -> Result<RemoteSearchResponse, SyncError> {
+        let mut resp = self.client.remote_search(request).await?;
+        let mut filtered = Vec::with_capacity(resp.results.len());
+        let mut removed = 0usize;
+        for hit in resp.results {
+            if self.is_vault_scoped_local(&hit.item_id, hit.folder_id.as_deref())? {
+                removed += 1;
+                continue;
+            }
+            filtered.push(hit);
+        }
+        resp.results = filtered;
+        resp.total = resp.total.saturating_sub(removed);
+        Ok(resp)
+    }
+
+    pub async fn get_ai_index_status(
+        &self,
+        item_id: &str,
+    ) -> Result<AiIndexStatusResponse, SyncError> {
+        self.ensure_item_not_vault_local(item_id)?;
+        self.client.get_ai_index_status(item_id).await
+    }
+
+    pub async fn trigger_ai_reindex(&self, item_id: &str) -> Result<AiReindexResponse, SyncError> {
+        self.ensure_item_not_vault_local(item_id)?;
+        self.client.trigger_ai_reindex(item_id).await
+    }
+
+    fn is_vault_scoped_local(
+        &self,
+        item_id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<bool, SyncError> {
+        Ok(self.storage.is_vault_folder(folder_id)?
+            || self.storage.is_item_vault_scoped(item_id)?)
+    }
+
+    fn ensure_item_not_vault_local(&self, item_id: &str) -> Result<(), SyncError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Err(SyncError::InvalidRequest(
+                "item_id must not be empty".to_owned(),
+            ));
+        }
+        if self.storage.is_item_vault_scoped(trimmed)? {
+            return Err(SyncError::VaultForbidden(format!(
+                "encrypted or vault-scoped item {trimmed} is excluded from remote AI indexing"
+            )));
+        }
+        Ok(())
     }
 
     pub fn start_background(self: &Arc<Self>) -> SyncWorkerHandle {

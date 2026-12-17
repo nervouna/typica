@@ -1,10 +1,11 @@
 use crate::config::SyncClientConfig;
 use crate::error::SyncError;
 use crate::types::{
-    BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DownloadedBlob,
-    MultipartAbortResponse, MultipartCompletePart, MultipartCompleteRequest,
-    MultipartCompleteResponse, MultipartCreateRequest, MultipartCreateResponse,
-    MultipartPartResponse, PresignBlobRequest, PresignBlobResponse, UploadBlobResponse,
+    AiIndexStatusResponse, AiReindexResponse, BlobRangeChunk, ByteRange, CommitBlobRequest,
+    CommitBlobResponse, ContentRange, DownloadedBlob, MultipartAbortResponse,
+    MultipartCompletePart, MultipartCompleteRequest, MultipartCompleteResponse,
+    MultipartCreateRequest, MultipartCreateResponse, MultipartPartResponse, PresignBlobRequest,
+    PresignBlobResponse, RemoteSearchRequest, RemoteSearchResponse, UploadBlobResponse,
     UploadBlobResult, UploadThumbnailResponse,
 };
 use reqwest::Method;
@@ -14,7 +15,7 @@ use std::sync::{Arc, RwLock};
 use typica_model::{
     BlobMeta, ModelError, PushMutation, SyncDeltaResponse, SyncPushRequest, SyncPushResponse,
 };
-use typica_storage::{BlobCache, Storage};
+use typica_storage::{BlobCache, GraphSnapshot, Storage};
 use url::Url;
 
 pub const DEFAULT_MULTIPART_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
@@ -737,6 +738,71 @@ impl SyncHttpClient {
         Ok(downloaded.bytes)
     }
 
+    pub async fn fetch_remote_graph(
+        &self,
+        folder_id: Option<&str>,
+    ) -> Result<GraphSnapshot, SyncError> {
+        let mut url = self.endpoint_url("v1/graph")?;
+        if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("folder_id", fid);
+        }
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<GraphSnapshot>().await?)
+    }
+
+    pub async fn remote_search(
+        &self,
+        request: &RemoteSearchRequest,
+    ) -> Result<RemoteSearchResponse, SyncError> {
+        let trimmed_query = request.query.trim();
+        if trimmed_query.is_empty() {
+            return Err(SyncError::InvalidRequest(
+                "search query must not be empty".to_owned(),
+            ));
+        }
+        let normalized_folder = request
+            .folder_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let payload = RemoteSearchRequest {
+            query: trimmed_query.to_owned(),
+            mode: request.mode,
+            folder_id: normalized_folder,
+            kind: request.kind,
+            tags: request.tags.clone(),
+            limit: request.limit.clamp(1, 100),
+            offset: request.offset,
+        };
+        let url = self.endpoint_url("v1/search")?;
+        let resp = self
+            .request_builder(Method::POST, url, true)
+            .json(&payload)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<RemoteSearchResponse>().await?)
+    }
+
+    pub async fn get_ai_index_status(
+        &self,
+        item_id: &str,
+    ) -> Result<AiIndexStatusResponse, SyncError> {
+        let url = self.ai_reindex_url(item_id)?;
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<AiIndexStatusResponse>().await?)
+    }
+
+    pub async fn trigger_ai_reindex(&self, item_id: &str) -> Result<AiReindexResponse, SyncError> {
+        let url = self.ai_reindex_url(item_id)?;
+        let resp = self.request_builder(Method::POST, url, true).send().await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<AiReindexResponse>().await?)
+    }
+
     fn endpoint_url(&self, path: &str) -> Result<Url, SyncError> {
         let clean = path.trim_start_matches('/');
         Ok(self.base_url.join(clean)?)
@@ -752,6 +818,25 @@ impl SyncHttpClient {
             for seg in suffix {
                 segments.push(seg);
             }
+        }
+        Ok(url)
+    }
+
+    fn ai_reindex_url(&self, item_id: &str) -> Result<Url, SyncError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Err(SyncError::InvalidRequest(
+                "item_id must not be empty".to_owned(),
+            ));
+        }
+        let mut url = self.endpoint_url("v1/ai/reindex")?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| {
+                SyncError::InvalidResponse(
+                    "base_url cannot be a base for AI reindex URL".to_owned(),
+                )
+            })?;
+            segments.push(trimmed);
         }
         Ok(url)
     }

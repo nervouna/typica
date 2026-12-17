@@ -348,21 +348,7 @@ pub fn list_all_items(storage: &Storage, mut filter: ItemFilter) -> Result<Vec<I
 }
 
 pub fn is_vault_folder(storage: &Storage, folder_id: Option<&str>) -> Result<bool, CliError> {
-    let mut current = folder_id.map(str::to_string);
-    let mut visited = HashSet::new();
-    while let Some(fid) = current {
-        if !visited.insert(fid.clone()) {
-            break;
-        }
-        let Some(folder) = storage.get_folder(&fid)? else {
-            break;
-        };
-        if folder.is_vault {
-            return Ok(true);
-        }
-        current = folder.parent_id;
-    }
-    Ok(false)
+    Ok(storage.is_vault_folder(folder_id)?)
 }
 
 pub fn sync_links_for_item(

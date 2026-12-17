@@ -31,6 +31,10 @@ pub enum SyncError {
     Sha256Mismatch { expected: String, actual: String },
     #[error("invalid byte range: {0}")]
     InvalidRange(String),
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    #[error("vault item excluded: {0}")]
+    VaultForbidden(String),
     #[error("invalid server response: {0}")]
     InvalidResponse(String),
     #[error("sync loop stalled at seq {last_seq}")]

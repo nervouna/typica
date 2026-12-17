@@ -2,7 +2,7 @@ use crate::error::StorageError;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
-use typica_model::{EncryptionMode, ItemKind, PushMutation, SyncEntityType, SyncOp};
+use typica_model::{EncryptionMode, ItemKind, LinkType, PushMutation, SyncEntityType, SyncOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -193,4 +193,33 @@ pub struct EvictionReport {
     pub evicted_sha256s: Vec<String>,
     pub evicted_bytes: u64,
     pub remaining_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub title: String,
+    pub kind: ItemKind,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    pub pinned: bool,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub from_vault: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub link_type: LinkType,
+    #[serde(default)]
+    pub context_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GraphSnapshot {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
 }

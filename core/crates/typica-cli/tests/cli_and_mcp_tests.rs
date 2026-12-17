@@ -187,6 +187,9 @@ struct MockServerState {
     multipart_threshold_bytes: Option<u64>,
     multipart_part_size_bytes: Option<u64>,
     multipart_parts: HashMap<String, Vec<(u32, Vec<u8>)>>,
+    remote_graph: Option<Value>,
+    dynamic_search: bool,
+    ai_statuses: HashMap<String, Value>,
 }
 
 fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
@@ -317,6 +320,9 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                     let status_text = match status_code {
                         200 => "OK",
                         201 => "Created",
+                        202 => "Accepted",
+                        401 => "Unauthorized",
+                        403 => "Forbidden",
                         404 => "Not Found",
                         409 => "Conflict",
                         429 => "Too Many Requests",
@@ -704,22 +710,147 @@ fn handle_mock_request(
                 }),
             )
         }
-        ("POST", "/v1/search") => (
-            200,
-            json!({
-                "query": "remote",
-                "mode": "hybrid",
-                "total": 1,
-                "results": [{
-                    "item_id": "remote-item-1",
-                    "title": "Remote Pulled Note",
-                    "kind": "markdown",
-                    "snippet": "Synced from remote worker",
-                    "score": 0.99,
-                    "sources": ["fts", "vector"]
-                }]
-            }),
-        ),
+        ("POST", "/v1/search") => {
+            if !guard.dynamic_search {
+                return (
+                    200,
+                    json!({
+                        "query": "remote",
+                        "mode": "hybrid",
+                        "total": 1,
+                        "results": [{
+                            "item_id": "remote-item-1",
+                            "title": "Remote Pulled Note",
+                            "kind": "markdown",
+                            "snippet": "Synced from remote worker",
+                            "score": 0.99,
+                            "sources": ["fts", "vector"]
+                        }]
+                    }),
+                );
+            }
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let q = v["query"].as_str().unwrap_or("");
+            let mode = v["mode"].as_str().unwrap_or("hybrid");
+            if !matches!(mode, "hybrid" | "keyword" | "semantic") {
+                return (400, json!({ "error": format!("invalid mode: {mode}") }));
+            }
+            let mode_used = match mode {
+                "keyword" => "fts5_only",
+                "semantic" => "semantic_only",
+                _ => "hybrid",
+            };
+            let folder_filter = v["folder_id"].as_str();
+            let kind_filter = v["kind"].as_str();
+            let limit = v["limit"].as_u64().unwrap_or(20) as usize;
+            let offset = v["offset"].as_u64().unwrap_or(0) as usize;
+            let mut results = Vec::new();
+            for (id, item) in &guard.items {
+                if item["encryption_mode"].as_str() == Some("e2ee_v1") {
+                    continue;
+                }
+                if let Some(fid) = folder_filter
+                    && item["folder_id"].as_str() != Some(fid)
+                {
+                    continue;
+                }
+                if let Some(k) = kind_filter
+                    && item["kind"].as_str() != Some(k)
+                {
+                    continue;
+                }
+                results.push(json!({
+                    "item_id": id,
+                    "title": item["title"].as_str().unwrap_or(""),
+                    "kind": item["kind"].as_str().unwrap_or("markdown"),
+                    "mime_type": item["mime_type"].as_str().unwrap_or("text/markdown"),
+                    "folder_id": item["folder_id"].clone(),
+                    "snippet": item["content_inline"].as_str().unwrap_or(""),
+                    "score": 0.85,
+                    "fts_rank": if mode == "semantic" { Value::Null } else { json!(1) },
+                    "vector_rank": if mode == "keyword" { Value::Null } else { json!(1) },
+                    "vector_score": if mode == "keyword" { Value::Null } else { json!(0.9) },
+                    "tags": [],
+                    "created_at": 1700000000000_i64,
+                    "updated_at": 1700000000000_i64
+                }));
+            }
+            let total = results.len();
+            let page: Vec<Value> = results.into_iter().skip(offset).take(limit).collect();
+            (
+                200,
+                json!({
+                    "query": q,
+                    "mode_requested": mode,
+                    "mode_used": mode_used,
+                    "degraded": false,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "results": page
+                }),
+            )
+        }
+        ("GET", "/v1/graph") => {
+            let query = path.split_once('?').map_or("", |(_, q)| q);
+            let folder_filter = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("folder_id="))
+                .filter(|s| !s.is_empty());
+            let base = guard
+                .remote_graph
+                .clone()
+                .unwrap_or_else(|| json!({ "nodes": [], "edges": [] }));
+            if let Some(fid) = folder_filter {
+                let nodes: Vec<Value> = base["nodes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|n| n["folder_id"].as_str() == Some(fid))
+                    .collect();
+                let ids: std::collections::HashSet<String> = nodes
+                    .iter()
+                    .filter_map(|n| n["id"].as_str().map(ToOwned::to_owned))
+                    .collect();
+                let edges: Vec<Value> = base["edges"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| {
+                        e["source"].as_str().is_some_and(|s| ids.contains(s))
+                            && e["target"].as_str().is_some_and(|t| ids.contains(t))
+                    })
+                    .collect();
+                (200, json!({ "nodes": nodes, "edges": edges }))
+            } else {
+                (200, base)
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/ai/reindex/") => {
+            let item_id = p.trim_start_matches("/v1/ai/reindex/");
+            if let Some(status) = guard.ai_statuses.get(item_id) {
+                (200, status.clone())
+            } else {
+                (404, json!({ "error": "Item not found" }))
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/ai/reindex/") => {
+            let item_id = p.trim_start_matches("/v1/ai/reindex/");
+            if guard.ai_statuses.contains_key(item_id) {
+                (
+                    202,
+                    json!({
+                        "item_id": item_id,
+                        "queued": true,
+                        "ai_index_status": "pending"
+                    }),
+                )
+            } else {
+                (404, json!({ "error": "Item not found" }))
+            }
+        }
         ("POST", "/v1/shares") => {
             let v: Value = serde_json::from_str(body).unwrap_or_default();
             let slug = v["slug"].as_str().unwrap_or("demo-slug").to_string();
@@ -4136,4 +4267,248 @@ fn cli_push_multipart_and_sync_watch_flag_validation_and_timeout() {
     assert_eq!(watch_res["watched"], true);
     assert_eq!(watch_res["stop_reason"], "timeout");
     assert_eq!(watch_res["events_received"], 0);
+}
+
+#[test]
+fn cli_graph_hybrid_search_and_ai_subcommands_with_vault_isolation() {
+    let (url, state, _srv) = spawn_mock_server();
+    {
+        let mut g = state.lock().unwrap();
+        g.dynamic_search = true;
+    }
+    let env = TestEnv::new();
+
+    assert!(
+        env.run_cli(&[
+            "auth",
+            "login",
+            "--server",
+            &url,
+            "--username",
+            "owner",
+            "--password",
+            "pw",
+        ])
+        .0
+    );
+
+    let (ok_setup, _, err_setup) =
+        env.run_cli(&["auth", "vault-setup", "--passphrase", "CliGraphVault!99"]);
+    assert!(ok_setup, "vault-setup failed: {err_setup}");
+
+    let storage = Storage::open(env.db_path()).unwrap();
+    let folder_work = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("cli-folder-work".to_owned()),
+                parent_id: None,
+                name: "Work".to_owned(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let folder_vault = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("cli-folder-vault".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    drop(storage);
+
+    let (ok_a, item_a, err_a) = env.run_cli(&[
+        "new",
+        "Architecture",
+        "--id",
+        "cli-node-a",
+        "--folder",
+        &folder_work.id,
+        "--content",
+        "Overview note",
+    ]);
+    assert!(ok_a, "new item a failed: {err_a}");
+    assert_eq!(item_a["id"], "cli-node-a");
+
+    let (ok_b, _, err_b) = env.run_cli(&[
+        "new",
+        "Roadmap",
+        "--id",
+        "cli-node-b",
+        "--content",
+        "Depends on [[cli-node-a]]",
+    ]);
+    assert!(ok_b, "new item b failed: {err_b}");
+
+    let (ok_v, _, err_v) = env.run_cli(&[
+        "new",
+        "Secret Vault Note",
+        "--id",
+        "cli-node-vault",
+        "--folder",
+        &folder_vault.id,
+        "--content",
+        "Private vault note",
+        "--vault-passphrase",
+        "CliGraphVault!99",
+    ]);
+    assert!(ok_v, "new vault item failed: {err_v}");
+
+    let (ok_g_local, g_local, err_g_local) = env.run_cli(&["graph"]);
+    assert!(ok_g_local, "local graph failed: {err_g_local}");
+    let local_ids: std::collections::HashSet<&str> = g_local["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    assert_eq!(
+        local_ids,
+        std::collections::HashSet::from(["cli-node-a", "cli-node-b"])
+    );
+    assert_eq!(g_local["edges"].as_array().unwrap().len(), 1);
+
+    let (ok_g_locked, g_locked, err_g_locked) = env.run_cli(&["graph", "--include-vault"]);
+    assert!(ok_g_locked, "locked --include-vault failed: {err_g_locked}");
+    let locked_ids: std::collections::HashSet<&str> = g_locked["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["id"].as_str())
+        .collect();
+    assert!(!locked_ids.contains("cli-node-vault"));
+
+    let (ok_g_unlocked, g_unlocked, err_g_unlocked) = env.run_cli(&[
+        "graph",
+        "--include-vault",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "CliGraphVault!99",
+    ]);
+    assert!(ok_g_unlocked, "unlocked graph failed: {err_g_unlocked}");
+    let unlocked_nodes = g_unlocked["nodes"].as_array().unwrap();
+    let unlocked_vault = unlocked_nodes
+        .iter()
+        .find(|n| n["id"] == "cli-node-vault")
+        .expect("vault node included when unlocked");
+    assert_eq!(unlocked_vault["title"], "Secret Vault Note");
+    assert_eq!(unlocked_vault["from_vault"], true);
+
+    let (ok_g_folder, g_folder, err_g_folder) =
+        env.run_cli(&["graph", "--folder", &folder_work.id]);
+    assert!(ok_g_folder, "folder graph failed: {err_g_folder}");
+    assert_eq!(g_folder["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(g_folder["edges"].as_array().unwrap().len(), 0);
+
+    {
+        let mut g = state.lock().unwrap();
+        g.items.insert(
+            "cli-node-a".to_owned(),
+            json!({
+                "id": "cli-node-a",
+                "title": "Architecture",
+                "kind": "markdown",
+                "mime_type": "text/markdown",
+                "folder_id": folder_work.id,
+                "content_inline": "Overview note",
+                "encryption_mode": "none"
+            }),
+        );
+        g.remote_graph = Some(json!({
+            "nodes": [
+                {
+                    "id": "cli-node-a",
+                    "title": "Architecture",
+                    "kind": "markdown",
+                    "folder_id": folder_work.id,
+                    "pinned": false,
+                    "updated_at": 100
+                },
+                {
+                    "id": "cli-node-vault",
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "folder_id": folder_vault.id,
+                    "pinned": false,
+                    "updated_at": 101
+                }
+            ],
+            "edges": [
+                {
+                    "source": "cli-node-vault",
+                    "target": "cli-node-a",
+                    "link_type": "reference",
+                    "context_snippet": null
+                }
+            ]
+        }));
+        g.ai_statuses.insert(
+            "cli-node-a".to_owned(),
+            json!({
+                "item_id": "cli-node-a",
+                "ai_index_status": "indexed",
+                "ai_enabled": true,
+                "policy_reason": null,
+                "revision": 1,
+                "updated_at": 100
+            }),
+        );
+    }
+
+    let (ok_g_remote, g_remote, err_g_remote) = env.run_cli(&["graph", "--remote"]);
+    assert!(ok_g_remote, "remote graph failed: {err_g_remote}");
+    let remote_nodes = g_remote["nodes"].as_array().unwrap();
+    assert_eq!(remote_nodes.len(), 1);
+    assert_eq!(remote_nodes[0]["id"], "cli-node-a");
+    assert_eq!(g_remote["edges"].as_array().unwrap().len(), 0);
+
+    let (ok_s_fts, s_fts, err_s_fts) = env.run_cli(&[
+        "search",
+        "Overview",
+        "--remote",
+        "--mode",
+        "fts",
+        "--folder",
+        &folder_work.id,
+        "--kind",
+        "markdown",
+    ]);
+    assert!(ok_s_fts, "remote search fts failed: {err_s_fts}");
+    assert_eq!(s_fts["mode_requested"], "keyword");
+    assert_eq!(s_fts["mode_used"], "fts5_only");
+    assert_eq!(s_fts["total"], 1);
+
+    let (ok_s_sem, s_sem, err_s_sem) =
+        env.run_cli(&["search", "Overview", "--remote", "--mode", "semantic"]);
+    assert!(ok_s_sem, "remote search semantic failed: {err_s_sem}");
+    assert_eq!(s_sem["mode_requested"], "semantic");
+    assert_eq!(s_sem["mode_used"], "semantic_only");
+
+    let (ok_ai_status, ai_status, err_ai_status) = env.run_cli(&["ai", "status", "cli-node-a"]);
+    assert!(ok_ai_status, "ai status failed: {err_ai_status}");
+    assert_eq!(ai_status["item_id"], "cli-node-a");
+    assert_eq!(ai_status["ai_index_status"], "indexed");
+
+    let (ok_ai_reindex, ai_reindex, err_ai_reindex) = env.run_cli(&["ai", "reindex", "cli-node-a"]);
+    assert!(ok_ai_reindex, "ai reindex failed: {err_ai_reindex}");
+    assert_eq!(ai_reindex["queued"], true);
+    assert_eq!(ai_reindex["ai_index_status"], "pending");
+
+    let (ok_v_status, _, _) = env.run_cli(&["ai", "status", "cli-node-vault"]);
+    assert!(!ok_v_status, "vault item ai status must fail locally");
+    let (ok_v_reindex, _, _) = env.run_cli(&["ai", "reindex", "cli-node-vault"]);
+    assert!(!ok_v_reindex, "vault item ai reindex must fail locally");
+
+    let reqs = &state.lock().unwrap().requests;
+    assert!(!reqs.iter().any(|(_, p, _)| p.contains("cli-node-vault")));
 }
