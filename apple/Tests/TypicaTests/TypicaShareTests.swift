@@ -1057,4 +1057,313 @@ final class TypicaShareTests: XCTestCase {
         XCTAssertEqual(syncCallCount.get(), syncCallsBeforeConflict)
         XCTAssertTrue(transport.requests().isEmpty)
     }
+
+    @MainActor
+    func testPublicShareSheetModelClearsLoadingWhenCreateOrRevokeInvalidatesInFlightLoad() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let note = try store.createItem(title: "Concurrent Load Item", content: "Body")
+        let loadGate1 = AsyncTestGate()
+        let loadGate2 = AsyncTestGate()
+        let loadAttempt = LockedBox(0)
+
+        let transport = MockShareHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/shares" && request.httpMethod == "GET" {
+                let attempt = loadAttempt.withValue { value in
+                    value += 1
+                    return value
+                }
+                if attempt == 1 {
+                    await loadGate1.signalArrivalAndWaitForRelease()
+                    let payload = """
+                    {
+                      "shares": [
+                        {
+                          "slug": "stale-from-load-1",
+                          "item_id": "\(note.item.id)",
+                          "has_password": false,
+                          "expires_at": null,
+                          "allow_download": true,
+                          "created_at": 1735603100000,
+                          "revoked_at": null,
+                          "share_url": "/s/stale-from-load-1"
+                        }
+                      ]
+                    }
+                    """
+                    return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+                }
+                await loadGate2.signalArrivalAndWaitForRelease()
+                let payload = """
+                {
+                  "shares": [
+                    {
+                      "slug": "created-during-load",
+                      "item_id": "\(note.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603200000,
+                      "revoked_at": null,
+                      "share_url": "/s/created-during-load"
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares" && request.httpMethod == "POST" {
+                let payload = """
+                {
+                  "slug": "created-during-load",
+                  "item_id": "\(note.item.id)",
+                  "has_password": false,
+                  "expires_at": null,
+                  "allow_download": true,
+                  "created_at": 1735603200000,
+                  "revoked_at": null,
+                  "share_url": "/s/created-during-load"
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares/created-during-load" && request.httpMethod == "DELETE" {
+                let payload = "{\"ok\":true,\"slug\":\"created-during-load\",\"revoked_at\":1735603300000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let keychain = InMemoryKeychainStore()
+        let suite = "typica-share-loading-invalidation-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        try authStore.configureManualPAT(endpoint: "https://notes.example.com", token: "pat_loading_test")
+
+        let model = PublicShareSheetModel(pasteboard: MockSharePasteboard())
+
+        let loadTask1 = Task { @MainActor in
+            await model.loadShares(for: note.item, authStore: authStore)
+        }
+        await loadGate1.waitForArrival()
+        XCTAssertTrue(model.isLoading)
+
+        let created = await model.createShare(for: note.item, authStore: authStore)
+        XCTAssertEqual(created?.slug, "created-during-load")
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["created-during-load"])
+
+        await loadGate1.release()
+        await loadTask1.value
+        XCTAssertFalse(model.isLoading)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["created-during-load"])
+
+        let loadTask2 = Task { @MainActor in
+            await model.loadShares(for: note.item, authStore: authStore)
+        }
+        await loadGate2.waitForArrival()
+        XCTAssertTrue(model.isLoading)
+
+        let revoked = await model.revokeShare(slug: "created-during-load", authStore: authStore)
+        XCTAssertTrue(revoked)
+        XCTAssertFalse(model.isLoading)
+        XCTAssertTrue(model.activeShares.isEmpty)
+
+        await loadGate2.release()
+        await loadTask2.value
+        XCTAssertFalse(model.isLoading)
+        XCTAssertTrue(model.activeShares.isEmpty)
+    }
+
+    @MainActor
+    func testPublicShareSheetModelTracksConcurrentRevokesPerSlugWithoutDiscardingFirstResultOrError() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let note = try store.createItem(title: "Concurrent Revoke Item", content: "Body")
+        let gateAlpha = AsyncTestGate()
+        let gateBeta = AsyncTestGate()
+        let gateGamma = AsyncTestGate()
+        let gateDelta = AsyncTestGate()
+
+        let transport = MockShareHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/shares" && request.httpMethod == "GET" {
+                let payload = """
+                {
+                  "shares": [
+                    {
+                      "slug": "slug-alpha",
+                      "item_id": "\(note.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603100000,
+                      "revoked_at": null,
+                      "share_url": "/s/slug-alpha"
+                    },
+                    {
+                      "slug": "slug-beta",
+                      "item_id": "\(note.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603200000,
+                      "revoked_at": null,
+                      "share_url": "/s/slug-beta"
+                    },
+                    {
+                      "slug": "slug-gamma",
+                      "item_id": "\(note.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603300000,
+                      "revoked_at": null,
+                      "share_url": "/s/slug-gamma"
+                    },
+                    {
+                      "slug": "slug-delta",
+                      "item_id": "\(note.item.id)",
+                      "has_password": false,
+                      "expires_at": null,
+                      "allow_download": true,
+                      "created_at": 1735603400000,
+                      "revoked_at": null,
+                      "share_url": "/s/slug-delta"
+                    }
+                  ]
+                }
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares/slug-alpha" && request.httpMethod == "DELETE" {
+                await gateAlpha.signalArrivalAndWaitForRelease()
+                let payload = "{\"ok\":true,\"slug\":\"slug-alpha\",\"revoked_at\":1735603500000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares/slug-beta" && request.httpMethod == "DELETE" {
+                await gateBeta.signalArrivalAndWaitForRelease()
+                let payload = "{\"ok\":true,\"slug\":\"slug-beta\",\"revoked_at\":1735603501000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/shares/slug-gamma" && request.httpMethod == "DELETE" {
+                await gateGamma.signalArrivalAndWaitForRelease()
+                return (
+                    HTTPURLResponse(url: url, statusCode: 500, httpVersion: nil, headerFields: nil)!,
+                    Data("{\"error\":\"Failed to revoke gamma\"}".utf8)
+                )
+            }
+            if url.path == "/v1/shares/slug-delta" && request.httpMethod == "DELETE" {
+                await gateDelta.signalArrivalAndWaitForRelease()
+                let payload = "{\"ok\":true,\"slug\":\"slug-delta\",\"revoked_at\":1735603502000}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let keychain = InMemoryKeychainStore()
+        let suite = "typica-share-concurrent-revoke-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        try authStore.configureManualPAT(endpoint: "https://notes.example.com", token: "pat_revoke_test")
+
+        let model = PublicShareSheetModel(pasteboard: MockSharePasteboard())
+        await model.loadShares(for: note.item, authStore: authStore)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["slug-alpha", "slug-beta", "slug-gamma", "slug-delta"])
+
+        let revokeAlphaTask = Task { @MainActor in
+            await model.revokeShare(slug: "slug-alpha", authStore: authStore)
+        }
+        await gateAlpha.waitForArrival()
+        XCTAssertEqual(model.revokingSlugs, ["slug-alpha"])
+
+        let revokeBetaTask = Task { @MainActor in
+            await model.revokeShare(slug: "slug-beta", authStore: authStore)
+        }
+        await gateBeta.waitForArrival()
+        XCTAssertEqual(model.revokingSlugs, ["slug-alpha", "slug-beta"])
+
+        await gateAlpha.release()
+        let alphaResult = await revokeAlphaTask.value
+        XCTAssertTrue(alphaResult)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["slug-beta", "slug-gamma", "slug-delta"])
+        XCTAssertEqual(model.statusMessage, "Revoked share link slug-alpha.")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.revokingSlugs, ["slug-beta"])
+
+        await gateBeta.release()
+        let betaResult = await revokeBetaTask.value
+        XCTAssertTrue(betaResult)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["slug-gamma", "slug-delta"])
+        XCTAssertEqual(model.statusMessage, "Revoked share link slug-beta.")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(model.revokingSlugs.isEmpty)
+
+        let revokeGammaTask = Task { @MainActor in
+            await model.revokeShare(slug: "slug-gamma", authStore: authStore)
+        }
+        await gateGamma.waitForArrival()
+        XCTAssertEqual(model.revokingSlugs, ["slug-gamma"])
+
+        let revokeDeltaTask = Task { @MainActor in
+            await model.revokeShare(slug: "slug-delta", authStore: authStore)
+        }
+        await gateDelta.waitForArrival()
+        XCTAssertEqual(model.revokingSlugs, ["slug-gamma", "slug-delta"])
+
+        await gateGamma.release()
+        let gammaResult = await revokeGammaTask.value
+        XCTAssertFalse(gammaResult)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["slug-gamma", "slug-delta"])
+        XCTAssertTrue(model.errorMessage?.contains("Failed to revoke gamma") == true)
+        XCTAssertEqual(model.revokingSlugs, ["slug-delta"])
+
+        await gateDelta.release()
+        let deltaResult = await revokeDeltaTask.value
+        XCTAssertTrue(deltaResult)
+        XCTAssertEqual(model.activeShares.map(\.slug), ["slug-gamma"])
+        XCTAssertEqual(model.statusMessage, "Revoked share link slug-delta.")
+        XCTAssertTrue(model.revokingSlugs.isEmpty)
+    }
 }
