@@ -1801,6 +1801,11 @@ impl LinuxWorkspaceState {
         token: &str,
         username: &str,
     ) -> Result<(), LinuxCoreError> {
+        let previous_endpoint = self.resolve_share_endpoint().ok();
+        let active_share_endpoint = self
+            .share_state
+            .active_endpoint()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok());
         self.store_sync_token_in_keyring(token)?;
         let ts = now_ms();
         self.storage
@@ -1810,7 +1815,18 @@ impl LinuxWorkspaceState {
         self.auth_endpoint_url = Some(normalized_endpoint.to_string());
         self.signed_in_username = Some(username.to_string());
         self.is_signed_in = true;
-        self.configure_sync(normalized_endpoint, Some(token.to_string()))
+        self.configure_sync(normalized_endpoint, Some(token.to_string()))?;
+        if previous_endpoint
+            .as_deref()
+            .is_some_and(|prev| prev != normalized_endpoint)
+            || active_share_endpoint
+                .as_deref()
+                .is_some_and(|active| active != normalized_endpoint)
+        {
+            self.layout.close_share_sheet();
+            self.share_state.reset_for_item_change();
+        }
+        Ok(())
     }
 
     fn load_persisted_session_if_unlocked(&mut self) {
@@ -2466,6 +2482,12 @@ impl LinuxWorkspaceState {
                 }
             }
         }
+        if let Some(active_ep) = self.share_state.active_endpoint()
+            && let Ok(normalized_active) = EndpointValidator::normalize(active_ep)
+            && self.resolve_share_endpoint().ok().as_deref() != Some(normalized_active.as_str())
+        {
+            self.share_state.reset_for_item_change();
+        }
         self.share_state
             .prepare_active_item_context(&item_id, false);
         if let Some(item) = self.storage.get_item(&item_id)?
@@ -2555,6 +2577,10 @@ impl LinuxWorkspaceState {
         ticket: ShareLoadTicket,
         result: Result<Vec<PublicShareRecord>, LinuxCoreError>,
     ) -> bool {
+        if !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.share_state.invalidate_stale_load(&ticket);
+            return false;
+        }
         self.share_state.finish_load(ticket, result)
     }
 
@@ -2651,7 +2677,12 @@ impl LinuxWorkspaceState {
         ticket: ShareCreateTicket,
         result: Result<PublicShareRecord, LinuxCoreError>,
     ) -> Option<PublicShareRecord> {
-        let created = self.share_state.finish_create(ticket, result);
+        let created = if !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.share_state.invalidate_stale_create(&ticket);
+            None
+        } else {
+            self.share_state.finish_create(ticket, result)
+        };
         let _ = self.reload_filtered_items();
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone()
             && let Ok(latest) = self.get_item_snapshot(&selected_id)
@@ -2704,6 +2735,17 @@ impl LinuxWorkspaceState {
                 return Err(err);
             }
         };
+        if let Some(active_ep) = self.share_state.active_endpoint() {
+            let normalized_active = EndpointValidator::normalize(active_ep)?;
+            if normalized_active != endpoint {
+                let err = LinuxCoreError::Conflict(
+                    "Cached shares belong to a different server endpoint; reload shares before revoking."
+                        .to_string(),
+                );
+                self.share_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        }
         Ok(self.share_state.begin_revoke(trimmed, endpoint, token))
     }
 
@@ -2712,6 +2754,10 @@ impl LinuxWorkspaceState {
         ticket: ShareRevokeTicket,
         result: Result<RevokePublicShareResponse, LinuxCoreError>,
     ) -> bool {
+        if !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.share_state.invalidate_stale_revoke(&ticket);
+            return false;
+        }
         self.share_state.finish_revoke(ticket, result)
     }
 
@@ -2772,6 +2818,16 @@ impl LinuxWorkspaceState {
             return Err(LinuxCoreError::VaultItemNotShareable);
         }
         Ok(())
+    }
+
+    fn is_share_ticket_endpoint_current(&self, ticket_endpoint: &str) -> bool {
+        let Ok(normalized_ticket) = EndpointValidator::normalize(ticket_endpoint) else {
+            return false;
+        };
+        let Ok(current) = self.resolve_share_endpoint() else {
+            return false;
+        };
+        current == normalized_ticket
     }
 
     fn resolve_share_endpoint(&self) -> Result<String, LinuxCoreError> {

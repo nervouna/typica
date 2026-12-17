@@ -716,6 +716,56 @@ impl PublicShareState {
         self.is_loading = false;
     }
 
+    fn reset_if_endpoint_changed(&mut self, endpoint: &str, preserve_draft_inputs: bool) {
+        let changed = self
+            .active_endpoint
+            .as_deref()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok())
+            .is_some_and(|ep| ep != endpoint);
+        if changed {
+            let saved_slug = self.custom_slug.clone();
+            let saved_pw = self.password.clone();
+            let saved_expiry = self.expiry_preset;
+            let saved_allow_download = self.allow_download;
+            self.reset_for_item_change();
+            if preserve_draft_inputs {
+                self.custom_slug = saved_slug;
+                self.password = saved_pw;
+                self.expiry_preset = saved_expiry;
+                self.allow_download = saved_allow_download;
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_stale_load(&mut self, ticket: &ShareLoadTicket) {
+        if self.active_item_id.as_deref() == Some(ticket.item_id.as_str())
+            && self.item_epoch == ticket.epoch
+            && self.load_generation == ticket.generation
+        {
+            self.invalidate_load();
+        }
+    }
+
+    pub(crate) fn invalidate_stale_create(&mut self, ticket: &ShareCreateTicket) {
+        if self.active_item_id.as_deref() == Some(ticket.item_id.as_str())
+            && self.item_epoch == ticket.epoch
+            && self.submit_generation == ticket.generation
+        {
+            self.submit_generation = self.submit_generation.wrapping_add(1);
+            self.is_submitting = false;
+        }
+    }
+
+    pub(crate) fn invalidate_stale_revoke(&mut self, ticket: &ShareRevokeTicket) {
+        if self.item_epoch == ticket.epoch
+            && self.revoke_generations_by_slug.get(&ticket.slug) == Some(&ticket.generation)
+        {
+            self.revoking_slugs.remove(&ticket.slug);
+            self.revoke_generations_by_slug
+                .insert(ticket.slug.clone(), ticket.generation.wrapping_add(1));
+        }
+    }
+
     pub fn build_request_from_inputs(&self, item_id: &str) -> CreatePublicShareRequest {
         let trimmed_slug = self.custom_slug.trim();
         CreatePublicShareRequest {
@@ -744,6 +794,7 @@ impl PublicShareState {
         endpoint: String,
         token: String,
     ) -> ShareLoadTicket {
+        self.reset_if_endpoint_changed(&endpoint, false);
         self.prepare_active_item_context(item_id, false);
         self.is_vault_blocked = false;
         self.error_message = None;
@@ -793,6 +844,7 @@ impl PublicShareState {
         token: String,
         sync_context: Option<ShareSyncContext>,
     ) -> ShareCreateTicket {
+        self.reset_if_endpoint_changed(&endpoint, true);
         self.prepare_active_item_context(item_id, true);
         self.is_vault_blocked = false;
         self.status_message = None;
