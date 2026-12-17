@@ -242,7 +242,7 @@ impl SecurityUiContext for AppContext {
             .workspace
             .login_with_password(endpoint, user, pass)
             .map_err(|e| e.to_string())?;
-        Ok(session.owner.username)
+        Ok(session.owner.username.clone())
     }
 
     fn logout(&mut self) -> Result<(), String> {

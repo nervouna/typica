@@ -695,3 +695,113 @@ fn endpoint_switch_logout_and_lock_invalidate_token_state_and_inflight_tickets()
     assert!(openapi.contains("/v1/auth/tokens:"));
     assert!(openapi.contains("/v1/auth/tokens/{id}:"));
 }
+
+#[test]
+fn clear_revealed_token_while_create_is_pending_suppresses_reveal_but_records_token() {
+    let (_dir, mut ws) = make_workspace();
+    let hidden_secret = "typ_secret_must_not_leak_after_close";
+    let subsequent_secret = "typ_secret_shown_on_normal_create";
+
+    let count = Arc::new(Mutex::new(0usize));
+    let count_ref = count.clone();
+    let server = MockServer::start(move |req| {
+        let count_inner = count_ref.clone();
+        let s1 = hidden_secret.to_string();
+        let s2 = subsequent_secret.to_string();
+        async move {
+            if req.method == "POST" && req.target == "/v1/auth/tokens" {
+                let mut guard = count_inner.lock().expect("create count");
+                *guard += 1;
+                let idx = *guard;
+                if idx == 1 {
+                    return MockHttpResponse::json(
+                        201,
+                        format!(
+                            r#"{{"id":"tok_pending_close","name":"Closed Midflight","token":"{s1}","token_type":"pat","scopes":["items:read"],"folder_scope":null,"expires_at":null,"created_at":1735603200000}}"#
+                        ),
+                    );
+                }
+                return MockHttpResponse::json(
+                    201,
+                    format!(
+                        r#"{{"id":"tok_normal_next","name":"Normal Next","token":"{s2}","token_type":"mcp","scopes":["items:read","search"],"folder_scope":null,"expires_at":null,"created_at":1735603300000}}"#
+                    ),
+                );
+            }
+            MockHttpResponse::json(404, "{}")
+        }
+    });
+
+    ws.configure_pat(&server.base_url, "pat_owner_token")
+        .expect("configure pat");
+    ws.token_state_mut().draft_name = "Closed Midflight".to_string();
+    ws.token_state_mut().draft_folder_scope_text = "fld_pending".to_string();
+
+    let ticket = ws
+        .begin_create_token(CreateAuthTokenRequest::new(
+            "Closed Midflight",
+            AuthTokenType::Pat,
+            vec![AuthTokenScope::ItemsRead],
+        ))
+        .expect("begin create");
+    assert!(ws.token_state().is_creating);
+
+    ws.clear_revealed_token();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let client = AuthHttpClient::new();
+    let res = rt.block_on(client.execute_create_token(&ticket));
+
+    let finished = ws.finish_create_token(ticket, res);
+    assert!(finished.is_none());
+    assert!(!ws.token_state().is_creating);
+    assert!(ws.token_state().revealed_token().is_none());
+    assert!(
+        ws.token_state()
+            .tokens
+            .iter()
+            .any(|t| t.id == "tok_pending_close")
+    );
+    assert!(
+        ws.token_state()
+            .active_tokens
+            .iter()
+            .any(|t| t.id == "tok_pending_close")
+    );
+    assert!(ws.token_state().draft_name.is_empty());
+    assert!(ws.token_state().draft_folder_scope_text.is_empty());
+    assert!(
+        !ws.token_state()
+            .status_message
+            .as_deref()
+            .unwrap_or("")
+            .contains(hidden_secret)
+    );
+
+    let next_ticket = ws
+        .begin_create_token(CreateAuthTokenRequest::new(
+            "Normal Next",
+            AuthTokenType::Mcp,
+            vec![AuthTokenScope::ItemsRead, AuthTokenScope::Search],
+        ))
+        .expect("begin next create");
+    let next_res = rt.block_on(client.execute_create_token(&next_ticket));
+    let next_finished = ws.finish_create_token(next_ticket, next_res);
+    assert_eq!(
+        next_finished.as_ref().map(|c| c.id.as_str()),
+        Some("tok_normal_next")
+    );
+    assert_eq!(
+        ws.token_state().revealed_token().map(|r| r.token()),
+        Some(subsequent_secret)
+    );
+    assert!(
+        ws.token_state()
+            .tokens
+            .iter()
+            .any(|t| t.id == "tok_normal_next")
+    );
+}

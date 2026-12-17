@@ -426,6 +426,7 @@ impl Drop for TokenLoadTicket {
 pub struct TokenCreateTicket {
     pub epoch: u64,
     pub generation: u64,
+    pub reveal_generation: u64,
     pub request: CreateAuthTokenRequest,
     pub(crate) endpoint: String,
     pub(crate) token: String,
@@ -436,6 +437,7 @@ impl fmt::Debug for TokenCreateTicket {
         f.debug_struct("TokenCreateTicket")
             .field("epoch", &self.epoch)
             .field("generation", &self.generation)
+            .field("reveal_generation", &self.reveal_generation)
             .field("request", &self.request)
             .field("endpoint", &self.endpoint)
             .field("token", &"[REDACTED]")
@@ -494,6 +496,7 @@ pub struct TokenManagementState {
     state_epoch: u64,
     load_generation: u64,
     create_generation: u64,
+    reveal_generation: u64,
     revoke_generations_by_id: HashMap<String, u64>,
 }
 
@@ -517,6 +520,7 @@ impl Default for TokenManagementState {
             state_epoch: 0,
             load_generation: 0,
             create_generation: 0,
+            reveal_generation: 0,
             revoke_generations_by_id: HashMap::new(),
         }
     }
@@ -558,10 +562,12 @@ impl TokenManagementState {
     }
 
     pub fn clear_revealed_token(&mut self) {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
         self.last_created_token = None;
     }
 
     pub fn take_revealed_token(&mut self) -> Option<RevealedAuthToken> {
+        self.reveal_generation = self.reveal_generation.wrapping_add(1);
         self.last_created_token.take()
     }
 
@@ -699,6 +705,7 @@ impl TokenManagementState {
         TokenCreateTicket {
             epoch: self.state_epoch,
             generation: self.create_generation,
+            reveal_generation: self.reveal_generation,
             request,
             endpoint,
             token,
@@ -722,16 +729,26 @@ impl TokenManagementState {
                 self.tokens.insert(0, record.clone());
                 self.active_tokens.retain(|t| t.id != record.id);
                 self.active_tokens.insert(0, record);
-                self.last_created_token = Some(RevealedAuthToken::from_created(&created));
                 self.active_endpoint = Some(ticket.endpoint.clone());
                 self.draft_name.clear();
                 self.draft_folder_scope_text.clear();
-                self.status_message = Some(format!(
-                    "Created {} token '{}'. Copy the token now; it will not be shown again.",
-                    created.token_type, created.name
-                ));
                 self.error_message = None;
-                Some(created)
+                if ticket.reveal_generation == self.reveal_generation {
+                    self.last_created_token = Some(RevealedAuthToken::from_created(&created));
+                    self.status_message = Some(format!(
+                        "Created {} token '{}'. Copy the token now; it will not be shown again.",
+                        created.token_type, created.name
+                    ));
+                    Some(created)
+                } else {
+                    self.last_created_token = None;
+                    self.status_message = Some(format!(
+                        "Created {} token '{}'; secret reveal was dismissed before completion.",
+                        created.token_type, created.name
+                    ));
+                    drop(created);
+                    None
+                }
             }
             Err(err) => {
                 self.error_message = Some(redact_secret(&err.to_string(), &ticket.token));
