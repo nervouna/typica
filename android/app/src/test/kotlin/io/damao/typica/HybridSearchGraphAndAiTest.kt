@@ -40,6 +40,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 private class M13LoopbackMockServer : AutoCloseable {
     private val serverSocket = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
@@ -1274,6 +1275,134 @@ class HybridSearchGraphAndAiTest {
                 assertTrue(
                     state.uiState.value.lastError?.contains("Connect sync to download it before opening.") == true
                 )
+            }
+        }
+    }
+
+    @Test
+    fun concurrentEditorEditsDuringRemotePullAndSaveArePreserved() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-concurrent-draft-save").absolutePath
+        M13LoopbackMockServer().use { server ->
+            TypicaRepository.openInMemory(blobsDir).use { repo ->
+                val state = TypicaWorkspaceState(repo)
+                state.bootstrapColdStart()
+
+                val work = state.createFolder("Work")
+                requireNotNull(work)
+                val localNote = state.createNote(
+                    title = "Local Anchor",
+                    content = "local baseline note",
+                    folderId = work.id,
+                )
+                requireNotNull(localNote)
+                state.selectItem(localNote.item.id)
+
+                server.seedSyncItem(
+                    id = "s-remote-concurrent",
+                    title = "Remote Concurrent Hit",
+                    contentInline = "Synced remote concurrent content",
+                    folderId = work.id,
+                )
+                server.seedSyncItem(
+                    id = "s-remote-clean-check",
+                    title = "Remote Clean Check",
+                    contentInline = "Clean check content",
+                    folderId = work.id,
+                )
+                state.configureSync(server.baseUrl, "pat_concurrent_draft")
+
+                val deltaStarted = CountDownLatch(1)
+                val deltaGate = CountDownLatch(1)
+                server.syncDeltaRequestStarted = deltaStarted
+                server.syncDeltaGate = deltaGate
+                try {
+                    state.selectItem("s-remote-concurrent")
+                    assertTrue(deltaStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isOpeningRemoteItem)
+
+                    state.updateEditorTitle("Local Anchor Edited While Pulling")
+                    val editedContent = "local baseline note + edit while pulling"
+                    state.updateEditorContent(editedContent, editedContent.length, editedContent.length)
+                    assertEquals("Local Anchor Edited While Pulling", state.uiState.value.editorDraft.title)
+                    assertEquals(editedContent, state.uiState.value.editorDraft.content)
+                    assertTrue(state.uiState.value.editorDraft.isDirty)
+                } finally {
+                    deltaGate.countDown()
+                    server.syncDeltaRequestStarted = null
+                    server.syncDeltaGate = null
+                }
+
+                withTimeout(2_000L) {
+                    while (state.uiState.value.isOpeningRemoteItem) {
+                        delay(10L)
+                    }
+                }
+                assertEquals("s-remote-concurrent", state.uiState.value.selectedItemId)
+                assertEquals("Remote Concurrent Hit", state.uiState.value.editorDraft.title)
+                assertEquals("Synced remote concurrent content", state.uiState.value.editorDraft.content)
+                assertFalse(state.uiState.value.editorDraft.isDirty)
+
+                val persistedAfterPull = repo.getItem(localNote.item.id)
+                requireNotNull(persistedAfterPull)
+                assertEquals("Local Anchor Edited While Pulling", persistedAfterPull.item.title)
+                assertEquals("local baseline note + edit while pulling", persistedAfterPull.item.contentInline)
+
+                assertTrue(state.selectItemNow(localNote.item.id))
+                val revisionBeforeCleanSwitch = repo.getItem(localNote.item.id)?.item?.revision
+                assertTrue(state.selectItemNow("s-remote-clean-check"))
+                assertEquals("s-remote-clean-check", state.uiState.value.selectedItemId)
+                assertEquals(revisionBeforeCleanSwitch, repo.getItem(localNote.item.id)?.item?.revision)
+
+                assertTrue(state.selectItemNow(localNote.item.id))
+                val iterations = 40
+                val startGate = CountDownLatch(1)
+                val editorDone = AtomicBoolean(false)
+                val editorErrors = CopyOnWriteArrayList<Throwable>()
+                val saverErrors = CopyOnWriteArrayList<Throwable>()
+
+                val editorThread = thread(start = true) {
+                    try {
+                        startGate.await(2, TimeUnit.SECONDS)
+                        for (i in 1..iterations) {
+                            val title = "Concurrent Title $i"
+                            val content = "Concurrent Content $i"
+                            state.updateEditorTitle(title)
+                            state.updateEditorContent(content, content.length, content.length)
+                        }
+                    } catch (err: Throwable) {
+                        editorErrors.add(err)
+                    } finally {
+                        editorDone.set(true)
+                    }
+                }
+
+                val saverThread = thread(start = true) {
+                    try {
+                        startGate.await(2, TimeUnit.SECONDS)
+                        while (!editorDone.get()) {
+                            assertTrue(state.saveCurrentDraft())
+                        }
+                    } catch (err: Throwable) {
+                        saverErrors.add(err)
+                    }
+                }
+
+                startGate.countDown()
+                editorThread.join(5_000L)
+                saverThread.join(5_000L)
+                assertFalse(editorThread.isAlive)
+                assertFalse(saverThread.isAlive)
+                assertTrue(editorErrors.isEmpty())
+                assertTrue(saverErrors.isEmpty())
+
+                assertTrue(state.saveCurrentDraft())
+                val persistedAfterConcurrentSave = repo.getItem(localNote.item.id)
+                requireNotNull(persistedAfterConcurrentSave)
+                assertEquals("Concurrent Title $iterations", persistedAfterConcurrentSave.item.title)
+                assertEquals("Concurrent Content $iterations", persistedAfterConcurrentSave.item.contentInline)
+                assertEquals("Concurrent Title $iterations", state.uiState.value.editorDraft.title)
+                assertEquals("Concurrent Content $iterations", state.uiState.value.editorDraft.content)
+                assertFalse(state.uiState.value.editorDraft.isDirty)
             }
         }
     }
