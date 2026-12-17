@@ -26,6 +26,7 @@ public struct KnowledgeGraphView: View {
     @State private var includeVault: Bool = false
     @State private var focusedNodeId: String?
     @State private var nodeFilterQuery: String = ""
+    @State private var resolveTask: Task<Void, Never>?
 
     public init(
         store: TypicaWorkspaceStore,
@@ -140,6 +141,9 @@ public struct KnowledgeGraphView: View {
             await reloadGraph()
         }
         .onDisappear {
+            resolveTask?.cancel()
+            resolveTask = nil
+            store.clearGraphError()
             store.cancelGraphLoad()
         }
     }
@@ -329,11 +333,19 @@ public struct KnowledgeGraphView: View {
                 }
                 .buttonStyle(.plain)
 
-                Button("Open") {
+                Button {
                     openNode(node.id)
+                } label: {
+                    if store.resolvingGraphItemId == node.id {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("Open")
+                    }
                 }
                 .buttonStyle(.bordered)
                 .font(.caption)
+                .disabled(store.resolvingGraphItemId != nil)
             }
         }
         .listStyle(.plain)
@@ -352,9 +364,18 @@ public struct KnowledgeGraphView: View {
                         Button {
                             openNode(focused.id)
                         } label: {
-                            Label("Open in Workspace", systemImage: "arrow.up.right.square")
+                            if store.resolvingGraphItemId == focused.id {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Pulling...")
+                                }
+                            } else {
+                                Label("Open in Workspace", systemImage: "arrow.up.right.square")
+                            }
                         }
                         .buttonStyle(.borderedProminent)
+                        .disabled(store.resolvingGraphItemId != nil)
                     }
                     .padding(.vertical, 4)
                 }
@@ -463,9 +484,32 @@ public struct KnowledgeGraphView: View {
         return positions
     }
 
-    private func openNode(_ itemId: String) {
+    @discardableResult
+    func resolveAndOpenNode(_ itemId: String) async -> Bool {
+        let resolved = await store.resolveGraphItemForNavigation(itemId)
+        guard resolved, !Task.isCancelled else {
+            return false
+        }
         onSelectItem(itemId)
         dismiss()
+        return true
+    }
+
+    private func openNode(_ itemId: String) {
+        guard store.resolvingGraphItemId == nil else {
+            return
+        }
+        if (try? store.bridge.getItem(id: itemId)) != nil {
+            store.clearGraphError()
+            onSelectItem(itemId)
+            dismiss()
+            return
+        }
+        resolveTask?.cancel()
+        resolveTask = Task { @MainActor in
+            _ = await resolveAndOpenNode(itemId)
+            resolveTask = nil
+        }
     }
 
     private func reloadGraph() async {
