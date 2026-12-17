@@ -207,18 +207,72 @@ impl SyncEngine {
         &self,
         request: &RemoteSearchRequest,
     ) -> Result<RemoteSearchResponse, SyncError> {
-        let mut resp = self.client.remote_search(request).await?;
-        let mut filtered = Vec::with_capacity(resp.results.len());
-        let mut removed = 0usize;
-        for hit in resp.results {
-            if self.is_vault_scoped_local(&hit.item_id, hit.folder_id.as_deref())? {
-                removed += 1;
-                continue;
-            }
-            filtered.push(hit);
+        if !self.storage.has_any_vault_scope()? {
+            return self.client.remote_search(request).await;
         }
-        resp.results = filtered;
-        resp.total = resp.total.saturating_sub(removed);
+
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 100;
+        let requested_limit = request.limit.clamp(1, PAGE_SIZE);
+        let mut offset = 0usize;
+        let mut fetched = 0usize;
+        let mut eligible = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut template: Option<RemoteSearchResponse> = None;
+
+        for _ in 0..MAX_PAGES {
+            let page_req = RemoteSearchRequest {
+                query: request.query.clone(),
+                mode: request.mode,
+                folder_id: request.folder_id.clone(),
+                kind: request.kind,
+                tags: request.tags.clone(),
+                limit: PAGE_SIZE,
+                offset,
+            };
+            let page = self.client.remote_search(&page_req).await?;
+            let page_len = page.results.len();
+            let server_total = page.total;
+            if template.is_none() {
+                template = Some(RemoteSearchResponse {
+                    query: page.query,
+                    mode_requested: page.mode_requested,
+                    mode_used: page.mode_used,
+                    degraded: page.degraded,
+                    total: 0,
+                    limit: requested_limit,
+                    offset: request.offset,
+                    results: Vec::new(),
+                });
+            }
+            let mut any_new = false;
+            for hit in page.results {
+                if !seen_ids.insert(hit.item_id.clone()) {
+                    continue;
+                }
+                any_new = true;
+                if !self.is_vault_scoped_local(&hit.item_id, hit.folder_id.as_deref())? {
+                    eligible.push(hit);
+                }
+            }
+            fetched = fetched.saturating_add(page_len);
+            if page_len == 0 || !any_new || fetched >= server_total {
+                break;
+            }
+            offset = offset.saturating_add(page_len);
+        }
+
+        let mut resp = template.ok_or_else(|| {
+            SyncError::InvalidResponse("remote search returned no pages".to_owned())
+        })?;
+        resp.total = eligible.len();
+        resp.limit = requested_limit;
+        resp.offset = request.offset;
+        resp.results = eligible
+            .into_iter()
+            .skip(request.offset)
+            .take(requested_limit)
+            .collect();
         Ok(resp)
     }
 

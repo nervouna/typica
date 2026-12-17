@@ -732,6 +732,121 @@ describe("Vault isolation (e2ee_v1)", () => {
     expect(publicGet.status).toBe(403);
   });
 
+  it("excludes e2ee_v1 items and vault-folder items from GET /v1/graph and /v1/search", async () => {
+    const token = await setupOwnerAndToken();
+
+    const vaultFolder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token,
+      body: { name: "Vault Root", is_vault: true },
+    });
+    expect(vaultFolder.status).toBe(201);
+
+    const vaultChildFolder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token,
+      body: { name: "Vault Nested", parent_id: vaultFolder.data.id },
+    });
+    expect(vaultChildFolder.status).toBe(201);
+
+    const publicPeer = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "Public Graph Peer",
+        content_inline: "Public peer note graphisolationtoken",
+      },
+    });
+    expect(publicPeer.status).toBe(201);
+
+    const e2eeItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "[Encrypted]",
+        content_inline: `graphisolationtoken [[${publicPeer.data.id}]]`,
+        encryption_mode: "e2ee_v1",
+        encryption_meta: { nonce: "n1", wrapped_dek: "d1", key_id: "k1" },
+      },
+    });
+    expect(e2eeItem.status).toBe(201);
+
+    const vaultFolderItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        folder_id: vaultFolder.data.id,
+        kind: "markdown",
+        title: "Vault Folder Note",
+        content_inline: `graphisolationtoken [[${publicPeer.data.id}]]`,
+      },
+    });
+    expect(vaultFolderItem.status).toBe(201);
+
+    const vaultChildItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        folder_id: vaultChildFolder.data.id,
+        kind: "markdown",
+        title: "Vault Child Note",
+        content_inline: `graphisolationtoken [[${publicPeer.data.id}]]`,
+      },
+    });
+    expect(vaultChildItem.status).toBe(201);
+
+    const publicSource = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        kind: "markdown",
+        title: "Public Graph Source",
+        content_inline: `Links [[${publicPeer.data.id}]], [[${e2eeItem.data.id}]], [[${vaultFolderItem.data.id}]], and [[${vaultChildItem.data.id}]]`,
+      },
+    });
+    expect(publicSource.status).toBe(201);
+
+    const graphRes = await apiJson<{
+      nodes: Array<{ id: string }>;
+      edges: Array<{ source: string; target: string; link_type: string }>;
+    }>("/v1/graph", { token });
+    expect(graphRes.status).toBe(200);
+    const nodeIds = graphRes.data.nodes.map((node) => node.id);
+    expect(nodeIds).toContain(publicPeer.data.id);
+    expect(nodeIds).toContain(publicSource.data.id);
+    expect(nodeIds).not.toContain(e2eeItem.data.id);
+    expect(nodeIds).not.toContain(vaultFolderItem.data.id);
+    expect(nodeIds).not.toContain(vaultChildItem.data.id);
+    expect(graphRes.data.edges).toHaveLength(1);
+    expect(graphRes.data.edges[0]).toMatchObject({
+      source: publicSource.data.id,
+      target: publicPeer.data.id,
+      link_type: "reference",
+    });
+
+    const vaultFolderGraph = await apiJson<{
+      nodes: Array<{ id: string }>;
+      edges: Array<{ source: string; target: string }>;
+    }>(`/v1/graph?folder_id=${encodeURIComponent(vaultFolder.data.id)}`, { token });
+    expect(vaultFolderGraph.status).toBe(200);
+    expect(vaultFolderGraph.data.nodes).toHaveLength(0);
+    expect(vaultFolderGraph.data.edges).toHaveLength(0);
+
+    const searchRes = await apiJson<{
+      total: number;
+      results: Array<{ item_id: string }>;
+    }>("/v1/search", {
+      method: "POST",
+      token,
+      body: { query: "graphisolationtoken", mode: "keyword" },
+    });
+    expect(searchRes.status).toBe(200);
+    expect(searchRes.data.total).toBe(1);
+    expect(searchRes.data.results.map((hit) => hit.item_id)).toEqual([publicPeer.data.id]);
+  });
+
   it("preserves encryption_mode and encryption_meta across item revisions and restore", async () => {
     const token = await setupOwnerAndToken();
     const rev1Meta = { nonce: "nonce-r1", wrapped_dek: "dek-r1", key_id: "key-1" };

@@ -1277,6 +1277,17 @@ impl Storage {
         fetch_outgoing_links_conn(&conn, source_item_id)
     }
 
+    pub fn has_any_vault_scope(&self) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let has_vault: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE is_vault != 0)
+                 OR EXISTS(SELECT 1 FROM items WHERE encryption_mode != 'none')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(has_vault != 0)
+    }
+
     pub fn is_vault_folder(&self, folder_id: Option<&str>) -> Result<bool, StorageError> {
         let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(false);

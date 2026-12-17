@@ -2776,3 +2776,91 @@ fn query_graph_filters_folders_soft_deletes_and_isolates_vault_items() {
             .from_vault
     );
 }
+
+#[test]
+fn has_any_vault_scope_tracks_vault_folders_and_encrypted_items() {
+    let storage = Storage::open_in_memory().unwrap();
+    assert!(!storage.has_any_vault_scope().unwrap());
+
+    let public_folder = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-public".to_owned()),
+                parent_id: None,
+                name: "Public".to_owned(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-public".to_owned()),
+                folder_id: Some(public_folder.id),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Public Note".to_owned()),
+                content_inline: Some("Plain body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+    assert!(!storage.has_any_vault_scope().unwrap());
+
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-vault".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    assert!(storage.has_any_vault_scope().unwrap());
+
+    let enc_only_storage = Storage::open_in_memory().unwrap();
+    assert!(!enc_only_storage.has_any_vault_scope().unwrap());
+    enc_only_storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-e2ee".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some("cipher".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(json!({ "nonce": "n", "wrapped_dek": "d", "key_id": "k" })),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+    assert!(enc_only_storage.has_any_vault_scope().unwrap());
+}
