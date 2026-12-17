@@ -37,18 +37,29 @@
                     FontWeight="SemiBold" />
             </StackPanel>
 
-            <TextBox
-                x:Name="SearchBox"
-                Grid.Column="1"
-                MaxWidth="420"
-                PlaceholderText="Search workspace (FTS5 / Vault)..."
-                TextChanged="OnSearchTextChanged" />
+            <Grid Grid.Column="1" MaxWidth="540" ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBox
+                    x:Name="SearchBox"
+                    Grid.Column="0"
+                    PlaceholderText="Search Local FTS5 &amp; Vault..."
+                    TextChanged="OnSearchTextChanged" />
+                <ComboBox
+                    x:Name="SearchModeCombo"
+                    Grid.Column="1"
+                    MinWidth="110"
+                    SelectionChanged="OnSearchModeChanged" />
+            </Grid>
 
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <Button x:Name="NewNoteButton" Content="New Note" Click="OnNewNoteClick" />
                 <Button x:Name="QuickCaptureButton" Content="Quick Capture" Click="OnQuickCaptureClick" />
                 <Button x:Name="ImportFileButton" Content="Import" Click="OnImportFileClick" />
                 <Button x:Name="NewFolderButton" Content="New Folder" Click="OnNewFolderClick" />
+                <Button x:Name="GraphButton" Content="Graph" Click="OnGraphClick" />
                 <Button x:Name="CommandPaletteButton" Content="Commands" Click="OnCommandPaletteClick" />
                 <Button x:Name="WatchButton" Content="Watch" Click="OnWatchClick" />
                 <Button x:Name="SyncButton" Content="Sync" Click="OnSyncClick" />
@@ -145,6 +156,7 @@
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
@@ -154,15 +166,23 @@
                     HorizontalAlignment="Stretch"
                     SelectionChanged="OnKindFilterChanged" />
 
+                <TextBlock
+                    x:Name="SearchNoticeText"
+                    Grid.Row="1"
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextWrapping="Wrap"
+                    Visibility="Collapsed" />
+
                 <ListView
                     x:Name="ItemsListView"
-                    Grid.Row="1"
+                    Grid.Row="2"
                     SelectionMode="Single"
                     SelectionChanged="OnItemSelectionChanged" />
 
                 <ListView
                     x:Name="SearchHitsListView"
-                    Grid.Row="1"
+                    Grid.Row="2"
                     Visibility="Collapsed"
                     SelectionMode="Single"
                     SelectionChanged="OnSearchHitSelectionChanged" />
@@ -176,12 +196,21 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
                 <InfoBar
-                    x:Name="ConflictInfoBar"
+                    x:Name="StatusErrorInfoBar"
                     Grid.Row="0"
+                    IsOpen="False"
+                    IsClosable="True"
+                    Severity="Error"
+                    Closed="OnErrorInfoBarClosed" />
+
+                <InfoBar
+                    x:Name="ConflictInfoBar"
+                    Grid.Row="1"
                     IsOpen="False"
                     IsClosable="False"
                     Severity="Warning"
@@ -191,7 +220,7 @@
                     </InfoBar.ActionButton>
                 </InfoBar>
 
-                <Grid Grid.Row="1" ColumnSpacing="8">
+                <Grid Grid.Row="2" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -215,7 +244,7 @@
 
                 <viewers:ViewerHostControl
                     x:Name="ContentViewerHost"
-                    Grid.Row="2" />
+                    Grid.Row="3" />
             </Grid>
 
             <Grid
@@ -238,6 +267,23 @@
                         <TextBlock x:Name="InspectorTagsText" Text="Tags: --" TextWrapping="Wrap" />
                         <TextBlock x:Name="InspectorBacklinksText" Text="Backlinks: 0" />
                         <TextBlock x:Name="InspectorOutboxText" Text="Outbox pending: 0" />
+                        <TextBlock
+                            Text="AI INDEX"
+                            Margin="0,8,0,0"
+                            FontSize="11"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock
+                            x:Name="InspectorAiVaultBlockedText"
+                            Text="AI indexing is disabled for Privacy Vault (e2ee_v1) items."
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
+                        <TextBlock x:Name="InspectorAiStatusText" Text="Status: --" TextWrapping="Wrap" />
+                        <TextBlock x:Name="InspectorAiReasonText" TextWrapping="Wrap" Visibility="Collapsed" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button x:Name="AiReindexButton" Content="Reindex" Click="OnAiReindexClick" />
+                            <Button x:Name="AiRefreshStatusButton" Content="Refresh" Click="OnAiRefreshStatusClick" />
+                        </StackPanel>
                         <viewers:BacklinksRevisionsControl x:Name="BacklinksRevisionsPanel" />
                     </StackPanel>
                 </ScrollViewer>

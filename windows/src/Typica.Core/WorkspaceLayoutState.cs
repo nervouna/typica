@@ -23,6 +23,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private bool _isQuickCaptureOpen;
     private bool _isNewFolderDialogOpen;
     private bool _isShareDialogOpen;
+    private bool _isGraphDialogOpen;
     private string? _selectedFolderId;
 
     public WorkspaceLayoutState(double initialWidth = 1280.0)
@@ -79,6 +80,12 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     {
         get => _isShareDialogOpen;
         set => SetField(ref _isShareDialogOpen, value);
+    }
+
+    public bool IsGraphDialogOpen
+    {
+        get => _isGraphDialogOpen;
+        set => SetField(ref _isGraphDialogOpen, value);
     }
 
     public string? SelectedFolderId
@@ -169,6 +176,16 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     public void CloseShareDialog()
     {
         IsShareDialogOpen = false;
+    }
+
+    public void OpenGraphDialog()
+    {
+        IsGraphDialogOpen = true;
+    }
+
+    public void CloseGraphDialog()
+    {
+        IsGraphDialogOpen = false;
     }
 
     public void SelectFolder(string? folderId)

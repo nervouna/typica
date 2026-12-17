@@ -1764,4 +1764,203 @@ interface TypicaWorkspace {
             "ulong?"
         );
     }
+
+    #[test]
+    fn generates_m13_hybrid_search_graph_and_ai_bindings_from_udl() {
+        let udl = r#"
+namespace typica_ffi {};
+
+[Error]
+enum FfiError {
+    "InvalidInput",
+    "Sync",
+};
+
+enum FfiItemKind {
+    "Markdown",
+    "Plaintext",
+};
+
+enum FfiLinkType {
+    "Reference",
+    "Embed",
+};
+
+enum FfiRemoteSearchMode {
+    "Fts",
+    "Semantic",
+    "Hybrid",
+};
+
+enum FfiAiIndexStatus {
+    "Disabled",
+    "Pending",
+    "Indexed",
+    "Failed",
+};
+
+dictionary FfiGraphNode {
+    string id;
+    string title;
+    FfiItemKind kind;
+    string? folder_id;
+    boolean pinned;
+    i64 updated_at;
+    boolean from_vault;
+};
+
+dictionary FfiGraphEdge {
+    string source;
+    string target;
+    FfiLinkType link_type;
+    string? context_snippet;
+};
+
+dictionary FfiGraphSnapshot {
+    sequence<FfiGraphNode> nodes;
+    sequence<FfiGraphEdge> edges;
+};
+
+dictionary FfiRemoteSearchHit {
+    string item_id;
+    string title;
+    FfiItemKind kind;
+    string mime_type;
+    string? folder_id;
+    string snippet;
+    f64 score;
+    u32? fts_rank;
+    u32? vector_rank;
+    f64? vector_score;
+    sequence<string> tags;
+    boolean from_vault;
+    i64 created_at;
+    i64 updated_at;
+};
+
+dictionary FfiRemoteSearchResult {
+    string query;
+    FfiRemoteSearchMode mode_requested;
+    string mode_used;
+    boolean degraded;
+    u64 total;
+    u32 limit;
+    u32 offset;
+    sequence<FfiRemoteSearchHit> results;
+};
+
+dictionary FfiAiIndexStatusResult {
+    string item_id;
+    FfiAiIndexStatus ai_index_status;
+    boolean ai_enabled;
+    string? policy_reason;
+    u64 revision;
+    i64 updated_at;
+};
+
+dictionary FfiAiReindexResult {
+    string item_id;
+    boolean queued;
+    FfiAiIndexStatus ai_index_status;
+    string? reason;
+};
+
+interface TypicaWorkspace {
+    [Throws=FfiError]
+    FfiGraphSnapshot query_graph(string? folder_id, boolean include_vault);
+    [Throws=FfiError]
+    FfiGraphSnapshot fetch_remote_graph(string? folder_id);
+    [Throws=FfiError]
+    FfiRemoteSearchResult remote_search(
+        string query,
+        FfiRemoteSearchMode mode,
+        string? folder_id,
+        FfiItemKind? kind,
+        u32 limit,
+        u32 offset
+    );
+    [Throws=FfiError]
+    FfiAiIndexStatusResult get_ai_index_status(string item_id);
+    [Throws=FfiError]
+    FfiAiReindexResult trigger_ai_reindex(string item_id);
+};
+"#;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let crate_dir = std::env::temp_dir().join(format!("typica_cs_bindgen_m13_{nanos}"));
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"typica_ffi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let udl_path = src_dir.join("typica_ffi.udl");
+        fs::write(&udl_path, udl).unwrap();
+        let utf8_path = Utf8PathBuf::from_path_buf(udl_path).unwrap();
+
+        let loader = BindgenLoader::new(BindgenPaths::default(), GlobalConfig::default());
+        let metadata = loader.load_metadata(&utf8_path).unwrap();
+        let initial_root = loader
+            .load_pipeline_initial_root(&utf8_path, metadata)
+            .unwrap();
+        let root = general::pipeline("cs").execute(initial_root).unwrap();
+        let _ = fs::remove_dir_all(&crate_dir);
+
+        let cs = generate_cs(&root, Some("typica_ffi"));
+        assert!(cs.contains("public enum FfiRemoteSearchMode"));
+        assert!(cs.contains("public enum FfiAiIndexStatus"));
+        assert!(cs.contains(
+            "public sealed record FfiGraphNode(string Id, string Title, FfiItemKind Kind, string? FolderId, bool Pinned, long UpdatedAt, bool FromVault);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiGraphEdge(string Source, string Target, FfiLinkType LinkType, string? ContextSnippet);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiGraphSnapshot(IReadOnlyList<FfiGraphNode> Nodes, IReadOnlyList<FfiGraphEdge> Edges);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiRemoteSearchHit(string ItemId, string Title, FfiItemKind Kind, string MimeType, string? FolderId, string Snippet, double Score, uint? FtsRank, uint? VectorRank, double? VectorScore, IReadOnlyList<string> Tags, bool FromVault, long CreatedAt, long UpdatedAt);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiRemoteSearchResult(string Query, FfiRemoteSearchMode ModeRequested, string ModeUsed, bool Degraded, ulong Total, uint Limit, uint Offset, IReadOnlyList<FfiRemoteSearchHit> Results);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiAiIndexStatusResult(string ItemId, FfiAiIndexStatus AiIndexStatus, bool AiEnabled, string? PolicyReason, ulong Revision, long UpdatedAt);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiAiReindexResult(string ItemId, bool Queued, FfiAiIndexStatus AiIndexStatus, string? Reason);"
+        ));
+        assert!(
+            cs.contains("public FfiGraphSnapshot QueryGraph(string? folderId, bool includeVault)")
+        );
+        assert!(cs.contains("public FfiGraphSnapshot FetchRemoteGraph(string? folderId)"));
+        assert!(cs.contains(
+            "public FfiRemoteSearchResult RemoteSearch(string query, FfiRemoteSearchMode mode, string? folderId, FfiItemKind? kind, uint limit, uint offset)"
+        ));
+        assert!(cs.contains("public FfiAiIndexStatusResult GetAiIndexStatus(string itemId)"));
+        assert!(cs.contains("public FfiAiReindexResult TriggerAiReindex(string itemId)"));
+        assert!(cs.contains("internal static class FfiConverterOptionalUInt32"));
+        assert!(cs.contains("internal static class FfiConverterOptionalFloat64"));
+        assert!(cs.contains("internal static class FfiConverterOptionalTypeFfiItemKind"));
+        assert!(cs.contains("internal static class FfiConverterSequenceTypeFfiGraphNode"));
+        assert!(cs.contains("internal static class FfiConverterSequenceTypeFfiRemoteSearchHit"));
+        assert!(
+            cs.contains("EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_query_graph\"")
+        );
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_fetch_remote_graph\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_remote_search\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_get_ai_index_status\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_trigger_ai_reindex\""
+        ));
+    }
 }

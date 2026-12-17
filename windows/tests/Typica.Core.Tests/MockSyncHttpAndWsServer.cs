@@ -20,6 +20,40 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         long Revision,
         long Seq);
 
+    public sealed record MockGraphNode(
+        string Id,
+        string Title,
+        string Kind,
+        string? FolderId,
+        bool Pinned,
+        long UpdatedAt,
+        bool FromVault = false);
+
+    public sealed record MockGraphEdge(
+        string Source,
+        string Target,
+        string LinkType = "reference",
+        string? ContextSnippet = null);
+
+    public sealed record MockSearchHit(
+        string ItemId,
+        string Title,
+        string Kind,
+        string MimeType,
+        string? FolderId,
+        string Snippet,
+        double Score,
+        uint? FtsRank,
+        uint? VectorRank,
+        double? VectorScore,
+        IReadOnlyList<string> Tags,
+        long CreatedAt,
+        long UpdatedAt);
+
+    public sealed record RecordedSearchCall(string Mode, string Query, string? FolderId, string? Kind);
+
+    public sealed record RecordedAiCall(string Method, string ItemId);
+
     private sealed class MultipartSession
     {
         public required string UploadId { get; init; }
@@ -44,7 +78,22 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private readonly ConcurrentBag<string> _abortedUploads = [];
     private readonly List<TcpClient> _wsClients = [];
     private readonly object _wsGate = new();
+    private readonly List<MockGraphNode> _remoteGraphNodes = [];
+    private readonly List<MockGraphEdge> _remoteGraphEdges = [];
+    private readonly List<MockSearchHit> _remoteSearchHits = [];
+    private readonly List<RecordedSearchCall> _recordedSearchCalls = [];
+    private readonly List<RecordedAiCall> _recordedAiCalls = [];
+    private readonly Dictionary<string, (string Status, bool AiEnabled, string? PolicyReason, long Revision, long UpdatedAt)> _aiStatuses = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (bool Queued, string Status, string? Reason)> _aiReindexOverrides = new(StringComparer.Ordinal);
+    private string? _remoteSearchModeUsedOverride;
+    private bool _remoteSearchDegraded;
+    private int _aiReindexDelayMs;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _syncDeltaGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _graphGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiStatusGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiReindexGate;
     private long _latestSeq;
+    private bool _disposed;
 
     public MockSyncHttpAndWsServer(
         string expectedToken = "pat_test",
@@ -87,6 +136,109 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     public void PutThumbnail(string sha256, byte[] bytes, string mimeType)
     {
         _thumbs[sha256] = (bytes, mimeType);
+    }
+
+    public void SetRemoteGraph(IReadOnlyList<MockGraphNode> nodes, IReadOnlyList<MockGraphEdge> edges)
+    {
+        lock (_syncGate)
+        {
+            _remoteGraphNodes.Clear();
+            _remoteGraphNodes.AddRange(nodes);
+            _remoteGraphEdges.Clear();
+            _remoteGraphEdges.AddRange(edges);
+        }
+    }
+
+    public void SetRemoteSearchResponse(
+        IReadOnlyList<MockSearchHit> hits,
+        string? modeUsedOverride = null,
+        bool degraded = false)
+    {
+        lock (_syncGate)
+        {
+            _remoteSearchHits.Clear();
+            _remoteSearchHits.AddRange(hits);
+            _remoteSearchModeUsedOverride = modeUsedOverride;
+            _remoteSearchDegraded = degraded;
+        }
+    }
+
+    public void SetAiStatus(
+        string itemId,
+        string status,
+        bool aiEnabled = true,
+        string? policyReason = null,
+        long revision = 1,
+        long updatedAt = 1700000000000L)
+    {
+        lock (_syncGate)
+        {
+            _aiStatuses[itemId] = (status, aiEnabled, policyReason, revision, updatedAt);
+        }
+    }
+
+    public void SetAiReindexOverride(string itemId, bool queued, string status, string? reason = null)
+    {
+        lock (_syncGate)
+        {
+            _aiReindexOverrides[itemId] = (queued, status, reason);
+        }
+    }
+
+    public void SetAiReindexDelayMs(int delayMs)
+    {
+        lock (_syncGate)
+        {
+            _aiReindexDelayMs = Math.Max(0, delayMs);
+        }
+    }
+
+    public void SetSyncDeltaGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _syncDeltaGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetGraphGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _graphGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetAiStatusGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _aiStatusGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetAiReindexGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _aiReindexGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public IReadOnlyList<RecordedSearchCall> RecordedSearchRequests()
+    {
+        lock (_syncGate)
+        {
+            return _recordedSearchCalls.ToList();
+        }
+    }
+
+    public IReadOnlyList<RecordedAiCall> RecordedAiRequests()
+    {
+        lock (_syncGate)
+        {
+            return _recordedAiCalls.ToList();
+        }
     }
 
     public SeededItem SeedItem(
@@ -270,6 +422,18 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     {
         if (method == "GET" && path == "/v1/sync/delta")
         {
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? deltaGate;
+            lock (_syncGate)
+            {
+                deltaGate = _syncDeltaGate;
+                _syncDeltaGate = null;
+            }
+            if (deltaGate is { } g)
+            {
+                g.Arrival.TrySetResult();
+                await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+
             long sinceSeq = 0;
             foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -643,6 +807,233 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             return;
         }
 
+        if (method == "GET" && path == "/v1/graph")
+        {
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? graphGate;
+            lock (_syncGate)
+            {
+                graphGate = _graphGate;
+                _graphGate = null;
+            }
+            if (graphGate is { } g)
+            {
+                g.Arrival.TrySetResult();
+                await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+
+            string? folderFilter = null;
+            foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = part.IndexOf('=');
+                if (eq > 0 && part[..eq] == "folder_id")
+                {
+                    folderFilter = Uri.UnescapeDataString(part[(eq + 1)..]);
+                }
+            }
+
+            List<object> nodes;
+            List<object> edges;
+            lock (_syncGate)
+            {
+                var filteredNodes = string.IsNullOrWhiteSpace(folderFilter)
+                    ? _remoteGraphNodes.ToList()
+                    : _remoteGraphNodes.Where(n => string.Equals(n.FolderId, folderFilter, StringComparison.Ordinal)).ToList();
+                var nodeIds = filteredNodes.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+                nodes = filteredNodes.Select(n => (object)new
+                {
+                    id = n.Id,
+                    title = n.Title,
+                    kind = n.Kind,
+                    folder_id = n.FolderId,
+                    pinned = n.Pinned,
+                    updated_at = n.UpdatedAt,
+                    from_vault = n.FromVault
+                }).ToList();
+                edges = _remoteGraphEdges
+                    .Where(e => nodeIds.Contains(e.Source) && nodeIds.Contains(e.Target))
+                    .Select(e => (object)new
+                    {
+                        source = e.Source,
+                        target = e.Target,
+                        link_type = e.LinkType,
+                        context_snippet = e.ContextSnippet
+                    }).ToList();
+            }
+
+            var graphJson = JsonSerializer.Serialize(new { nodes, edges });
+            await WriteJsonResponseAsync(stream, 200, graphJson, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/search")
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            var searchQuery = root.TryGetProperty("query", out var qEl) ? qEl.GetString() ?? string.Empty : string.Empty;
+            var mode = root.TryGetProperty("mode", out var mEl) ? mEl.GetString() ?? "hybrid" : "hybrid";
+            var folderFilter = root.TryGetProperty("folder_id", out var fEl) && fEl.ValueKind == JsonValueKind.String ? fEl.GetString() : null;
+            var kindFilter = root.TryGetProperty("kind", out var kEl) && kEl.ValueKind == JsonValueKind.String ? kEl.GetString() : null;
+            var limit = root.TryGetProperty("limit", out var lEl) && lEl.TryGetInt32(out var lVal) ? lVal : 20;
+            var offset = root.TryGetProperty("offset", out var oEl) && oEl.TryGetInt32(out var oVal) ? oVal : 0;
+
+            string responseJson;
+            lock (_syncGate)
+            {
+                _recordedSearchCalls.Add(new RecordedSearchCall(mode, searchQuery, folderFilter, kindFilter));
+                var filtered = _remoteSearchHits.Where(h =>
+                {
+                    if (!string.IsNullOrWhiteSpace(folderFilter) && !string.Equals(h.FolderId, folderFilter, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                    if (!string.IsNullOrWhiteSpace(kindFilter) && !string.Equals(h.Kind, kindFilter, StringComparison.Ordinal))
+                    {
+                        return false;
+                    }
+                    return true;
+                }).ToList();
+
+                var sliced = filtered.Skip(Math.Max(0, offset)).Take(Math.Max(1, limit)).Select(h => (object)new
+                {
+                    item_id = h.ItemId,
+                    title = h.Title,
+                    kind = h.Kind,
+                    mime_type = h.MimeType,
+                    folder_id = h.FolderId,
+                    snippet = h.Snippet,
+                    score = h.Score,
+                    fts_rank = h.FtsRank,
+                    vector_rank = h.VectorRank,
+                    vector_score = h.VectorScore,
+                    tags = h.Tags,
+                    created_at = h.CreatedAt,
+                    updated_at = h.UpdatedAt
+                }).ToList();
+
+                var modeUsed = _remoteSearchModeUsedOverride ?? mode switch
+                {
+                    "keyword" => "fts5_only",
+                    "semantic" => "semantic",
+                    _ => "hybrid"
+                };
+
+                responseJson = JsonSerializer.Serialize(new
+                {
+                    query = searchQuery,
+                    mode_requested = mode,
+                    mode_used = modeUsed,
+                    degraded = _remoteSearchDegraded,
+                    total = filtered.Count,
+                    limit,
+                    offset,
+                    results = sliced
+                });
+            }
+
+            await WriteJsonResponseAsync(stream, 200, responseJson, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (path.StartsWith("/v1/ai/reindex/", StringComparison.Ordinal))
+        {
+            var itemId = Uri.UnescapeDataString(path["/v1/ai/reindex/".Length..]);
+            int delayMs;
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? aiGate;
+            lock (_syncGate)
+            {
+                _recordedAiCalls.Add(new RecordedAiCall(method, itemId));
+                delayMs = method == "POST" ? _aiReindexDelayMs : 0;
+                if (method == "GET")
+                {
+                    aiGate = _aiStatusGate;
+                    _aiStatusGate = null;
+                }
+                else if (method == "POST")
+                {
+                    aiGate = _aiReindexGate;
+                    _aiReindexGate = null;
+                }
+                else
+                {
+                    aiGate = null;
+                }
+            }
+            if (aiGate is { } g)
+            {
+                g.Arrival.TrySetResult();
+                await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            if (delayMs > 0)
+            {
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+            }
+
+            if (method == "GET")
+            {
+                string statusJson;
+                lock (_syncGate)
+                {
+                    if (_aiStatuses.TryGetValue(itemId, out var st))
+                    {
+                        statusJson = JsonSerializer.Serialize(new
+                        {
+                            item_id = itemId,
+                            ai_index_status = st.Status,
+                            ai_enabled = st.AiEnabled,
+                            policy_reason = st.PolicyReason,
+                            revision = st.Revision,
+                            updated_at = st.UpdatedAt
+                        });
+                    }
+                    else
+                    {
+                        statusJson = JsonSerializer.Serialize(new
+                        {
+                            item_id = itemId,
+                            ai_index_status = "pending",
+                            ai_enabled = true,
+                            policy_reason = (string?)null,
+                            revision = 1L,
+                            updated_at = 1700000000000L
+                        });
+                    }
+                }
+                await WriteJsonResponseAsync(stream, 200, statusJson, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "POST")
+            {
+                string reindexJson;
+                lock (_syncGate)
+                {
+                    if (_aiReindexOverrides.TryGetValue(itemId, out var ov))
+                    {
+                        reindexJson = JsonSerializer.Serialize(new
+                        {
+                            item_id = itemId,
+                            queued = ov.Queued,
+                            ai_index_status = ov.Status,
+                            reason = ov.Reason
+                        });
+                    }
+                    else
+                    {
+                        _aiStatuses[itemId] = ("pending", true, null, 1, 1700000000001L);
+                        reindexJson = JsonSerializer.Serialize(new
+                        {
+                            item_id = itemId,
+                            queued = true,
+                            ai_index_status = "pending",
+                            reason = (string?)null
+                        });
+                    }
+                }
+                await WriteJsonResponseAsync(stream, 202, reindexJson, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
         if (method == "GET" && path.StartsWith("/v1/blobs/", StringComparison.Ordinal))
         {
             var sha = path["/v1/blobs/".Length..];
@@ -815,6 +1206,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         {
             200 => "OK",
             201 => "Created",
+            202 => "Accepted",
             400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
@@ -833,6 +1225,11 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
         _cts.Cancel();
         try
         {

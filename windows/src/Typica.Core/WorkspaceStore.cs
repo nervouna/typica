@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Typica.Core.Editor;
 using Typica.Core.Ffi;
 using Typica.Core.Security;
 using Typica.Core.Share;
@@ -14,6 +15,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     public const int DefaultDisplayLimit = 200;
 
     private readonly TypicaWorkspaceBridge _bridge;
+    private readonly Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>> _localGraphExecutor;
     private SyncHubCoordinator? _syncCoordinator;
     private Action<Action>? _uiDispatcher;
 
@@ -25,6 +27,32 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private bool _pinnedOnlyFilter;
     private FfiItemKind? _selectedKindFilter;
     private string _searchQuery = string.Empty;
+    private WorkspaceSearchMode _searchMode = WorkspaceSearchMode.Local;
+    private bool _isSearching;
+    private bool _searchIsDegradedFallback;
+    private string? _searchUsedModeLabel;
+    private string? _searchNotice;
+    private FfiGraphSnapshot _graphSnapshot = new([], []);
+    private bool _isLoadingGraph;
+    private bool _graphIsRemote;
+    private bool _graphIncludesVault;
+    private string? _graphNotice;
+    private string? _graphError;
+    private FfiAiIndexStatusResult? _aiIndexStatus;
+    private bool _isLoadingAiStatus;
+    private bool _isReindexingAi;
+    private string? _aiStatusMessage;
+    private string? _aiStatusError;
+    private ulong _searchGeneration;
+    private ulong _graphGeneration;
+    private ulong _aiStatusGeneration;
+    private ulong _aiReindexGeneration;
+    private ulong _selectionGeneration;
+    private ulong _draftEditVersion;
+    private CancellationTokenSource? _searchCts;
+    private CancellationTokenSource? _graphCts;
+    private CancellationTokenSource? _aiStatusCts;
+    private CancellationTokenSource? _aiReindexCts;
     private string _draftTitle = string.Empty;
     private string _draftContent = string.Empty;
     private bool _hasUnsavedChanges;
@@ -49,10 +77,13 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     public WorkspaceStore(
         TypicaWorkspaceBridge bridge,
         SyncHubCoordinator? syncCoordinator = null,
-        Action<Action>? uiDispatcher = null)
+        Action<Action>? uiDispatcher = null,
+        Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>>? localGraphExecutor = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _uiDispatcher = uiDispatcher;
+        _localGraphExecutor = localGraphExecutor ?? ((folderId, includeVault, ct) =>
+            _bridge.QueryGraphAsync(folderId, includeVault, ct));
         if (syncCoordinator is not null)
         {
             AttachSyncCoordinator(syncCoordinator, uiDispatcher);
@@ -99,7 +130,103 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public ObservableCollection<FfiTag> Tags { get; } = new();
 
-    public ObservableCollection<FfiSearchHit> SearchHits { get; } = new();
+    public ObservableCollection<WorkspaceSearchHit> SearchHits { get; } = new();
+
+    public WorkspaceSearchMode SearchMode
+    {
+        get => _searchMode;
+        private set => SetField(ref _searchMode, value);
+    }
+
+    public bool IsSearching
+    {
+        get => _isSearching;
+        private set => SetField(ref _isSearching, value);
+    }
+
+    public bool SearchIsDegradedFallback
+    {
+        get => _searchIsDegradedFallback;
+        private set => SetField(ref _searchIsDegradedFallback, value);
+    }
+
+    public string? SearchUsedModeLabel
+    {
+        get => _searchUsedModeLabel;
+        private set => SetField(ref _searchUsedModeLabel, value);
+    }
+
+    public string? SearchNotice
+    {
+        get => _searchNotice;
+        private set => SetField(ref _searchNotice, value);
+    }
+
+    public FfiGraphSnapshot GraphSnapshot
+    {
+        get => _graphSnapshot;
+        private set => SetField(ref _graphSnapshot, value);
+    }
+
+    public bool IsLoadingGraph
+    {
+        get => _isLoadingGraph;
+        private set => SetField(ref _isLoadingGraph, value);
+    }
+
+    public bool GraphIsRemote
+    {
+        get => _graphIsRemote;
+        private set => SetField(ref _graphIsRemote, value);
+    }
+
+    public bool GraphIncludesVault
+    {
+        get => _graphIncludesVault;
+        private set => SetField(ref _graphIncludesVault, value);
+    }
+
+    public string? GraphNotice
+    {
+        get => _graphNotice;
+        private set => SetField(ref _graphNotice, value);
+    }
+
+    public string? GraphError
+    {
+        get => _graphError;
+        private set => SetField(ref _graphError, value);
+    }
+
+    public FfiAiIndexStatusResult? AiIndexStatus
+    {
+        get => _aiIndexStatus;
+        private set => SetField(ref _aiIndexStatus, value);
+    }
+
+    public bool IsLoadingAiStatus
+    {
+        get => _isLoadingAiStatus;
+        private set => SetField(ref _isLoadingAiStatus, value);
+    }
+
+    public bool IsReindexingAi
+    {
+        get => _isReindexingAi;
+        private set => SetField(ref _isReindexingAi, value);
+    }
+
+    public string? AiStatusMessage
+    {
+        get => _aiStatusMessage;
+        private set => SetField(ref _aiStatusMessage, value);
+    }
+
+    public string? AiStatusError
+    {
+        get => _aiStatusError;
+        private set => SetField(ref _aiStatusError, value);
+    }
 
     public FfiItemDetail? SelectedItemDetail
     {
@@ -360,35 +487,266 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         ReloadFilteredItemsSafe();
     }
 
+    public void ClearError()
+    {
+        LastError = null;
+    }
+
     public void PerformSearch(string query)
     {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
         var nextQuery = query ?? string.Empty;
         var queryChanged = !string.Equals(_searchQuery, nextQuery, StringComparison.Ordinal);
         _searchQuery = nextQuery;
-        try
+
+        if (_searchMode == WorkspaceSearchMode.Local || string.IsNullOrWhiteSpace(nextQuery))
         {
-            var hits = QuerySearchHits(nextQuery);
-            LastError = null;
-            ReplaceCollection(SearchHits, hits);
-            OnPropertyChanged(nameof(SearchHits));
-        }
-        catch (Exception ex)
-        {
-            SearchHits.Clear();
-            LastError = ex.Message;
-            OnPropertyChanged(nameof(SearchHits));
+            CancelSearchInFlight();
+            IsSearching = false;
+            try
+            {
+                var trimmed = nextQuery.Trim();
+                IReadOnlyList<WorkspaceSearchHit> hits = string.IsNullOrEmpty(trimmed)
+                    ? Array.Empty<WorkspaceSearchHit>()
+                    : _bridge.Search(trimmed, SelectedKindFilter, SelectedFolderId, 100, 0)
+                        .Select(WorkspaceSearchHit.FromLocal)
+                        .ToList();
+                LastError = null;
+                SearchIsDegradedFallback = false;
+                SearchUsedModeLabel = string.IsNullOrEmpty(trimmed) ? null : "local_fts";
+                SearchNotice = null;
+                ReplaceCollection(SearchHits, hits);
+                OnPropertyChanged(nameof(SearchHits));
+            }
+            catch (Exception ex)
+            {
+                SearchHits.Clear();
+                LastError = ex.Message;
+                OnPropertyChanged(nameof(SearchHits));
+            }
+
+            if (queryChanged)
+            {
+                OnPropertyChanged(nameof(SearchQuery));
+            }
+            return;
         }
 
         if (queryChanged)
         {
             OnPropertyChanged(nameof(SearchQuery));
         }
+        _ = PerformSearchAsync(nextQuery, _searchMode);
+    }
+
+    public void SetSearchMode(WorkspaceSearchMode mode)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
+        SearchMode = mode;
+        if (mode == WorkspaceSearchMode.Local)
+        {
+            PerformSearch(SearchQuery);
+            return;
+        }
+        _ = PerformSearchAsync(SearchQuery, mode);
+    }
+
+    public Task SetSearchModeAsync(WorkspaceSearchMode mode, CancellationToken cancellationToken = default)
+    {
+        return PerformSearchAsync(SearchQuery, mode, cancellationToken);
+    }
+
+    public async Task PerformSearchAsync(
+        string query,
+        WorkspaceSearchMode? mode = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
+        var nextQuery = query ?? string.Empty;
+        var queryChanged = !string.Equals(_searchQuery, nextQuery, StringComparison.Ordinal);
+        _searchQuery = nextQuery;
+        if (mode.HasValue)
+        {
+            SearchMode = mode.Value;
+        }
+        var effectiveMode = mode ?? SearchMode;
+
+        CancelSearchInFlight();
+        var gen = _searchGeneration;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _searchCts = cts;
+
+        try
+        {
+            var trimmed = nextQuery.Trim();
+            if (string.IsNullOrEmpty(trimmed))
+            {
+                IsSearching = false;
+                SearchIsDegradedFallback = false;
+                SearchUsedModeLabel = null;
+                SearchNotice = null;
+                ReplaceCollection(SearchHits, []);
+                OnPropertyChanged(nameof(SearchHits));
+                if (queryChanged)
+                {
+                    OnPropertyChanged(nameof(SearchQuery));
+                }
+                return;
+            }
+
+            if (effectiveMode == WorkspaceSearchMode.Local)
+            {
+                IsSearching = false;
+                try
+                {
+                    var localHits = _bridge.Search(trimmed, SelectedKindFilter, SelectedFolderId, 100, 0)
+                        .Select(WorkspaceSearchHit.FromLocal)
+                        .ToList();
+                    SearchIsDegradedFallback = false;
+                    SearchUsedModeLabel = "local_fts";
+                    SearchNotice = null;
+                    LastError = null;
+                    ReplaceCollection(SearchHits, localHits);
+                    OnPropertyChanged(nameof(SearchHits));
+                }
+                catch (Exception ex)
+                {
+                    SearchHits.Clear();
+                    LastError = ex.Message;
+                    OnPropertyChanged(nameof(SearchHits));
+                }
+
+                if (queryChanged)
+                {
+                    OnPropertyChanged(nameof(SearchQuery));
+                }
+                return;
+            }
+
+            if (queryChanged)
+            {
+                OnPropertyChanged(nameof(SearchQuery));
+            }
+
+            var targetFolder = SelectedFolderId;
+            var targetKind = SelectedKindFilter;
+            if (_bridge.IsVaultFolder(targetFolder))
+            {
+                ApplyLocalSearchFallback(
+                    trimmed,
+                    targetKind,
+                    targetFolder,
+                    "Privacy Vault folder selected — showing Local FTS5 results.",
+                    gen);
+                return;
+            }
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                ApplyLocalSearchFallback(
+                    trimmed,
+                    targetKind,
+                    targetFolder,
+                    "Sync not configured — showing Local FTS5 results.",
+                    gen);
+                return;
+            }
+
+            IsSearching = true;
+            SearchNotice = null;
+            var ffiMode = effectiveMode == WorkspaceSearchMode.Semantic
+                ? FfiRemoteSearchMode.Semantic
+                : FfiRemoteSearchMode.Hybrid;
+
+            try
+            {
+                var remoteResult = await _bridge.RemoteSearchAsync(
+                    trimmed,
+                    ffiMode,
+                    targetFolder,
+                    targetKind,
+                    50,
+                    0,
+                    token);
+                if (token.IsCancellationRequested || _searchGeneration != gen || _disposed || IsVaultLockedScreenActive)
+                {
+                    if (_searchGeneration == gen)
+                    {
+                        IsSearching = false;
+                    }
+                    return;
+                }
+
+                var filteredHits = remoteResult.Results
+                    .Where(h => !h.FromVault && !IsItemIdVaultIsolated(h.ItemId) && !_bridge.IsVaultFolder(h.FolderId))
+                    .Select(WorkspaceSearchHit.FromRemote)
+                    .ToList();
+                ReplaceCollection(SearchHits, filteredHits);
+                SearchUsedModeLabel = remoteResult.ModeUsed;
+                SearchIsDegradedFallback = remoteResult.Degraded;
+                SearchNotice = remoteResult.Degraded
+                    ? $"Semantic index unavailable on server — showing {remoteResult.ModeUsed} results."
+                    : null;
+                IsSearching = false;
+                LastError = null;
+                OnPropertyChanged(nameof(SearchHits));
+            }
+            catch (OperationCanceledException)
+            {
+                if (_searchGeneration == gen)
+                {
+                    IsSearching = false;
+                }
+            }
+            catch (Exception)
+            {
+                if (token.IsCancellationRequested || _searchGeneration != gen || _disposed || IsVaultLockedScreenActive)
+                {
+                    if (_searchGeneration == gen)
+                    {
+                        IsSearching = false;
+                    }
+                    return;
+                }
+
+                ApplyLocalSearchFallback(
+                    trimmed,
+                    targetKind,
+                    targetFolder,
+                    $"Remote {effectiveMode.ToString().ToLowerInvariant()} search unavailable — showing Local FTS5 results.",
+                    gen);
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _searchCts, cts);
+        }
+    }
+
+    internal void InvalidatePendingSelection()
+    {
+        _selectionGeneration++;
     }
 
     public void SelectItem(string? itemId)
     {
+        _selectionGeneration++;
         if (IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(itemId))
         {
+            ResetAiStatusState();
             SelectedItemDetail = null;
             SelectedRevisions = [];
             DraftTitle = string.Empty;
@@ -401,14 +759,131 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         try
         {
             var detail = _bridge.GetItem(itemId);
+            if (detail is null || detail.Item.DeletedAt is not null)
+            {
+                LastError = $"Item '{itemId}' was not found locally.";
+                return;
+            }
             ApplySelectedDetail(detail, forceResetDraft: true);
-            _bridge.SetLastOpenItemId(detail?.Item.Id);
+            _bridge.SetLastOpenItemId(detail.Item.Id);
             LastError = null;
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
         }
+    }
+
+    public async Task<bool> SelectItemOrPullAsync(string itemId, CancellationToken cancellationToken = default)
+    {
+        return await SelectItemOrPullOutcomeAsync(itemId, cancellationToken) == SelectItemOutcome.Switched;
+    }
+
+    internal async Task<SelectItemOutcome> SelectItemOrPullOutcomeAsync(
+        string itemId,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(itemId))
+        {
+            return SelectItemOutcome.NotFound;
+        }
+
+        var gen = ++_selectionGeneration;
+        var expectedCurrentId = _selectedItemDetail?.Item.Id;
+        var expectedDraftEditVersion = _draftEditVersion;
+
+        try
+        {
+            var local = _bridge.GetItem(itemId);
+            if (local is not null && local.Item.DeletedAt is null)
+            {
+                if (HasSelectionOrDraftChanged(gen, expectedCurrentId, expectedDraftEditVersion))
+                {
+                    return ActiveConflict is not null
+                        ? SelectItemOutcome.AbortedConflict
+                        : SelectItemOutcome.SameItemPreserved;
+                }
+                ApplySelectedDetail(local, forceResetDraft: true);
+                _bridge.SetLastOpenItemId(local.Item.Id);
+                LastError = null;
+                return SelectItemOutcome.Switched;
+            }
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                LastError = $"Item '{itemId}' is not synced locally yet. Configure sync to open remote-only items.";
+                return SelectItemOutcome.NotFound;
+            }
+
+            if (_syncCoordinator is not null)
+            {
+                await _syncCoordinator.TriggerSyncAsync(cancellationToken);
+            }
+            else
+            {
+                await Task.Run(() => _bridge.PullNow(), cancellationToken);
+                RefreshFromStorage();
+            }
+
+            if (_disposed || IsVaultLockedScreenActive)
+            {
+                return SelectItemOutcome.SameItemPreserved;
+            }
+
+            if (HasSelectionOrDraftChanged(gen, expectedCurrentId, expectedDraftEditVersion))
+            {
+                return ActiveConflict is not null
+                    ? SelectItemOutcome.AbortedConflict
+                    : SelectItemOutcome.SameItemPreserved;
+            }
+
+            var pulled = _bridge.GetItem(itemId);
+            if (pulled is not null && pulled.Item.DeletedAt is null)
+            {
+                ApplySelectedDetail(pulled, forceResetDraft: true);
+                _bridge.SetLastOpenItemId(pulled.Item.Id);
+                LastError = null;
+                return SelectItemOutcome.Switched;
+            }
+
+            LastError = $"Item '{itemId}' is not available locally after sync.";
+            return SelectItemOutcome.NotFound;
+        }
+        catch (OperationCanceledException)
+        {
+            return SelectItemOutcome.SameItemPreserved;
+        }
+        catch (Exception ex)
+        {
+            if (HasSelectionOrDraftChanged(gen, expectedCurrentId, expectedDraftEditVersion))
+            {
+                return ActiveConflict is not null
+                    ? SelectItemOutcome.AbortedConflict
+                    : SelectItemOutcome.SameItemPreserved;
+            }
+            LastError = $"Failed to fetch remote item: {ex.Message}";
+            return SelectItemOutcome.NotFound;
+        }
+    }
+
+    private bool HasSelectionOrDraftChanged(
+        ulong expectedGeneration,
+        string? expectedCurrentId,
+        ulong expectedDraftEditVersion)
+    {
+        if (_selectionGeneration != expectedGeneration)
+        {
+            return true;
+        }
+        if (!string.Equals(_selectedItemDetail?.Item.Id, expectedCurrentId, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (ActiveConflict is not null || HasUnsavedChanges)
+        {
+            return true;
+        }
+        return _draftEditVersion != expectedDraftEditVersion;
     }
 
     public FfiItemDetail? CreateItem(
@@ -454,6 +929,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         DraftContent = content;
         if (changed)
         {
+            _draftEditVersion++;
             HasUnsavedChanges = true;
         }
     }
@@ -477,6 +953,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
         DraftTitle = title;
         DraftContent = content;
+        if (hasUnsavedChanges)
+        {
+            _draftEditVersion++;
+        }
         HasUnsavedChanges = hasUnsavedChanges;
         ActiveConflict = activeConflict;
     }
@@ -670,6 +1150,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SyncStatusMessage = OutboxPendingCount > 0
             ? $"{OutboxPendingCount} local change(s)"
             : "Local ready";
+        ResetAiStatusState();
     }
 
     public async Task<FfiWatchReport?> WatchSyncOnceAsync(
@@ -754,36 +1235,360 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public bool IsVaultFolder(string? folderId)
     {
-        if (string.IsNullOrWhiteSpace(folderId))
-        {
-            return false;
-        }
-
-        var folders = _bridge.ListFolders(includeDeleted: true);
-        var byId = folders.ToDictionary(f => f.Id, StringComparer.Ordinal);
-        var current = folderId;
-        var visited = new HashSet<string>(StringComparer.Ordinal);
-        while (!string.IsNullOrWhiteSpace(current) && visited.Add(current))
-        {
-            if (!byId.TryGetValue(current, out var folder))
-            {
-                break;
-            }
-            if (folder.IsVault)
-            {
-                return true;
-            }
-            current = folder.ParentId;
-        }
-        return false;
+        return _bridge.IsVaultFolder(folderId);
     }
 
     public bool IsVaultProtectedItem(FfiItem item)
     {
-        ArgumentNullException.ThrowIfNull(item);
-        return item.EncryptionMode == FfiEncryptionMode.E2eeV1
-            || item.DecryptionLocked
-            || IsVaultFolder(item.FolderId);
+        return _bridge.IsItemVaultProtected(item);
+    }
+
+    public bool IsItemIdVaultIsolated(string? itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return false;
+        }
+        if (SelectedItemDetail is { } selected && string.Equals(selected.Item.Id, itemId, StringComparison.Ordinal))
+        {
+            return IsVaultProtectedItem(selected.Item);
+        }
+        var cached = Items.FirstOrDefault(i => string.Equals(i.Id, itemId, StringComparison.Ordinal));
+        if (cached is not null)
+        {
+            return IsVaultProtectedItem(cached);
+        }
+        return _bridge.IsItemIdVaultProtected(itemId);
+    }
+
+    public void CancelGraphLoad(bool resetSnapshot = false)
+    {
+        CancelAndDisposeCts(ref _graphCts);
+        _graphGeneration++;
+        IsLoadingGraph = false;
+        if (resetSnapshot)
+        {
+            GraphSnapshot = new FfiGraphSnapshot([], []);
+            GraphIsRemote = false;
+            GraphIncludesVault = false;
+            GraphNotice = null;
+            GraphError = null;
+        }
+    }
+
+    public async Task LoadGraphAsync(
+        string? folderId = null,
+        bool includeVault = false,
+        bool preferRemote = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
+        CancelAndDisposeCts(ref _graphCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _graphCts = cts;
+        var gen = ++_graphGeneration;
+
+        try
+        {
+            IsLoadingGraph = true;
+            GraphError = null;
+
+            if (preferRemote)
+            {
+                if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+                {
+                    await LoadLocalGraphFallbackAsync(
+                        folderId,
+                        "Sync not configured — showing local SQLite graph.",
+                        gen,
+                        token);
+                    return;
+                }
+
+                if (IsVaultFolder(folderId))
+                {
+                    await LoadLocalGraphFallbackAsync(
+                        folderId,
+                        "Privacy Vault folders are excluded from remote graph — showing local non-vault graph.",
+                        gen,
+                        token);
+                    return;
+                }
+
+                try
+                {
+                    var rawRemote = await _bridge.FetchRemoteGraphAsync(folderId, token);
+                    token.ThrowIfCancellationRequested();
+                    if (_graphGeneration != gen || _disposed || IsVaultLockedScreenActive)
+                    {
+                        if (_graphGeneration == gen)
+                        {
+                            IsLoadingGraph = false;
+                        }
+                        return;
+                    }
+
+                    GraphSnapshot = StripVaultNodes(rawRemote);
+                    GraphIsRemote = true;
+                    GraphIncludesVault = false;
+                    GraphNotice = null;
+                    IsLoadingGraph = false;
+                }
+                catch (OperationCanceledException)
+                {
+                    if (_graphGeneration == gen)
+                    {
+                        IsLoadingGraph = false;
+                    }
+                }
+                catch (Exception)
+                {
+                    if (token.IsCancellationRequested || _graphGeneration != gen || _disposed || IsVaultLockedScreenActive)
+                    {
+                        if (_graphGeneration == gen)
+                        {
+                            IsLoadingGraph = false;
+                        }
+                        return;
+                    }
+
+                    await LoadLocalGraphFallbackAsync(
+                        folderId,
+                        "Remote graph unavailable — showing local SQLite graph.",
+                        gen,
+                        token);
+                }
+                return;
+            }
+
+            var currentVaultUnlocked = VaultUnlocked && _bridge.IsVaultUnlocked();
+            var effectiveIncludeVault = includeVault && currentVaultUnlocked;
+            if (!currentVaultUnlocked && IsVaultFolder(folderId))
+            {
+                GraphSnapshot = new FfiGraphSnapshot([], []);
+                GraphIsRemote = false;
+                GraphIncludesVault = false;
+                GraphNotice = null;
+                IsLoadingGraph = false;
+                return;
+            }
+
+            try
+            {
+                var local = await _localGraphExecutor(folderId, effectiveIncludeVault, token);
+                token.ThrowIfCancellationRequested();
+                if (_graphGeneration != gen || _disposed || IsVaultLockedScreenActive)
+                {
+                    if (_graphGeneration == gen)
+                    {
+                        IsLoadingGraph = false;
+                    }
+                    return;
+                }
+
+                var stillVaultUnlocked = VaultUnlocked && _bridge.IsVaultUnlocked();
+                if (effectiveIncludeVault && !stillVaultUnlocked)
+                {
+                    VaultUnlocked = false;
+                    StripVaultNodesFromGraph();
+                    IsLoadingGraph = false;
+                    return;
+                }
+
+                if (!stillVaultUnlocked && IsVaultFolder(folderId))
+                {
+                    IsLoadingGraph = false;
+                    return;
+                }
+
+                GraphSnapshot = stillVaultUnlocked ? local : StripVaultNodes(local);
+                GraphIsRemote = false;
+                GraphIncludesVault = effectiveIncludeVault && stillVaultUnlocked;
+                GraphNotice = null;
+                IsLoadingGraph = false;
+            }
+            catch (OperationCanceledException)
+            {
+                if (_graphGeneration == gen)
+                {
+                    IsLoadingGraph = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested || _graphGeneration != gen || _disposed || IsVaultLockedScreenActive)
+                {
+                    if (_graphGeneration == gen)
+                    {
+                        IsLoadingGraph = false;
+                    }
+                    return;
+                }
+                GraphError = ex.Message;
+                IsLoadingGraph = false;
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _graphCts, cts);
+        }
+    }
+
+    public async Task RefreshAiIndexStatusAsync(string? itemId, CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(itemId))
+        {
+            CancelAndDisposeCts(ref _aiStatusCts);
+            _aiStatusGeneration++;
+            IsLoadingAiStatus = false;
+            AiIndexStatus = null;
+            return;
+        }
+
+        CancelAndDisposeCts(ref _aiStatusCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _aiStatusCts = cts;
+        var gen = ++_aiStatusGeneration;
+
+        try
+        {
+            AiStatusError = null;
+            AiStatusMessage = null;
+
+            if (IsItemIdVaultIsolated(itemId))
+            {
+                AiIndexStatus = null;
+                IsLoadingAiStatus = false;
+                return;
+            }
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                AiIndexStatus = null;
+                IsLoadingAiStatus = false;
+                AiStatusMessage = "Sync not configured — connect to a server to inspect AI index status.";
+                return;
+            }
+
+            IsLoadingAiStatus = true;
+            try
+            {
+                var status = await _bridge.GetAiIndexStatusAsync(itemId, token);
+                if (token.IsCancellationRequested || _aiStatusGeneration != gen || _disposed || IsVaultLockedScreenActive || IsItemIdVaultIsolated(itemId))
+                {
+                    return;
+                }
+                AiIndexStatus = status;
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                if (!token.IsCancellationRequested && _aiStatusGeneration == gen && !_disposed && !IsVaultLockedScreenActive)
+                {
+                    AiStatusError = ex.Message;
+                }
+            }
+            finally
+            {
+                if (_aiStatusGeneration == gen)
+                {
+                    IsLoadingAiStatus = false;
+                }
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _aiStatusCts, cts);
+        }
+    }
+
+    public async Task<FfiAiReindexResult?> TriggerAiReindexAsync(
+        string? itemId,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(itemId))
+        {
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _aiReindexCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _aiReindexCts = cts;
+        var gen = ++_aiReindexGeneration;
+
+        try
+        {
+            AiStatusError = null;
+            AiStatusMessage = null;
+
+            if (IsItemIdVaultIsolated(itemId))
+            {
+                AiIndexStatus = null;
+                IsReindexingAi = false;
+                AiStatusError = "Encrypted Privacy Vault (e2ee_v1) items are excluded from AI indexing.";
+                return null;
+            }
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                IsReindexingAi = false;
+                AiStatusError = "Sync not configured — connect to a server to reindex items.";
+                return null;
+            }
+
+            IsReindexingAi = true;
+            try
+            {
+                var result = await _bridge.TriggerAiReindexAsync(itemId, token);
+                if (token.IsCancellationRequested || _aiReindexGeneration != gen || _disposed || IsVaultLockedScreenActive || IsItemIdVaultIsolated(itemId))
+                {
+                    return null;
+                }
+
+                var prev = AiIndexStatus?.ItemId == result.ItemId ? AiIndexStatus : null;
+                AiIndexStatus = new FfiAiIndexStatusResult(
+                    ItemId: result.ItemId,
+                    AiIndexStatus: result.AiIndexStatus,
+                    AiEnabled: prev?.AiEnabled ?? (result.AiIndexStatus != FfiAiIndexStatus.Disabled),
+                    PolicyReason: result.Reason ?? prev?.PolicyReason,
+                    Revision: prev?.Revision ?? (SelectedItemDetail?.Item.Id == result.ItemId ? SelectedItemDetail.Item.Revision : 1UL),
+                    UpdatedAt: prev?.UpdatedAt ?? 0L);
+                AiStatusMessage = result.Queued ? "Reindex queued." : (result.Reason ?? "Reindex skipped.");
+                return result;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                if (!token.IsCancellationRequested && _aiReindexGeneration == gen && !_disposed && !IsVaultLockedScreenActive)
+                {
+                    AiStatusError = ex.Message;
+                }
+                return null;
+            }
+            finally
+            {
+                if (_aiReindexGeneration == gen)
+                {
+                    IsReindexingAi = false;
+                }
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _aiReindexCts, cts);
+        }
     }
 
     public async Task<BlobThumbnailLoadResult?> LoadBlobThumbnailAsync(
@@ -1088,8 +1893,17 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public void LockVault()
     {
+        _selectionGeneration++;
         _syncCoordinator?.CancelWatchLoop();
         IsWatching = false;
+        CancelSearchInFlight();
+        IsSearching = false;
+        SearchIsDegradedFallback = false;
+        SearchUsedModeLabel = null;
+        SearchNotice = null;
+        CancelGraphLoad(resetSnapshot: false);
+        ResetAiStatusState();
+
         _bridge.LockVault();
         if (!VaultConfigured || !PinConfigured)
         {
@@ -1098,6 +1912,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             PinConfigured = snapshot.PinConfigured;
         }
 
+        StripVaultNodesFromGraph();
         SelectedItemDetail = null;
         SelectedRevisions = [];
         DraftTitle = string.Empty;
@@ -1342,24 +2157,169 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     private void RefreshSearchHitsIfActive()
     {
-        var hits = QuerySearchHits(SearchQuery);
-        ReplaceCollection(SearchHits, hits);
-        OnPropertyChanged(nameof(SearchHits));
-    }
-
-    private IReadOnlyList<FfiSearchHit> QuerySearchHits(string query)
-    {
-        var trimmed = query.Trim();
+        var trimmed = SearchQuery.Trim();
         if (string.IsNullOrEmpty(trimmed) || IsVaultLockedScreenActive)
         {
-            return [];
+            CancelSearchInFlight();
+            IsSearching = false;
+            SearchIsDegradedFallback = false;
+            SearchUsedModeLabel = null;
+            SearchNotice = null;
+            ReplaceCollection(SearchHits, []);
+            OnPropertyChanged(nameof(SearchHits));
+            return;
         }
 
-        return _bridge.Search(trimmed, SelectedKindFilter, SelectedFolderId, 100, 0);
+        if (_searchMode == WorkspaceSearchMode.Local)
+        {
+            CancelSearchInFlight();
+            IsSearching = false;
+            var localHits = _bridge.Search(trimmed, SelectedKindFilter, SelectedFolderId, 100, 0)
+                .Select(WorkspaceSearchHit.FromLocal)
+                .ToList();
+            SearchIsDegradedFallback = false;
+            SearchUsedModeLabel = "local_fts";
+            SearchNotice = null;
+            ReplaceCollection(SearchHits, localHits);
+            OnPropertyChanged(nameof(SearchHits));
+            return;
+        }
+
+        _ = PerformSearchAsync(SearchQuery, _searchMode);
+    }
+
+    private void CancelSearchInFlight()
+    {
+        CancelAndDisposeCts(ref _searchCts);
+        _searchGeneration++;
+    }
+
+    private void ApplyLocalSearchFallback(
+        string trimmedQuery,
+        FfiItemKind? kind,
+        string? folderId,
+        string notice,
+        ulong generation)
+    {
+        try
+        {
+            var localHits = _bridge.Search(trimmedQuery, kind, folderId, 100, 0)
+                .Select(WorkspaceSearchHit.FromLocal)
+                .ToList();
+            if (_searchGeneration != generation || _disposed || IsVaultLockedScreenActive)
+            {
+                if (_searchGeneration == generation)
+                {
+                    IsSearching = false;
+                }
+                return;
+            }
+            ReplaceCollection(SearchHits, localHits);
+            SearchIsDegradedFallback = true;
+            SearchUsedModeLabel = "local_fts";
+            SearchNotice = notice;
+            IsSearching = false;
+            LastError = null;
+            OnPropertyChanged(nameof(SearchHits));
+        }
+        catch (Exception ex)
+        {
+            if (_searchGeneration == generation)
+            {
+                IsSearching = false;
+                LastError = ex.Message;
+            }
+        }
+    }
+
+    private async Task LoadLocalGraphFallbackAsync(
+        string? folderId,
+        string notice,
+        ulong generation,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var local = await _localGraphExecutor(folderId, false, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_graphGeneration != generation || _disposed || IsVaultLockedScreenActive)
+            {
+                if (_graphGeneration == generation)
+                {
+                    IsLoadingGraph = false;
+                }
+                return;
+            }
+
+            var stillUnlocked = VaultUnlocked && _bridge.IsVaultUnlocked();
+            GraphSnapshot = stillUnlocked ? local : StripVaultNodes(local);
+            GraphIsRemote = false;
+            GraphIncludesVault = false;
+            GraphNotice = notice;
+            IsLoadingGraph = false;
+        }
+        catch (OperationCanceledException)
+        {
+            if (_graphGeneration == generation)
+            {
+                IsLoadingGraph = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (cancellationToken.IsCancellationRequested || _graphGeneration != generation || _disposed || IsVaultLockedScreenActive)
+            {
+                if (_graphGeneration == generation)
+                {
+                    IsLoadingGraph = false;
+                }
+                return;
+            }
+            GraphError = ex.Message;
+            IsLoadingGraph = false;
+        }
+    }
+
+    private FfiGraphSnapshot StripVaultNodes(FfiGraphSnapshot snapshot)
+    {
+        var allowedNodes = snapshot.Nodes
+            .Where(node => !node.FromVault && !IsItemIdVaultIsolated(node.Id) && !_bridge.IsVaultFolder(node.FolderId))
+            .ToList();
+        var allowedIds = allowedNodes.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+        var allowedEdges = snapshot.Edges
+            .Where(edge => allowedIds.Contains(edge.Source) && allowedIds.Contains(edge.Target))
+            .ToList();
+        return new FfiGraphSnapshot(allowedNodes, allowedEdges);
+    }
+
+    private void StripVaultNodesFromGraph()
+    {
+        GraphIncludesVault = false;
+        GraphSnapshot = StripVaultNodes(GraphSnapshot);
+    }
+
+    private void ResetAiStatusState()
+    {
+        CancelAndDisposeCts(ref _aiStatusCts);
+        CancelAndDisposeCts(ref _aiReindexCts);
+        _aiStatusGeneration++;
+        _aiReindexGeneration++;
+        AiIndexStatus = null;
+        IsLoadingAiStatus = false;
+        IsReindexingAi = false;
+        AiStatusMessage = null;
+        AiStatusError = null;
     }
 
     private void ApplySelectedDetail(FfiItemDetail? detail, bool forceResetDraft)
     {
+        var previousId = _selectedItemDetail?.Item.Id;
+        var nextId = detail?.Item.Id;
+        if (!string.Equals(previousId, nextId, StringComparison.Ordinal))
+        {
+            _selectionGeneration++;
+            ResetAiStatusState();
+        }
         SelectedItemDetail = detail;
         if (detail is not null)
         {
@@ -1381,6 +2341,43 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 DraftContent = string.Empty;
                 HasUnsavedChanges = false;
                 ActiveConflict = null;
+            }
+        }
+    }
+
+    private static void CancelAndDisposeCts(ref CancellationTokenSource? slot)
+    {
+        var existing = Interlocked.Exchange(ref slot, null);
+        if (existing is null)
+        {
+            return;
+        }
+        try
+        {
+            existing.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        try
+        {
+            existing.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static void DisposeCtsIfOwned(ref CancellationTokenSource? slot, CancellationTokenSource owned)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref slot, null, owned), owned))
+        {
+            try
+            {
+                owned.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }
@@ -1417,6 +2414,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             return;
         }
         _disposed = true;
+        CancelSearchInFlight();
+        CancelGraphLoad(resetSnapshot: false);
+        ResetAiStatusState();
+        _selectionGeneration++;
         _syncCoordinator?.CancelWatchLoop();
         AttachSyncCoordinator(null);
         IsWatching = false;
@@ -1429,6 +2430,9 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             return;
         }
         _disposed = true;
+        CancelSearchInFlight();
+        CancelGraphLoad(resetSnapshot: false);
+        ResetAiStatusState();
         if (_syncCoordinator is not null)
         {
             await _syncCoordinator.StopWatchLoopAsync().ConfigureAwait(false);

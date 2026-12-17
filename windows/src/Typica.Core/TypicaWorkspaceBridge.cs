@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Typica.Core.Ffi;
+using Typica.Core.Security;
 
 namespace Typica.Core;
 
@@ -261,6 +262,169 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     {
         ThrowIfDisposed();
         return _workspace.Search(query, kind, folderId, limit, offset);
+    }
+
+    public bool IsVaultFolder(string? folderId)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrWhiteSpace(folderId))
+        {
+            return false;
+        }
+        return BuildVaultFolderIdSet().Contains(folderId);
+    }
+
+    public bool IsItemVaultProtected(FfiItem item)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(item);
+        return item.EncryptionMode == FfiEncryptionMode.E2eeV1
+            || item.DecryptionLocked
+            || IsVaultFolder(item.FolderId);
+    }
+
+    public bool IsItemIdVaultProtected(string? itemId)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            return false;
+        }
+        try
+        {
+            var detail = _workspace.GetItem(itemId);
+            return detail is not null && IsItemVaultProtected(detail.Item);
+        }
+        catch (FfiException.VaultLocked)
+        {
+            return true;
+        }
+        catch (FfiException.Auth)
+        {
+            return true;
+        }
+    }
+
+    public FfiRemoteSearchResult RemoteSearch(
+        string query,
+        FfiRemoteSearchMode mode = FfiRemoteSearchMode.Hybrid,
+        string? folderId = null,
+        FfiItemKind? kind = null,
+        uint limit = 50,
+        uint offset = 0)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        if (IsVaultFolder(folderId))
+        {
+            throw new VaultIsolationException("Privacy Vault folders are excluded from remote search.");
+        }
+
+        var vaultFolders = BuildVaultFolderIdSet();
+        var raw = _workspace.RemoteSearch(query, mode, folderId, kind, limit, offset);
+        var filtered = raw.Results
+            .Where(hit => !hit.FromVault
+                && !IsItemIdVaultProtected(hit.ItemId)
+                && (string.IsNullOrWhiteSpace(hit.FolderId) || !vaultFolders.Contains(hit.FolderId)))
+            .ToList();
+        var removedCount = (ulong)(raw.Results.Count - filtered.Count);
+        var adjustedTotal = raw.Total >= removedCount ? raw.Total - removedCount : (ulong)filtered.Count;
+        return raw with
+        {
+            Total = adjustedTotal,
+            Results = filtered
+        };
+    }
+
+    public Task<FfiRemoteSearchResult> RemoteSearchAsync(
+        string query,
+        FfiRemoteSearchMode mode = FfiRemoteSearchMode.Hybrid,
+        string? folderId = null,
+        FfiItemKind? kind = null,
+        uint limit = 50,
+        uint offset = 0,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => RemoteSearch(query, mode, folderId, kind, limit, offset), cancellationToken);
+    }
+
+    public FfiGraphSnapshot QueryGraph(string? folderId = null, bool includeVault = false)
+    {
+        ThrowIfDisposed();
+        var effectiveIncludeVault = includeVault && _workspace.IsVaultUnlocked();
+        if (!effectiveIncludeVault && IsVaultFolder(folderId))
+        {
+            return new FfiGraphSnapshot([], []);
+        }
+        var snapshot = _workspace.QueryGraph(folderId, effectiveIncludeVault);
+        return effectiveIncludeVault ? snapshot : StripVaultNodesFromSnapshot(snapshot);
+    }
+
+    public Task<FfiGraphSnapshot> QueryGraphAsync(
+        string? folderId = null,
+        bool includeVault = false,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => QueryGraph(folderId, includeVault), cancellationToken);
+    }
+
+    public FfiGraphSnapshot FetchRemoteGraph(string? folderId = null)
+    {
+        ThrowIfDisposed();
+        if (IsVaultFolder(folderId))
+        {
+            throw new VaultIsolationException("Privacy Vault folders are excluded from remote graph queries.");
+        }
+        var snapshot = _workspace.FetchRemoteGraph(folderId);
+        return StripVaultNodesFromSnapshot(snapshot);
+    }
+
+    public Task<FfiGraphSnapshot> FetchRemoteGraphAsync(
+        string? folderId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => FetchRemoteGraph(folderId), cancellationToken);
+    }
+
+    public FfiAiIndexStatusResult GetAiIndexStatus(string itemId)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
+        if (IsItemIdVaultProtected(itemId))
+        {
+            throw new VaultIsolationException("Encrypted Privacy Vault (e2ee_v1) items are excluded from AI indexing.");
+        }
+        return _workspace.GetAiIndexStatus(itemId);
+    }
+
+    public Task<FfiAiIndexStatusResult> GetAiIndexStatusAsync(
+        string itemId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => GetAiIndexStatus(itemId), cancellationToken);
+    }
+
+    public FfiAiReindexResult TriggerAiReindex(string itemId)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
+        if (IsItemIdVaultProtected(itemId))
+        {
+            throw new VaultIsolationException("Encrypted Privacy Vault (e2ee_v1) items are excluded from AI indexing.");
+        }
+        return _workspace.TriggerAiReindex(itemId);
+    }
+
+    public Task<FfiAiReindexResult> TriggerAiReindexAsync(
+        string itemId,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => TriggerAiReindex(itemId), cancellationToken);
     }
 
     public string RegisterLocalBlob(string mimeType, byte[] bytes, bool pinned = false)
@@ -726,7 +890,7 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return Path.Combine(PendingThumbnailsDirectory, $"{sha256}.json");
     }
 
-    private bool IsSha256VaultProtected(string sha256)
+    private HashSet<string> BuildVaultFolderIdSet()
     {
         var folders = _workspace.ListFolders(parentId: null, includeDeleted: true);
         var folderById = folders.ToDictionary(f => f.Id, StringComparer.Ordinal);
@@ -749,6 +913,27 @@ public sealed class TypicaWorkspaceBridge : IDisposable
                 current = f.ParentId;
             }
         }
+        return vaultFolderIds;
+    }
+
+    private FfiGraphSnapshot StripVaultNodesFromSnapshot(FfiGraphSnapshot snapshot)
+    {
+        var vaultFolders = BuildVaultFolderIdSet();
+        var allowedNodes = snapshot.Nodes
+            .Where(node => !node.FromVault
+                && !IsItemIdVaultProtected(node.Id)
+                && (string.IsNullOrWhiteSpace(node.FolderId) || !vaultFolders.Contains(node.FolderId)))
+            .ToList();
+        var allowedIds = allowedNodes.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+        var allowedEdges = snapshot.Edges
+            .Where(edge => allowedIds.Contains(edge.Source) && allowedIds.Contains(edge.Target))
+            .ToList();
+        return new FfiGraphSnapshot(allowedNodes, allowedEdges);
+    }
+
+    private bool IsSha256VaultProtected(string sha256)
+    {
+        var vaultFolderIds = BuildVaultFolderIdSet();
 
         const uint pageSize = 200;
         uint offset = 0;

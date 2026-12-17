@@ -185,11 +185,15 @@ public sealed partial class MainWindow
     {
         _activeSecurityCenterControl?.ClearSensitiveState();
         _activeShareControl?.Detach();
+        _activeGraphControl?.Detach();
+        _store.CancelGraphLoad(resetSnapshot: true);
         _securityCoordinator?.ClearLastCreatedRawToken();
         TryHideDialog(_activeSecurityCenterDialog);
         TryHideDialog(_activeShareDialog);
         TryHideDialog(_activeThemeStudioDialog);
+        TryHideDialog(_activeGraphDialog);
         TryHideDialog(_activeModalDialog);
+        _layout.CloseGraphDialog();
     }
 
     private static void TryHideDialog(ContentDialog? dialog)

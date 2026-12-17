@@ -68,6 +68,52 @@ public sealed record BlobThumbnailLoadResult(
     bool FromCache
 );
 
+public enum WorkspaceSearchMode
+{
+    Local,
+    Hybrid,
+    Semantic
+}
+
+public sealed record WorkspaceSearchHit(
+    string ItemId,
+    string Title,
+    FfiItemKind Kind,
+    string? FolderId,
+    string Snippet,
+    double Score,
+    bool FromVault,
+    bool IsRemote = false,
+    uint? FtsRank = null,
+    uint? VectorRank = null,
+    double? VectorScore = null,
+    IReadOnlyList<string>? Tags = null)
+{
+    public static WorkspaceSearchHit FromLocal(FfiSearchHit hit) => new(
+        ItemId: hit.ItemId,
+        Title: hit.Title,
+        Kind: hit.Kind,
+        FolderId: hit.FolderId,
+        Snippet: hit.Snippet,
+        Score: hit.Score,
+        FromVault: hit.FromVault,
+        IsRemote: false);
+
+    public static WorkspaceSearchHit FromRemote(FfiRemoteSearchHit hit) => new(
+        ItemId: hit.ItemId,
+        Title: hit.Title,
+        Kind: hit.Kind,
+        FolderId: hit.FolderId,
+        Snippet: hit.Snippet,
+        Score: hit.Score,
+        FromVault: hit.FromVault,
+        IsRemote: true,
+        FtsRank: hit.FtsRank,
+        VectorRank: hit.VectorRank,
+        VectorScore: hit.VectorScore,
+        Tags: hit.Tags);
+}
+
 public static class ItemDisplayHelpers
 {
     public static string GetDisplayTitle(FfiItem item)

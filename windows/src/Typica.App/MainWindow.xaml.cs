@@ -27,6 +27,11 @@ public sealed partial class MainWindow : Window
     private readonly IReadOnlyList<PaletteCommandEntry> _commandCatalog;
 
     private ContentDialog? _activeModalDialog;
+    private ContentDialog? _activeGraphDialog;
+    private KnowledgeGraphControl? _activeGraphControl;
+    private string? _lastAiInspectedItemId;
+    private bool _lastAiInspectedSyncConfigured;
+    private bool _wasInspectorVisibleForAi;
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
     private bool _dialogOpen;
@@ -64,6 +69,7 @@ public sealed partial class MainWindow : Window
         BacklinksRevisionsPanel.AttachCoordinator(_editorCoordinator);
 
         PopulateKindFilters();
+        PopulateSearchModes();
         RegisterKeyboardAccelerators();
 
         _store.SetUiDispatcher(DispatchToUiThread);
@@ -98,6 +104,23 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void PopulateSearchModes()
+    {
+        _isSyncingUi = true;
+        try
+        {
+            SearchModeCombo.Items.Clear();
+            SearchModeCombo.Items.Add(new SearchModeChoice(WorkspaceSearchMode.Local, "Local"));
+            SearchModeCombo.Items.Add(new SearchModeChoice(WorkspaceSearchMode.Hybrid, "Hybrid"));
+            SearchModeCombo.Items.Add(new SearchModeChoice(WorkspaceSearchMode.Semantic, "Semantic"));
+            SearchModeCombo.SelectedIndex = 0;
+        }
+        finally
+        {
+            _isSyncingUi = false;
+        }
+    }
+
     private void RegisterKeyboardAccelerators()
     {
         AddAccelerator(VirtualKey.K, VirtualKeyModifiers.Control, "nav.command_palette");
@@ -105,6 +128,7 @@ public sealed partial class MainWindow : Window
         AddAccelerator(VirtualKey.B, VirtualKeyModifiers.Control, "nav.toggle_sidebar");
         AddAccelerator(VirtualKey.I, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.toggle_inspector");
         AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.search");
+        AddAccelerator(VirtualKey.G, VirtualKeyModifiers.Control, "graph.open");
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control, "item.new");
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "item.quick_capture");
         AddAccelerator(VirtualKey.S, VirtualKeyModifiers.Control, "item.save");
@@ -271,9 +295,30 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (propertyName is nameof(WorkspaceStore.SearchHits) or nameof(WorkspaceStore.SearchQuery))
+        if (propertyName is nameof(WorkspaceStore.SearchHits)
+            or nameof(WorkspaceStore.SearchQuery)
+            or nameof(WorkspaceStore.SearchMode)
+            or nameof(WorkspaceStore.IsSearching)
+            or nameof(WorkspaceStore.SearchNotice)
+            or nameof(WorkspaceStore.SearchUsedModeLabel))
         {
             RefreshSearchListSafe();
+            return;
+        }
+
+        if (propertyName is nameof(WorkspaceStore.AiIndexStatus)
+            or nameof(WorkspaceStore.IsLoadingAiStatus)
+            or nameof(WorkspaceStore.IsReindexingAi)
+            or nameof(WorkspaceStore.AiStatusMessage)
+            or nameof(WorkspaceStore.AiStatusError))
+        {
+            RefreshAiInspectorSafe();
+            return;
+        }
+
+        if (propertyName == nameof(WorkspaceStore.LastError))
+        {
+            RefreshErrorBanner();
             return;
         }
 
@@ -287,6 +332,10 @@ public sealed partial class MainWindow : Window
             or nameof(WorkspaceLayoutState.Breakpoint))
         {
             ApplyLayoutVisibility();
+            if (e.PropertyName == nameof(WorkspaceLayoutState.IsInspectorVisible))
+            {
+                MaybeAutoRefreshAiStatus();
+            }
             return;
         }
 
@@ -311,6 +360,12 @@ public sealed partial class MainWindow : Window
         if (e.PropertyName == nameof(WorkspaceLayoutState.IsShareDialogOpen) && _layout.IsShareDialogOpen)
         {
             await ShowPublicShareDialogAsync();
+            return;
+        }
+
+        if (e.PropertyName == nameof(WorkspaceLayoutState.IsGraphDialogOpen) && _layout.IsGraphDialogOpen)
+        {
+            await ShowKnowledgeGraphDialogAsync();
         }
     }
 
@@ -351,10 +406,12 @@ public sealed partial class MainWindow : Window
             VaultLockedOverlay.Visibility = isVaultLocked ? Visibility.Visible : Visibility.Collapsed;
             WorkspaceContentGrid.Visibility = isLocked ? Visibility.Collapsed : Visibility.Visible;
             SearchBox.IsEnabled = !isLocked;
+            SearchModeCombo.IsEnabled = !isLocked;
             NewNoteButton.IsEnabled = !isLocked;
             QuickCaptureButton.IsEnabled = !isLocked;
             ImportFileButton.IsEnabled = !isLocked;
             NewFolderButton.IsEnabled = !isLocked;
+            GraphButton.IsEnabled = !isLocked;
             CommandPaletteButton.IsEnabled = !isAppLocked;
             WatchButton.IsEnabled = !isAppLocked
                 && !_store.IsWatching
@@ -449,17 +506,48 @@ public sealed partial class MainWindow : Window
 
     private void RefreshSearchList()
     {
+        SearchModeCombo.SelectedIndex = _store.SearchMode switch
+        {
+            WorkspaceSearchMode.Hybrid => 1,
+            WorkspaceSearchMode.Semantic => 2,
+            _ => 0
+        };
+        SearchBox.PlaceholderText = _store.SearchMode switch
+        {
+            WorkspaceSearchMode.Hybrid => "Search Hybrid (FTS5 + Semantic)...",
+            WorkspaceSearchMode.Semantic => "Search Semantic Vectors...",
+            _ => "Search Local FTS5 & Vault..."
+        };
+
         if (IsContentProtected)
         {
             SearchHitsListView.Items.Clear();
             ItemsListView.Visibility = Visibility.Collapsed;
             SearchHitsListView.Visibility = Visibility.Collapsed;
+            SearchNoticeText.Visibility = Visibility.Collapsed;
+            SearchNoticeText.Text = string.Empty;
             return;
         }
 
         var isSearching = !string.IsNullOrWhiteSpace(_store.SearchQuery);
         ItemsListView.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
         SearchHitsListView.Visibility = isSearching ? Visibility.Visible : Visibility.Collapsed;
+
+        if (_store.IsSearching)
+        {
+            SearchNoticeText.Text = "Searching remote index...";
+            SearchNoticeText.Visibility = Visibility.Visible;
+        }
+        else if (!string.IsNullOrWhiteSpace(_store.SearchNotice))
+        {
+            SearchNoticeText.Text = _store.SearchNotice;
+            SearchNoticeText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            SearchNoticeText.Text = string.Empty;
+            SearchNoticeText.Visibility = Visibility.Collapsed;
+        }
 
         SearchHitsListView.Items.Clear();
         foreach (var hit in _store.SearchHits)
@@ -488,8 +576,10 @@ public sealed partial class MainWindow : Window
             InspectorBacklinksText.Text = "Backlinks: 0";
             InspectorOutboxText.Text = "Outbox pending: --";
             ConflictInfoBar.IsOpen = false;
+            StatusErrorInfoBar.IsOpen = false;
             BacklinksRevisionsPanel.Clear();
             BacklinksRevisionsPanel.Visibility = Visibility.Collapsed;
+            RefreshAiInspector();
             return;
         }
 
@@ -537,6 +627,9 @@ public sealed partial class MainWindow : Window
         }
 
         InspectorOutboxText.Text = $"Outbox pending: {_store.OutboxPendingCount}";
+        RefreshAiInspector();
+        RefreshErrorBanner();
+        MaybeAutoRefreshAiStatus();
 
         if (_store.ActiveConflict is { } conflict)
         {
@@ -592,6 +685,30 @@ public sealed partial class MainWindow : Window
 
     private void OnNewFolderClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("folder.new");
+
+    private void OnGraphClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("graph.open");
+
+    private void OnAiReindexClick(object sender, RoutedEventArgs e)
+    {
+        if (!IsContentProtected && _store.SelectedItemDetail is { } detail)
+        {
+            _ = _store.TriggerAiReindexAsync(detail.Item.Id);
+        }
+    }
+
+    private void OnAiRefreshStatusClick(object sender, RoutedEventArgs e)
+    {
+        if (!IsContentProtected && _store.SelectedItemDetail is { } detail)
+        {
+            _ = _store.RefreshAiIndexStatusAsync(detail.Item.Id);
+        }
+    }
+
+    private void OnErrorInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        _store.ClearError();
+    }
 
     private void OnCommandPaletteClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("nav.command_palette");
@@ -782,6 +899,18 @@ public sealed partial class MainWindow : Window
         _store.PerformSearch(SearchBox.Text);
     }
 
+    private void OnSearchModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isSyncingUi)
+        {
+            return;
+        }
+        if (SearchModeCombo.SelectedItem is SearchModeChoice choice)
+        {
+            _store.SetSearchMode(choice.Mode);
+        }
+    }
+
     private void OnItemSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isSyncingUi)
@@ -798,7 +927,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnSearchHitSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void OnSearchHitSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_isSyncingUi)
         {
@@ -806,11 +935,186 @@ public sealed partial class MainWindow : Window
         }
         if (SearchHitsListView.SelectedItem is SearchHitRow row)
         {
-            var outcome = _editorCoordinator.SelectItem(row.Hit.ItemId);
+            await OpenSearchOrGraphItemAsync(row.Hit.ItemId);
+        }
+    }
+
+    private async Task<bool> OpenSearchOrGraphItemAsync(string itemId)
+    {
+        var outcome = await _editorCoordinator.SelectItemAsync(itemId);
+        if (outcome is SelectItemOutcome.AbortedConflict
+            or SelectItemOutcome.AbortedSaveError
+            or SelectItemOutcome.NotFound)
+        {
+            RefreshErrorBanner();
             if (outcome is SelectItemOutcome.AbortedConflict or SelectItemOutcome.AbortedSaveError)
             {
                 RefreshAllViews();
             }
+            return false;
+        }
+        return true;
+    }
+
+    private void RefreshErrorBanner()
+    {
+        if (!IsContentProtected && !string.IsNullOrWhiteSpace(_store.LastError))
+        {
+            StatusErrorInfoBar.Message = _store.LastError;
+            StatusErrorInfoBar.IsOpen = true;
+        }
+        else
+        {
+            StatusErrorInfoBar.IsOpen = false;
+        }
+    }
+
+    private void RefreshAiInspectorSafe()
+    {
+        _isSyncingUi = true;
+        try
+        {
+            RefreshAiInspector();
+        }
+        finally
+        {
+            _isSyncingUi = false;
+        }
+    }
+
+    private void RefreshAiInspector()
+    {
+        if (IsContentProtected || _store.SelectedItemDetail is not { } detail)
+        {
+            InspectorAiVaultBlockedText.Visibility = Visibility.Collapsed;
+            InspectorAiStatusText.Text = "Status: --";
+            InspectorAiStatusText.Visibility = Visibility.Visible;
+            InspectorAiReasonText.Text = string.Empty;
+            InspectorAiReasonText.Visibility = Visibility.Collapsed;
+            AiReindexButton.IsEnabled = false;
+            AiReindexButton.Content = "Reindex";
+            AiRefreshStatusButton.IsEnabled = false;
+            return;
+        }
+
+        if (_store.IsVaultProtectedItem(detail.Item))
+        {
+            InspectorAiVaultBlockedText.Visibility = Visibility.Visible;
+            InspectorAiStatusText.Visibility = Visibility.Collapsed;
+            InspectorAiReasonText.Text = string.Empty;
+            InspectorAiReasonText.Visibility = Visibility.Collapsed;
+            AiReindexButton.IsEnabled = false;
+            AiReindexButton.Content = "Reindex";
+            AiRefreshStatusButton.IsEnabled = false;
+            return;
+        }
+
+        InspectorAiVaultBlockedText.Visibility = Visibility.Collapsed;
+        InspectorAiStatusText.Visibility = Visibility.Visible;
+
+        if (_store.AiIndexStatus is { } status && string.Equals(status.ItemId, detail.Item.Id, StringComparison.Ordinal))
+        {
+            InspectorAiStatusText.Text = $"Status: {status.AiIndexStatus}";
+        }
+        else if (_store.IsLoadingAiStatus)
+        {
+            InspectorAiStatusText.Text = "Status: Checking...";
+        }
+        else if (!_store.IsSyncConfigured)
+        {
+            InspectorAiStatusText.Text = "Status: Sync not configured";
+        }
+        else
+        {
+            InspectorAiStatusText.Text = "Status: Unknown";
+        }
+
+        var detailText = !string.IsNullOrWhiteSpace(_store.AiStatusError)
+            ? _store.AiStatusError
+            : !string.IsNullOrWhiteSpace(_store.AiStatusMessage)
+                ? _store.AiStatusMessage
+                : _store.AiIndexStatus?.PolicyReason;
+        if (!string.IsNullOrWhiteSpace(detailText))
+        {
+            InspectorAiReasonText.Text = detailText;
+            InspectorAiReasonText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            InspectorAiReasonText.Text = string.Empty;
+            InspectorAiReasonText.Visibility = Visibility.Collapsed;
+        }
+
+        AiReindexButton.Content = _store.IsReindexingAi ? "Reindexing..." : "Reindex";
+        AiReindexButton.IsEnabled = _store.IsSyncConfigured && !_store.IsReindexingAi;
+        AiRefreshStatusButton.IsEnabled = _store.IsSyncConfigured && !_store.IsLoadingAiStatus;
+    }
+
+    private void MaybeAutoRefreshAiStatus()
+    {
+        if (IsContentProtected || !_layout.IsInspectorVisible || _store.SelectedItemDetail is not { } detail)
+        {
+            _wasInspectorVisibleForAi = false;
+            return;
+        }
+
+        if (_store.IsVaultProtectedItem(detail.Item))
+        {
+            _lastAiInspectedItemId = detail.Item.Id;
+            _lastAiInspectedSyncConfigured = _store.IsSyncConfigured;
+            _wasInspectorVisibleForAi = true;
+            return;
+        }
+
+        var itemChanged = !string.Equals(_lastAiInspectedItemId, detail.Item.Id, StringComparison.Ordinal);
+        var syncChanged = _lastAiInspectedSyncConfigured != _store.IsSyncConfigured;
+        var reopened = !_wasInspectorVisibleForAi;
+        _lastAiInspectedItemId = detail.Item.Id;
+        _lastAiInspectedSyncConfigured = _store.IsSyncConfigured;
+        _wasInspectorVisibleForAi = true;
+
+        if (itemChanged || syncChanged || reopened)
+        {
+            _ = _store.RefreshAiIndexStatusAsync(detail.Item.Id);
+        }
+    }
+
+    private async Task ShowKnowledgeGraphDialogAsync()
+    {
+        if (_dialogOpen || _isClosed || IsContentProtected || RootGrid.XamlRoot is null)
+        {
+            _layout.CloseGraphDialog();
+            return;
+        }
+
+        _dialogOpen = true;
+        KnowledgeGraphControl? control = null;
+        try
+        {
+            control = new KnowledgeGraphControl(_store);
+            var dialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = "Knowledge Graph",
+                Content = control,
+                CloseButtonText = "Close"
+            };
+            control.NodeOpenRequested += async (_, itemId) =>
+            {
+                TryHideDialog(dialog);
+                await OpenSearchOrGraphItemAsync(itemId);
+            };
+            _activeGraphControl = control;
+            _activeGraphDialog = dialog;
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            control?.Detach();
+            _activeGraphControl = null;
+            _activeGraphDialog = null;
+            _layout.CloseGraphDialog();
+            _dialogOpen = false;
         }
     }
 
@@ -1042,9 +1346,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private sealed record SearchHitRow(FfiSearchHit Hit)
+    private sealed record SearchModeChoice(WorkspaceSearchMode Mode, string Label)
     {
-        public override string ToString() => $"{Hit.Title} — {Hit.Snippet}";
+        public override string ToString() => Label;
+    }
+
+    private sealed record SearchHitRow(WorkspaceSearchHit Hit)
+    {
+        public override string ToString()
+        {
+            var prefix = Hit.IsRemote ? "[Remote] " : Hit.FromVault ? "[Vault] " : string.Empty;
+            var title = string.IsNullOrWhiteSpace(Hit.Title) ? "Untitled" : Hit.Title;
+            return $"{prefix}{title} — {Hit.Snippet}";
+        }
     }
 
     private sealed record CommandRow(PaletteCommandEntry Entry)
