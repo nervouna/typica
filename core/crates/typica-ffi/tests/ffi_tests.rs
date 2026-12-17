@@ -2813,6 +2813,8 @@ struct FfiMockState {
     requests: Vec<(String, String)>,
     ws_connections: usize,
     drop_next_ws: bool,
+    delta_page_limit: Option<usize>,
+    fail_delta_since_seq: Option<u64>,
 }
 
 impl FfiMockState {
@@ -2831,6 +2833,8 @@ impl FfiMockState {
             requests: Vec::new(),
             ws_connections: 0,
             drop_next_ws: false,
+            delta_page_limit: None,
+            fail_delta_since_seq: None,
         }
     }
 
@@ -3065,6 +3069,7 @@ async fn ffi_mock_handle_conn(
         401 => "Unauthorized",
         404 => "Not Found",
         422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
         _ => "Status",
     };
     let mut head = format!(
@@ -3104,16 +3109,28 @@ fn ffi_mock_dispatch(
                 .find_map(|p| p.strip_prefix("since_seq="))
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
+            if g.fail_delta_since_seq == Some(since_seq) {
+                return FfiMockResponse::json(500, &json!({ "error": "Injected delta failure" }));
+            }
             let mut entries = Vec::new();
             let mut items = Vec::new();
             let mut tags = Vec::new();
             let mut seen_items = HashSet::new();
             let mut seen_tags = HashSet::new();
+            let mut has_more = false;
+            let mut page_latest_seq = g.seq;
             for entry in &g.sync_log {
                 let seq = entry["seq"].as_u64().unwrap_or(0);
                 if seq <= since_seq {
                     continue;
                 }
+                if g.delta_page_limit
+                    .is_some_and(|limit| entries.len() >= limit)
+                {
+                    has_more = true;
+                    break;
+                }
+                page_latest_seq = seq;
                 entries.push(entry.clone());
                 let etype = entry["entity_type"].as_str().unwrap_or("");
                 let eid = entry["entity_id"].as_str().unwrap_or("").to_owned();
@@ -3129,12 +3146,15 @@ fn ffi_mock_dispatch(
                     tags.push(tag.clone());
                 }
             }
+            if !has_more {
+                page_latest_seq = g.seq;
+            }
             FfiMockResponse::json(
                 200,
                 &json!({
                     "since_seq": since_seq,
-                    "latest_seq": g.seq,
-                    "has_more": false,
+                    "latest_seq": page_latest_seq,
+                    "has_more": has_more,
                     "entries": entries,
                     "entities": {
                         "items": items,
@@ -3969,6 +3989,226 @@ fn ffi_watch_sync_once_handles_ws_events_pushes_reconnects_and_refreshes_vault_i
         .expect("watch_sync_once timeout");
     assert_eq!(report_timeout.events_received, 0);
     assert_eq!(report_timeout.stop_reason, "timeout");
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_watch_sync_once_refreshes_vault_index_after_partially_failed_multipage_pull() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("watch_partial.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws = TypicaWorkspace::open(db_path, blobs_dir, 16 * 1024 * 1024).expect("open workspace");
+
+    let setup = ws
+        .setup_vault("watch-partial-pass".to_string())
+        .expect("setup vault");
+    let vmk = typica_crypto::derive_vault_master_key("watch-partial-pass", &setup.vault_kdf_salt)
+        .expect("derive vmk");
+
+    let server = FfiMockServer::start("pat_test");
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-watch-partial".to_string()),
+    })
+    .expect("configure sync");
+
+    let enc0 = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "watch-partial-initial",
+        "Initial Pull Secret",
+        Some("InitialPullToken000"),
+    )
+    .expect("encrypt item 0");
+    let enc1 = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "watch-partial-page1",
+        "Partial Page 1 Secret",
+        Some("PartialPageVaultToken888"),
+    )
+    .expect("encrypt item 1");
+    let enc2 = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "watch-partial-page2",
+        "Partial Page 2 Secret",
+        Some("FailedPageVaultToken999"),
+    )
+    .expect("encrypt item 2");
+
+    {
+        let mut g = server.state.lock().unwrap();
+        let seq0 = g.next_seq();
+        g.items.insert(
+            "watch-partial-initial".to_owned(),
+            json!({
+                "id": "watch-partial-initial",
+                "kind": "markdown",
+                "mime_type": "text/markdown",
+                "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                "content_inline": enc0.content_inline,
+                "folder_id": null,
+                "encryption_mode": "e2ee_v1",
+                "encryption_meta": enc0.encryption_meta,
+                "ai_index_status": "disabled",
+                "pinned": false,
+                "revision": 1,
+                "created_at": 1_000,
+                "updated_at": 1_000,
+                "deleted_at": null,
+                "tags": [],
+                "backlinks": [],
+                "outgoing_links": []
+            }),
+        );
+        g.sync_log.push(json!({
+            "seq": seq0,
+            "entity_type": "item",
+            "entity_id": "watch-partial-initial",
+            "op": "upsert",
+            "payload": null,
+            "created_at": 1_000
+        }));
+    }
+
+    let ws_bg = Arc::clone(&ws);
+    let state_ref = Arc::clone(&server.state);
+    let ws_tx = server.ws_tx.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let initial_indexed = ws_bg
+                .search("InitialPullToken000".to_string(), None, None, 10, 0)
+                .map(|hits| hits.len() == 1)
+                .unwrap_or(false);
+            if initial_indexed && state_ref.lock().unwrap().ws_connections >= 1 {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let seq1 = {
+            let mut g = state_ref.lock().unwrap();
+            let seq1 = g.next_seq();
+            g.items.insert(
+                "watch-partial-page1".to_owned(),
+                json!({
+                    "id": "watch-partial-page1",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                    "content_inline": enc1.content_inline,
+                    "folder_id": null,
+                    "encryption_mode": "e2ee_v1",
+                    "encryption_meta": enc1.encryption_meta,
+                    "ai_index_status": "disabled",
+                    "pinned": false,
+                    "revision": 1,
+                    "created_at": 2_000,
+                    "updated_at": 2_000,
+                    "deleted_at": null,
+                    "tags": [],
+                    "backlinks": [],
+                    "outgoing_links": []
+                }),
+            );
+            g.sync_log.push(json!({
+                "seq": seq1,
+                "entity_type": "item",
+                "entity_id": "watch-partial-page1",
+                "op": "upsert",
+                "payload": null,
+                "created_at": 2_000
+            }));
+            let seq2 = g.next_seq();
+            g.items.insert(
+                "watch-partial-page2".to_owned(),
+                json!({
+                    "id": "watch-partial-page2",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "title": ENCRYPTED_TITLE_PLACEHOLDER,
+                    "content_inline": enc2.content_inline,
+                    "folder_id": null,
+                    "encryption_mode": "e2ee_v1",
+                    "encryption_meta": enc2.encryption_meta,
+                    "ai_index_status": "disabled",
+                    "pinned": false,
+                    "revision": 1,
+                    "created_at": 3_000,
+                    "updated_at": 3_000,
+                    "deleted_at": null,
+                    "tags": [],
+                    "backlinks": [],
+                    "outgoing_links": []
+                }),
+            );
+            g.sync_log.push(json!({
+                "seq": seq2,
+                "entity_type": "item",
+                "entity_id": "watch-partial-page2",
+                "op": "upsert",
+                "payload": null,
+                "created_at": 3_000
+            }));
+            g.delta_page_limit = Some(1);
+            g.fail_delta_since_seq = Some(seq1);
+            seq1
+        };
+
+        let msg = json!({
+            "seq": seq1,
+            "entity_type": "item",
+            "entity_id": "watch-partial-page1",
+            "op": "upsert"
+        })
+        .to_string();
+        let _ = ws_tx.send(FfiWsMessage(msg));
+    });
+
+    let report = ws
+        .watch_sync_once(Some(1), Some(5), true)
+        .expect("watch_sync_once partial pull");
+    assert_eq!(report.events_received, 1);
+    assert_eq!(report.pulls_run, 1);
+    assert_eq!(report.last_synced_seq, 2);
+    assert_eq!(report.stop_reason, "max_events");
+
+    let initial_hits = ws
+        .search("InitialPullToken000".to_string(), None, None, 10, 0)
+        .expect("search initial item");
+    assert_eq!(initial_hits.len(), 1);
+    assert_eq!(initial_hits[0].item_id, "watch-partial-initial");
+
+    let partial_hits = ws
+        .search("PartialPageVaultToken888".to_string(), None, None, 10, 0)
+        .expect("search partially applied page 1 item");
+    assert_eq!(partial_hits.len(), 1);
+    assert_eq!(partial_hits[0].item_id, "watch-partial-page1");
+
+    let failed_hits = ws
+        .search("FailedPageVaultToken999".to_string(), None, None, 10, 0)
+        .expect("search unapplied page 2 item");
+    assert_eq!(failed_hits.len(), 0);
+
+    server.state.lock().unwrap().fail_delta_since_seq = None;
+    let recovered = ws.pull_now().expect("pull remaining page 2");
+    assert_eq!(recovered.last_synced_seq, 3);
+    let recovered_hits = ws
+        .search("FailedPageVaultToken999".to_string(), None, None, 10, 0)
+        .expect("search page 2 item after recovery");
+    assert_eq!(recovered_hits.len(), 1);
+    assert_eq!(recovered_hits[0].item_id, "watch-partial-page2");
 
     server.shutdown();
 }

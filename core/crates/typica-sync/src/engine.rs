@@ -316,6 +316,9 @@ impl SyncEngine {
                     on_notification(&note);
                     report.reconnect_count = report.reconnect_count.saturating_add(1);
                 }
+                SyncNotification::Error { .. } => {
+                    on_notification(&note);
+                }
                 _ => {}
             }
         }

@@ -1704,34 +1704,42 @@ impl TypicaWorkspace {
             timeout,
         };
         let mut pushes_run: u64 = 0;
-        let mut mutated_items_or_tags = false;
+        let mut last_refreshed_seq = initial_seq;
+        let mut needs_refresh = false;
         let mut refresh_err: Option<FfiError> = None;
 
-        let rep =
+        let rep = {
+            let mut try_refresh = || {
+                needs_refresh = true;
+                if refresh_err.is_none() {
+                    match self.refresh_vault_index_if_unlocked() {
+                        Ok(()) => {
+                            needs_refresh = false;
+                            if let Ok(seq) = self.storage.last_synced_seq() {
+                                last_refreshed_seq = last_refreshed_seq.max(seq);
+                            }
+                        }
+                        Err(err) => refresh_err = Some(err),
+                    }
+                }
+            };
             match self
                 .runtime
                 .block_on(
                     engine.watch_with_callback(options, shutdown_rx, |note| match note {
                         SyncNotification::DeltaSynced(delta) => {
                             if Self::pull_mutated_items_or_tags(delta) {
-                                mutated_items_or_tags = true;
-                                if refresh_err.is_none()
-                                    && let Err(err) = self.refresh_vault_index_if_unlocked()
-                                {
-                                    refresh_err = Some(err);
-                                }
+                                try_refresh();
                             }
                         }
                         SyncNotification::OutboxPushed(push) => {
                             pushes_run = pushes_run.saturating_add(1);
                             if push.applied_count > 0 || push.conflict_count > 0 {
-                                mutated_items_or_tags = true;
-                                if refresh_err.is_none()
-                                    && let Err(err) = self.refresh_vault_index_if_unlocked()
-                                {
-                                    refresh_err = Some(err);
-                                }
+                                try_refresh();
                             }
+                        }
+                        SyncNotification::Error { .. } => {
+                            try_refresh();
                         }
                         _ => {}
                     }),
@@ -1741,15 +1749,13 @@ impl TypicaWorkspace {
                     let _ = self.refresh_vault_index_if_unlocked();
                     return Err(err.into());
                 }
-            };
+            }
+        };
 
         if let Some(err) = refresh_err {
             return Err(err);
         }
-        if !mutated_items_or_tags
-            && rep.deltas_pulled == 0
-            && self.storage.last_synced_seq()? != initial_seq
-        {
+        if needs_refresh || self.storage.last_synced_seq()? != last_refreshed_seq {
             self.refresh_vault_index_if_unlocked()?;
         }
 
