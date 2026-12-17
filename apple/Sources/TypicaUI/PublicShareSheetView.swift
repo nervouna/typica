@@ -62,7 +62,8 @@ public final class PublicShareSheetModel {
     public private(set) var activeShares: [PublicShareRecord] = []
     public private(set) var isLoading: Bool = false
     public private(set) var isSubmitting: Bool = false
-    public private(set) var isRevokingSlug: String?
+    public private(set) var revokingSlugs: Set<String> = []
+    public var isRevokingSlug: String? { revokingSlugs.sorted().first }
     public var customSlug: String = ""
     public var password: String = ""
     public var expiryPreset: ShareExpiryPreset = .never
@@ -76,7 +77,7 @@ public final class PublicShareSheetModel {
     private var itemEpoch: UInt64 = 0
     private var loadGeneration: UInt64 = 0
     private var submitGeneration: UInt64 = 0
-    private var revokeGeneration: UInt64 = 0
+    private var revokeGenerationsBySlug: [String: UInt64] = [:]
 
     public init(pasteboard: any SharePasteboardWriting = SystemSharePasteboardWriter()) {
         self.pasteboard = pasteboard
@@ -86,12 +87,12 @@ public final class PublicShareSheetModel {
         itemEpoch &+= 1
         loadGeneration &+= 1
         submitGeneration &+= 1
-        revokeGeneration &+= 1
+        revokeGenerationsBySlug.removeAll()
         activeItemId = nil
         activeShares = []
         isLoading = false
         isSubmitting = false
-        isRevokingSlug = nil
+        revokingSlugs.removeAll()
         statusMessage = nil
         errorMessage = nil
         lastCopiedShareURL = nil
@@ -245,6 +246,7 @@ public final class PublicShareSheetModel {
                 return nil
             }
             loadGeneration &+= 1
+            isLoading = false
             activeShares.removeAll { $0.slug == created.slug }
             activeShares.insert(created, at: 0)
             customSlug = ""
@@ -268,7 +270,6 @@ public final class PublicShareSheetModel {
 
     @discardableResult
     public func revokeShare(slug: String, authStore: TypicaAuthStore) async -> Bool {
-        revokeGeneration &+= 1
         statusMessage = nil
         errorMessage = nil
 
@@ -282,12 +283,13 @@ public final class PublicShareSheetModel {
 
         let capturedItemId = activeItemId
         let capturedEpoch = itemEpoch
-        let capturedRevokeGeneration = revokeGeneration
+        let capturedSlugGeneration = (revokeGenerationsBySlug[slug] ?? 0) &+ 1
+        revokeGenerationsBySlug[slug] = capturedSlugGeneration
 
-        isRevokingSlug = slug
+        revokingSlugs.insert(slug)
         defer {
-            if itemEpoch == capturedEpoch && revokeGeneration == capturedRevokeGeneration {
-                isRevokingSlug = nil
+            if itemEpoch == capturedEpoch && revokeGenerationsBySlug[slug] == capturedSlugGeneration {
+                revokingSlugs.remove(slug)
             }
         }
 
@@ -301,11 +303,13 @@ public final class PublicShareSheetModel {
             guard isCurrentRevoke(
                 itemId: capturedItemId,
                 epoch: capturedEpoch,
-                generation: capturedRevokeGeneration
+                slug: slug,
+                generation: capturedSlugGeneration
             ), !Task.isCancelled else {
                 return false
             }
             loadGeneration &+= 1
+            isLoading = false
             activeShares.removeAll { $0.slug == slug }
             statusMessage = "Revoked share link \(slug)."
             return true
@@ -315,7 +319,8 @@ public final class PublicShareSheetModel {
             guard isCurrentRevoke(
                 itemId: capturedItemId,
                 epoch: capturedEpoch,
-                generation: capturedRevokeGeneration
+                slug: slug,
+                generation: capturedSlugGeneration
             ), !Task.isCancelled else {
                 return false
             }
@@ -349,11 +354,11 @@ public final class PublicShareSheetModel {
                 itemEpoch &+= 1
                 loadGeneration &+= 1
                 submitGeneration &+= 1
-                revokeGeneration &+= 1
+                revokeGenerationsBySlug.removeAll()
                 activeShares = []
                 isLoading = false
                 isSubmitting = false
-                isRevokingSlug = nil
+                revokingSlugs.removeAll()
                 statusMessage = nil
                 errorMessage = nil
                 lastCopiedShareURL = nil
@@ -376,8 +381,13 @@ public final class PublicShareSheetModel {
         activeItemId == itemId && itemEpoch == epoch && submitGeneration == generation
     }
 
-    private func isCurrentRevoke(itemId: String?, epoch: UInt64, generation: UInt64) -> Bool {
-        activeItemId == itemId && itemEpoch == epoch && revokeGeneration == generation
+    private func isCurrentRevoke(
+        itemId: String?,
+        epoch: UInt64,
+        slug: String,
+        generation: UInt64
+    ) -> Bool {
+        activeItemId == itemId && itemEpoch == epoch && revokeGenerationsBySlug[slug] == generation
     }
 
     private func prepareItemForShare(
@@ -753,7 +763,7 @@ public struct PublicShareSheetView: View {
                         await model.revokeShare(slug: share.slug, authStore: authStore)
                     }
                 } label: {
-                    if model.isRevokingSlug == share.slug {
+                    if model.revokingSlugs.contains(share.slug) {
                         ProgressView()
                             .controlSize(.small)
                     } else {
@@ -761,7 +771,7 @@ public struct PublicShareSheetView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .disabled(model.isRevokingSlug == share.slug)
+                .disabled(model.revokingSlugs.contains(share.slug))
             }
         }
         .padding(10)
