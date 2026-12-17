@@ -6,7 +6,9 @@ import io.damao.typica.auth.PinRateLimitStore
 import io.damao.typica.share.EndpointValidator
 import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
+import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiFolder
+import uniffi.typica_ffi.FfiGraphSnapshot
 import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemCreate
 import uniffi.typica_ffi.FfiItemDetail
@@ -14,6 +16,9 @@ import uniffi.typica_ffi.FfiItemFilter
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiItemPatch
 import uniffi.typica_ffi.FfiKeymapMode
+import uniffi.typica_ffi.FfiRemoteSearchHit
+import uniffi.typica_ffi.FfiRemoteSearchMode
+import uniffi.typica_ffi.FfiRemoteSearchResult
 import uniffi.typica_ffi.FfiResolvedTheme
 import uniffi.typica_ffi.FfiSearchHit
 import uniffi.typica_ffi.FfiSyncConfig
@@ -441,6 +446,380 @@ class TypicaRepository(
             pageOffset += batchSize
         }
         return matches
+    }
+
+    fun isVaultFolder(folderId: String?): Boolean {
+        val trimmed = folderId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val foldersById = runCatching { workspace.listFolders(null, true) }
+            .getOrDefault(emptyList())
+            .associateBy { it.id }
+        val visited = mutableSetOf<String>()
+        var currentId: String? = trimmed
+        while (currentId != null && visited.add(currentId)) {
+            val folder = foldersById[currentId] ?: break
+            if (folder.isVault) {
+                return true
+            }
+            currentId = folder.parentId
+        }
+        return false
+    }
+
+    fun isItemVaultIsolated(itemId: String): Boolean {
+        val trimmed = itemId.trim()
+        if (trimmed.isEmpty()) {
+            return false
+        }
+        val detail = runCatching { workspace.getItem(trimmed) }.getOrNull() ?: return false
+        return detail.item.encryptionMode == FfiEncryptionMode.E2EE_V1 || isVaultFolder(detail.item.folderId)
+    }
+
+    fun remoteSearch(
+        query: String,
+        mode: FfiRemoteSearchMode = FfiRemoteSearchMode.HYBRID,
+        folderId: String? = null,
+        kind: FfiItemKind? = null,
+        tagName: String? = null,
+        pinnedOnly: Boolean = false,
+        limit: UInt = 50u,
+        offset: UInt = 0u,
+    ): FfiRemoteSearchResult {
+        if (isVaultFolder(folderId)) {
+            throw VaultIsolationException("Privacy Vault folders are excluded from remote search")
+        }
+        val targetLimit = limit.toInt().coerceIn(1, 100)
+        if (tagName == null && !pinnedOnly) {
+            val raw = workspace.remoteSearch(query, mode, folderId, kind, targetLimit.toUInt(), offset)
+            val filtered = filterRemoteSearchHits(raw.results)
+            return raw.copy(
+                results = filtered,
+                total = if (filtered.size == raw.results.size) raw.total else filtered.size.toULong(),
+            )
+        }
+        val matches = mutableListOf<FfiRemoteSearchHit>()
+        var pageOffset = offset
+        var template: FfiRemoteSearchResult? = null
+        val seenIds = mutableSetOf<String>()
+        val batchSize = 100u
+        for (pageIndex in 0 until 5) {
+            val page = workspace.remoteSearch(query, mode, folderId, kind, batchSize, pageOffset)
+            if (template == null) {
+                template = page
+            }
+            val safeHits = filterRemoteSearchHits(page.results)
+            for (hit in safeHits) {
+                if (!seenIds.add(hit.itemId)) {
+                    continue
+                }
+                if (tagName != null && !hit.tags.contains(tagName)) {
+                    continue
+                }
+                if (pinnedOnly) {
+                    val detail = runCatching { workspace.getItem(hit.itemId) }.getOrNull()
+                    if (detail?.item?.pinned != true) {
+                        continue
+                    }
+                }
+                matches.add(hit)
+                if (matches.size >= targetLimit) {
+                    break
+                }
+            }
+            if (matches.size >= targetLimit || page.results.size < batchSize.toInt()) {
+                break
+            }
+            pageOffset += page.results.size.toUInt()
+        }
+        val base = template ?: return FfiRemoteSearchResult(
+            query = query,
+            modeRequested = mode,
+            modeUsed = "hybrid",
+            degraded = false,
+            total = 0uL,
+            limit = targetLimit.toUInt(),
+            offset = offset,
+            results = emptyList(),
+        )
+        return base.copy(
+            total = matches.size.toULong(),
+            limit = targetLimit.toUInt(),
+            offset = offset,
+            results = matches,
+        )
+    }
+
+    fun searchWithMode(
+        query: String,
+        mode: SearchMode,
+        kind: FfiItemKind? = null,
+        folderId: String? = null,
+        tagName: String? = null,
+        pinnedOnly: Boolean = false,
+        limit: UInt = 50u,
+        offset: UInt = 0u,
+    ): WorkspaceSearchResult {
+        if (mode == SearchMode.LOCAL) {
+            val localHits = search(
+                query = query,
+                kind = kind,
+                folderId = folderId,
+                tagName = tagName,
+                pinnedOnly = pinnedOnly,
+                limit = limit,
+                offset = offset,
+            )
+            return WorkspaceSearchResult(
+                modeRequested = mode,
+                modeUsed = "local_fts5",
+                hits = localHits,
+                total = localHits.size.toULong(),
+            )
+        }
+        if (isVaultFolder(folderId)) {
+            val localHits = search(
+                query = query,
+                kind = kind,
+                folderId = folderId,
+                tagName = tagName,
+                pinnedOnly = pinnedOnly,
+                limit = limit,
+                offset = offset,
+            )
+            return WorkspaceSearchResult(
+                modeRequested = mode,
+                modeUsed = "local_vault_fts5",
+                hits = localHits,
+                total = localHits.size.toULong(),
+                degraded = true,
+                fellBackToLocal = true,
+                fallbackReason = "Privacy Vault folders are excluded from cloud AI search; using local search.",
+            )
+        }
+        val remoteMode = when (mode) {
+            SearchMode.HYBRID -> FfiRemoteSearchMode.HYBRID
+            SearchMode.SEMANTIC -> FfiRemoteSearchMode.SEMANTIC
+            SearchMode.LOCAL -> FfiRemoteSearchMode.FTS
+        }
+        return try {
+            val remote = remoteSearch(
+                query = query,
+                mode = remoteMode,
+                folderId = folderId,
+                kind = kind,
+                tagName = tagName,
+                pinnedOnly = pinnedOnly,
+                limit = limit,
+                offset = offset,
+            )
+            val mappedHits = remote.results.map { hit ->
+                FfiSearchHit(
+                    itemId = hit.itemId,
+                    title = hit.title,
+                    kind = hit.kind,
+                    folderId = hit.folderId,
+                    snippet = hit.snippet,
+                    score = hit.score,
+                    fromVault = false,
+                )
+            }
+            WorkspaceSearchResult(
+                modeRequested = mode,
+                modeUsed = remote.modeUsed,
+                hits = mappedHits,
+                remoteHitsByItemId = remote.results.associateBy { it.itemId },
+                total = remote.total,
+                degraded = remote.degraded,
+                fellBackToLocal = false,
+            )
+        } catch (err: Throwable) {
+            val localHits = search(
+                query = query,
+                kind = kind,
+                folderId = folderId,
+                tagName = tagName,
+                pinnedOnly = pinnedOnly,
+                limit = limit,
+                offset = offset,
+            )
+            WorkspaceSearchResult(
+                modeRequested = mode,
+                modeUsed = "local_fts5_fallback",
+                hits = localHits,
+                total = localHits.size.toULong(),
+                degraded = true,
+                fellBackToLocal = true,
+                fallbackReason = err.message ?: "Remote search unavailable; using offline local FTS5 search.",
+            )
+        }
+    }
+
+    fun queryGraph(
+        folderId: String? = null,
+        includeVault: Boolean = false,
+    ): FfiGraphSnapshot {
+        val allowVault = includeVault && isVaultUnlocked()
+        val raw = workspace.queryGraph(folderId, allowVault)
+        return sanitizeGraphSnapshot(raw, allowVault = allowVault)
+    }
+
+    fun fetchRemoteGraph(folderId: String? = null): FfiGraphSnapshot {
+        if (isVaultFolder(folderId)) {
+            throw VaultIsolationException("Privacy Vault folders are excluded from remote graph")
+        }
+        val raw = workspace.fetchRemoteGraph(folderId)
+        return sanitizeGraphSnapshot(raw, allowVault = false)
+    }
+
+    fun loadGraph(
+        folderId: String? = null,
+        source: GraphSource = GraphSource.LOCAL,
+        includeVault: Boolean = false,
+    ): GraphLoadResult {
+        if (source == GraphSource.LOCAL) {
+            return GraphLoadResult(
+                snapshot = queryGraph(folderId = folderId, includeVault = includeVault),
+                isRemote = false,
+            )
+        }
+        if (isVaultFolder(folderId)) {
+            return GraphLoadResult(
+                snapshot = queryGraph(folderId = folderId, includeVault = false),
+                isRemote = false,
+                fellBackToLocal = true,
+                fallbackReason = "Privacy Vault folders are excluded from remote graph.",
+            )
+        }
+        return try {
+            GraphLoadResult(
+                snapshot = fetchRemoteGraph(folderId = folderId),
+                isRemote = true,
+            )
+        } catch (err: Throwable) {
+            GraphLoadResult(
+                snapshot = queryGraph(folderId = folderId, includeVault = false),
+                isRemote = false,
+                fellBackToLocal = true,
+                fallbackReason = err.message ?: "Remote graph unavailable; showing local SQLite graph.",
+            )
+        }
+    }
+
+    fun getAiIndexStatus(itemId: String): AiIndexStatusLoadResult {
+        val trimmed = itemId.trim()
+        if (trimmed.isEmpty()) {
+            return AiIndexStatusLoadResult(
+                status = null,
+                excludedByVault = false,
+                offlineFallback = false,
+                message = "Item ID must not be empty.",
+            )
+        }
+        if (isItemVaultIsolated(trimmed)) {
+            return AiIndexStatusLoadResult(
+                status = null,
+                excludedByVault = true,
+                offlineFallback = false,
+                message = "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing.",
+            )
+        }
+        return try {
+            val status = workspace.getAiIndexStatus(trimmed)
+            AiIndexStatusLoadResult(
+                status = status,
+                excludedByVault = false,
+                offlineFallback = false,
+            )
+        } catch (err: Throwable) {
+            val msg = err.message.orEmpty()
+            if (msg.contains("vault", ignoreCase = true) || msg.contains("e2ee_v1", ignoreCase = true)) {
+                AiIndexStatusLoadResult(
+                    status = null,
+                    excludedByVault = true,
+                    offlineFallback = false,
+                    message = msg,
+                )
+            } else {
+                AiIndexStatusLoadResult(
+                    status = null,
+                    excludedByVault = false,
+                    offlineFallback = true,
+                    message = msg.ifBlank { "Offline: AI index status unavailable." },
+                )
+            }
+        }
+    }
+
+    fun triggerAiReindex(itemId: String): AiReindexActionResult {
+        val trimmed = itemId.trim()
+        if (trimmed.isEmpty()) {
+            return AiReindexActionResult(
+                result = null,
+                excludedByVault = false,
+                offlineFallback = false,
+                message = "Item ID must not be empty.",
+            )
+        }
+        if (isItemVaultIsolated(trimmed)) {
+            return AiReindexActionResult(
+                result = null,
+                excludedByVault = true,
+                offlineFallback = false,
+                message = "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing.",
+            )
+        }
+        return try {
+            val res = workspace.triggerAiReindex(trimmed)
+            AiReindexActionResult(
+                result = res,
+                excludedByVault = false,
+                offlineFallback = false,
+                message = res.reason,
+            )
+        } catch (err: Throwable) {
+            val msg = err.message.orEmpty()
+            if (msg.contains("vault", ignoreCase = true) || msg.contains("e2ee_v1", ignoreCase = true)) {
+                AiReindexActionResult(
+                    result = null,
+                    excludedByVault = true,
+                    offlineFallback = false,
+                    message = msg,
+                )
+            } else {
+                AiReindexActionResult(
+                    result = null,
+                    excludedByVault = false,
+                    offlineFallback = true,
+                    message = msg.ifBlank { "Offline: AI reindex requires sync connection." },
+                )
+            }
+        }
+    }
+
+    private fun filterRemoteSearchHits(hits: List<FfiRemoteSearchHit>): List<FfiRemoteSearchHit> {
+        return hits.filter { hit ->
+            !hit.fromVault &&
+                !isVaultFolder(hit.folderId) &&
+                !isItemVaultIsolated(hit.itemId)
+        }
+    }
+
+    private fun sanitizeGraphSnapshot(
+        snapshot: FfiGraphSnapshot,
+        allowVault: Boolean,
+    ): FfiGraphSnapshot {
+        if (allowVault) {
+            val keptIds = snapshot.nodes.mapTo(mutableSetOf()) { it.id }
+            val validEdges = snapshot.edges.filter { it.source in keptIds && it.target in keptIds }
+            return FfiGraphSnapshot(nodes = snapshot.nodes, edges = validEdges)
+        }
+        val safeNodes = snapshot.nodes.filter { node ->
+            !node.fromVault &&
+                !isVaultFolder(node.folderId) &&
+                !isItemVaultIsolated(node.id)
+        }
+        val keptIds = safeNodes.mapTo(mutableSetOf()) { it.id }
+        val safeEdges = snapshot.edges.filter { it.source in keptIds && it.target in keptIds }
+        return FfiGraphSnapshot(nodes = safeNodes, edges = safeEdges)
     }
 
     fun outboxPendingCount(): ULong {

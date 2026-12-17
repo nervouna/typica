@@ -21,6 +21,7 @@ enum class CompactRoute {
     FOLDERS,
     ITEM_LIST,
     EDITOR,
+    GRAPH,
 }
 
 enum class WidthSizeBucket {
