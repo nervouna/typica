@@ -110,7 +110,9 @@ public final class TypicaWorkspaceStore {
     private var graphGeneration: UInt64 = 0
     private var aiStatusGeneration: UInt64 = 0
     private var aiReindexGeneration: UInt64 = 0
-    private var aiGlobalPolicyGeneration: UInt64 = 0
+    private var aiGlobalPolicyReadGeneration: UInt64 = 0
+    private var aiGlobalPolicyWriteGeneration: UInt64 = 0
+    private var aiGlobalPolicyWriteStateVersion: UInt64 = 0
     private var configGeneration: UInt64 = 0
     private var syncEndpointGeneration: UInt64 = 0
     private var configuredSyncEndpoint: String?
@@ -1106,12 +1108,15 @@ public final class TypicaWorkspaceStore {
         if isAppLocked {
             throw WorkspaceError.auth("Workspace is locked")
         }
-        aiGlobalPolicyGeneration &+= 1
+        aiGlobalPolicyWriteGeneration &+= 1
+        aiGlobalPolicyWriteStateVersion &+= 1
+        isUpdatingAiGlobalPolicy = false
         aiGlobalPolicyConflict = nil
         aiGlobalPolicyError = nil
         aiGlobalPolicyMessage = nil
         do {
             let policy = try bridge.setLocalAiGlobalEnabled(enabled, baseRevision: baseRevision)
+            aiGlobalPolicyWriteStateVersion &+= 1
             aiGlobalPolicy = policy
             aiGlobalPolicyIsCachedFallback = true
             aiGlobalPolicyMessage = "Saved AI policy locally (pending sync)."
@@ -1122,6 +1127,7 @@ public final class TypicaWorkspaceStore {
             lastError = nil
             return policy
         } catch let error as WorkspaceError {
+            aiGlobalPolicyWriteStateVersion &+= 1
             if case .conflict(let message) = error {
                 aiGlobalPolicyConflict = message
                 aiGlobalPolicyError = message
@@ -1131,6 +1137,7 @@ public final class TypicaWorkspaceStore {
             lastError = error.localizedDescription
             throw error
         } catch {
+            aiGlobalPolicyWriteStateVersion &+= 1
             aiGlobalPolicyError = error.localizedDescription
             lastError = error.localizedDescription
             throw error
@@ -1145,8 +1152,10 @@ public final class TypicaWorkspaceStore {
         if isAppLocked {
             throw WorkspaceError.auth("Workspace is locked")
         }
-        aiGlobalPolicyGeneration &+= 1
-        let gen = aiGlobalPolicyGeneration
+        aiGlobalPolicyWriteGeneration &+= 1
+        let writeGen = aiGlobalPolicyWriteGeneration
+        aiGlobalPolicyWriteStateVersion &+= 1
+        isUpdatingAiGlobalPolicy = false
         let endpointGen = syncEndpointGeneration
         aiGlobalPolicyConflict = nil
         aiGlobalPolicyError = nil
@@ -1156,7 +1165,8 @@ public final class TypicaWorkspaceStore {
             if isAppLocked {
                 throw WorkspaceError.auth("Workspace is locked")
             }
-            if aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+            if aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                aiGlobalPolicyWriteStateVersion &+= 1
                 aiGlobalPolicy = policy
                 aiGlobalPolicyIsCachedFallback = true
                 aiGlobalPolicyMessage = "Saved AI policy locally (pending sync)."
@@ -1168,7 +1178,8 @@ public final class TypicaWorkspaceStore {
             }
             return policy
         } catch let error as WorkspaceError {
-            if !isAppLocked && aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+            if !isAppLocked && aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                aiGlobalPolicyWriteStateVersion &+= 1
                 if case .conflict(let message) = error {
                     aiGlobalPolicyConflict = message
                     aiGlobalPolicyError = message
@@ -1179,7 +1190,8 @@ public final class TypicaWorkspaceStore {
             }
             throw error
         } catch {
-            if !isAppLocked && aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+            if !isAppLocked && aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                aiGlobalPolicyWriteStateVersion &+= 1
                 aiGlobalPolicyError = error.localizedDescription
                 lastError = error.localizedDescription
             }
@@ -1199,6 +1211,7 @@ public final class TypicaWorkspaceStore {
         }
         configGeneration &+= 1
         let gen = configGeneration
+        let writeStateAtStart = aiGlobalPolicyWriteStateVersion
         let endpointGen = syncEndpointGeneration
         configError = nil
         configConflict = nil
@@ -1228,7 +1241,9 @@ public final class TypicaWorkspaceStore {
                 ? "Config key '\(trimmed)' is not set on server."
                 : "Loaded '\(trimmed)' (rev \(entry!.revision))."
             refreshCachedConfigsQuietly()
-            if trimmed == TypicaWorkspaceBridge.aiGlobalEnabledConfigKey {
+            if trimmed == TypicaWorkspaceBridge.aiGlobalEnabledConfigKey,
+               aiGlobalPolicyWriteStateVersion == writeStateAtStart,
+               !isUpdatingAiGlobalPolicy {
                 syncAiPolicyFromLocalCache(isCachedFallback: false)
             }
             return entry
@@ -1318,6 +1333,7 @@ public final class TypicaWorkspaceStore {
             configStatusMessage = "Saved '\(entry.key)' (rev \(entry.revision))."
             refreshCachedConfigsQuietly()
             if entry.key == TypicaWorkspaceBridge.aiGlobalEnabledConfigKey {
+                aiGlobalPolicyWriteStateVersion &+= 1
                 syncAiPolicyFromLocalCache(isCachedFallback: false)
                 aiGlobalPolicyConflict = nil
                 aiGlobalPolicyError = nil
@@ -1359,17 +1375,21 @@ public final class TypicaWorkspaceStore {
         guard !isAppLocked else {
             return WorkspaceAiGlobalPolicy()
         }
-        aiGlobalPolicyGeneration &+= 1
-        let gen = aiGlobalPolicyGeneration
+        aiGlobalPolicyReadGeneration &+= 1
+        let readGen = aiGlobalPolicyReadGeneration
+        let writeStateAtStart = aiGlobalPolicyWriteStateVersion
         let endpointGen = syncEndpointGeneration
-        aiGlobalPolicyError = nil
-        aiGlobalPolicyConflict = nil
-        aiGlobalPolicyMessage = nil
+        if !isUpdatingAiGlobalPolicy {
+            aiGlobalPolicyError = nil
+            aiGlobalPolicyConflict = nil
+            aiGlobalPolicyMessage = nil
+        }
 
         guard syncStatus.isConfigured else {
             return loadCachedAiPolicyFallback(
                 notice: "Sync not configured — using cached AI policy.",
-                generation: gen,
+                readGeneration: readGen,
+                writeStateAtStart: writeStateAtStart,
                 endpointGeneration: endpointGen
             )
         }
@@ -1377,7 +1397,12 @@ public final class TypicaWorkspaceStore {
         isLoadingAiGlobalPolicy = true
         do {
             let policy = try await aiGlobalPolicyFetchExecutor()
-            guard aiGlobalPolicyGeneration == gen,
+            if aiGlobalPolicyReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingAiGlobalPolicy = false
+            }
+            guard aiGlobalPolicyReadGeneration == readGen,
+                  aiGlobalPolicyWriteStateVersion == writeStateAtStart,
+                  !isUpdatingAiGlobalPolicy,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return aiGlobalPolicy
@@ -1387,21 +1412,24 @@ public final class TypicaWorkspaceStore {
             aiGlobalPolicyError = nil
             aiGlobalPolicyConflict = nil
             aiGlobalPolicyMessage = nil
-            isLoadingAiGlobalPolicy = false
             refreshCachedConfigsQuietly()
             return policy
         } catch is CancellationError {
-            if aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+            if aiGlobalPolicyReadGeneration == readGen && syncEndpointGeneration == endpointGen {
                 isLoadingAiGlobalPolicy = false
             }
             return aiGlobalPolicy
         } catch let error as WorkspaceError {
-            guard aiGlobalPolicyGeneration == gen,
+            if aiGlobalPolicyReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingAiGlobalPolicy = false
+            }
+            guard aiGlobalPolicyReadGeneration == readGen,
+                  aiGlobalPolicyWriteStateVersion == writeStateAtStart,
+                  !isUpdatingAiGlobalPolicy,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return aiGlobalPolicy
             }
-            isLoadingAiGlobalPolicy = false
             switch error {
             case .auth(let message), .invalidInput(let message):
                 aiGlobalPolicyError = message
@@ -1413,20 +1441,26 @@ public final class TypicaWorkspaceStore {
             default:
                 return loadCachedAiPolicyFallback(
                     notice: "Remote AI policy unavailable — using cached local policy.",
-                    generation: gen,
+                    readGeneration: readGen,
+                    writeStateAtStart: writeStateAtStart,
                     endpointGeneration: endpointGen
                 )
             }
         } catch {
-            guard aiGlobalPolicyGeneration == gen,
+            if aiGlobalPolicyReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingAiGlobalPolicy = false
+            }
+            guard aiGlobalPolicyReadGeneration == readGen,
+                  aiGlobalPolicyWriteStateVersion == writeStateAtStart,
+                  !isUpdatingAiGlobalPolicy,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return aiGlobalPolicy
             }
-            isLoadingAiGlobalPolicy = false
             return loadCachedAiPolicyFallback(
                 notice: "Remote AI policy unavailable — using cached local policy.",
-                generation: gen,
+                readGeneration: readGen,
+                writeStateAtStart: writeStateAtStart,
                 endpointGeneration: endpointGen
             )
         }
@@ -1440,38 +1474,42 @@ public final class TypicaWorkspaceStore {
         guard !isAppLocked else {
             return nil
         }
-        aiGlobalPolicyGeneration &+= 1
-        let gen = aiGlobalPolicyGeneration
+        aiGlobalPolicyWriteGeneration &+= 1
+        let writeGen = aiGlobalPolicyWriteGeneration
+        aiGlobalPolicyWriteStateVersion &+= 1
         let endpointGen = syncEndpointGeneration
         aiGlobalPolicyError = nil
         aiGlobalPolicyConflict = nil
         aiGlobalPolicyMessage = nil
 
         guard syncStatus.isConfigured else {
+            isUpdatingAiGlobalPolicy = false
             do {
                 let policy = try bridge.setLocalAiGlobalEnabled(
                     enabled,
                     baseRevision: baseRevision
                 )
-                guard aiGlobalPolicyGeneration == gen,
+                guard aiGlobalPolicyWriteGeneration == writeGen,
                       syncEndpointGeneration == endpointGen,
                       !isAppLocked else {
                     return nil
                 }
+                aiGlobalPolicyWriteStateVersion &+= 1
                 aiGlobalPolicy = policy
                 aiGlobalPolicyIsCachedFallback = true
-                aiGlobalPolicyMessage = "Sync not configured — saved AI policy locally (pending sync)."
+                aiGlobalPolicyMessage = "Saved AI policy locally (pending sync)."
                 refreshCachedConfigsQuietly()
                 if let pending = try? bridge.outboxPendingCount() {
                     syncStatus.outboxPending = pending
                 }
                 return policy
             } catch let error as WorkspaceError {
-                guard aiGlobalPolicyGeneration == gen,
+                guard aiGlobalPolicyWriteGeneration == writeGen,
                       syncEndpointGeneration == endpointGen,
                       !isAppLocked else {
                     return nil
                 }
+                aiGlobalPolicyWriteStateVersion &+= 1
                 if case .conflict(let message) = error {
                     aiGlobalPolicyConflict = message
                     aiGlobalPolicyError = message
@@ -1480,11 +1518,12 @@ public final class TypicaWorkspaceStore {
                 }
                 return nil
             } catch {
-                guard aiGlobalPolicyGeneration == gen,
+                guard aiGlobalPolicyWriteGeneration == writeGen,
                       syncEndpointGeneration == endpointGen,
                       !isAppLocked else {
                     return nil
                 }
+                aiGlobalPolicyWriteStateVersion &+= 1
                 aiGlobalPolicyError = error.localizedDescription
                 return nil
             }
@@ -1494,12 +1533,15 @@ public final class TypicaWorkspaceStore {
         isUpdatingAiGlobalPolicy = true
         do {
             let policy = try await aiGlobalPolicyUpdateExecutor(enabled, effectiveBaseRevision)
-            guard aiGlobalPolicyGeneration == gen,
+            if aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isUpdatingAiGlobalPolicy = false
+            }
+            guard aiGlobalPolicyWriteGeneration == writeGen,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isUpdatingAiGlobalPolicy = false
+            aiGlobalPolicyWriteStateVersion &+= 1
             aiGlobalPolicy = policy
             aiGlobalPolicyIsCachedFallback = false
             aiGlobalPolicyConflict = nil
@@ -1510,17 +1552,20 @@ public final class TypicaWorkspaceStore {
             refreshCachedConfigsQuietly()
             return policy
         } catch is CancellationError {
-            if aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+            if aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
                 isUpdatingAiGlobalPolicy = false
             }
             return nil
         } catch let error as WorkspaceError {
-            guard aiGlobalPolicyGeneration == gen,
+            if aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isUpdatingAiGlobalPolicy = false
+            }
+            guard aiGlobalPolicyWriteGeneration == writeGen,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isUpdatingAiGlobalPolicy = false
+            aiGlobalPolicyWriteStateVersion &+= 1
             if case .conflict(let message) = error {
                 aiGlobalPolicyConflict = message
                 aiGlobalPolicyError = message
@@ -1529,12 +1574,15 @@ public final class TypicaWorkspaceStore {
             }
             return nil
         } catch {
-            guard aiGlobalPolicyGeneration == gen,
+            if aiGlobalPolicyWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isUpdatingAiGlobalPolicy = false
+            }
+            guard aiGlobalPolicyWriteGeneration == writeGen,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isUpdatingAiGlobalPolicy = false
+            aiGlobalPolicyWriteStateVersion &+= 1
             aiGlobalPolicyError = error.localizedDescription
             return nil
         }
@@ -2079,7 +2127,9 @@ public final class TypicaWorkspaceStore {
     }
 
     private func resetConfigAndAiPolicyState(resetPolicyToDefault: Bool) {
-        aiGlobalPolicyGeneration &+= 1
+        aiGlobalPolicyReadGeneration &+= 1
+        aiGlobalPolicyWriteGeneration &+= 1
+        aiGlobalPolicyWriteStateVersion &+= 1
         configGeneration &+= 1
         isLoadingAiGlobalPolicy = false
         isUpdatingAiGlobalPolicy = false
@@ -2133,13 +2183,19 @@ public final class TypicaWorkspaceStore {
 
     private func loadCachedAiPolicyFallback(
         notice: String,
-        generation: UInt64,
+        readGeneration: UInt64,
+        writeStateAtStart: UInt64,
         endpointGeneration: UInt64
     ) -> WorkspaceAiGlobalPolicy {
-        guard aiGlobalPolicyGeneration == generation,
+        if aiGlobalPolicyReadGeneration == readGeneration && syncEndpointGeneration == endpointGeneration {
+            isLoadingAiGlobalPolicy = false
+        }
+        guard aiGlobalPolicyReadGeneration == readGeneration,
+              aiGlobalPolicyWriteStateVersion == writeStateAtStart,
+              !isUpdatingAiGlobalPolicy,
               syncEndpointGeneration == endpointGeneration,
               !isAppLocked else {
-            return WorkspaceAiGlobalPolicy()
+            return isAppLocked ? WorkspaceAiGlobalPolicy() : aiGlobalPolicy
         }
         let cached = (try? bridge.getCachedAiGlobalEnabled()) ?? WorkspaceAiGlobalPolicy()
         aiGlobalPolicy = cached
@@ -2147,7 +2203,6 @@ public final class TypicaWorkspaceStore {
         aiGlobalPolicyError = nil
         aiGlobalPolicyConflict = nil
         aiGlobalPolicyMessage = notice
-        isLoadingAiGlobalPolicy = false
         refreshCachedConfigsQuietly()
         return cached
     }

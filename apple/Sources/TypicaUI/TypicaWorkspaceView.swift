@@ -1043,12 +1043,73 @@ public struct TypicaWorkspaceView: View {
         )
     }
 
-    private var parsedConfigBaseRevision: UInt64? {
-        let trimmed = configBaseRevisionInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            return nil
+    public enum ConfigBaseRevisionParseResult: Equatable, Sendable {
+        case empty
+        case valid(UInt64)
+        case invalid(String)
+
+        public var baseRevision: UInt64? {
+            switch self {
+            case .empty:
+                return nil
+            case .valid(let revision):
+                return revision
+            case .invalid:
+                return nil
+            }
         }
-        return UInt64(trimmed)
+
+        public var isValid: Bool {
+            switch self {
+            case .empty, .valid:
+                return true
+            case .invalid:
+                return false
+            }
+        }
+
+        public var errorMessage: String? {
+            switch self {
+            case .empty, .valid:
+                return nil
+            case .invalid(let message):
+                return message
+            }
+        }
+    }
+
+    public static func validateConfigBaseRevisionInput(_ raw: String) -> ConfigBaseRevisionParseResult {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .empty
+        }
+        guard trimmed.allSatisfy(\.isASCII),
+              trimmed.allSatisfy(\.isNumber),
+              let revision = UInt64(trimmed),
+              revision >= 1 else {
+            return .invalid("Base revision must be a positive integer.")
+        }
+        return .valid(revision)
+    }
+
+    public static func canSaveRemoteConfig(
+        isAppLocked: Bool,
+        isSyncConfigured: Bool,
+        isLoadingConfig: Bool,
+        isSavingConfig: Bool,
+        keyInput: String,
+        baseRevisionInput: String
+    ) -> Bool {
+        !isAppLocked
+            && isSyncConfigured
+            && !isLoadingConfig
+            && !isSavingConfig
+            && !keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && validateConfigBaseRevisionInput(baseRevisionInput).isValid
+    }
+
+    private var configBaseRevisionValidation: ConfigBaseRevisionParseResult {
+        Self.validateConfigBaseRevisionInput(configBaseRevisionInput)
     }
 
     private var workspaceConfigSheetView: some View {
@@ -1205,6 +1266,12 @@ public struct TypicaWorkspaceView: View {
             .textFieldStyle(.roundedBorder)
             .font(.caption.monospaced())
 
+        if let revisionError = configBaseRevisionValidation.errorMessage {
+            Text(revisionError)
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+        }
+
         HStack(spacing: 8) {
             Button("Fetch") {
                 Task {
@@ -1220,21 +1287,28 @@ public struct TypicaWorkspaceView: View {
             )
 
             Button("Save") {
+                let validation = configBaseRevisionValidation
+                guard validation.isValid else {
+                    return
+                }
                 Task {
                     _ = await store.putRemoteConfig(
                         key: configKeyInput,
                         valueJson: configValueInput,
-                        baseRevision: parsedConfigBaseRevision
+                        baseRevision: validation.baseRevision
                     )
                 }
             }
             .buttonStyle(.borderedProminent)
             .disabled(
-                store.isAppLocked
-                    || !store.syncStatus.isConfigured
-                    || store.isLoadingConfig
-                    || store.isSavingConfig
-                    || configKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                !Self.canSaveRemoteConfig(
+                    isAppLocked: store.isAppLocked,
+                    isSyncConfigured: store.syncStatus.isConfigured,
+                    isLoadingConfig: store.isLoadingConfig,
+                    isSavingConfig: store.isSavingConfig,
+                    keyInput: configKeyInput,
+                    baseRevisionInput: configBaseRevisionInput
+                )
             )
 
             Spacer()
