@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Palette
@@ -202,6 +203,28 @@ fun TypicaWorkspaceScreen(
             }
         }
 
+        val graphContent = remember(workspaceState) {
+            movableContentOf { currentState: io.damao.typica.state.WorkspaceUiState, modifier: Modifier ->
+                KnowledgeGraphPane(
+                    state = currentState,
+                    onSelectSource = workspaceState::setGraphSource,
+                    onSelectFolderFilter = workspaceState::setGraphFolderFilter,
+                    onSelectKindFilter = workspaceState::setGraphKindFilter,
+                    onQueryChange = workspaceState::updateGraphQuery,
+                    onToggleIncludeVault = workspaceState::setGraphIncludeVault,
+                    onSelectNode = workspaceState::selectGraphNode,
+                    onOpenNodeInEditor = workspaceState::openGraphNodeInEditor,
+                    onRefresh = {
+                        scope.launch(Dispatchers.IO) {
+                            workspaceState.refreshGraphNow()
+                        }
+                    },
+                    onClose = workspaceState::closeGraphView,
+                    modifier = modifier,
+                )
+            }
+        }
+
         Scaffold(
             modifier = Modifier
                 .fillMaxSize()
@@ -221,6 +244,9 @@ fun TypicaWorkspaceScreen(
                 TopAppBar(
                     title = {
                         val titleText = when {
+                            state.isGraphVisible || (state.layoutMode == AdaptiveLayoutMode.COMPACT &&
+                                state.compactRoute == CompactRoute.GRAPH) ->
+                                "Knowledge Graph"
                             state.layoutMode == AdaptiveLayoutMode.COMPACT &&
                                 state.compactRoute == CompactRoute.EDITOR ->
                                 state.editorDraft.title.ifBlank { "Typica" }
@@ -246,6 +272,11 @@ fun TypicaWorkspaceScreen(
                                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                                     }
                                 }
+                                CompactRoute.GRAPH -> {
+                                    IconButton(onClick = workspaceState::closeGraphView) {
+                                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                                    }
+                                }
                             }
                         } else {
                             IconButton(onClick = workspaceState::toggleSidebar) {
@@ -254,6 +285,13 @@ fun TypicaWorkspaceScreen(
                         }
                     },
                     actions = {
+                        IconButton(onClick = workspaceState::toggleGraphView) {
+                            Icon(
+                                Icons.Default.Hub,
+                                contentDescription = "Knowledge Graph",
+                                tint = if (state.isGraphVisible) colors.accent else colors.fgPrimary,
+                            )
+                        }
                         if (state.syncConfigured) {
                             IconButton(
                                 onClick = {
@@ -285,7 +323,8 @@ fun TypicaWorkspaceScreen(
             },
             floatingActionButton = {
                 if (state.layoutMode == AdaptiveLayoutMode.COMPACT &&
-                    state.compactRoute != CompactRoute.EDITOR
+                    state.compactRoute != CompactRoute.EDITOR &&
+                    state.compactRoute != CompactRoute.GRAPH
                 ) {
                     FloatingActionButton(onClick = { workspaceState.createNote() }) {
                         Icon(Icons.Default.Add, contentDescription = "Quick Capture")
@@ -309,6 +348,7 @@ fun TypicaWorkspaceScreen(
                                 onSelectTag = { workspaceState.selectTag(it) },
                                 onCreateFolder = { name, isVault -> workspaceState.createFolder(name, isVault = isVault) },
                                 onSelectTheme = workspaceState::selectTheme,
+                                onOpenGraph = workspaceState::openGraphView,
                                 onOpenThemeStudio = workspaceState::openThemeStudio,
                                 onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                 modifier = Modifier.fillMaxSize(),
@@ -316,6 +356,7 @@ fun TypicaWorkspaceScreen(
                             CompactRoute.ITEM_LIST -> ItemListPane(
                                 state = state,
                                 onSearchQueryChange = workspaceState::updateSearchQuery,
+                                onSelectSearchMode = workspaceState::selectSearchMode,
                                 onSelectKindFilter = workspaceState::selectKindFilter,
                                 onSelectItem = workspaceState::selectItem,
                                 onCreateNote = { workspaceState.createNote() },
@@ -323,6 +364,7 @@ fun TypicaWorkspaceScreen(
                                 modifier = Modifier.fillMaxSize(),
                             )
                             CompactRoute.EDITOR -> editorContent(state, Modifier.fillMaxSize())
+                            CompactRoute.GRAPH -> graphContent(state, Modifier.fillMaxSize())
                         }
                     }
 
@@ -344,6 +386,7 @@ fun TypicaWorkspaceScreen(
                                     onSelectTag = { workspaceState.selectTag(it) },
                                     onCreateFolder = { name, isVault -> workspaceState.createFolder(name, isVault = isVault) },
                                     onSelectTheme = workspaceState::selectTheme,
+                                    onOpenGraph = workspaceState::openGraphView,
                                     onOpenThemeStudio = workspaceState::openThemeStudio,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                     modifier = Modifier.weight(0.35f),
@@ -353,6 +396,7 @@ fun TypicaWorkspaceScreen(
                             ItemListPane(
                                 state = state,
                                 onSearchQueryChange = workspaceState::updateSearchQuery,
+                                onSelectSearchMode = workspaceState::selectSearchMode,
                                 onSelectKindFilter = workspaceState::selectKindFilter,
                                 onSelectItem = workspaceState::selectItem,
                                 onCreateNote = { workspaceState.createNote() },
@@ -364,7 +408,11 @@ fun TypicaWorkspaceScreen(
                             } else {
                                 VerticalDivider(color = colors.border)
                             }
-                            editorContent(state, Modifier.weight(rightWeight))
+                            if (state.isGraphVisible) {
+                                graphContent(state, Modifier.weight(rightWeight))
+                            } else {
+                                editorContent(state, Modifier.weight(rightWeight))
+                            }
                         }
                     }
 
@@ -379,6 +427,7 @@ fun TypicaWorkspaceScreen(
                                     onSelectTag = { workspaceState.selectTag(it) },
                                     onCreateFolder = { name, isVault -> workspaceState.createFolder(name, isVault = isVault) },
                                     onSelectTheme = workspaceState::selectTheme,
+                                    onOpenGraph = workspaceState::openGraphView,
                                     onOpenThemeStudio = workspaceState::openThemeStudio,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                     modifier = Modifier.width(240.dp),
@@ -388,6 +437,7 @@ fun TypicaWorkspaceScreen(
                             ItemListPane(
                                 state = state,
                                 onSearchQueryChange = workspaceState::updateSearchQuery,
+                                onSelectSearchMode = workspaceState::selectSearchMode,
                                 onSelectKindFilter = workspaceState::selectKindFilter,
                                 onSelectItem = workspaceState::selectItem,
                                 onCreateNote = { workspaceState.createNote() },
@@ -395,12 +445,18 @@ fun TypicaWorkspaceScreen(
                                 modifier = Modifier.width(300.dp),
                             )
                             VerticalDivider(color = colors.border)
-                            editorContent(state, Modifier.weight(1f))
+                            if (state.isGraphVisible) {
+                                graphContent(state, Modifier.weight(1f))
+                            } else {
+                                editorContent(state, Modifier.weight(1f))
+                            }
                             if (state.isInspectorVisible) {
                                 VerticalDivider(color = colors.border)
                                 InspectorPane(
                                     state = state,
                                     onSelectLinkedItem = workspaceState::selectItem,
+                                    onRefreshAiStatus = workspaceState::refreshAiIndexStatus,
+                                    onTriggerAiReindex = workspaceState::triggerAiReindex,
                                     modifier = Modifier.width(260.dp),
                                 )
                             }
