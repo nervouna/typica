@@ -13,7 +13,10 @@ use typica_linux_core::{
     CreatePublicShareRequest, InMemoryKeyring, LinuxCoreError, LinuxItemCreate, LinuxItemPatch,
     LinuxWorkspaceState, SecretKeyring,
 };
-use typica_model::{ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemKind};
+use typica_model::{
+    AiIndexStatus, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
+};
+use typica_storage::Storage;
 
 fn make_workspace() -> (TempDir, LinuxWorkspaceState) {
     let dir = TempDir::new().expect("tempdir");
@@ -1868,6 +1871,177 @@ fn linux_oversized_blob_fetch_returns_bytes_while_skipping_disk_cache() {
         .expect("meta stored");
     assert_eq!(meta.byte_size, 128);
     assert_eq!(meta.mime_type, "image/png");
+
+    server.shutdown();
+}
+
+#[test]
+fn linux_upload_blob_thumbnail_rejects_encrypted_blob_meta_and_e2ee_items() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws = LinuxWorkspaceState::open(&db_path, blobs_dir, 64 * 1024 * 1024, keyring)
+        .expect("open workspace");
+    let setup = ws
+        .setup_vault_with_recovery("linux-thumb-vault-pass")
+        .expect("setup vault");
+    let vmk =
+        typica_crypto::derive_vault_master_key("linux-thumb-vault-pass", &setup.vault_kdf_salt)
+            .expect("derive vmk");
+
+    let server = MockSyncServer::start("pat_linux_thumb_e2ee");
+    ws.configure_sync(&server.base_url, Some("pat_linux_thumb_e2ee".to_string()))
+        .expect("configure sync");
+
+    let enc_meta_sha = ws
+        .register_local_blob("image/png", b"linux-enc-meta-blob", false)
+        .expect("register enc meta blob");
+    let e2ee_item_sha = ws
+        .register_local_blob("image/png", b"linux-e2ee-item-blob", false)
+        .expect("register e2ee item blob");
+    let deleted_e2ee_sha = ws
+        .register_local_blob("video/mp4", b"linux-deleted-e2ee-blob", false)
+        .expect("register deleted e2ee blob");
+    let plain_sha = ws
+        .register_local_blob("image/png", b"linux-plain-blob", false)
+        .expect("register plain blob");
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let mut enc_meta = storage
+        .get_blob_meta(&enc_meta_sha)
+        .expect("get meta")
+        .expect("meta exists");
+    enc_meta.is_encrypted = true;
+    storage.upsert_blob_meta(&enc_meta).expect("mark encrypted");
+
+    let enc1 = encrypt_inline_item(&vmk, "vk_1", "linux-e2ee-blob-item", "Secret Image", None)
+        .expect("encrypt item 1");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("linux-e2ee-blob-item".to_string()),
+                kind: ItemKind::Image,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc1.content_inline,
+                blob_sha256: Some(e2ee_item_sha.clone()),
+                mime_type: Some("image/png".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc1.encryption_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .expect("create e2ee blob item");
+
+    let enc2 = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "linux-deleted-e2ee-blob-item",
+        "Deleted Secret Video",
+        None,
+    )
+    .expect("encrypt item 2");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("linux-deleted-e2ee-blob-item".to_string()),
+                kind: ItemKind::Video,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: enc2.content_inline,
+                blob_sha256: Some(deleted_e2ee_sha.clone()),
+                mime_type: Some("video/mp4".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc2.encryption_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .expect("create deleted e2ee blob item");
+    storage
+        .delete_item("linux-deleted-e2ee-blob-item", false, "owner", 1_100)
+        .expect("soft delete e2ee item");
+    drop(storage);
+
+    ws.create_item_with_blob(
+        LinuxItemCreate {
+            title: "Plain Image".to_string(),
+            kind: ItemKind::Image,
+            content_inline: None,
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        },
+        Some(plain_sha.clone()),
+        Some("image/png".to_string()),
+    )
+    .expect("create plain item");
+
+    let thumb_payload = b"linux-plaintext-thumb".to_vec();
+    assert!(matches!(
+        ws.upload_blob_thumbnail(&enc_meta_sha, &thumb_payload, "image/webp"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ws.upload_blob_thumbnail(&e2ee_item_sha, &thumb_payload, "image/webp"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ws.upload_blob_thumbnail(&deleted_e2ee_sha, &thumb_payload, "image/webp"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+
+    let blob_service = ws.prepare_blob_service().expect("prepare blob service");
+    assert!(matches!(
+        ws.tokio_handle()
+            .block_on(blob_service.upload_blob_thumbnail(
+                &e2ee_item_sha,
+                &thumb_payload,
+                "image/webp",
+            )),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+
+    ws.lock_vault().expect("lock vault");
+    assert!(matches!(
+        ws.upload_blob_thumbnail(&e2ee_item_sha, &thumb_payload, "image/webp"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+
+    ws.upload_blob_thumbnail(&plain_sha, &thumb_payload, "image/webp")
+        .expect("plain blob thumbnail upload succeeds");
+
+    let g = server.state.lock().unwrap();
+    assert!(!g.thumbs.contains_key(&enc_meta_sha));
+    assert!(!g.thumbs.contains_key(&e2ee_item_sha));
+    assert!(!g.thumbs.contains_key(&deleted_e2ee_sha));
+    assert!(g.thumbs.contains_key(&plain_sha));
+    let thumb_puts: Vec<&str> = g
+        .requests
+        .iter()
+        .filter(|(m, p)| m == "PUT" && p.starts_with("/v1/blobs/thumb/"))
+        .map(|(_, p)| p.as_str())
+        .collect();
+    assert_eq!(
+        thumb_puts,
+        vec![format!("/v1/blobs/thumb/{plain_sha}").as_str()]
+    );
+    drop(g);
 
     server.shutdown();
 }
