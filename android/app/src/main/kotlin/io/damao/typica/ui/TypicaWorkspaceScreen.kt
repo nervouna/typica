@@ -1,5 +1,8 @@
 package io.damao.typica.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -25,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
@@ -47,6 +51,9 @@ import io.damao.typica.auth.AndroidKeystoreSecretStore
 import io.damao.typica.auth.AndroidKeystoreVaultProtector
 import io.damao.typica.auth.SharedPreferencesAuthMetadataStore
 import io.damao.typica.auth.TypicaAuthStore
+import io.damao.typica.share.PublicShareController
+import io.damao.typica.share.ShareClipboardWriter
+import io.damao.typica.share.ShareFlowException
 import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.AuthSectionTab
 import io.damao.typica.state.CompactRoute
@@ -54,10 +61,13 @@ import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.ui.auth.DeviceLockGateScreen
 import io.damao.typica.ui.auth.TypicaAuthDialog
 import io.damao.typica.ui.settings.ThemeStudioDialog
+import io.damao.typica.ui.share.PublicShareDialog
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.TypicaAppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.typica_ffi.FfiEncryptionMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -84,6 +94,61 @@ fun TypicaWorkspaceScreen(
         )
     }
     val scope = rememberCoroutineScope()
+    val shareController = remember(workspaceState, context) {
+        PublicShareController(
+            clipboardWriter = ShareClipboardWriter { url ->
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Typica Share Link", url))
+            },
+            preShareSync = { item ->
+                val current = workspaceState.uiState.value
+                if (current.isAppLocked) {
+                    throw ShareFlowException.SyncFailed("Workspace is locked.")
+                }
+                if (current.editorDraft.isDirty && current.editorDraft.itemId == item.id) {
+                    if (!workspaceState.saveCurrentDraft()) {
+                        throw ShareFlowException.SyncFailed(
+                            workspaceState.uiState.value.lastError ?: "Failed to save draft."
+                        )
+                    }
+                }
+                val latestState = workspaceState.uiState.value
+                val latestItem = latestState.selectedItemDetail?.item
+                if (latestItem?.id == item.id && latestItem.encryptionMode == FfiEncryptionMode.E2EE_V1) {
+                    throw ShareFlowException.VaultItemNotShareable()
+                }
+                if (latestState.syncConfigured && latestState.outboxPending > 0uL) {
+                    if (latestState.isSyncing) {
+                        throw ShareFlowException.SyncFailed("A sync is already in progress. Please try again.")
+                    }
+                    val report = withContext(Dispatchers.IO) {
+                        workspaceState.triggerSyncBlocking()
+                    }
+                    val afterSync = workspaceState.uiState.value
+                    val syncErr = afterSync.syncError
+                    if (report == null) {
+                        throw ShareFlowException.SyncFailed(syncErr ?: "Sync failed.")
+                    }
+                    if (report.pushedRejected > 0uL) {
+                        throw ShareFlowException.SyncFailed("Local changes were rejected during sync.")
+                    }
+                    if (afterSync.outboxPending > 0uL) {
+                        throw ShareFlowException.SyncFailed("Local changes are still pending sync.")
+                    }
+                }
+            },
+        )
+    }
+
+    LaunchedEffect(state.selectedItemId) {
+        shareController.resetForItemChange()
+    }
+
+    LaunchedEffect(state.isShareSheetVisible) {
+        if (!state.isShareSheetVisible) {
+            shareController.resetForItemChange()
+        }
+    }
 
     TypicaAppTheme(resolvedTheme = state.activeTheme) {
         if (state.isAppLocked) {
@@ -111,6 +176,7 @@ fun TypicaWorkspaceScreen(
                     onSelectLinkedItem = workspaceState::selectItem,
                     onSave = { workspaceState.saveCurrentDraft() },
                     onTogglePin = workspaceState::togglePinSelectedItem,
+                    onShare = workspaceState::openShareSheet,
                     onDelete = workspaceState::deleteSelectedItem,
                     onToggleInspector = workspaceState::toggleInspector,
                     onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
@@ -350,6 +416,17 @@ fun TypicaWorkspaceScreen(
                 authStore = resolvedAuthStore,
                 initialTab = state.authInitialTab,
                 onDismiss = workspaceState::closeAuthSheet,
+            )
+        }
+
+        val activeShareItem = state.selectedItemDetail?.item
+        if (state.isShareSheetVisible && activeShareItem != null) {
+            PublicShareDialog(
+                item = activeShareItem,
+                authStore = resolvedAuthStore,
+                shareController = shareController,
+                onOpenAuth = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
+                onDismiss = workspaceState::closeShareSheet,
             )
         }
     }

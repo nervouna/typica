@@ -81,6 +81,7 @@ data class WorkspaceUiState(
     val isCommandPaletteVisible: Boolean = false,
     val isThemeStudioVisible: Boolean = false,
     val isAuthVisible: Boolean = false,
+    val isShareSheetVisible: Boolean = false,
     val authInitialTab: AuthSectionTab = AuthSectionTab.ACCOUNT,
     val commandPaletteQuery: String = "",
     val isSearchFocused: Boolean = false,
@@ -186,6 +187,7 @@ class TypicaWorkspaceState(
                     isCommandPaletteVisible = false,
                     isThemeStudioVisible = false,
                     isAuthVisible = false,
+                    isShareSheetVisible = false,
                     isInspectorVisible = false,
                     coldStartLatencyMs = loaded.elapsedMs,
                     outboxPending = snap.outboxPending,
@@ -372,6 +374,7 @@ class TypicaWorkspaceState(
                     editorDraft = nextDraft,
                     compactRoute = nextRoute,
                     isSidebarVisible = nextSidebarVisible,
+                    isShareSheetVisible = false,
                     lastError = null,
                 )
             }
@@ -464,6 +467,7 @@ class TypicaWorkspaceState(
                     outboxPending = outbox,
                     compactRoute = nextRoute,
                     isSidebarVisible = nextSidebarVisible,
+                    isShareSheetVisible = false,
                     lastError = null,
                 )
             }
@@ -728,6 +732,7 @@ class TypicaWorkspaceState(
                     editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
                     outboxPending = outbox,
                     compactRoute = nextRoute,
+                    isShareSheetVisible = false,
                     lastError = null,
                 )
             }
@@ -817,6 +822,17 @@ class TypicaWorkspaceState(
         _uiState.update { it.copy(isAuthVisible = false) }
     }
 
+    fun openShareSheet() {
+        if (_uiState.value.isAppLocked || _uiState.value.selectedItemDetail == null) {
+            return
+        }
+        _uiState.update { it.copy(isShareSheetVisible = true, isCommandPaletteVisible = false) }
+    }
+
+    fun closeShareSheet() {
+        _uiState.update { it.copy(isShareSheetVisible = false) }
+    }
+
     fun filteredCommands(): List<FfiCommandDescriptor> {
         val state = _uiState.value
         val trimmed = state.commandPaletteQuery.trim().lowercase()
@@ -867,6 +883,10 @@ class TypicaWorkspaceState(
             "item.new" -> createNote()
             "item.save", "emacs.save_buffer" -> saveCurrentDraft()
             "item.pin_toggle" -> togglePinSelectedItem()
+            "item.share" -> {
+                openShareSheet()
+                return
+            }
             "item.delete" -> deleteSelectedItem()
             "sync.trigger" -> triggerSyncAsync()
         }
@@ -1062,6 +1082,7 @@ class TypicaWorkspaceState(
                 isCommandPaletteVisible = false,
                 isThemeStudioVisible = false,
                 isAuthVisible = false,
+                isShareSheetVisible = false,
                 isInspectorVisible = false,
                 isAppLocked = true,
                 pinFailedAttempts = repository.pinFailedAttempts(),

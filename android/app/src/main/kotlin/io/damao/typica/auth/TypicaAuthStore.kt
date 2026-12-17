@@ -681,6 +681,10 @@ class TypicaAuthStore(
         return raw?.let { runCatching { TypicaAuthApiClient.normalizeEndpoint(it) }.getOrNull() }
     }
 
+    fun authenticatedEndpointAndToken(): Pair<URI, String> {
+        return requireAuthenticatedEndpoint() to requireBearerToken()
+    }
+
     private fun requireAuthenticatedEndpoint(): URI {
         return persistedAuthenticatedEndpoint() ?: throw AuthFlowException.NotSignedIn()
     }
