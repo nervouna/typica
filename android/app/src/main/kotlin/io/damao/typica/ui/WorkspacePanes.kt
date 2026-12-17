@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -500,6 +501,7 @@ fun EditorPane(
     onSelectLinkedItem: (String) -> Unit,
     onSave: () -> Unit,
     onTogglePin: () -> Unit,
+    onShare: () -> Unit = {},
     onDelete: () -> Unit,
     onToggleInspector: () -> Unit,
     onOpenVaultUnlock: () -> Unit = {},
@@ -563,6 +565,9 @@ fun EditorPane(
                         contentDescription = "Pin",
                         tint = if (state.selectedItemDetail?.item?.pinned == true) colors.accent else colors.fgMuted,
                     )
+                }
+                IconButton(onClick = onShare) {
+                    Icon(Icons.Default.Share, contentDescription = "Share")
                 }
                 IconButton(onClick = onToggleInspector) {
                     Icon(Icons.Default.Info, contentDescription = "Inspector")
