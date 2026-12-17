@@ -299,6 +299,12 @@ public sealed partial class MainWindow : Window
         if (e.PropertyName == nameof(WorkspaceLayoutState.IsNewFolderDialogOpen) && _layout.IsNewFolderDialogOpen)
         {
             await ShowNewFolderDialogAsync();
+            return;
+        }
+
+        if (e.PropertyName == nameof(WorkspaceLayoutState.IsShareDialogOpen) && _layout.IsShareDialogOpen)
+        {
+            await ShowPublicShareDialogAsync();
         }
     }
 
@@ -463,6 +469,7 @@ public sealed partial class MainWindow : Window
             SaveButton.Content = "Save";
             PinButton.IsEnabled = false;
             PinButton.Content = "Pin";
+            ShareButton.IsEnabled = false;
             DeleteButton.IsEnabled = false;
             InspectorKindText.Text = "Kind: --";
             InspectorRevisionText.Text = "Revision: --";
@@ -486,6 +493,7 @@ public sealed partial class MainWindow : Window
         SaveButton.IsEnabled = hasItem;
         SaveButton.Content = _store.HasUnsavedChanges ? "Save*" : "Save";
         PinButton.IsEnabled = hasItem;
+        ShareButton.IsEnabled = hasItem && _store.SelectedItemDetail?.Item.DecryptionLocked != true;
         DeleteButton.IsEnabled = hasItem;
 
         if (_store.SelectedItemDetail is { } detail)
@@ -592,6 +600,9 @@ public sealed partial class MainWindow : Window
 
     private void OnPinClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("item.pin_toggle");
+
+    private void OnShareClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("item.share");
 
     private void OnDeleteClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("item.delete");

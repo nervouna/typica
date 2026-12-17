@@ -81,6 +81,22 @@ public sealed class WorkspaceCommandDispatcher
             case "item.pin_toggle":
                 return _store.TogglePinSelectedItem();
 
+            case "item.share":
+                if (_store.SelectedItemDetail is not { } selectedDetail
+                    || _store.IsVaultLockedScreenActive
+                    || selectedDetail.Item.DecryptionLocked)
+                {
+                    return false;
+                }
+                if (selectedDetail.Item.EncryptionMode != FfiEncryptionMode.E2eeV1
+                    && _store.HasUnsavedChanges
+                    && !_store.SaveDraft())
+                {
+                    return false;
+                }
+                _layout.OpenShareDialog();
+                return true;
+
             case "item.delete":
                 return _store.DeleteSelectedItem();
 

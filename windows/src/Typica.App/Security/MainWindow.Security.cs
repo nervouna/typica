@@ -178,8 +178,10 @@ public sealed partial class MainWindow
     private void DismissDialogsOnLock()
     {
         _activeSecurityCenterControl?.ClearSensitiveState();
+        _activeShareControl?.Detach();
         _securityCoordinator?.ClearLastCreatedRawToken();
         TryHideDialog(_activeSecurityCenterDialog);
+        TryHideDialog(_activeShareDialog);
         TryHideDialog(_activeThemeStudioDialog);
         TryHideDialog(_activeModalDialog);
     }
