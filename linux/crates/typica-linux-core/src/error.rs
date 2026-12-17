@@ -39,6 +39,12 @@ pub enum LinuxCoreError {
     Conflict(String),
     #[error("vault locked: {0}")]
     VaultLocked(String),
+    #[error("encrypted Privacy Vault items (e2ee_v1) cannot be publicly shared")]
+    VaultItemNotShareable,
+    #[error("server returned HTTP {status}: {message}")]
+    Http { status: u16, message: String },
+    #[error("network error: {0}")]
+    Network(String),
     #[error("auth error: {0}")]
     Auth(String),
 }

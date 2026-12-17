@@ -5,6 +5,7 @@ pub mod keymap;
 pub mod keyring;
 pub mod layout;
 pub mod markdown_tags;
+pub mod shares;
 pub mod theme_css;
 pub mod viewers;
 pub mod workspace;
@@ -21,7 +22,7 @@ pub use ime::{
     InputMethodDescriptor, NoOpImeSwitcher, PreeditState,
 };
 pub use keymap::{
-    CommandMatch, KeyController, KeyDispatchOutcome, KeyModifiers, rank_commands,
+    CommandMatch, KeyController, KeyDispatchOutcome, KeyModifiers, lookup_command, rank_commands,
     rank_commands_from, translate_gdk_keyval,
 };
 #[cfg(target_os = "linux")]
@@ -37,6 +38,12 @@ pub use layout::{
 pub use markdown_tags::{
     MAX_CJK_AUTO_SPACING_BOUNDARIES, MAX_DECORATOR_TAGS, MAX_LIVE_PREVIEW_BYTES,
     MarkdownDecoratorPlan, MarkdownTagKind, MarkdownTagRun, cjk_latin_boundary_byte_ranges,
+};
+pub use shares::{
+    CreatePublicShareRequest, PublicShareListResponse, PublicShareRecord, PublicShareState,
+    RevokePublicShareResponse, ShareCreateTicket, ShareExpiryPreset, ShareHttpClient,
+    ShareLoadTicket, ShareRevokeTicket, create_share, is_valid_share_slug, list_shares,
+    resolve_share_url, revoke_share,
 };
 pub use theme_css::{
     ThemeStudioDraft, generate_gtk_css, generate_gtk_css_from_custom_json, generate_gtk_css_from_id,

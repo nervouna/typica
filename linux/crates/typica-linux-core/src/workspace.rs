@@ -13,7 +13,7 @@ use typica_crypto::{
     setup_vault_credentials, unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check,
 };
 use typica_formats::{MarkdownDocument, extract_links_from_text};
-use typica_keymap::KeymapMode;
+use typica_keymap::{CommandId, KeymapMode};
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder, FolderCreate,
     Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, ItemPatch, ItemRevision,
@@ -37,6 +37,11 @@ use crate::keyring::{
     SecretKeyring,
 };
 use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
+use crate::shares::{
+    CreatePublicShareRequest, PublicShareRecord, PublicShareState, RevokePublicShareResponse,
+    ShareCreateTicket, ShareHttpClient, ShareLoadTicket, ShareRevokeTicket, ShareSyncContext,
+    resolve_share_url,
+};
 use crate::theme_css::{ThemeStudioDraft, generate_gtk_css};
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
@@ -214,6 +219,7 @@ pub struct LinuxWorkspaceState {
     active_theme: ResolvedTheme,
     keymap_mode: KeymapMode,
     layout: AdaptiveLayoutState,
+    share_state: PublicShareState,
     sealed_pending_draft: Option<SealedPendingDraft>,
     vault_configured: bool,
     vault_unlocked: bool,
@@ -293,6 +299,7 @@ impl LinuxWorkspaceState {
             active_theme,
             keymap_mode: KeymapMode::Default,
             layout: AdaptiveLayoutState::default(),
+            share_state: PublicShareState::default(),
             sealed_pending_draft: None,
             vault_configured: false,
             vault_unlocked: false,
@@ -342,6 +349,14 @@ impl LinuxWorkspaceState {
 
     pub fn layout_mut(&mut self) -> &mut AdaptiveLayoutState {
         &mut self.layout
+    }
+
+    pub fn share_state(&self) -> &PublicShareState {
+        &self.share_state
+    }
+
+    pub fn share_state_mut(&mut self) -> &mut PublicShareState {
+        &mut self.share_state
     }
 
     pub fn vault_configured(&self) -> bool {
@@ -585,12 +600,22 @@ impl LinuxWorkspaceState {
         let Some(id) = item_id else {
             self.layout.draft.select_none();
             self.layout.reset_cursor_tracking();
+            self.layout.close_share_sheet();
+            self.share_state.reset_for_item_change();
             self.set_last_open_item_id(None)?;
             return Ok(None);
         };
         let detail = self.get_item_snapshot(id)?;
         self.layout.draft.apply_detail(detail.as_ref());
         self.layout.reset_cursor_tracking();
+        self.layout.close_share_sheet();
+        self.share_state.prepare_active_item_context(id, false);
+        if let Some(ref d) = detail
+            && (d.item.encryption_mode == EncryptionMode::E2eeV1
+                || self.is_vault_folder(d.item.folder_id.as_deref())?)
+        {
+            self.share_state.is_vault_blocked = true;
+        }
         let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
         if let Some(vmk) = vmk {
             let _ = self.restore_sealed_pending_draft(&vmk)?;
@@ -1035,6 +1060,10 @@ impl LinuxWorkspaceState {
         self.storage.enqueue_outbox(&mutation, ts)?;
         if self.layout.draft.selected_item_id.as_deref() == Some(id) {
             self.layout.draft.select_none();
+        }
+        if self.share_state.active_item_id.as_deref() == Some(id) {
+            self.layout.close_share_sheet();
+            self.share_state.reset_for_item_change();
         }
         self.reload_filtered_items()
     }
@@ -1625,6 +1654,8 @@ impl LinuxWorkspaceState {
             ));
         }
         let _ = self.save_dirty_draft("owner");
+        self.layout.close_share_sheet();
+        self.share_state.reset_for_item_change();
         self.app_locked = true;
         Ok(())
     }
@@ -1754,6 +1785,8 @@ impl LinuxWorkspaceState {
         let _ = self.storage.delete_sync_state(SYNC_STATE_AUTH_USERNAME)?;
         self.signed_in_username = None;
         self.is_signed_in = false;
+        self.layout.close_share_sheet();
+        self.share_state.reset_for_item_change();
         Ok(())
     }
 
@@ -2416,6 +2449,389 @@ impl LinuxWorkspaceState {
             }
         }
         Ok(true)
+    }
+
+    pub fn open_share_sheet(&mut self) -> Result<(), LinuxCoreError> {
+        let item_id = self.layout.draft.selected_item_id.clone().ok_or_else(|| {
+            LinuxCoreError::InvalidInput("select an item before sharing".to_string())
+        })?;
+        if self.layout.draft.is_dirty() {
+            match self.save_dirty_draft("owner")? {
+                SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
+                SaveDraftOutcome::ConflictDetected { conflict } => {
+                    return Err(LinuxCoreError::Conflict(format!(
+                        "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                        conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                    )));
+                }
+            }
+        }
+        self.share_state
+            .prepare_active_item_context(&item_id, false);
+        if let Some(item) = self.storage.get_item(&item_id)?
+            && (item.encryption_mode == EncryptionMode::E2eeV1
+                || self.is_vault_folder(item.folder_id.as_deref())?)
+        {
+            self.share_state.block_vault_item(&item_id);
+        }
+        self.layout.open_share_sheet();
+        Ok(())
+    }
+
+    pub fn close_share_sheet(&mut self) {
+        self.layout.close_share_sheet();
+    }
+
+    pub fn dispatch_command(&mut self, command: CommandId) -> Result<bool, LinuxCoreError> {
+        let handled = match command {
+            CommandId::NavCommandPalette | CommandId::NavQuickOpen => {
+                self.layout.open_command_palette();
+                return Ok(true);
+            }
+            CommandId::NavToggleSidebar => {
+                self.layout.toggle_sidebar();
+                true
+            }
+            CommandId::NavToggleInspector => {
+                self.layout.toggle_inspector();
+                true
+            }
+            CommandId::ItemSave | CommandId::EmacsSaveBuffer => {
+                match self.save_dirty_draft("owner")? {
+                    SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
+                    SaveDraftOutcome::ConflictDetected { conflict } => {
+                        return Err(LinuxCoreError::Conflict(format!(
+                            "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                            conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                        )));
+                    }
+                }
+                true
+            }
+            CommandId::ItemShare => {
+                self.open_share_sheet()?;
+                return Ok(true);
+            }
+            CommandId::AppLockVault => {
+                self.lock_vault()?;
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            self.layout.close_command_palette();
+        }
+        Ok(handled)
+    }
+
+    pub fn begin_load_shares(&mut self, item_id: &str) -> Result<ShareLoadTicket, LinuxCoreError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput(
+                "Select an item before loading share links.".to_string(),
+            );
+            self.share_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        if let Err(err) = self.ensure_item_shareable(trimmed) {
+            self.share_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        let (endpoint, token) = match self.resolve_share_credentials() {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.share_state.prepare_active_item_context(trimmed, false);
+                self.share_state.active_shares.clear();
+                self.share_state.is_loading = false;
+                self.share_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        Ok(self.share_state.begin_load(trimmed, endpoint, token))
+    }
+
+    pub fn finish_load_shares(
+        &mut self,
+        ticket: ShareLoadTicket,
+        result: Result<Vec<PublicShareRecord>, LinuxCoreError>,
+    ) -> bool {
+        self.share_state.finish_load(ticket, result)
+    }
+
+    pub fn load_shares_for_item(
+        &mut self,
+        item_id: &str,
+    ) -> Result<Vec<PublicShareRecord>, LinuxCoreError> {
+        let ticket = self.begin_load_shares(item_id)?;
+        let client = ShareHttpClient::new();
+        let res = self.runtime.block_on(client.execute_load(&ticket));
+        match res {
+            Ok(shares) => {
+                self.finish_load_shares(ticket, Ok(shares));
+                Ok(self.share_state.active_shares.clone())
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_load_shares(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn begin_create_share(
+        &mut self,
+        item_id: &str,
+        request: CreatePublicShareRequest,
+    ) -> Result<ShareCreateTicket, LinuxCoreError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput(
+                "Select an item before creating a share link.".to_string(),
+            );
+            self.share_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        self.ensure_item_shareable(trimmed)?;
+        let mut normalized_req = match request.normalized() {
+            Ok(req) => req,
+            Err(err) => {
+                self.share_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        if normalized_req.item_id != trimmed {
+            normalized_req.item_id = trimmed.to_string();
+        }
+        if self.layout.draft.selected_item_id.as_deref() == Some(trimmed)
+            && self.layout.draft.is_dirty()
+        {
+            match self.save_dirty_draft("owner") {
+                Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {}
+                Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
+                    let err = LinuxCoreError::Conflict(format!(
+                        "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                        conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                    ));
+                    self.share_state.error_message = Some(err.to_string());
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.share_state.error_message = Some(err.to_string());
+                    return Err(err);
+                }
+            }
+            self.ensure_item_shareable(trimmed)?;
+        }
+        let (endpoint, token) = match self.resolve_share_credentials() {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.share_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let (blobs_dir, blob_max_bytes) = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            (guard.root_dir().to_path_buf(), guard.max_bytes())
+        };
+        Ok(self.share_state.begin_create(
+            trimmed,
+            normalized_req,
+            endpoint,
+            token,
+            Some(ShareSyncContext {
+                storage: self.storage.clone(),
+                blobs_dir: Some(blobs_dir),
+                blob_max_bytes,
+            }),
+        ))
+    }
+
+    pub fn finish_create_share(
+        &mut self,
+        ticket: ShareCreateTicket,
+        result: Result<PublicShareRecord, LinuxCoreError>,
+    ) -> Option<PublicShareRecord> {
+        let created = self.share_state.finish_create(ticket, result);
+        let _ = self.reload_filtered_items();
+        if let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+            && let Ok(latest) = self.get_item_snapshot(&selected_id)
+        {
+            self.layout.draft.reconcile(latest.as_ref());
+        }
+        created
+    }
+
+    pub fn create_share_for_item(
+        &mut self,
+        item_id: &str,
+        request: CreatePublicShareRequest,
+    ) -> Result<PublicShareRecord, LinuxCoreError> {
+        let ticket = self.begin_create_share(item_id, request)?;
+        let client = ShareHttpClient::new();
+        let res = self.runtime.block_on(client.execute_create(&ticket));
+        match res {
+            Ok(created) => {
+                self.finish_create_share(ticket, Ok(created.clone()));
+                Ok(created)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_create_share(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn create_share_from_inputs(
+        &mut self,
+        item_id: &str,
+    ) -> Result<PublicShareRecord, LinuxCoreError> {
+        let request = self.share_state.build_request_from_inputs(item_id);
+        self.create_share_for_item(item_id, request)
+    }
+
+    pub fn begin_revoke_share(&mut self, slug: &str) -> Result<ShareRevokeTicket, LinuxCoreError> {
+        let trimmed = slug.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput("Share slug must not be empty.".to_string());
+            self.share_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        let (endpoint, token) = match self.resolve_share_credentials() {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.share_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        Ok(self.share_state.begin_revoke(trimmed, endpoint, token))
+    }
+
+    pub fn finish_revoke_share(
+        &mut self,
+        ticket: ShareRevokeTicket,
+        result: Result<RevokePublicShareResponse, LinuxCoreError>,
+    ) -> bool {
+        self.share_state.finish_revoke(ticket, result)
+    }
+
+    pub fn revoke_share(
+        &mut self,
+        slug: &str,
+    ) -> Result<RevokePublicShareResponse, LinuxCoreError> {
+        let ticket = self.begin_revoke_share(slug)?;
+        let client = ShareHttpClient::new();
+        let res = self.runtime.block_on(client.execute_revoke(&ticket));
+        match res {
+            Ok(revoked) => {
+                self.finish_revoke_share(ticket, Ok(revoked.clone()));
+                Ok(revoked)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_revoke_share(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn resolve_share_url_for_record(
+        &self,
+        share: &PublicShareRecord,
+    ) -> Result<String, LinuxCoreError> {
+        let endpoint = if self.share_state.active_item_id.as_deref() == Some(share.item_id.as_str())
+            && self
+                .share_state
+                .active_shares
+                .iter()
+                .any(|s| s.slug == share.slug)
+            && let Some(ep) = self.share_state.active_endpoint()
+        {
+            EndpointValidator::normalize(ep)?
+        } else {
+            self.resolve_share_endpoint()?
+        };
+        resolve_share_url(&endpoint, &share.share_url, &share.slug)
+    }
+
+    pub fn copy_share_link(&mut self, share: &PublicShareRecord) -> Result<String, LinuxCoreError> {
+        let url = self.resolve_share_url_for_record(share)?;
+        self.share_state.record_copied(&url);
+        Ok(url)
+    }
+
+    fn ensure_item_shareable(&mut self, item_id: &str) -> Result<(), LinuxCoreError> {
+        let item = self
+            .storage
+            .get_item(item_id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {item_id}")))?;
+        if item.encryption_mode == EncryptionMode::E2eeV1
+            || self.is_vault_folder(item.folder_id.as_deref())?
+        {
+            self.share_state.block_vault_item(item_id);
+            return Err(LinuxCoreError::VaultItemNotShareable);
+        }
+        Ok(())
+    }
+
+    fn resolve_share_endpoint(&self) -> Result<String, LinuxCoreError> {
+        if self.is_signed_in
+            && let Some(ref ep) = self.auth_endpoint_url
+            && let Ok(Some(tok)) = self.load_sync_token_from_keyring()
+            && !tok.trim().is_empty()
+        {
+            return EndpointValidator::normalize(ep);
+        }
+        {
+            let guard = self.sync_config.lock().expect("sync config lock");
+            if let Some(ref cfg) = *guard {
+                return EndpointValidator::normalize(&cfg.base_url);
+            }
+        }
+        if let Some(ref ep) = self.auth_endpoint_url {
+            return EndpointValidator::normalize(ep);
+        }
+        Err(LinuxCoreError::Auth(
+            "Enter a valid HTTPS server endpoint URL (or HTTP for localhost).".to_string(),
+        ))
+    }
+
+    fn resolve_share_credentials(&self) -> Result<(String, String), LinuxCoreError> {
+        if self.app_locked {
+            return Err(LinuxCoreError::Auth("workspace is locked".to_string()));
+        }
+        if self.is_signed_in
+            && let Some(ref ep) = self.auth_endpoint_url
+            && let Ok(Some(tok)) = self.load_sync_token_from_keyring()
+            && !tok.trim().is_empty()
+        {
+            return Ok((EndpointValidator::normalize(ep)?, tok));
+        }
+        let guard = self.sync_config.lock().expect("sync config lock");
+        if let Some(ref cfg) = *guard
+            && let Some(ref tok) = cfg.bearer_token
+            && !tok.trim().is_empty()
+        {
+            return Ok((EndpointValidator::normalize(&cfg.base_url)?, tok.clone()));
+        }
+        Err(LinuxCoreError::Auth(
+            "Sign in or configure a bearer token to manage public shares.".to_string(),
+        ))
+    }
+
+    fn clone_share_error(err: &LinuxCoreError) -> LinuxCoreError {
+        match err {
+            LinuxCoreError::Http { status, message } => LinuxCoreError::Http {
+                status: *status,
+                message: message.clone(),
+            },
+            LinuxCoreError::Network(m) => LinuxCoreError::Network(m.clone()),
+            LinuxCoreError::InvalidInput(m) => LinuxCoreError::InvalidInput(m.clone()),
+            LinuxCoreError::Conflict(m) => LinuxCoreError::Conflict(m.clone()),
+            LinuxCoreError::Auth(m) => LinuxCoreError::Auth(m.clone()),
+            LinuxCoreError::VaultItemNotShareable => LinuxCoreError::VaultItemNotShareable,
+            other => LinuxCoreError::Network(other.to_string()),
+        }
     }
 
     fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {

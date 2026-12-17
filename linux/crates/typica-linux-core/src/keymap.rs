@@ -66,6 +66,14 @@ pub fn rank_commands(query: &str) -> Vec<CommandMatch> {
     rank_commands_from(CommandRegistry::global().all(), query)
 }
 
+pub fn lookup_command(canonical_id: &str) -> Option<&'static CommandDescriptor> {
+    let trimmed = canonical_id.trim();
+    CommandRegistry::global()
+        .all()
+        .iter()
+        .find(|d| d.canonical_id == trimmed)
+}
+
 pub fn rank_commands_from(
     commands: &'static [CommandDescriptor],
     query: &str,
