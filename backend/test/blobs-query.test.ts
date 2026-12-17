@@ -1,7 +1,7 @@
 import { applyD1Migrations, type D1Migration } from "cloudflare:test";
 import { env, exports } from "cloudflare:workers";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { sha256Hex } from "../src/auth/index";
+import { bytesToHex, sha256Bytes, sha256Hex } from "../src/auth/index";
 
 interface TestEnv extends Cloudflare.Env {
   TEST_MIGRATIONS: D1Migration[];
@@ -665,6 +665,747 @@ describe("R2 Content-Addressed Blobs & Range 206 Streaming", () => {
       },
     );
     expect(dedupPatchRes.status).toBe(200);
+  });
+
+  it("guides >20 MB presign to multipart and supports create, uploadPart, complete, Range GET, and abort", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const thresholdBytes = 20 * 1024 * 1024;
+    const partSizeBytes = 5 * 1024 * 1024;
+
+    const part1 = new Uint8Array(partSizeBytes);
+    part1.fill(0x41);
+    const tailText = "0123456789ABCDEF_MULTIPART_TAIL_END";
+    const part2 = new TextEncoder().encode(tailText);
+    const fullBytes = new Uint8Array(part1.byteLength + part2.byteLength);
+    fullBytes.set(part1, 0);
+    fullBytes.set(part2, part1.byteLength);
+
+    const mpSha = bytesToHex(await sha256Bytes(fullBytes));
+    const expectedKey = `blobs/${mpSha.slice(0, 2)}/${mpSha.slice(2, 4)}/${mpSha}`;
+
+    const presignAtThreshold = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        sha256: mpSha,
+        mime_type: "video/mp4",
+        byte_size: thresholdBytes,
+      }),
+    });
+    expect(presignAtThreshold.status).toBe(200);
+    const thresholdBody = await presignAtThreshold.json<{
+      upload_method: string;
+      upload_url: string | null;
+      multipart?: unknown;
+    }>();
+    expect(thresholdBody.upload_method).toBe("PUT");
+    expect(thresholdBody.upload_url).toBe(`/v1/blobs/upload/${mpSha}`);
+    expect(thresholdBody.multipart).toBeUndefined();
+
+    const presignLarge = await exports.default.fetch("http://localhost:8787/v1/blobs/presign", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        sha256: mpSha,
+        mime_type: "video/mp4",
+        byte_size: thresholdBytes + 1,
+      }),
+    });
+    expect(presignLarge.status).toBe(200);
+    const largeBody = await presignLarge.json<{
+      exists: boolean;
+      deduplicated: boolean;
+      upload_method: string;
+      upload_url: string | null;
+      commit_url: string;
+      multipart?: {
+        create_url: string;
+        part_size_bytes: number;
+        threshold_bytes: number;
+      };
+    }>();
+    expect(largeBody.exists).toBe(false);
+    expect(largeBody.deduplicated).toBe(false);
+    expect(largeBody.upload_method).toBe("MULTIPART");
+    expect(largeBody.upload_url).toBeNull();
+    expect(largeBody.commit_url).toBe("/v1/blobs/commit");
+    expect(largeBody.multipart).toEqual({
+      create_url: "/v1/blobs/multipart/create",
+      part_size_bytes: partSizeBytes,
+      threshold_bytes: thresholdBytes,
+    });
+
+    const createRes = await exports.default.fetch("http://localhost:8787/v1/blobs/multipart/create", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        sha256: mpSha,
+        mime_type: "video/mp4",
+        byte_size: fullBytes.byteLength,
+      }),
+    });
+    expect([200, 201]).toContain(createRes.status);
+    const createBody = await createRes.json<{
+      upload_id: string | null;
+      key: string;
+      sha256: string;
+    }>();
+    expect(createBody.upload_id).toBeTruthy();
+    expect(createBody.key).toBe(expectedKey);
+    expect(createBody.sha256).toBe(mpSha);
+
+    const uploadId = createBody.upload_id!;
+    const part1Res = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(uploadId)}/part/1?sha256=${mpSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: part1,
+      },
+    );
+    expect(part1Res.status).toBe(200);
+    const part1Body = await part1Res.json<{ part_number: number; etag: string }>();
+    expect(part1Body.part_number).toBe(1);
+    expect(part1Body.etag.length).toBeGreaterThan(0);
+
+    const part2Res = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(uploadId)}/part/2?sha256=${mpSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: part2,
+      },
+    );
+    expect(part2Res.status).toBe(200);
+    const part2Body = await part2Res.json<{ part_number: number; etag: string }>();
+    expect(part2Body.part_number).toBe(2);
+    expect(part2Body.etag.length).toBeGreaterThan(0);
+
+    const completeRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(uploadId)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          sha256: mpSha,
+          parts: [
+            { part_number: 2, etag: part2Body.etag },
+            { part_number: 1, etag: part1Body.etag },
+          ],
+          mime_type: "video/mp4",
+          byte_size: fullBytes.byteLength,
+        }),
+      },
+    );
+    expect(completeRes.status).toBe(200);
+    const completeBody = await completeRes.json<{
+      sha256: string;
+      r2_key: string;
+      byte_size: number;
+      mime_type: string;
+    }>();
+    expect(completeBody).toEqual({
+      sha256: mpSha,
+      r2_key: expectedKey,
+      byte_size: fullBytes.byteLength,
+      mime_type: "video/mp4",
+    });
+
+    const commitRes = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        sha256: mpSha,
+        mime_type: "video/mp4",
+        byte_size: fullBytes.byteLength,
+      }),
+    });
+    expect(commitRes.status).toBe(201);
+
+    const dedupCreateRes = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          sha256: mpSha,
+          mime_type: "video/mp4",
+          byte_size: fullBytes.byteLength,
+        }),
+      },
+    );
+    expect(dedupCreateRes.status).toBe(200);
+    const dedupCreateBody = await dedupCreateRes.json<{
+      deduplicated?: boolean;
+      upload_id: string | null;
+      key: string;
+      sha256: string;
+    }>();
+    expect(dedupCreateBody.deduplicated).toBe(true);
+    expect(dedupCreateBody.upload_id).toBeNull();
+    expect(dedupCreateBody.key).toBe(expectedKey);
+
+    const fullGet = await exports.default.fetch(`http://localhost:8787/v1/blobs/${mpSha}`, {
+      headers: { Authorization: `Bearer ${ownerToken}` },
+    });
+    expect(fullGet.status).toBe(200);
+    expect(fullGet.headers.get("Content-Type")).toBe("video/mp4");
+    expect(fullGet.headers.get("Content-Length")).toBe(String(fullBytes.byteLength));
+    expect(fullGet.headers.get("Accept-Ranges")).toBe("bytes");
+    await fullGet.body?.cancel();
+
+    const rangeStart = partSizeBytes;
+    const rangeEnd = partSizeBytes + 15;
+    const rangeGet = await exports.default.fetch(`http://localhost:8787/v1/blobs/${mpSha}`, {
+      headers: {
+        Authorization: `Bearer ${ownerToken}`,
+        Range: `bytes=${rangeStart}-${rangeEnd}`,
+      },
+    });
+    expect(rangeGet.status).toBe(206);
+    expect(rangeGet.headers.get("Content-Range")).toBe(
+      `bytes ${rangeStart}-${rangeEnd}/${fullBytes.byteLength}`,
+    );
+    expect(await rangeGet.text()).toBe(tailText.slice(0, 16));
+
+    const mismatchSha = await sha256Hex("multipart-size-mismatch-payload");
+    const mismatchCreate = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          sha256: mismatchSha,
+          mime_type: "application/octet-stream",
+          byte_size: 999,
+        }),
+      },
+    );
+    expect([200, 201]).toContain(mismatchCreate.status);
+    const mismatchCreateBody = await mismatchCreate.json<{ upload_id: string }>();
+    const mismatchPart = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(mismatchCreateBody.upload_id)}/part/1?sha256=${mismatchSha}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+        body: "tiny-part",
+      },
+    );
+    expect(mismatchPart.status).toBe(200);
+    const mismatchPartBody = await mismatchPart.json<{ part_number: number; etag: string }>();
+    const mismatchComplete = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(mismatchCreateBody.upload_id)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          sha256: mismatchSha,
+          parts: [{ part_number: 1, etag: mismatchPartBody.etag }],
+          byte_size: 999,
+        }),
+      },
+    );
+    expect(mismatchComplete.status).toBe(422);
+    expect(
+      await testEnv.BLOBS.head(
+        `blobs/${mismatchSha.slice(0, 2)}/${mismatchSha.slice(2, 4)}/${mismatchSha}`,
+      ),
+    ).toBeNull();
+
+    const abortSha = await sha256Hex("multipart-abort-payload");
+    const abortCreate = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          sha256: abortSha,
+          mime_type: "application/octet-stream",
+          byte_size: 16,
+        }),
+      },
+    );
+    expect([200, 201]).toContain(abortCreate.status);
+    const abortCreateBody = await abortCreate.json<{ upload_id: string; key: string }>();
+    const abortPart = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(abortCreateBody.upload_id)}/part/1?sha256=${abortSha}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+        body: "aborted-part",
+      },
+    );
+    expect(abortPart.status).toBe(200);
+    const abortPartBody = await abortPart.json<{ part_number: number; etag: string }>();
+
+    const abortRes = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(abortCreateBody.upload_id)}?sha256=${abortSha}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      },
+    );
+    expect(abortRes.status).toBe(200);
+
+    const completeAfterAbort = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(abortCreateBody.upload_id)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: JSON.stringify({
+          sha256: abortSha,
+          parts: [{ part_number: 1, etag: abortPartBody.etag }],
+          byte_size: 12,
+        }),
+      },
+    );
+    expect(completeAfterAbort.status).toBe(404);
+    expect(await testEnv.BLOBS.head(abortCreateBody.key)).toBeNull();
+  });
+
+  it("enforces ACL and provenance across multipart uploads and thumbnail routes", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const { folderId: allowedFolderId, token: allowedToken } = await createFolderAndToken(
+      ownerToken,
+      "Allowed",
+      ["items:read", "items:write"],
+    );
+    const { folderId: restrictedFolderId } = await createFolderAndToken(
+      ownerToken,
+      "Restricted",
+      ["items:read"],
+    );
+
+    const restrictedText = "restricted-blob-with-thumbnail";
+    const restrictedSha = await uploadAndCommitBlob(ownerToken, restrictedText);
+    const restrictedItemRes = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: restrictedFolderId,
+        kind: "image",
+        title: "Restricted Image",
+        blob_sha256: restrictedSha,
+      }),
+    });
+    expect(restrictedItemRes.status).toBe(201);
+
+    const probeCreate = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${allowedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: restrictedSha,
+          mime_type: "image/png",
+          byte_size: 10,
+        }),
+      },
+    );
+    expect([200, 201]).toContain(probeCreate.status);
+    const probeCreateBody = await probeCreate.json<{
+      deduplicated?: boolean;
+      upload_id: string | null;
+    }>();
+    expect(probeCreateBody.deduplicated).not.toBe(true);
+    expect(probeCreateBody.upload_id).toBeTruthy();
+
+    const hijackPart = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(probeCreateBody.upload_id!)}/part/1?sha256=${restrictedSha}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${allowedToken}` },
+        body: "tampered",
+      },
+    );
+    expect(hijackPart.status).toBe(200);
+    const hijackPartBody = await hijackPart.json<{ part_number: number; etag: string }>();
+
+    const hijackComplete = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(probeCreateBody.upload_id!)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${allowedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: restrictedSha,
+          parts: [{ part_number: 1, etag: hijackPartBody.etag }],
+          byte_size: 8,
+        }),
+      },
+    );
+    expect(hijackComplete.status).toBe(403);
+
+    const ownerStillReadsOriginal = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedSha}`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(ownerStillReadsOriginal.status).toBe(200);
+    expect(await ownerStillReadsOriginal.text()).toBe(restrictedText);
+
+    const scopedDeniedGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedSha}`,
+      { headers: { Authorization: `Bearer ${allowedToken}` } },
+    );
+    expect(scopedDeniedGet.status).toBe(403);
+
+    const ownerThumbPut = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/thumb/${restrictedSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "image/webp",
+          Authorization: `Bearer ${ownerToken}`,
+        },
+        body: "restricted-webp-bytes",
+      },
+    );
+    expect([200, 201]).toContain(ownerThumbPut.status);
+    const expectedThumbKey = `thumbs/${restrictedSha.slice(0, 2)}/${restrictedSha.slice(2, 4)}/${restrictedSha}.webp`;
+    const thumbRow = await testEnv.DB.prepare("SELECT thumb_r2_key FROM blobs WHERE sha256 = ?")
+      .bind(restrictedSha)
+      .first<{ thumb_r2_key: string | null }>();
+    expect(thumbRow?.thumb_r2_key).toBe(expectedThumbKey);
+
+    const ownerThumbGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedSha}/thumb`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(ownerThumbGet.status).toBe(200);
+    expect(ownerThumbGet.headers.get("Content-Type")).toBe("image/webp");
+    expect(ownerThumbGet.headers.get("ETag")).toBeTruthy();
+    expect(await ownerThumbGet.text()).toBe("restricted-webp-bytes");
+
+    const scopedThumbPutDenied = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/thumb/${restrictedSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "image/webp",
+          Authorization: `Bearer ${allowedToken}`,
+        },
+        body: "overwrite-attempt",
+      },
+    );
+    expect(scopedThumbPutDenied.status).toBe(403);
+
+    const scopedThumbGetDenied = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${restrictedSha}/thumb`,
+      { headers: { Authorization: `Bearer ${allowedToken}` } },
+    );
+    expect(scopedThumbGetDenied.status).toBe(403);
+
+    const scopedPayload = "scoped-multipart-video-payload";
+    const scopedBytes = new TextEncoder().encode(scopedPayload);
+    const scopedSha = await sha256Hex(scopedPayload);
+    const scopedCreate = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${allowedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: scopedSha,
+          mime_type: "video/mp4",
+          byte_size: scopedBytes.byteLength,
+        }),
+      },
+    );
+    expect([200, 201]).toContain(scopedCreate.status);
+    const scopedCreateBody = await scopedCreate.json<{ upload_id: string }>();
+    const scopedPart = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(scopedCreateBody.upload_id)}/part/1?sha256=${scopedSha}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${allowedToken}` },
+        body: scopedBytes,
+      },
+    );
+    expect(scopedPart.status).toBe(200);
+    const scopedPartBody = await scopedPart.json<{ part_number: number; etag: string }>();
+    const scopedComplete = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(scopedCreateBody.upload_id)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${allowedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: scopedSha,
+          parts: [{ part_number: 1, etag: scopedPartBody.etag }],
+          mime_type: "video/mp4",
+          byte_size: scopedBytes.byteLength,
+        }),
+      },
+    );
+    expect(scopedComplete.status).toBe(200);
+
+    const scopedThumbPut = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/thumb/${scopedSha}`,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "image/webp",
+          Authorization: `Bearer ${allowedToken}`,
+        },
+        body: "allowed-poster-webp",
+      },
+    );
+    expect([200, 201]).toContain(scopedThumbPut.status);
+
+    const scopedCommit = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${allowedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: scopedSha,
+        mime_type: "video/mp4",
+        byte_size: scopedBytes.byteLength,
+      }),
+    });
+    expect(scopedCommit.status).toBe(201);
+
+    const scopedAttach = await exports.default.fetch("http://localhost:8787/v1/items", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${allowedToken}`,
+      },
+      body: JSON.stringify({
+        folder_id: allowedFolderId,
+        kind: "video",
+        title: "Allowed Video",
+        blob_sha256: scopedSha,
+      }),
+    });
+    expect(scopedAttach.status).toBe(201);
+
+    const scopedThumbGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${scopedSha}/thumb`,
+      { headers: { Authorization: `Bearer ${allowedToken}` } },
+    );
+    expect(scopedThumbGet.status).toBe(200);
+    expect(scopedThumbGet.headers.get("Content-Type")).toBe("image/webp");
+    expect(scopedThumbGet.headers.get("ETag")).toBeTruthy();
+    expect(await scopedThumbGet.text()).toBe("allowed-poster-webp");
+
+    const missingThumbSha = await sha256Hex("no-thumbnail-uploaded");
+    const missingThumbGet = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${missingThumbSha}/thumb`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(missingThumbGet.status).toBe(404);
+  });
+
+  it("rejects multipart complete when payload bytes do not match declared sha256 and allows retry with valid bytes", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const { token: scopedToken } = await createFolderAndToken(ownerToken, "Multipart Integrity", [
+      "items:read",
+      "items:write",
+    ]);
+
+    const trueText = "valid-multipart-payload-0001";
+    const corruptedText = "wrong-multipart-payload-0001";
+    const trueBytes = new TextEncoder().encode(trueText);
+    const corruptedBytes = new TextEncoder().encode(corruptedText);
+    expect(trueBytes.byteLength).toBe(corruptedBytes.byteLength);
+
+    const trueSha = await sha256Hex(trueText);
+    const corruptedSha = await sha256Hex(corruptedText);
+    const expectedKey = `blobs/${trueSha.slice(0, 2)}/${trueSha.slice(2, 4)}/${trueSha}`;
+
+    const badCreate = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: trueSha,
+          mime_type: "application/octet-stream",
+          byte_size: trueBytes.byteLength,
+        }),
+      },
+    );
+    expect(badCreate.status).toBe(201);
+    const badCreateBody = await badCreate.json<{ upload_id: string }>();
+
+    const badPart = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(badCreateBody.upload_id)}/part/1?sha256=${trueSha}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${scopedToken}` },
+        body: corruptedBytes,
+      },
+    );
+    expect(badPart.status).toBe(200);
+    const badPartBody = await badPart.json<{ part_number: number; etag: string }>();
+
+    const badComplete = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(badCreateBody.upload_id)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: trueSha,
+          parts: [{ part_number: 1, etag: badPartBody.etag }],
+          mime_type: "application/octet-stream",
+          byte_size: trueBytes.byteLength,
+        }),
+      },
+    );
+    expect(badComplete.status).toBe(422);
+    const badCompleteBody = await badComplete.json<{
+      error: string;
+      expected: string;
+      actual: string;
+    }>();
+    expect(badCompleteBody).toEqual({
+      error: "SHA-256 mismatch",
+      expected: trueSha,
+      actual: corruptedSha,
+    });
+
+    expect(await testEnv.BLOBS.head(expectedKey)).toBeNull();
+
+    const scopedGetAfterFail = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${trueSha}`,
+      { headers: { Authorization: `Bearer ${scopedToken}` } },
+    );
+    expect(scopedGetAfterFail.status).toBe(403);
+
+    const ownerGetAfterFail = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/${trueSha}`,
+      { headers: { Authorization: `Bearer ${ownerToken}` } },
+    );
+    expect(ownerGetAfterFail.status).toBe(404);
+
+    const retryCreate = await exports.default.fetch(
+      "http://localhost:8787/v1/blobs/multipart/create",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: trueSha,
+          mime_type: "application/octet-stream",
+          byte_size: trueBytes.byteLength,
+        }),
+      },
+    );
+    expect(retryCreate.status).toBe(201);
+    const retryCreateBody = await retryCreate.json<{ upload_id: string }>();
+
+    const retryPart = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(retryCreateBody.upload_id)}/part/1?sha256=${trueSha}`,
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${scopedToken}` },
+        body: trueBytes,
+      },
+    );
+    expect(retryPart.status).toBe(200);
+    const retryPartBody = await retryPart.json<{ part_number: number; etag: string }>();
+
+    const retryComplete = await exports.default.fetch(
+      `http://localhost:8787/v1/blobs/multipart/${encodeURIComponent(retryCreateBody.upload_id)}/complete`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${scopedToken}`,
+        },
+        body: JSON.stringify({
+          sha256: trueSha,
+          parts: [{ part_number: 1, etag: retryPartBody.etag }],
+          mime_type: "application/octet-stream",
+          byte_size: trueBytes.byteLength,
+        }),
+      },
+    );
+    expect(retryComplete.status).toBe(200);
+    expect(await retryComplete.json()).toEqual({
+      sha256: trueSha,
+      r2_key: expectedKey,
+      byte_size: trueBytes.byteLength,
+      mime_type: "application/octet-stream",
+    });
+
+    const retryCommit = await exports.default.fetch("http://localhost:8787/v1/blobs/commit", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${scopedToken}`,
+      },
+      body: JSON.stringify({
+        sha256: trueSha,
+        mime_type: "application/octet-stream",
+        byte_size: trueBytes.byteLength,
+      }),
+    });
+    expect(retryCommit.status).toBe(201);
+
+    const retryGet = await exports.default.fetch(`http://localhost:8787/v1/blobs/${trueSha}`, {
+      headers: { Authorization: `Bearer ${scopedToken}` },
+    });
+    expect(retryGet.status).toBe(200);
+    expect(await retryGet.text()).toBe(trueText);
   });
 });
 
