@@ -481,6 +481,7 @@ fun KnowledgeGraphPane(
                     node = node,
                     linkCount = linkCount,
                     selected = isSelected,
+                    openEnabled = !state.isGraphLoading,
                     onSelect = { onSelectNode(node.id) },
                     onOpen = { onOpenNodeInEditor(node.id) },
                 )
@@ -512,6 +513,7 @@ private fun GraphNodeRow(
     node: FfiGraphNode,
     linkCount: Int,
     selected: Boolean,
+    openEnabled: Boolean,
     onSelect: () -> Unit,
     onOpen: () -> Unit,
 ) {
@@ -559,7 +561,7 @@ private fun GraphNodeRow(
                 color = colors.fgMuted,
             )
         }
-        IconButton(onClick = onOpen, enabled = !state.isGraphLoading) {
+        IconButton(onClick = onOpen, enabled = openEnabled) {
             Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open Item", tint = colors.accent)
         }
     }
