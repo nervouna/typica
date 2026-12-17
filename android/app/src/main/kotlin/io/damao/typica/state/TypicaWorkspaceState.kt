@@ -1347,7 +1347,7 @@ class TypicaWorkspaceState(
         }
     }
 
-    private fun launchSearch(): Job? {
+    private fun launchSearch(clearErrorOnSuccess: Boolean = true): Job? {
         if (isClosed.get() || _uiState.value.isAppLocked) {
             return null
         }
@@ -1358,6 +1358,7 @@ class TypicaWorkspaceState(
         if (trimmed.isEmpty()) {
             return null
         }
+        val initialError = snapshot.lastError
         val job = stateScope.launch {
             try {
                 val result = repository.searchWithMode(
@@ -1379,7 +1380,11 @@ class TypicaWorkspaceState(
                             searchTotal = result.total,
                             isSearchingRemote = false,
                             searchStatusMessage = result.fallbackReason,
-                            lastError = null,
+                            lastError = if (clearErrorOnSuccess && it.lastError == initialError) {
+                                null
+                            } else {
+                                it.lastError
+                            },
                         )
                     }
                 }
@@ -1390,7 +1395,11 @@ class TypicaWorkspaceState(
                     _uiState.update {
                         it.copy(
                             isSearchingRemote = false,
-                            lastError = err.message ?: "Search failed",
+                            lastError = if (clearErrorOnSuccess && it.lastError == initialError) {
+                                err.message ?: "Search failed"
+                            } else {
+                                it.lastError ?: (err.message ?: "Search failed")
+                            },
                         )
                     }
                 }
@@ -1616,17 +1625,22 @@ class TypicaWorkspaceState(
             }
             val syncedItem = repository.getItem(nodeId)
             if (syncedItem != null) {
+                if (isClosed.get() || _uiState.value.isAppLocked || graphGeneration.get() != gen) {
+                    return false
+                }
                 activeGraphJob.set(null)
                 _uiState.update { it.copy(isGraphLoading = false, graphError = null) }
                 closeGraphView()
                 selectItem(nodeId)
                 true
             } else {
-                _uiState.update {
-                    it.copy(
-                        isGraphLoading = false,
-                        graphError = "Remote item '$nodeId' is not available locally after sync (seq ${report.lastSyncedSeq}).",
-                    )
+                if (!isClosed.get() && !_uiState.value.isAppLocked && graphGeneration.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            isGraphLoading = false,
+                            graphError = "Remote item '$nodeId' is not available locally after sync (seq ${report.lastSyncedSeq}).",
+                        )
+                    }
                 }
                 false
             }
@@ -3015,7 +3029,7 @@ class TypicaWorkspaceState(
             }
         }
         if (shouldTriggerRemoteSearch && !isClosed.get() && !_uiState.value.isAppLocked) {
-            launchSearch()
+            launchSearch(clearErrorOnSuccess = false)
         }
     }
 

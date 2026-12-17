@@ -68,6 +68,10 @@ private class M13LoopbackMockServer : AutoCloseable {
     var syncDeltaRequestStarted: CountDownLatch? = null
     @Volatile
     var syncDeltaGate: CountDownLatch? = null
+    @Volatile
+    var searchRequestStarted: CountDownLatch? = null
+    @Volatile
+    var searchGate: CountDownLatch? = null
 
     fun seedSyncItem(
         id: String,
@@ -145,6 +149,8 @@ private class M13LoopbackMockServer : AutoCloseable {
 
             when {
                 parsed.method == "POST" && pathOnly == "/v1/search" -> {
+                    searchRequestStarted?.countDown()
+                    searchGate?.await(5, TimeUnit.SECONDS)
                     val reqObj = TypicaJsonCodec.parseObjectOrNull(bodyText) ?: emptyMap()
                     val query = TypicaJsonCodec.asString(reqObj["query"]).orEmpty()
                     val modeReq = TypicaJsonCodec.asString(reqObj["mode"]) ?: "hybrid"
@@ -1172,6 +1178,102 @@ class HybridSearchGraphAndAiTest {
                 assertEquals(FfiAiIndexStatus.PENDING, state.uiState.value.aiIndexStatus?.aiIndexStatus)
                 assertFalse(state.uiState.value.isAiStatusLoading)
                 assertFalse(state.uiState.value.isAiReindexing)
+            }
+        }
+    }
+
+    @Test
+    fun missingRemoteHitErrorPersistsAcrossStorageRefreshSearchCompletion() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-missing-remote-error").absolutePath
+        M13LoopbackMockServer().use { server ->
+            TypicaRepository.openInMemory(blobsDir).use { repo ->
+                val state = TypicaWorkspaceState(repo)
+                state.bootstrapColdStart()
+
+                val work = state.createFolder("Work")
+                requireNotNull(work)
+                val localNote = state.createNote(
+                    title = "Local Anchor",
+                    content = "local baseline note",
+                    folderId = work.id,
+                )
+                requireNotNull(localNote)
+                state.selectItem(localNote.item.id)
+
+                server.searchResults = listOf(
+                    mapOf(
+                        "item_id" to "s-remote-missing",
+                        "title" to "Missing Remote Hit",
+                        "kind" to "markdown",
+                        "mime_type" to "text/markdown",
+                        "folder_id" to work.id,
+                        "snippet" to "remote semantic match",
+                        "score" to 0.91,
+                        "fts_rank" to null,
+                        "vector_rank" to 1,
+                        "vector_score" to 0.91,
+                        "tags" to emptyList<String>(),
+                        "created_at" to 201L,
+                        "updated_at" to 201L,
+                    ),
+                )
+
+                state.configureSync(server.baseUrl, "pat_missing_remote_error")
+                state.selectSearchMode(SearchMode.SEMANTIC)
+                val initialSearch = state.searchNow("remote semantic match", SearchMode.SEMANTIC)
+                assertNotNull(initialSearch)
+                assertNull(state.uiState.value.lastError)
+
+                val refreshSearchStarted = CountDownLatch(1)
+                val refreshSearchGate = CountDownLatch(1)
+                server.searchRequestStarted = refreshSearchStarted
+                server.searchGate = refreshSearchGate
+                try {
+                    val missingOpen = state.selectItemNow("s-remote-missing")
+                    assertFalse(missingOpen)
+                    assertFalse(state.uiState.value.isOpeningRemoteItem)
+                    assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                    assertTrue(state.uiState.value.lastError?.contains("s-remote-missing") == true)
+                    assertTrue(refreshSearchStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isSearchingRemote)
+                } finally {
+                    refreshSearchGate.countDown()
+                    server.searchRequestStarted = null
+                    server.searchGate = null
+                }
+
+                awaitRemoteSearchIdle(state)
+                assertEquals(localNote.item.id, state.uiState.value.selectedItemId)
+                assertTrue(state.uiState.value.lastError?.contains("s-remote-missing") == true)
+
+                state.updateSearchQuery("remote semantic")
+                awaitRemoteSearchIdle(state)
+                assertNull(state.uiState.value.lastError)
+
+                val userSearchStarted = CountDownLatch(1)
+                val userSearchGate = CountDownLatch(1)
+                server.searchRequestStarted = userSearchStarted
+                server.searchGate = userSearchGate
+                try {
+                    state.updateSearchQuery("remote semantic match")
+                    assertTrue(userSearchStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isSearchingRemote)
+
+                    state.clearSyncConfiguration()
+                    state.selectItem("s-remote-missing")
+                    assertTrue(
+                        state.uiState.value.lastError?.contains("Connect sync to download it before opening.") == true
+                    )
+                } finally {
+                    userSearchGate.countDown()
+                    server.searchRequestStarted = null
+                    server.searchGate = null
+                }
+
+                awaitRemoteSearchIdle(state)
+                assertTrue(
+                    state.uiState.value.lastError?.contains("Connect sync to download it before opening.") == true
+                )
             }
         }
     }
