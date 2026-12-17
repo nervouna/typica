@@ -1094,7 +1094,7 @@ public sealed class PublicShareController : INotifyPropertyChanged, IDisposable
                     "Failed to save and sync item before sharing: Workspace is locked.");
             }
 
-            if (report is null || report.PushedRejected > 0 || _workspaceStore.OutboxPendingCount > 0
+            if (report is null || report.PushedRejected > 0 || report.OutboxPending > 0
                 || _workspaceStore.SyncStatus is SyncStatusState.Error or SyncStatusState.Offline)
             {
                 var reason = report?.PushedRejected > 0

@@ -170,7 +170,8 @@ public sealed class PublicShareTests : IDisposable
                     ? 1735603200000L + expEl.GetInt64() * 1000L
                     : null;
                 var allowDownload = !root.TryGetProperty("allow_download", out var dlEl) || dlEl.GetBoolean();
-                Assert.Equal("?item_id=item-1", query);
+                Assert.Equal(string.Empty, query);
+                Assert.Equal("item-1", itemId);
                 return Task.FromResult<(HttpStatusCode, string, IReadOnlyDictionary<string, string>)>((
                     HttpStatusCode.Created,
                     ShareJson(slug, itemId, hasPassword: hasPw, expiresAt: expiresAt, allowDownload: allowDownload),
@@ -180,7 +181,7 @@ public sealed class PublicShareTests : IDisposable
             if (req.Method == HttpMethod.Delete && path.StartsWith("/v1/shares/", StringComparison.Ordinal))
             {
                 var slug = Uri.UnescapeDataString(path["/v1/shares/".Length..]);
-                Assert.Equal("?item_id=item-1", query);
+                Assert.Equal(string.Empty, query);
                 return Task.FromResult<(HttpStatusCode, string, IReadOnlyDictionary<string, string>)>((
                     HttpStatusCode.OK,
                     JsonSerializer.Serialize(new { ok = true, slug, revoked_at = 1735603500000L }),
@@ -748,12 +749,14 @@ public sealed class PublicShareTests : IDisposable
         syncCoordinator.Configure(new WorkspaceSyncConfiguration("https://notes.example.com", "pat_preflight"));
 
         var postCalls = 0;
-        var transport = new MockShareTransport((req, _) =>
+        var transport = new MockShareTransport((req, body) =>
         {
             if (req.Method == HttpMethod.Post && req.RequestUri!.AbsolutePath == "/v1/shares")
             {
                 Interlocked.Increment(ref postCalls);
-                Assert.Equal("?item_id=item-1", query);
+                Assert.Equal(string.Empty, req.RequestUri.Query);
+                using var doc = JsonDocument.Parse(body);
+                Assert.Equal(created.Item.Id, doc.RootElement.GetProperty("item_id").GetString());
                 return Task.FromResult<(HttpStatusCode, string, IReadOnlyDictionary<string, string>)>((
                     HttpStatusCode.Created,
                     ShareJson("preflight-slug", created.Item.Id),
