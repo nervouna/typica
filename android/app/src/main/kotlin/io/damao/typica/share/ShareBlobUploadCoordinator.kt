@@ -76,6 +76,16 @@ class ShareBlobUploadCoordinator(
     private val ingestionCoordinator: ShareIngestionCoordinator,
     private val transport: ShareBlobUploadTransport? = null,
 ) {
+    private data class DeferredCachedBlobUpload(
+        val descriptor: StagedShareBlobDescriptor,
+        val stagedThumb: Pair<ByteArray, String>?,
+    )
+
+    private data class PendingUploadBatch(
+        val uploadedBlobs: Int,
+        val deferredCachedUploads: List<DeferredCachedBlobUpload>,
+    )
+
     suspend fun uploadPendingBlobs(
         endpointUrl: String,
         bearerToken: String,
@@ -84,18 +94,19 @@ class ShareBlobUploadCoordinator(
             endpointUrl = endpointUrl,
             bearerToken = bearerToken,
             deferCachedFfiBlobUploadToSync = false,
-        )
+        ).uploadedBlobs
     }
 
     private suspend fun uploadPendingBlobsInternal(
         endpointUrl: String,
         bearerToken: String,
         deferCachedFfiBlobUploadToSync: Boolean,
-    ): Int {
+    ): PendingUploadBatch {
         val baseUri = EndpointValidator.normalizedEndpointUrl(endpointUrl)
             ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are rejected")
         val pending = ingestionCoordinator.pendingStagedBlobs()
         var uploaded = 0
+        val deferredCachedUploads = mutableListOf<DeferredCachedBlobUpload>()
 
         for (descriptor in pending) {
             val itemEncMode = runCatching {
@@ -116,16 +127,24 @@ class ShareBlobUploadCoordinator(
                     runCatching { repo.putCachedBlob(descriptor.sha256, bytes, pinned = true) }
                 }
                 if (repo.getCachedBlob(descriptor.sha256) != null) {
+                    if (deferCachedFfiBlobUploadToSync && repo.outboxPendingCount() > 0uL) {
+                        deferredCachedUploads.add(
+                            DeferredCachedBlobUpload(
+                                descriptor = descriptor,
+                                stagedThumb = stagedThumb,
+                            )
+                        )
+                        uploaded += 1
+                        continue
+                    }
                     withContext(Dispatchers.IO) {
+                        repo.uploadBlob(descriptor.sha256)
                         if (stagedThumb != null) {
                             repo.uploadBlobThumbnail(
                                 sha256 = descriptor.sha256,
                                 bytes = stagedThumb.first,
                                 mimeType = stagedThumb.second,
                             )
-                        }
-                        if (!deferCachedFfiBlobUploadToSync || repo.outboxPendingCount() == 0uL) {
-                            repo.uploadBlob(descriptor.sha256)
                         }
                     }
                 } else {
@@ -152,7 +171,10 @@ class ShareBlobUploadCoordinator(
             ingestionCoordinator.markStagedBlobUploaded(descriptor.sha256)
             uploaded += 1
         }
-        return uploaded
+        return PendingUploadBatch(
+            uploadedBlobs = uploaded,
+            deferredCachedUploads = deferredCachedUploads,
+        )
     }
 
     suspend fun flushBlobsAndSync(
@@ -173,19 +195,30 @@ class ShareBlobUploadCoordinator(
         endpointUrl: String,
         bearerToken: String,
     ): BlobSyncFlushResult {
-        val uploaded = uploadPendingBlobsInternal(
+        val batch = uploadPendingBlobsInternal(
             endpointUrl = endpointUrl,
             bearerToken = bearerToken,
             deferCachedFfiBlobUploadToSync = transport == null,
         )
-        if (ingestionCoordinator.pendingStagedBlobs().isNotEmpty()) {
+        val deferredShas = batch.deferredCachedUploads.mapTo(HashSet()) { it.descriptor.sha256 }
+        if (ingestionCoordinator.pendingStagedBlobs().any { it.sha256 !in deferredShas }) {
             throw IllegalStateException("Pending staged blobs remain; aborting sync to preserve blob-before-sync ordering")
         }
         repository.configureSync(endpointUrl, bearerToken)
         withContext(Dispatchers.IO) {
             repository.syncNow()
+            for (deferred in batch.deferredCachedUploads) {
+                if (deferred.stagedThumb != null) {
+                    repository.uploadBlobThumbnail(
+                        sha256 = deferred.descriptor.sha256,
+                        bytes = deferred.stagedThumb.first,
+                        mimeType = deferred.stagedThumb.second,
+                    )
+                }
+                ingestionCoordinator.markStagedBlobUploaded(deferred.descriptor.sha256)
+            }
         }
-        return BlobSyncFlushResult(uploadedBlobs = uploaded, syncInvoked = true)
+        return BlobSyncFlushResult(uploadedBlobs = batch.uploadedBlobs, syncInvoked = true)
     }
 
     private data class MultipartPresignInfo(
