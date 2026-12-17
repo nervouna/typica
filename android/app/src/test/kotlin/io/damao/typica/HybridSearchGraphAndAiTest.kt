@@ -1,6 +1,7 @@
 package io.damao.typica
 
 import io.damao.typica.data.GraphSource
+import io.damao.typica.data.JsonValue
 import io.damao.typica.data.SearchMode
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
@@ -9,7 +10,9 @@ import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.CompactRoute
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WindowGeometry
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -34,6 +37,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 private class M13LoopbackMockServer : AutoCloseable {
     private val serverSocket = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
@@ -47,7 +51,44 @@ private class M13LoopbackMockServer : AutoCloseable {
     var remoteGraphEdges: List<Map<String, Any?>> = emptyList()
     val aiStatuses = ConcurrentHashMap<String, Map<String, Any?>>()
     val aiReindexResponses = ConcurrentHashMap<String, Map<String, Any?>>()
+    val seededSyncItems = CopyOnWriteArrayList<Map<String, Any?>>()
+    private val syncSeq = AtomicInteger(0)
     var failAllWithStatus: Int? = null
+
+    fun seedSyncItem(
+        id: String,
+        title: String,
+        contentInline: String?,
+        folderId: String? = null,
+        kind: String = "markdown",
+        mimeType: String = "text/markdown",
+    ) {
+        val seq = syncSeq.incrementAndGet()
+        val now = 1_700_000_000_000L + seq
+        seededSyncItems.add(
+            linkedMapOf(
+                "id" to id,
+                "folder_id" to folderId,
+                "kind" to kind,
+                "mime_type" to mimeType,
+                "title" to title,
+                "content_inline" to contentInline,
+                "blob_sha256" to null,
+                "byte_size" to (contentInline?.toByteArray(StandardCharsets.UTF_8)?.size ?: 0),
+                "metadata" to emptyMap<String, Any>(),
+                "extracted_text" to null,
+                "encryption_mode" to "none",
+                "encryption_meta" to null,
+                "ai_index_status" to "pending",
+                "revision" to 1,
+                "pinned" to false,
+                "created_at" to now,
+                "updated_at" to now,
+                "deleted_at" to null,
+                "seq" to seq,
+            )
+        )
+    }
 
     data class RecordedM13Request(
         val method: String,
@@ -169,6 +210,80 @@ private class M13LoopbackMockServer : AutoCloseable {
                     }
                 }
 
+                parsed.method == "GET" && pathOnly == "/v1/sync/delta" -> {
+                    val sinceSeq = parsed.target.substringAfter("since_seq=", "0").substringBefore('&').toIntOrNull() ?: 0
+                    val deltaItems = seededSyncItems.filter { (it["seq"] as Int) > sinceSeq }
+                    val entries = deltaItems.map { item ->
+                        mapOf(
+                            "seq" to item["seq"],
+                            "entity_type" to "item",
+                            "entity_id" to item["id"],
+                            "op" to "upsert",
+                            "created_at" to item["created_at"],
+                        )
+                    }
+                    val entitiesItems = deltaItems.map { item ->
+                        val flat = linkedMapOf<String, Any?>()
+                        for ((k, v) in item) {
+                            if (k != "seq") {
+                                flat[k] = v
+                            }
+                        }
+                        flat["tags"] = emptyList<Any>()
+                        flat["backlinks"] = emptyList<Any>()
+                        flat["outgoing_links"] = emptyList<Any>()
+                        flat
+                    }
+                    val json = TypicaJsonCodec.encodeObject(
+                        mapOf(
+                            "since_seq" to sinceSeq,
+                            "latest_seq" to syncSeq.get(),
+                            "has_more" to false,
+                            "entries" to entries,
+                            "entities" to mapOf(
+                                "items" to entitiesItems,
+                                "folders" to emptyList<Any>(),
+                                "tags" to emptyList<Any>(),
+                                "config" to emptyList<Any>(),
+                            ),
+                        ),
+                        pretty = false,
+                    )
+                    writeJson(output, 200, json)
+                }
+
+                parsed.method == "POST" && pathOnly == "/v1/sync/push" -> {
+                    val pushObj = TypicaJsonCodec.parseObjectOrNull(bodyText)
+                    val mutations = (pushObj?.get("mutations") as? JsonValue.Array)?.elements.orEmpty()
+                    val results = mutations.mapIndexed { idx, entry ->
+                        val m = (entry as? JsonValue.Object)?.entries
+                        val cid = TypicaJsonCodec.asString(m?.get("client_mutation_id")) ?: "cid_$idx"
+                        val entityType = TypicaJsonCodec.asString(m?.get("entity_type")) ?: "item"
+                        val entityId = TypicaJsonCodec.asString(m?.get("entity_id")) ?: "id_$idx"
+                        val op = TypicaJsonCodec.asString(m?.get("op")) ?: "upsert"
+                        val seq = syncSeq.incrementAndGet()
+                        mapOf(
+                            "client_mutation_id" to cid,
+                            "status" to "applied",
+                            "replayed" to false,
+                            "entity_type" to entityType,
+                            "entity_id" to entityId,
+                            "op" to op,
+                            "revision" to 1,
+                            "seq" to seq,
+                        )
+                    }
+                    val json = TypicaJsonCodec.encodeObject(
+                        mapOf(
+                            "results" to results,
+                            "conflicts" to emptyList<Any>(),
+                            "latest_seq" to syncSeq.get(),
+                        ),
+                        pretty = false,
+                    )
+                    writeJson(output, 200, json)
+                }
+
                 else -> writeJson(output, 404, "{\"error\":\"Not found\"}")
             }
         }
@@ -249,6 +364,108 @@ class HybridSearchGraphAndAiTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    private suspend fun awaitRemoteSearchIdle(state: TypicaWorkspaceState) {
+        withTimeout(2_000L) {
+            while (state.uiState.value.isSearchingRemote) {
+                delay(10L)
+            }
+        }
+    }
+
+    @Test
+    fun hybridAndSemanticSearchResultsArePreservedAcrossStorageRefreshes() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-search-refresh").absolutePath
+        M13LoopbackMockServer().use { server ->
+            TypicaRepository.openInMemory(blobsDir).use { repo ->
+                val state = TypicaWorkspaceState(repo)
+                state.bootstrapColdStart()
+
+                val work = state.createFolder("Work")
+                requireNotNull(work)
+
+                val draftNote = state.createNote(
+                    title = "Draft Scratchpad",
+                    content = "ordinary local notes",
+                    folderId = work.id,
+                )
+                val semanticNote = state.createNote(
+                    title = "Embedding Architecture",
+                    content = "latent conceptual retrieval without exact keyword",
+                    folderId = work.id,
+                )
+                requireNotNull(draftNote)
+                requireNotNull(semanticNote)
+
+                server.searchResults = listOf(
+                    mapOf(
+                        "item_id" to semanticNote.item.id,
+                        "title" to "Embedding Architecture",
+                        "kind" to "markdown",
+                        "mime_type" to "text/markdown",
+                        "folder_id" to work.id,
+                        "snippet" to "latent conceptual retrieval",
+                        "score" to 0.91,
+                        "fts_rank" to null,
+                        "vector_rank" to 1,
+                        "vector_score" to 0.91,
+                        "tags" to emptyList<String>(),
+                        "created_at" to 100L,
+                        "updated_at" to 100L,
+                    ),
+                )
+
+                state.configureSync(server.baseUrl, "pat_m13_refresh")
+                state.selectSearchMode(SearchMode.SEMANTIC)
+                val semanticRes = state.searchNow("quantum-vector-probe", SearchMode.SEMANTIC)
+                assertNotNull(semanticRes)
+                assertEquals("semantic_only", state.uiState.value.searchModeUsed)
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                assertTrue(state.uiState.value.remoteSearchHits.containsKey(semanticNote.item.id))
+                assertEquals(1uL, state.uiState.value.searchTotal)
+
+                state.selectItem(draftNote.item.id)
+                state.updateEditorContent("ordinary local notes updated", 28, 28)
+                val searchCountBeforeSave = server.requests.count { it.target == "/v1/search" }
+                assertTrue(state.saveCurrentDraft())
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                assertEquals("semantic_only", state.uiState.value.searchModeUsed)
+                assertTrue(state.uiState.value.remoteSearchHits.containsKey(semanticNote.item.id))
+                assertEquals(1uL, state.uiState.value.searchTotal)
+                awaitRemoteSearchIdle(state)
+                assertTrue(server.requests.count { it.target == "/v1/search" } > searchCountBeforeSave)
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                assertEquals("semantic_only", state.uiState.value.searchModeUsed)
+
+                val searchCountBeforePin = server.requests.count { it.target == "/v1/search" }
+                state.togglePinSelectedItem()
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                assertEquals("semantic_only", state.uiState.value.searchModeUsed)
+                awaitRemoteSearchIdle(state)
+                assertTrue(server.requests.count { it.target == "/v1/search" } > searchCountBeforePin)
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+
+                state.selectSearchMode(SearchMode.HYBRID)
+                val hybridRes = state.searchNow("quantum-vector-probe", SearchMode.HYBRID)
+                assertNotNull(hybridRes)
+                assertEquals("hybrid_rrf", state.uiState.value.searchModeUsed)
+
+                val searchCountBeforeSync = server.requests.count { it.target == "/v1/search" }
+                val syncReport = state.triggerSyncBlocking()
+                assertNotNull(syncReport)
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                assertEquals("hybrid_rrf", state.uiState.value.searchModeUsed)
+                assertTrue(state.uiState.value.remoteSearchHits.containsKey(semanticNote.item.id))
+                assertEquals(1uL, state.uiState.value.searchTotal)
+                awaitRemoteSearchIdle(state)
+                assertTrue(server.requests.count { it.target == "/v1/search" } > searchCountBeforeSync)
+                val lastReq = server.requests.last { it.target == "/v1/search" }
+                val lastReqJson = TypicaJsonCodec.parseObjectOrNull(lastReq.body)
+                assertEquals("hybrid", TypicaJsonCodec.asString(lastReqJson?.get("mode")))
+                assertEquals(listOf(semanticNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+            }
+        }
+    }
 
     @Test
     fun searchModeRoutingSupportsLocalHybridSemanticAndOfflineFallback() = runBlocking {
@@ -391,19 +608,19 @@ class HybridSearchGraphAndAiTest {
                     kind = FfiItemKind.MARKDOWN,
                     folderId = work.id,
                 )
-                val source = repo.createItem(
-                    id = "g-source",
-                    title = "Source Guide",
-                    content = "Links to [[g-target]] and ![[g-json]]",
-                    kind = FfiItemKind.MARKDOWN,
-                    folderId = work.id,
-                )
                 val jsonNode = repo.createItem(
                     id = "g-json",
                     title = "Schema Payload",
                     content = "{\"graph\":true}",
                     kind = FfiItemKind.JSON,
                     folderId = personal.id,
+                )
+                val source = repo.createItem(
+                    id = "g-source",
+                    title = "Source Guide",
+                    content = "Links to [[g-target]] and ![[g-json]]",
+                    kind = FfiItemKind.MARKDOWN,
+                    folderId = work.id,
                 )
                 val vaultItem = repo.createItem(
                     id = "g-vault",
@@ -521,13 +738,39 @@ class HybridSearchGraphAndAiTest {
                 assertTrue(state.uiState.value.graphFellBackToLocal)
                 assertTrue(state.uiState.value.graphSnapshot.nodes.isEmpty())
 
-                state.setGraphFolderFilter(null)
                 state.setGraphSource(GraphSource.LOCAL)
+                state.setGraphFolderFilter(null)
                 state.selectGraphNode(target.item.id)
                 assertEquals(target.item.id, state.uiState.value.selectedGraphNodeId)
                 state.openGraphNodeInEditor(target.item.id)
                 assertFalse(state.uiState.value.isGraphVisible)
                 assertEquals(target.item.id, state.uiState.value.selectedItemId)
+                assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
+
+                state.openGraphView()
+                state.setGraphSource(GraphSource.REMOTE)
+                state.refreshGraphNow()
+                state.clearSyncConfiguration()
+                val offlineRemoteOpen = state.openGraphNodeInEditorNow("g-remote-only")
+                assertFalse(offlineRemoteOpen)
+                assertTrue(state.uiState.value.isGraphVisible)
+                assertEquals(target.item.id, state.uiState.value.selectedItemId)
+                assertNotNull(state.uiState.value.graphError)
+
+                state.configureSync(server.baseUrl, "pat_graph_test")
+                server.seedSyncItem(
+                    id = "g-remote-only",
+                    title = "Remote Graph Node",
+                    contentInline = "Synced remote body [[g-target]]",
+                    folderId = work.id,
+                )
+                val syncedRemoteOpen = state.openGraphNodeInEditorNow("g-remote-only")
+                assertTrue(syncedRemoteOpen)
+                assertFalse(state.uiState.value.isGraphVisible)
+                assertNull(state.uiState.value.graphError)
+                assertEquals("g-remote-only", state.uiState.value.selectedItemId)
+                assertEquals("Remote Graph Node", state.uiState.value.editorDraft.title)
+                assertEquals("Synced remote body [[g-target]]", state.uiState.value.editorDraft.content)
                 assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
             }
         }

@@ -26,7 +26,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
@@ -429,9 +429,12 @@ fun KnowledgeGraphPane(
                                 color = colors.fgSecondary,
                             )
                         }
-                        Button(onClick = { onOpenNodeInEditor(selectedNode.id) }) {
+                        Button(
+                            onClick = { onOpenNodeInEditor(selectedNode.id) },
+                            enabled = !state.isGraphLoading,
+                        ) {
                             Icon(
-                                imageVector = Icons.Default.OpenInNew,
+                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -556,8 +559,8 @@ private fun GraphNodeRow(
                 color = colors.fgMuted,
             )
         }
-        IconButton(onClick = onOpen) {
-            Icon(Icons.Default.OpenInNew, contentDescription = "Open Item", tint = colors.accent)
+        IconButton(onClick = onOpen, enabled = !state.isGraphLoading) {
+            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = "Open Item", tint = colors.accent)
         }
     }
 }
