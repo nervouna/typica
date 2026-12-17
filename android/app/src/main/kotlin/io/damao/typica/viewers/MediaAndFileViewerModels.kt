@@ -1,11 +1,14 @@
 package io.damao.typica.viewers
 
+import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.share.EndpointValidator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemKind
 import java.io.File
@@ -64,7 +67,46 @@ object BlobTempFileStore {
     }
 }
 
+data class ImageViewerLoadState(
+    val imageBytes: ByteArray? = null,
+    val thumbnailBytes: ByteArray? = null,
+    val isThumbnailFromLocalCache: Boolean = false,
+    val isLoadingThumbnail: Boolean = false,
+    val isFetchingFullImage: Boolean = false,
+    val fetchError: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ImageViewerLoadState) return false
+        return nullableBytesEqual(imageBytes, other.imageBytes) &&
+            nullableBytesEqual(thumbnailBytes, other.thumbnailBytes) &&
+            isThumbnailFromLocalCache == other.isThumbnailFromLocalCache &&
+            isLoadingThumbnail == other.isLoadingThumbnail &&
+            isFetchingFullImage == other.isFetchingFullImage &&
+            fetchError == other.fetchError
+    }
+
+    override fun hashCode(): Int {
+        var result = imageBytes?.contentHashCode() ?: 0
+        result = 31 * result + (thumbnailBytes?.contentHashCode() ?: 0)
+        result = 31 * result + isThumbnailFromLocalCache.hashCode()
+        result = 31 * result + isLoadingThumbnail.hashCode()
+        result = 31 * result + isFetchingFullImage.hashCode()
+        result = 31 * result + (fetchError?.hashCode() ?: 0)
+        return result
+    }
+}
+
+private fun nullableBytesEqual(a: ByteArray?, b: ByteArray?): Boolean {
+    if (a === b) return true
+    if (a == null || b == null) return false
+    return a.contentEquals(b)
+}
+
 class ImageViewerModel {
+    private val _loadState = MutableStateFlow(ImageViewerLoadState())
+    val loadState: StateFlow<ImageViewerLoadState> = _loadState.asStateFlow()
+
     var zoomScale: Float = 1.0f
     var caption: String = ""
     var altText: String = ""
@@ -72,17 +114,57 @@ class ImageViewerModel {
     var sourceUrl: String? = null
     var imageBytes: ByteArray? = null
         private set
+    var thumbnailBytes: ByteArray? = null
+        private set
+    var isThumbnailFromLocalCache: Boolean = false
+        private set
+    var isLoadingThumbnail: Boolean = false
+        private set
+    var isFetchingFullImage: Boolean = false
+        private set
+    var fetchError: String? = null
+        private set
     var mimeType: String = "image/png"
         private set
     var blobSha256: String? = null
         private set
 
     private val extraFields = linkedMapOf<String, JsonValue>()
+    private var activeItemId: String? = null
+    private var activeBlobSha256: String? = null
+
+    private fun publishLoadState() {
+        _loadState.value = ImageViewerLoadState(
+            imageBytes = imageBytes,
+            thumbnailBytes = thumbnailBytes,
+            isThumbnailFromLocalCache = isThumbnailFromLocalCache,
+            isLoadingThumbnail = isLoadingThumbnail,
+            isFetchingFullImage = isFetchingFullImage,
+            fetchError = fetchError,
+        )
+    }
 
     fun load(item: FfiItem, cachedBlobBytes: ByteArray?, contentOverride: String? = null) {
+        val isRestricted = item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked
+        val sameMediaTarget = activeItemId == item.id &&
+            activeBlobSha256 == item.blobSha256 &&
+            !isRestricted
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
         mimeType = item.mimeType
         blobSha256 = item.blobSha256
-        imageBytes = cachedBlobBytes
+        if (cachedBlobBytes != null) {
+            imageBytes = cachedBlobBytes
+        } else if (!sameMediaTarget) {
+            imageBytes = null
+        }
+        if (!sameMediaTarget) {
+            thumbnailBytes = null
+            isThumbnailFromLocalCache = false
+            isLoadingThumbnail = false
+            isFetchingFullImage = false
+            fetchError = null
+        }
         extraFields.clear()
 
         val raw = contentOverride ?: item.contentInline.orEmpty()
@@ -115,6 +197,73 @@ class ImageViewerModel {
             }
             altText = ""
             ocrText = ""
+        }
+        publishLoadState()
+    }
+
+    suspend fun loadThumbnail(
+        item: FfiItem,
+        thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult?,
+    ) {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        if (item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked) {
+            thumbnailBytes = null
+            isThumbnailFromLocalCache = false
+            isLoadingThumbnail = false
+            publishLoadState()
+            return
+        }
+        val sha = item.blobSha256?.takeIf { it.isNotBlank() } ?: return
+        isLoadingThumbnail = true
+        publishLoadState()
+        try {
+            val result = runCatching { thumbnailLoader(sha) }.getOrNull()
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && result != null && result.bytes.isNotEmpty()) {
+                thumbnailBytes = result.bytes
+                isThumbnailFromLocalCache = result.fromCache
+            }
+        } finally {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                isLoadingThumbnail = false
+                publishLoadState()
+            }
+        }
+    }
+
+    suspend fun fetchFullImage(
+        item: FfiItem,
+        blobFetcher: suspend (String, Boolean) -> ByteArray,
+        pinned: Boolean = false,
+    ) {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        if (item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked) {
+            fetchError = "Cannot fetch unencrypted blob for E2EE Privacy Vault item"
+            isFetchingFullImage = false
+            publishLoadState()
+            return
+        }
+        val sha = item.blobSha256?.takeIf { it.isNotBlank() } ?: return
+        isFetchingFullImage = true
+        fetchError = null
+        publishLoadState()
+        try {
+            val bytes = blobFetcher(sha, pinned)
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                imageBytes = bytes
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                fetchError = err.message ?: "Failed to fetch image"
+            }
+        } finally {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                isFetchingFullImage = false
+                publishLoadState()
+            }
         }
     }
 
@@ -156,7 +305,41 @@ data class MediaLoadState(
     val isUsingLocalCache: Boolean = false,
     val playbackError: String? = null,
     val segments: List<MediaTranscriptSegment> = emptyList(),
-)
+    val posterBytes: ByteArray? = null,
+    val isPosterFromLocalCache: Boolean = false,
+    val isLoadingPoster: Boolean = false,
+    val isFetchingMediaBlob: Boolean = false,
+    val posterUrl: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MediaLoadState) return false
+        return isLoaded == other.isLoaded &&
+            playbackUriString == other.playbackUriString &&
+            isUsingLocalCache == other.isUsingLocalCache &&
+            playbackError == other.playbackError &&
+            segments == other.segments &&
+            nullableBytesEqual(posterBytes, other.posterBytes) &&
+            isPosterFromLocalCache == other.isPosterFromLocalCache &&
+            isLoadingPoster == other.isLoadingPoster &&
+            isFetchingMediaBlob == other.isFetchingMediaBlob &&
+            posterUrl == other.posterUrl
+    }
+
+    override fun hashCode(): Int {
+        var result = isLoaded.hashCode()
+        result = 31 * result + (playbackUriString?.hashCode() ?: 0)
+        result = 31 * result + isUsingLocalCache.hashCode()
+        result = 31 * result + (playbackError?.hashCode() ?: 0)
+        result = 31 * result + segments.hashCode()
+        result = 31 * result + (posterBytes?.contentHashCode() ?: 0)
+        result = 31 * result + isPosterFromLocalCache.hashCode()
+        result = 31 * result + isLoadingPoster.hashCode()
+        result = 31 * result + isFetchingMediaBlob.hashCode()
+        result = 31 * result + (posterUrl?.hashCode() ?: 0)
+        return result
+    }
+}
 
 class MediaViewerModel(
     val kind: FfiItemKind,
@@ -166,7 +349,16 @@ class MediaViewerModel(
 
     var sourceUrl: String? = null
     var playbackUriString: String? = null
+    var posterUrl: String? = null
     var isUsingLocalCache: Boolean = false
+        private set
+    var posterBytes: ByteArray? = null
+        private set
+    var isPosterFromLocalCache: Boolean = false
+        private set
+    var isLoadingPoster: Boolean = false
+        private set
+    var isFetchingMediaBlob: Boolean = false
         private set
     var playbackError: String? = null
         private set
@@ -186,6 +378,10 @@ class MediaViewerModel(
 
     private val extraFields = linkedMapOf<String, JsonValue>()
     private var sourceUrlFieldKey: String = "url"
+    private var posterUrlFieldKey: String? = null
+    private var activeItemId: String? = null
+    private var activeBlobSha256: String? = null
+    private var fetchedPlaybackUriString: String? = null
 
     private fun publishLoadState(isLoaded: Boolean) {
         _loadState.value = MediaLoadState(
@@ -194,6 +390,11 @@ class MediaViewerModel(
             isUsingLocalCache = isUsingLocalCache,
             playbackError = playbackError,
             segments = segments,
+            posterBytes = posterBytes,
+            isPosterFromLocalCache = isPosterFromLocalCache,
+            isLoadingPoster = isLoadingPoster,
+            isFetchingMediaBlob = isFetchingMediaBlob,
+            posterUrl = posterUrl,
         )
     }
 
@@ -203,13 +404,29 @@ class MediaViewerModel(
         cacheDir: File?,
         contentOverride: String? = null,
     ) {
+        val isRestricted = item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked
+        val sameMediaTarget = activeItemId == item.id &&
+            activeBlobSha256 == item.blobSha256 &&
+            !isRestricted
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+
         playbackError = null
         extraFields.clear()
         sourceUrl = null
         playbackUriString = null
+        posterUrl = null
         sourceUrlFieldKey = "url"
+        posterUrlFieldKey = null
         durationSeconds = 0.0
         isUsingLocalCache = false
+        if (!sameMediaTarget) {
+            posterBytes = null
+            isPosterFromLocalCache = false
+            isLoadingPoster = false
+            isFetchingMediaBlob = false
+            fetchedPlaybackUriString = null
+        }
 
         val raw = contentOverride ?: item.contentInline.orEmpty()
         val entries = TypicaJsonCodec.parseObjectOrNull(raw)
@@ -235,12 +452,30 @@ class MediaViewerModel(
                 if (EndpointValidator.isAllowed(candidate)) {
                     sourceUrl = candidate
                     playbackUriString = candidate
-                } else if (cachedBlobBytes == null) {
+                } else if (cachedBlobBytes == null && fetchedPlaybackUriString == null) {
                     playbackError = "Blocked non-HTTPS remote media URL"
                 }
             }
 
-            val known = setOf("transcript", "notes", "duration", sourceUrlFieldKey)
+            val rawPoster = TypicaJsonCodec.asString(entries["poster_url"])
+            val rawThumb = TypicaJsonCodec.asString(entries["thumb_url"])
+            val posterCandidate = when {
+                !rawPoster.isNullOrBlank() -> {
+                    posterUrlFieldKey = "poster_url"
+                    rawPoster
+                }
+                !rawThumb.isNullOrBlank() -> {
+                    posterUrlFieldKey = "thumb_url"
+                    rawThumb
+                }
+                else -> null
+            }
+            if (posterCandidate != null && EndpointValidator.isAllowed(posterCandidate)) {
+                posterUrl = posterCandidate
+            }
+
+            val known = mutableSetOf("transcript", "notes", "duration", sourceUrlFieldKey)
+            posterUrlFieldKey?.let { known.add(it) }
             for ((k, v) in entries) {
                 if (k !in known) {
                     extraFields[k] = v
@@ -254,7 +489,7 @@ class MediaViewerModel(
                 if (EndpointValidator.isAllowed(trimmed)) {
                     sourceUrl = trimmed
                     playbackUriString = trimmed
-                } else if (cachedBlobBytes == null) {
+                } else if (cachedBlobBytes == null && fetchedPlaybackUriString == null) {
                     playbackError = "Blocked non-HTTPS remote media URL"
                 }
                 transcriptText = ""
@@ -275,13 +510,97 @@ class MediaViewerModel(
             )
             if (cachedFile != null) {
                 playbackUriString = cachedFile.toURI().toString()
+                fetchedPlaybackUriString = playbackUriString
                 isUsingLocalCache = true
                 playbackError = null
             }
+        } else if (sameMediaTarget && fetchedPlaybackUriString != null) {
+            playbackUriString = fetchedPlaybackUriString
+            isUsingLocalCache = true
+            playbackError = null
         }
 
         segments = parseTranscriptSegments(transcriptText)
         publishLoadState(isLoaded = true)
+    }
+
+    suspend fun loadPosterThumbnail(
+        item: FfiItem,
+        thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult?,
+    ) {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        if (item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked) {
+            posterBytes = null
+            isPosterFromLocalCache = false
+            isLoadingPoster = false
+            publishLoadState(isLoaded = _loadState.value.isLoaded)
+            return
+        }
+        val sha = item.blobSha256?.takeIf { it.isNotBlank() } ?: return
+        isLoadingPoster = true
+        publishLoadState(isLoaded = _loadState.value.isLoaded)
+        try {
+            val result = runCatching { thumbnailLoader(sha) }.getOrNull()
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && result != null && result.bytes.isNotEmpty()) {
+                posterBytes = result.bytes
+                isPosterFromLocalCache = result.fromCache
+            }
+        } finally {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                isLoadingPoster = false
+                publishLoadState(isLoaded = _loadState.value.isLoaded)
+            }
+        }
+    }
+
+    suspend fun fetchMediaBlob(
+        item: FfiItem,
+        cacheDir: File?,
+        blobFetcher: suspend (String, Boolean) -> ByteArray,
+        pinned: Boolean = true,
+    ) {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        if (item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked) {
+            playbackError = "Cannot fetch unencrypted blob for E2EE Privacy Vault item"
+            isFetchingMediaBlob = false
+            publishLoadState(isLoaded = _loadState.value.isLoaded)
+            return
+        }
+        val sha = item.blobSha256?.takeIf { it.isNotBlank() } ?: return
+        isFetchingMediaBlob = true
+        playbackError = null
+        publishLoadState(isLoaded = _loadState.value.isLoaded)
+        try {
+            val bytes = blobFetcher(sha, pinned)
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && cacheDir != null) {
+                val ext = BlobTempFileStore.fileExtension(item.mimeType)
+                val cachedFile = BlobTempFileStore.writeCachedFile(
+                    bytes = bytes,
+                    itemId = item.id,
+                    preferredExtension = ext,
+                    cacheRootDir = cacheDir,
+                )
+                if (cachedFile != null) {
+                    playbackUriString = cachedFile.toURI().toString()
+                    fetchedPlaybackUriString = playbackUriString
+                    isUsingLocalCache = true
+                    playbackError = null
+                }
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                playbackError = err.message ?: "Failed to fetch media blob"
+            }
+        } finally {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                isFetchingMediaBlob = false
+                publishLoadState(isLoaded = _loadState.value.isLoaded)
+            }
+        }
     }
 
     fun seek(seconds: Double) {
@@ -304,6 +623,9 @@ class MediaViewerModel(
             payload[k] = v
         }
         sourceUrl?.let { payload[sourceUrlFieldKey] = it }
+        posterUrl?.let { url ->
+            posterUrlFieldKey?.let { key -> payload[key] = url }
+        }
         if (transcriptText.isNotEmpty()) payload["transcript"] = transcriptText
         if (notesText.isNotEmpty()) payload["notes"] = notesText
         if (durationSeconds > 0.0) payload["duration"] = durationSeconds
@@ -421,7 +743,23 @@ enum class FilePreviewKind {
     BINARY,
 }
 
+data class FileLoadState(
+    val isLoaded: Boolean = false,
+    val previewKind: FilePreviewKind = FilePreviewKind.BINARY,
+    val filename: String = "",
+    val mimeType: String = "application/octet-stream",
+    val byteSize: Int = 0,
+    val csvData: CsvTableData? = null,
+    val textPreview: String? = null,
+    val localFile: File? = null,
+    val isFetchingBlob: Boolean = false,
+    val fetchError: String? = null,
+)
+
 class FileViewerModel {
+    private val _loadState = MutableStateFlow(FileLoadState())
+    val loadState: StateFlow<FileLoadState> = _loadState.asStateFlow()
+
     var previewKind: FilePreviewKind = FilePreviewKind.BINARY
         private set
     var filename: String = ""
@@ -436,8 +774,30 @@ class FileViewerModel {
         private set
     var localFile: File? = null
         private set
+    var isFetchingBlob: Boolean = false
+        private set
+    var fetchError: String? = null
+        private set
 
     private val extraFields = linkedMapOf<String, JsonValue>()
+    private var activeItemId: String? = null
+    private var activeBlobSha256: String? = null
+    private var fetchedBytes: ByteArray? = null
+
+    private fun publishLoadState(isLoaded: Boolean) {
+        _loadState.value = FileLoadState(
+            isLoaded = isLoaded,
+            previewKind = previewKind,
+            filename = filename,
+            mimeType = mimeType,
+            byteSize = byteSize,
+            csvData = csvData,
+            textPreview = textPreview,
+            localFile = localFile,
+            isFetchingBlob = isFetchingBlob,
+            fetchError = fetchError,
+        )
+    }
 
     fun load(
         item: FfiItem,
@@ -446,6 +806,18 @@ class FileViewerModel {
         mimeTypeOverride: String? = null,
         contentOverride: String? = null,
     ) {
+        val isRestricted = item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked
+        val sameMediaTarget = activeItemId == item.id &&
+            activeBlobSha256 == item.blobSha256 &&
+            !isRestricted
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        if (!sameMediaTarget) {
+            fetchedBytes = null
+            isFetchingBlob = false
+            fetchError = null
+        }
+
         val effectiveMime = (mimeTypeOverride ?: item.mimeType).lowercase(Locale.ROOT)
         mimeType = effectiveMime
         extraFields.clear()
@@ -469,11 +841,63 @@ class FileViewerModel {
             notesText = raw
         }
 
-        val effectiveBytes = cachedBlobBytes ?: if (raw.isEmpty() || entries != null) null else raw.toByteArray()
+        val preservedFetched = if (sameMediaTarget) fetchedBytes else null
+        val effectiveBytes = cachedBlobBytes ?: preservedFetched ?: if (raw.isEmpty() || entries != null) null else raw.toByteArray()
+        hydrateFileBytes(item.id, effectiveMime, effectiveBytes, cacheDir)
+        publishLoadState(isLoaded = true)
+    }
+
+    suspend fun fetchFileBlob(
+        item: FfiItem,
+        cacheDir: File?,
+        blobFetcher: suspend (String, Boolean) -> ByteArray,
+        pinned: Boolean = false,
+    ) {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        if (item.encryptionMode == FfiEncryptionMode.E2EE_V1 || item.decryptionLocked) {
+            fetchError = "Cannot fetch unencrypted blob for E2EE Privacy Vault item"
+            isFetchingBlob = false
+            publishLoadState(isLoaded = _loadState.value.isLoaded)
+            return
+        }
+        val sha = item.blobSha256?.takeIf { it.isNotBlank() } ?: return
+        isFetchingBlob = true
+        fetchError = null
+        publishLoadState(isLoaded = _loadState.value.isLoaded)
+        try {
+            val bytes = blobFetcher(sha, pinned)
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                fetchedBytes = bytes
+                hydrateFileBytes(item.id, mimeType, bytes, cacheDir)
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                fetchError = err.message ?: "Failed to fetch file blob"
+            }
+        } finally {
+            if (activeItemId == item.id && activeBlobSha256 == item.blobSha256) {
+                isFetchingBlob = false
+                publishLoadState(isLoaded = _loadState.value.isLoaded)
+            }
+        }
+    }
+
+    private fun hydrateFileBytes(
+        itemId: String,
+        effectiveMime: String,
+        effectiveBytes: ByteArray?,
+        cacheDir: File?,
+    ) {
+        csvData = null
+        textPreview = null
+        localFile = null
         byteSize = effectiveBytes?.size ?: 0
         if (effectiveBytes != null && cacheDir != null) {
             val ext = BlobTempFileStore.fileExtension(effectiveMime, filename)
-            localFile = BlobTempFileStore.writeCachedFile(effectiveBytes, item.id, ext, cacheDir)
+            localFile = BlobTempFileStore.writeCachedFile(effectiveBytes, itemId, ext, cacheDir)
         }
 
         val loweredName = filename.lowercase(Locale.ROOT)

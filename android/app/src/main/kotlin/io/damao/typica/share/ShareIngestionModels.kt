@@ -54,6 +54,9 @@ data class StagedShareBlobDescriptor(
     val filename: String,
     val itemId: String,
     val createdAtMs: Long,
+    val thumbRelativePath: String? = null,
+    val thumbMimeType: String? = null,
+    val isEncrypted: Boolean = false,
 )
 
 data class ShareIngestionResult(

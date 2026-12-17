@@ -15,14 +15,20 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -33,11 +39,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,17 +56,20 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.FilePreviewKind
 import io.damao.typica.viewers.FileViewerModel
 import io.damao.typica.viewers.ImageViewerModel
 import io.damao.typica.viewers.MediaViewerModel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemKind
 
@@ -72,9 +80,13 @@ fun ImageViewerPane(
     cachedBlobBytes: ByteArray?,
     onSourceChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
+    remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
 ) {
     val colors = LocalTypicaColors.current
+    val scope = rememberCoroutineScope()
     val model = remember(item.id) { ImageViewerModel() }
+    val loadState by model.loadState.collectAsStateWithLifecycle()
     var zoomScale by remember(item.id) { mutableFloatStateOf(1.0f) }
     var panOffset by remember(item.id) { mutableStateOf(Offset.Zero) }
     var caption by remember(item.id) { mutableStateOf("") }
@@ -90,8 +102,18 @@ fun ImageViewerPane(
         sourceUrl = model.sourceUrl
     }
 
-    val bitmap = remember(item.id, cachedBlobBytes) {
-        cachedBlobBytes?.let { bytes ->
+    LaunchedEffect(item.id, item.blobSha256) {
+        model.loadThumbnail(item, thumbnailLoader)
+    }
+
+    val fullBitmap = remember(item.id, loadState.imageBytes) {
+        loadState.imageBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+        }
+    }
+
+    val thumbBitmap = remember(item.id, loadState.thumbnailBytes) {
+        loadState.thumbnailBytes?.let { bytes ->
             runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
         }
     }
@@ -169,9 +191,10 @@ fun ImageViewerPane(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            if (bitmap != null) {
+            val renderedBitmap = fullBitmap ?: thumbBitmap
+            if (renderedBitmap != null) {
                 Image(
-                    bitmap = bitmap,
+                    bitmap = renderedBitmap,
                     contentDescription = altText.ifBlank { item.title },
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -184,13 +207,60 @@ fun ImageViewerPane(
                         ),
                 )
             } else {
-                Text(
-                    text = sourceUrl ?: "Image blob not cached locally (${item.mimeType})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.fgMuted,
+                Column(
                     modifier = Modifier.padding(16.dp),
-                )
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Image,
+                        contentDescription = null,
+                        tint = colors.fgMuted,
+                        modifier = Modifier.size(36.dp),
+                    )
+                    Text(
+                        text = sourceUrl ?: "Image blob not cached locally (${item.mimeType})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
+                    if (loadState.isLoadingThumbnail || loadState.isFetchingFullImage) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            color = colors.accent,
+                        )
+                    }
+                }
             }
+        }
+
+        if (fullBitmap == null && item.blobSha256 != null && remoteBlobFetcher != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    enabled = !loadState.isFetchingFullImage,
+                    onClick = {
+                        scope.launch {
+                            model.fetchFullImage(item, remoteBlobFetcher)
+                        }
+                    },
+                ) {
+                    Text(if (loadState.isFetchingFullImage) "Downloading..." else "Download Full Image")
+                }
+                if (thumbBitmap != null) {
+                    Text(
+                        text = "Showing thumbnail preview",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.fgMuted,
+                    )
+                }
+            }
+        }
+
+        loadState.fetchError?.let { err ->
+            Text(text = err, color = colors.error, style = MaterialTheme.typography.bodySmall)
         }
 
         OutlinedTextField(
@@ -230,9 +300,12 @@ fun MediaViewerPane(
     cachedBlobBytes: ByteArray?,
     onSourceChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
+    remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
 ) {
     val colors = LocalTypicaColors.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val model = remember(item.id) { MediaViewerModel(item.kind) }
     val loadState by model.loadState.collectAsStateWithLifecycle()
     var transcript by remember(item.id) { mutableStateOf("") }
@@ -254,6 +327,16 @@ fun MediaViewerPane(
         notes = model.notesText
         durationSeconds = model.durationSeconds
         runtimeError = model.playbackError
+    }
+
+    LaunchedEffect(item.id, item.blobSha256) {
+        model.loadPosterThumbnail(item, thumbnailLoader)
+    }
+
+    val posterBitmap = remember(item.id, loadState.posterBytes) {
+        loadState.posterBytes?.let { bytes ->
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap() }.getOrNull()
+        }
     }
 
     val playbackUri = loadState.playbackUriString
@@ -312,24 +395,109 @@ fun MediaViewerPane(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (item.kind == FfiItemKind.AUDIO && posterBitmap != null) {
+            Image(
+                bitmap = posterBitmap,
+                contentDescription = item.title,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.bgSecondary),
+            )
+        }
+
         if (item.kind == FfiItemKind.VIDEO && exoPlayer != null) {
-            AndroidView(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(220.dp)
                     .clip(RoundedCornerShape(10.dp)),
-                factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        useController = true
-                        player = exoPlayer
+            ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = true
+                            player = exoPlayer
+                        }
+                    },
+                    update = { pv ->
+                        if (pv.player !== exoPlayer) {
+                            pv.player = exoPlayer
+                        }
+                    },
+                )
+                if (!isPlaying && currentSeconds == 0.0 && posterBitmap != null) {
+                    Image(
+                        bitmap = posterBitmap,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(colors.bgSecondary),
+                    )
+                }
+            }
+        } else if (exoPlayer == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(200.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.bgSecondary),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (posterBitmap != null) {
+                    Image(
+                        bitmap = posterBitmap,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Text(
+                            text = if (item.kind == FfiItemKind.AUDIO) {
+                                "Audio stream unavailable locally"
+                            } else {
+                                "Video stream unavailable locally"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
                     }
-                },
-                update = { pv ->
-                    if (pv.player !== exoPlayer) {
-                        pv.player = exoPlayer
-                    }
-                },
-            )
+                }
+            }
+            if (item.blobSha256 != null && remoteBlobFetcher != null) {
+                OutlinedButton(
+                    enabled = !loadState.isFetchingMediaBlob,
+                    onClick = {
+                        scope.launch {
+                            model.fetchMediaBlob(
+                                item = item,
+                                cacheDir = context.cacheDir,
+                                blobFetcher = remoteBlobFetcher,
+                                pinned = true,
+                            )
+                            runtimeError = model.playbackError
+                        }
+                    },
+                ) {
+                    Text(if (loadState.isFetchingMediaBlob) "Downloading..." else "Download Media")
+                }
+            }
         }
 
         Row(
@@ -378,7 +546,7 @@ fun MediaViewerPane(
             )
         }
 
-        runtimeError?.let { err ->
+        (runtimeError ?: loadState.playbackError)?.let { err ->
             Text(text = err, color = colors.error, style = MaterialTheme.typography.bodySmall)
         }
 
@@ -466,13 +634,15 @@ fun FileViewerPane(
     cachedBlobBytes: ByteArray?,
     onSourceChange: (String) -> Unit,
     modifier: Modifier = Modifier,
+    remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
 ) {
     val colors = LocalTypicaColors.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val model = remember(item.id) { FileViewerModel() }
+    val loadState by model.loadState.collectAsStateWithLifecycle()
     var filename by remember(item.id) { mutableStateOf("") }
     var notes by remember(item.id) { mutableStateOf("") }
-    var loadVersion by remember(item.id) { mutableIntStateOf(0) }
 
     LaunchedEffect(item.id, sourceText, cachedBlobBytes) {
         model.load(
@@ -483,15 +653,7 @@ fun FileViewerPane(
         )
         filename = model.filename
         notes = model.notesText
-        loadVersion += 1
     }
-
-    val activePreviewKind = remember(loadVersion) { model.previewKind }
-    val activeMimeType = remember(loadVersion) { model.mimeType }
-    val activeByteSize = remember(loadVersion) { model.byteSize }
-    val activeCsvData = remember(loadVersion) { model.csvData }
-    val activeTextPreview = remember(loadVersion) { model.textPreview }
-    val activeLocalFile = remember(loadVersion) { model.localFile }
 
     fun syncSidecar() {
         model.filename = filename
@@ -504,7 +666,7 @@ fun FileViewerPane(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(
-            text = "${activePreviewKind.name} · $activeMimeType · $activeByteSize bytes",
+            text = "${loadState.previewKind.name} · ${loadState.mimeType} · ${loadState.byteSize} bytes",
             style = MaterialTheme.typography.labelMedium,
             color = colors.fgMuted,
         )
@@ -519,9 +681,42 @@ fun FileViewerPane(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        when (activePreviewKind) {
+        if (loadState.byteSize == 0 && item.blobSha256 != null && remoteBlobFetcher != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    enabled = !loadState.isFetchingBlob,
+                    onClick = {
+                        scope.launch {
+                            model.fetchFileBlob(
+                                item = item,
+                                cacheDir = context.cacheDir,
+                                blobFetcher = remoteBlobFetcher,
+                            )
+                        }
+                    },
+                ) {
+                    Text(if (loadState.isFetchingBlob) "Downloading..." else "Download File")
+                }
+                if (loadState.isFetchingBlob) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        color = colors.accent,
+                    )
+                }
+            }
+        }
+
+        loadState.fetchError?.let { err ->
+            Text(text = err, color = colors.error, style = MaterialTheme.typography.bodySmall)
+        }
+
+        when (loadState.previewKind) {
             FilePreviewKind.CSV -> {
-                val csv = activeCsvData
+                val csv = loadState.csvData
                 if (csv != null) {
                     LazyColumn(
                         modifier = Modifier
@@ -554,7 +749,7 @@ fun FileViewerPane(
             }
             FilePreviewKind.TEXT -> {
                 Text(
-                    text = activeTextPreview.orEmpty(),
+                    text = loadState.textPreview.orEmpty(),
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fgPrimary,
@@ -568,7 +763,7 @@ fun FileViewerPane(
             }
             FilePreviewKind.PDF, FilePreviewKind.BINARY -> {
                 Text(
-                    text = "Local file: ${activeLocalFile?.name ?: "Metadata only (blob pending cache)"}",
+                    text = "Local file: ${loadState.localFile?.name ?: "Metadata only (blob pending cache)"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.fgSecondary,
                     modifier = Modifier

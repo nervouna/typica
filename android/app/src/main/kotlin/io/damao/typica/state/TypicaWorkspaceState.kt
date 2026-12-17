@@ -2,17 +2,24 @@ package io.damao.typica.state
 
 import io.damao.typica.auth.PinLockoutException
 import io.damao.typica.auth.TypicaBiometricEvaluating
+import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.data.TypicaRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiEncryptionMode
@@ -26,6 +33,7 @@ import uniffi.typica_ffi.FfiSearchHit
 import uniffi.typica_ffi.FfiSyncReport
 import uniffi.typica_ffi.FfiTag
 import uniffi.typica_ffi.FfiVaultSetupResult
+import uniffi.typica_ffi.FfiWatchReport
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -93,6 +101,8 @@ data class WorkspaceUiState(
     val lastSyncedSeq: ULong = 0uL,
     val syncConfigured: Boolean = false,
     val isSyncing: Boolean = false,
+    val isWatching: Boolean = false,
+    val lastWatchReport: FfiWatchReport? = null,
     val syncError: String? = null,
     val vaultConfigured: Boolean = false,
     val vaultUnlocked: Boolean = false,
@@ -106,7 +116,8 @@ data class WorkspaceUiState(
 
 class TypicaWorkspaceState(
     private val repository: TypicaRepository,
-    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val watchExecutor: (suspend (ULong?, ULong?, Boolean) -> FfiWatchReport)? = null,
 ) : AutoCloseable {
 
     private val _uiState = MutableStateFlow(WorkspaceUiState())
@@ -115,6 +126,8 @@ class TypicaWorkspaceState(
     private val stateScope = CoroutineScope(syncSupervisor + ioDispatcher)
     private val isClosed = AtomicBoolean(false)
     private val activeSyncJob = AtomicReference<Job?>(null)
+    private val activeWatchJob = AtomicReference<Job?>(null)
+    private val watchCycleMutex = Mutex()
     private val syncExecutionLock = Any()
     private var detailSyncCounter: Long = 0L
     private var hasAuthenticatedPinGateThisSession: Boolean = false
@@ -1035,6 +1048,7 @@ class TypicaWorkspaceState(
 
     fun lockApp() {
         check(_uiState.value.pinConfigured) { "Configure a local PIN before locking the workspace" }
+        stopBackgroundWatchLoop()
         val beforeLock = _uiState.value
         if (!beforeLock.isAppLocked) {
             val activeItemId = beforeLock.selectedItemId
@@ -1229,10 +1243,13 @@ class TypicaWorkspaceState(
     }
 
     fun clearSyncConfiguration() {
+        stopBackgroundWatchLoop()
         repository.clearSyncConfiguration()
         _uiState.update {
             it.copy(
                 syncConfigured = false,
+                isWatching = false,
+                lastWatchReport = null,
                 syncError = null,
             )
         }
@@ -1277,50 +1294,11 @@ class TypicaWorkspaceState(
                     _uiState.update { it.copy(isSyncing = false) }
                     return@synchronized report
                 }
-                val current = _uiState.value
-                val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
-                    folderId = current.selectedFolderId,
-                    tagName = current.selectedTagName,
-                    pinnedOnly = current.pinnedOnly,
-                    kind = current.selectedKindFilter,
-                    searchQuery = current.searchQuery,
+                refreshFromStorageInternal(
+                    outboxPending = report.outboxPending,
+                    lastSyncedSeq = report.lastSyncedSeq,
+                    clearSyncing = true,
                 )
-                val selectedId = current.selectedItemId
-                val refreshedDetail = selectedId?.let { runCatching { repository.getItem(it) }.getOrNull() }
-                val refreshedDraft = if (
-                    selectedId != null &&
-                    !current.editorDraft.isDirty &&
-                    current.editorDraft.itemId == selectedId
-                ) {
-                    draftFromDetail(refreshedDetail)
-                } else {
-                    null
-                }
-                val snap = repository.loadColdStartSnapshot().snapshot
-                val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
-                val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
-                _uiState.update { latest ->
-                    val canApplyRefreshedNote = refreshedDraft != null &&
-                        latest.selectedItemId == selectedId &&
-                        !latest.editorDraft.isDirty &&
-                        latest.editorDraft.itemId == selectedId
-                    latest.copy(
-                        folders = snap.folders,
-                        tags = snap.tags,
-                        items = refreshedItems,
-                        searchHits = refreshedHits,
-                        selectedItemId = if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
-                        selectedItemDetail = if (canApplyRefreshedNote) refreshedDetail else latest.selectedItemDetail,
-                        editorDraft = if (canApplyRefreshedNote) refreshedDraft else latest.editorDraft,
-                        activeTheme = resolvedTheme,
-                        customThemes = customThemes,
-                        keymapMode = snap.keymapMode,
-                        outboxPending = report.outboxPending,
-                        lastSyncedSeq = report.lastSyncedSeq,
-                        isSyncing = false,
-                        syncError = null,
-                    )
-                }
                 report
             } catch (err: Throwable) {
                 _uiState.update {
@@ -1330,6 +1308,212 @@ class TypicaWorkspaceState(
                     )
                 }
                 null
+            }
+        }
+    }
+
+    suspend fun watchSyncOnce(
+        maxEvents: ULong? = null,
+        timeoutSecs: ULong? = 15uL,
+        pullOnly: Boolean = false,
+    ): FfiWatchReport? {
+        if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+            return null
+        }
+        if (watchCycleMutex.isLocked) {
+            return null
+        }
+        return try {
+            executeWatchCycle(maxEvents = maxEvents, timeoutSecs = timeoutSecs, pullOnly = pullOnly)
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
+            val outbox = runCatching { repository.outboxPendingCount() }
+                .getOrDefault(_uiState.value.outboxPending)
+            _uiState.update {
+                it.copy(
+                    outboxPending = outbox,
+                    syncError = if (isClosed.get() || it.isAppLocked) null else (err.message ?: "Watch sync failed"),
+                )
+            }
+            null
+        }
+    }
+
+    fun startBackgroundWatchLoop(
+        maxEvents: ULong? = 10uL,
+        timeoutSecs: ULong? = 15uL,
+        pullOnly: Boolean = false,
+        reconnectBaseDelayMs: Long = 1_000L,
+        reconnectMaxDelayMs: Long = 30_000L,
+    ): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+            return null
+        }
+        val existing = activeWatchJob.get()
+        if (existing?.isActive == true) {
+            return existing
+        }
+        val baseDelay = reconnectBaseDelayMs.coerceAtLeast(10L)
+        val maxDelay = reconnectMaxDelayMs.coerceAtLeast(baseDelay)
+        val job = stateScope.launch {
+            var backoffMs = baseDelay
+            while (isActive && !isClosed.get() && !_uiState.value.isAppLocked && _uiState.value.syncConfigured) {
+                try {
+                    val report = executeWatchCycle(
+                        maxEvents = maxEvents,
+                        timeoutSecs = timeoutSecs,
+                        pullOnly = pullOnly,
+                    )
+                    backoffMs = baseDelay
+                    if (report.reconnects > 0uL &&
+                        report.eventsReceived == 0uL &&
+                        report.pullsRun == 0uL &&
+                        report.pushesRun == 0uL
+                    ) {
+                        delay(baseDelay)
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Throwable) {
+                    if (!isActive || isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+                        break
+                    }
+                    val outbox = runCatching { repository.outboxPendingCount() }
+                        .getOrDefault(_uiState.value.outboxPending)
+                    _uiState.update {
+                        it.copy(
+                            outboxPending = outbox,
+                            syncError = err.message ?: "Watch sync failed",
+                        )
+                    }
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2L).coerceAtMost(maxDelay)
+                }
+            }
+        }
+        if (!activeWatchJob.compareAndSet(existing, job)) {
+            job.cancel()
+            return activeWatchJob.get()
+        }
+        job.invokeOnCompletion {
+            activeWatchJob.compareAndSet(job, null)
+            _uiState.update { it.copy(isWatching = false) }
+        }
+        return job
+    }
+
+    fun stopBackgroundWatchLoop() {
+        activeWatchJob.getAndSet(null)?.cancel()
+        _uiState.update { it.copy(isWatching = false) }
+    }
+
+    private suspend fun executeWatchCycle(
+        maxEvents: ULong?,
+        timeoutSecs: ULong?,
+        pullOnly: Boolean,
+    ): FfiWatchReport {
+        return watchCycleMutex.withLock {
+            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+                throw CancellationException("Watch loop stopped")
+            }
+            _uiState.update { it.copy(isWatching = true, syncError = null) }
+            try {
+                val report = watchExecutor?.invoke(maxEvents, timeoutSecs, pullOnly)
+                    ?: withContext(ioDispatcher) {
+                        repository.watchSyncOnce(
+                            maxEvents = maxEvents,
+                            timeoutSecs = timeoutSecs,
+                            pullOnly = pullOnly,
+                        )
+                    }
+                if (isClosed.get() || _uiState.value.isAppLocked) {
+                    return@withLock report
+                }
+                val outbox = runCatching { repository.outboxPendingCount() }
+                    .getOrDefault(_uiState.value.outboxPending)
+                _uiState.update {
+                    it.copy(
+                        lastWatchReport = report,
+                        lastSyncedSeq = report.lastSyncedSeq,
+                        outboxPending = outbox,
+                        syncError = null,
+                    )
+                }
+                if (report.pullsRun > 0uL || report.pushesRun > 0uL || report.eventsReceived > 0uL) {
+                    withContext(ioDispatcher) {
+                        refreshFromStorageInternal(
+                            outboxPending = outbox,
+                            lastSyncedSeq = report.lastSyncedSeq,
+                            clearSyncing = false,
+                        )
+                    }
+                }
+                report
+            } finally {
+                _uiState.update { it.copy(isWatching = false) }
+            }
+        }
+    }
+
+    private fun refreshFromStorageInternal(
+        outboxPending: ULong,
+        lastSyncedSeq: ULong,
+        clearSyncing: Boolean,
+    ) {
+        synchronized(syncExecutionLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                if (clearSyncing) {
+                    _uiState.update { it.copy(isSyncing = false) }
+                }
+                return
+            }
+            val current = _uiState.value
+            val (refreshedItems, refreshedHits) = queryFilteredItemsAndSearch(
+                folderId = current.selectedFolderId,
+                tagName = current.selectedTagName,
+                pinnedOnly = current.pinnedOnly,
+                kind = current.selectedKindFilter,
+                searchQuery = current.searchQuery,
+            )
+            val selectedId = current.selectedItemId
+            val refreshedDetail = selectedId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            val refreshedDraft = if (
+                selectedId != null &&
+                !current.editorDraft.isDirty &&
+                current.editorDraft.itemId == selectedId
+            ) {
+                draftFromDetail(refreshedDetail)
+            } else {
+                null
+            }
+            val snap = repository.loadColdStartSnapshot().snapshot
+            val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
+            val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
+            _uiState.update { latest ->
+                if (isClosed.get() || latest.isAppLocked) {
+                    return@update if (clearSyncing) latest.copy(isSyncing = false) else latest
+                }
+                val canApplyRefreshedNote = refreshedDraft != null &&
+                    latest.selectedItemId == selectedId &&
+                    !latest.editorDraft.isDirty &&
+                    latest.editorDraft.itemId == selectedId
+                latest.copy(
+                    folders = snap.folders,
+                    tags = snap.tags,
+                    items = refreshedItems,
+                    searchHits = refreshedHits,
+                    selectedItemId = if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
+                    selectedItemDetail = if (canApplyRefreshedNote) refreshedDetail else latest.selectedItemDetail,
+                    editorDraft = if (canApplyRefreshedNote) refreshedDraft else latest.editorDraft,
+                    activeTheme = resolvedTheme,
+                    customThemes = customThemes,
+                    keymapMode = snap.keymapMode,
+                    outboxPending = outboxPending,
+                    lastSyncedSeq = lastSyncedSeq,
+                    isSyncing = if (clearSyncing) false else latest.isSyncing,
+                    syncError = null,
+                )
             }
         }
     }
@@ -1370,6 +1554,22 @@ class TypicaWorkspaceState(
             return null
         }
         return runCatching { repository.getCachedBlob(sha256) }.getOrNull()
+    }
+
+    suspend fun fetchBlobOrThrow(sha256: String, pinned: Boolean = false): ByteArray {
+        check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+        return withContext(ioDispatcher) {
+            repository.fetchBlob(sha256, pinned)
+        }
+    }
+
+    suspend fun loadBlobThumbnail(sha256: String): BlobThumbnailLoadResult? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        return withContext(ioDispatcher) {
+            runCatching { repository.loadBlobThumbnail(sha256) }.getOrNull()
+        }
     }
 
     private fun completeAppUnlock() {
@@ -1558,6 +1758,7 @@ class TypicaWorkspaceState(
         if (!isClosed.compareAndSet(false, true)) {
             return
         }
+        stopBackgroundWatchLoop()
         syncSupervisor.cancel()
         activeSyncJob.getAndSet(null)?.cancel()
         pendingUnsavedDraftBeforeLock = null

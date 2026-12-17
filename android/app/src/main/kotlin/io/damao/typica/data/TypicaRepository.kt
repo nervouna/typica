@@ -20,22 +20,42 @@ import uniffi.typica_ffi.FfiSyncConfig
 import uniffi.typica_ffi.FfiSyncReport
 import uniffi.typica_ffi.FfiTag
 import uniffi.typica_ffi.FfiVaultSetupResult
+import uniffi.typica_ffi.FfiWatchReport
 import uniffi.typica_ffi.TypicaWorkspace
 import uniffi.typica_ffi.builtinThemePresets
 import uniffi.typica_ffi.listKeymapCommands
 import uniffi.typica_ffi.resolveCustomThemeJson
 import uniffi.typica_ffi.resolveTheme
+import java.io.File
 
 data class ColdStartLoadResult(
     val snapshot: FfiColdStartSnapshot,
     val elapsedMs: Double,
 )
 
+data class BlobThumbnailLoadResult(
+    val bytes: ByteArray,
+    val fromCache: Boolean,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is BlobThumbnailLoadResult) return false
+        return fromCache == other.fromCache && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = bytes.contentHashCode()
+        result = 31 * result + fromCache.hashCode()
+        return result
+    }
+}
+
 class TypicaRepository(
     private val workspace: TypicaWorkspace,
     val workspaceIdentifier: String = "in-memory",
     pinRateLimitStore: PinRateLimitStore = InMemoryPinRateLimitStore(),
     nowMs: () -> Long = { System.currentTimeMillis() },
+    val blobsDir: String? = null,
 ) : AutoCloseable {
 
     private val pinGate = LocalPinGate(
@@ -66,6 +86,7 @@ class TypicaRepository(
                 workspaceIdentifier = dbPath,
                 pinRateLimitStore = pinRateLimitStore,
                 nowMs = nowMs,
+                blobsDir = blobsDir,
             )
         }
 
@@ -79,6 +100,7 @@ class TypicaRepository(
                 workspaceIdentifier = "in-memory:$blobsDir",
                 pinRateLimitStore = pinRateLimitStore,
                 nowMs = nowMs,
+                blobsDir = blobsDir,
             )
         }
     }
@@ -257,6 +279,82 @@ class TypicaRepository(
         pinned: Boolean = false,
     ) {
         workspace.putCachedBlob(expectedSha256, bytes, pinned)
+    }
+
+    fun uploadBlob(sha256: String) {
+        workspace.uploadBlob(sha256)
+    }
+
+    fun fetchBlob(sha256: String, pinned: Boolean = false): ByteArray {
+        return workspace.fetchBlob(sha256, pinned)
+    }
+
+    fun uploadBlobThumbnail(
+        sha256: String,
+        bytes: ByteArray,
+        mimeType: String = "image/webp",
+    ) {
+        workspace.uploadBlobThumbnail(sha256, bytes, mimeType)
+        runCatching { putCachedBlobThumbnail(sha256, bytes) }
+    }
+
+    fun fetchBlobThumbnail(sha256: String): ByteArray? {
+        val fetched = workspace.fetchBlobThumbnail(sha256)
+        if (fetched != null && fetched.isNotEmpty()) {
+            runCatching { putCachedBlobThumbnail(sha256, fetched) }
+        }
+        return fetched
+    }
+
+    fun getCachedBlobThumbnail(sha256: String): ByteArray? {
+        val file = cachedThumbnailFile(sha256) ?: return null
+        if (!file.isFile) {
+            return null
+        }
+        return runCatching { file.readBytes() }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun putCachedBlobThumbnail(sha256: String, bytes: ByteArray) {
+        require(isValidSha256(sha256)) { "Invalid sha256: $sha256" }
+        require(bytes.isNotEmpty()) { "Thumbnail payload must not be empty" }
+        val file = cachedThumbnailFile(sha256) ?: return
+        file.parentFile?.let { parent ->
+            if (!parent.exists()) {
+                parent.mkdirs()
+            }
+        }
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeBytes(bytes)
+        if (!tmp.renameTo(file)) {
+            file.writeBytes(bytes)
+            tmp.delete()
+        }
+    }
+
+    fun loadBlobThumbnail(sha256: String): BlobThumbnailLoadResult? {
+        val cached = runCatching { getCachedBlobThumbnail(sha256) }.getOrNull()
+        if (cached != null && cached.isNotEmpty()) {
+            return BlobThumbnailLoadResult(bytes = cached, fromCache = true)
+        }
+        val fetched = fetchBlobThumbnail(sha256)
+        if (fetched != null && fetched.isNotEmpty()) {
+            return BlobThumbnailLoadResult(bytes = fetched, fromCache = false)
+        }
+        return null
+    }
+
+    private fun cachedThumbnailFile(sha256: String): File? {
+        if (!isValidSha256(sha256)) {
+            throw IllegalArgumentException("Invalid sha256: $sha256")
+        }
+        val root = blobsDir ?: return null
+        val p1 = sha256.substring(0, 2)
+        val p2 = sha256.substring(2, 4)
+        return File(File(File(File(root, "thumbs"), p1), p2), sha256)
+    }
+
+    private fun isValidSha256(value: String): Boolean {
+        return value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
     }
 
     fun patchItem(
@@ -578,6 +676,14 @@ class TypicaRepository(
 
     fun pullNow(): FfiSyncReport {
         return workspace.pullNow()
+    }
+
+    fun watchSyncOnce(
+        maxEvents: ULong? = null,
+        timeoutSecs: ULong? = null,
+        pullOnly: Boolean = false,
+    ): FfiWatchReport {
+        return workspace.watchSyncOnce(maxEvents, timeoutSecs, pullOnly)
     }
 
     override fun close() {

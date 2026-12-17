@@ -2,6 +2,7 @@ package io.damao.typica.ui.viewers
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.editor.TypicaMarkdownImeEditor
 import uniffi.typica_ffi.FfiItemKind
@@ -20,6 +21,8 @@ fun TypicaViewerRouter(
     onUpdateTags: (List<String>) -> Unit,
     onOpenLinkedItem: (String) -> Unit,
     modifier: Modifier = Modifier,
+    thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
+    remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
 ) {
     val detail = state.selectedItemDetail ?: return
     val item = detail.item
@@ -96,6 +99,8 @@ fun TypicaViewerRouter(
                 cachedBlobBytes = bytes,
                 onSourceChange = replaceContent,
                 modifier = modifier,
+                thumbnailLoader = thumbnailLoader,
+                remoteBlobFetcher = remoteBlobFetcher,
             )
         }
         FfiItemKind.AUDIO, FfiItemKind.VIDEO -> {
@@ -106,6 +111,8 @@ fun TypicaViewerRouter(
                 cachedBlobBytes = bytes,
                 onSourceChange = replaceContent,
                 modifier = modifier,
+                thumbnailLoader = thumbnailLoader,
+                remoteBlobFetcher = remoteBlobFetcher,
             )
         }
         FfiItemKind.FILE -> {
@@ -116,6 +123,7 @@ fun TypicaViewerRouter(
                 cachedBlobBytes = bytes,
                 onSourceChange = replaceContent,
                 modifier = modifier,
+                remoteBlobFetcher = remoteBlobFetcher,
             )
         }
     }
