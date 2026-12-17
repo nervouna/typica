@@ -4,8 +4,8 @@ use crate::delta::{current_epoch_ms, pull_delta_all_with_vmk};
 use crate::error::SyncError;
 use crate::outbox::push_outbox_all_with_vmk;
 use crate::types::{
-    DeltaPullReport, OutboxPushReport, SyncCycleReport, SyncNotification, SyncWsMessage,
-    UploadBlobResult,
+    DeltaPullReport, OutboxPushReport, PushOutcomeKind, SyncCycleReport, SyncNotification,
+    SyncWsMessage, UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
 };
 use crate::ws::connect_sync_ws;
 use futures_util::{SinkExt, StreamExt};
@@ -172,6 +172,10 @@ impl SyncEngine {
     }
 
     pub fn start_background(self: &Arc<Self>) -> SyncWorkerHandle {
+        self.start_background_with_mode(false)
+    }
+
+    fn start_background_with_mode(self: &Arc<Self>, pull_only: bool) -> SyncWorkerHandle {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let outbox_notify = Arc::new(Notify::new());
         let pull_notify = Arc::new(Notify::new());
@@ -181,7 +185,7 @@ impl SyncEngine {
         let pull_rx = Arc::clone(&pull_notify);
 
         let task = tokio::spawn(async move {
-            run_background_worker(engine, shutdown_rx, outbox_rx, pull_rx).await;
+            run_background_worker(engine, shutdown_rx, outbox_rx, pull_rx, pull_only).await;
         });
 
         SyncWorkerHandle {
@@ -190,6 +194,120 @@ impl SyncEngine {
             pull_notify,
             task: Some(task),
         }
+    }
+
+    pub async fn watch(
+        self: &Arc<Self>,
+        options: WatchOptions,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> Result<WatchReport, SyncError> {
+        self.watch_with_callback(options, shutdown_rx, |_| {}).await
+    }
+
+    pub async fn watch_with_callback<F>(
+        self: &Arc<Self>,
+        options: WatchOptions,
+        mut shutdown_rx: watch::Receiver<bool>,
+        mut on_notification: F,
+    ) -> Result<WatchReport, SyncError>
+    where
+        F: FnMut(&SyncNotification),
+    {
+        if options.max_events == Some(0) {
+            return Ok(WatchReport {
+                final_seq: self.storage.last_synced_seq()?,
+                stop_reason: WatchStopReason::MaxEvents,
+                ..Default::default()
+            });
+        }
+        if *shutdown_rx.borrow() {
+            return Ok(WatchReport {
+                final_seq: self.storage.last_synced_seq()?,
+                stop_reason: WatchStopReason::Shutdown,
+                ..Default::default()
+            });
+        }
+
+        let mut rx = self.subscribe();
+        let handle = self.start_background_with_mode(options.pull_only);
+        let mut report = WatchReport::default();
+        let mut target_ws_seq: u64 = 0;
+
+        let timeout_sleep: Pin<Box<dyn Future<Output = ()> + Send>> = match options.timeout {
+            Some(dur) => Box::pin(tokio::time::sleep(dur)),
+            None => Box::pin(std::future::pending()),
+        };
+        tokio::pin!(timeout_sleep);
+
+        loop {
+            let step_stop = tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => Some(WatchStopReason::Shutdown),
+                _ = &mut timeout_sleep => Some(WatchStopReason::Timeout),
+                recv = rx.recv() => match recv {
+                    Ok(note) => {
+                        on_notification(&note);
+                        match &note {
+                            SyncNotification::WsEvent(ev) => {
+                                report.events_received += 1;
+                                target_ws_seq = target_ws_seq.max(ev.seq);
+                            }
+                            SyncNotification::DeltaSynced(delta) => {
+                                report.deltas_pulled += 1;
+                                report.entries_applied += delta.entries_applied;
+                            }
+                            SyncNotification::OutboxPushed(push) => {
+                                report.pushed_acked += push.applied_count;
+                                report.pushed_rejected += push
+                                    .mutations_processed
+                                    .saturating_sub(push.applied_count);
+                                report.pushed_conflicts += push.conflict_count;
+                                for outcome in &push.outcomes {
+                                    if let PushOutcomeKind::Conflict {
+                                        conflict_item_id: Some(cid),
+                                        ..
+                                    } = &outcome.kind
+                                    {
+                                        report.conflict_item_ids.push(cid.clone());
+                                    }
+                                }
+                            }
+                            SyncNotification::Reconnecting { .. } => {
+                                report.reconnect_count = report.reconnect_count.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                        if let Some(max) = options.max_events
+                            && report.events_received >= max
+                            && self.storage.last_synced_seq()? >= target_ws_seq
+                        {
+                            Some(WatchStopReason::MaxEvents)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(max) = options.max_events
+                            && report.events_received >= max
+                            && self.storage.last_synced_seq()? >= target_ws_seq
+                        {
+                            Some(WatchStopReason::MaxEvents)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => Some(WatchStopReason::Completed),
+                }
+            };
+
+            if let Some(reason) = step_stop {
+                report.stop_reason = reason;
+                break;
+            }
+        }
+
+        handle.shutdown().await;
+        report.final_seq = self.storage.last_synced_seq()?;
+        Ok(report)
     }
 
     fn emit(&self, notification: SyncNotification) {
@@ -286,6 +404,7 @@ async fn run_background_worker(
     mut shutdown_rx: watch::Receiver<bool>,
     outbox_notify: Arc<Notify>,
     pull_notify: Arc<Notify>,
+    pull_only: bool,
 ) {
     if *shutdown_rx.borrow() {
         return;
@@ -311,16 +430,20 @@ async fn run_background_worker(
             return;
         }
 
-        let retry_deadline = retry_state.next_deadline(&engine);
+        let retry_deadline = if pull_only {
+            None
+        } else {
+            retry_state.next_deadline(&engine)
+        };
         let retry_sleep = sleep_until_opt(retry_deadline);
         tokio::pin!(retry_sleep);
 
         let event = tokio::select! {
             _ = wait_for_shutdown(&mut shutdown_rx) => WorkerEvent::Shutdown,
             ws_step = ws_phase.next_step() => WorkerEvent::Ws(ws_step),
-            _ = outbox_notify.notified() => WorkerEvent::OutboxNotified,
+            _ = notify_if_enabled(&outbox_notify, !pull_only) => WorkerEvent::OutboxNotified,
             _ = &mut retry_sleep => WorkerEvent::RetryDue,
-            _ = retry_state.wait_external_push() => WorkerEvent::ExternalPush,
+            _ = wait_external_push_if_enabled(&mut retry_state, !pull_only) => WorkerEvent::ExternalPush,
             _ = pull_notify.notified() => WorkerEvent::PullNotified,
             _ = tick_opt(&mut poll_timer) => WorkerEvent::PollTick,
         };
@@ -331,21 +454,25 @@ async fn run_background_worker(
                 return;
             }
             WorkerEvent::OutboxNotified => {
-                execute_session_push(&engine, true, &mut retry_state).await;
+                if !pull_only {
+                    execute_session_push(&engine, true, &mut retry_state).await;
+                }
             }
             WorkerEvent::RetryDue => {
-                execute_session_push(&engine, false, &mut retry_state).await;
+                if !pull_only {
+                    execute_session_push(&engine, false, &mut retry_state).await;
+                }
             }
             WorkerEvent::ExternalPush => {}
             WorkerEvent::PullNotified => {
-                if let Err(err) = engine.pull_now().await {
-                    engine.emit(SyncNotification::Error {
-                        message: err.to_string(),
-                    });
-                }
+                execute_pull_only(&engine).await;
             }
             WorkerEvent::PollTick => {
-                execute_sync_now(&engine, &mut retry_state, true).await;
+                if pull_only {
+                    execute_pull_only(&engine).await;
+                } else {
+                    execute_sync_now(&engine, &mut retry_state, true).await;
+                }
             }
             WorkerEvent::Ws(ws_step) => {
                 let should_exit = handle_ws_step(
@@ -356,6 +483,7 @@ async fn run_background_worker(
                     &mut reconnect_attempt,
                     &mut retry_state,
                     &shutdown_rx,
+                    pull_only,
                 )
                 .await;
                 if should_exit {
@@ -366,6 +494,7 @@ async fn run_background_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_step(
     engine: &SyncEngine,
     ws_phase: &mut WsPhase,
@@ -374,6 +503,7 @@ async fn handle_ws_step(
     reconnect_attempt: &mut u32,
     retry_state: &mut OutboxRetryState,
     shutdown_rx: &watch::Receiver<bool>,
+    pull_only: bool,
 ) -> bool {
     match ws_step {
         WsStep::ConnectFinished(res) => match *res {
@@ -390,7 +520,11 @@ async fn handle_ws_step(
                 });
 
                 if engine.config.ws.sync_on_connect {
-                    execute_sync_now(engine, retry_state, false).await;
+                    if pull_only {
+                        execute_pull_only(engine).await;
+                    } else {
+                        execute_sync_now(engine, retry_state, false).await;
+                    }
                 }
                 if *shutdown_rx.borrow() {
                     let _ = ws_stream.close(None).await;
@@ -757,6 +891,30 @@ async fn execute_session_push(
             });
             retry_state.record_error(engine);
         }
+    }
+}
+
+async fn execute_pull_only(engine: &SyncEngine) {
+    if let Err(err) = engine.pull_now().await {
+        engine.emit(SyncNotification::Error {
+            message: err.to_string(),
+        });
+    }
+}
+
+async fn notify_if_enabled(notify: &Notify, enabled: bool) {
+    if enabled {
+        notify.notified().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn wait_external_push_if_enabled(retry_state: &mut OutboxRetryState, enabled: bool) {
+    if enabled {
+        retry_state.wait_external_push().await;
+    } else {
+        std::future::pending::<()>().await;
     }
 }
 

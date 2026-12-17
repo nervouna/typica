@@ -8,7 +8,10 @@ mod reconcile;
 pub mod types;
 pub mod ws;
 
-pub use client::{SyncHttpClient, sha256_hex};
+pub use client::{
+    DEFAULT_MULTIPART_PART_SIZE_BYTES, DEFAULT_MULTIPART_THRESHOLD_BYTES, SyncHttpClient,
+    sha256_hex,
+};
 pub use config::{
     DeltaPullConfig, OutboxPushConfig, SyncClientConfig, SyncEngineConfig, WsListenerConfig,
 };
@@ -23,10 +26,13 @@ pub use outbox::{
 };
 pub use types::{
     BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DeltaPageStats,
-    DeltaPullReport, DownloadedBlob, OutboxPushReport, PresignBlobRequest, PresignBlobResponse,
-    PushConflictDetail, PushMutationOutcome, PushMutationResult, PushMutationStatus,
-    PushOutcomeKind, SyncCycleReport, SyncNotification, SyncWsEvent, SyncWsMessage, SyncWsPong,
-    UploadBlobResponse, UploadBlobResult,
+    DeltaPullReport, DownloadedBlob, MultipartAbortResponse, MultipartCompletePart,
+    MultipartCompleteRequest, MultipartCompleteResponse, MultipartCreateRequest,
+    MultipartCreateResponse, MultipartPartResponse, MultipartPresignInfo, OutboxPushReport,
+    PresignBlobRequest, PresignBlobResponse, PushConflictDetail, PushMutationOutcome,
+    PushMutationResult, PushMutationStatus, PushOutcomeKind, SyncCycleReport, SyncNotification,
+    SyncWsEvent, SyncWsMessage, SyncWsPong, UploadBlobResponse, UploadBlobResult, WatchOptions,
+    WatchReport, WatchStopReason,
 };
 pub use ws::connect_sync_ws;
 

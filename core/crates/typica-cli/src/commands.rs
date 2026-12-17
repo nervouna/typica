@@ -19,7 +19,9 @@ use typica_model::{
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
-use typica_sync::{SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient};
+use typica_sync::{
+    SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient, SyncNotification, WatchOptions,
+};
 
 use crate::config::{
     CliError, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT,
@@ -254,6 +256,12 @@ pub struct SyncArgs {
     pub vault_passphrase: Option<String>,
     #[arg(long)]
     pub recovery_key: Option<String>,
+    #[arg(long)]
+    pub watch: bool,
+    #[arg(long)]
+    pub max_events: Option<usize>,
+    #[arg(long)]
+    pub watch_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -534,6 +542,7 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
                 args,
                 server_override.as_deref(),
                 token_override.as_deref(),
+                cli.json,
             )
             .await?;
             print_output(cli.json, &out)
@@ -1207,16 +1216,164 @@ fn build_sync_engine(
     )?)
 }
 
+fn emit_watch_stderr(as_json: bool, note: &SyncNotification) {
+    let line = match note {
+        SyncNotification::Connected { reconnect_attempt } => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "connected",
+                    "reconnect_attempt": reconnect_attempt
+                }))
+                .unwrap_or_default()
+            } else {
+                format!("watch: connected (reconnect_attempt={reconnect_attempt})")
+            }
+        }
+        SyncNotification::WsEvent(ev) => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "ws_event",
+                    "seq": ev.seq,
+                    "entity_type": ev.entity_type,
+                    "entity_id": ev.entity_id,
+                    "op": ev.op
+                }))
+                .unwrap_or_default()
+            } else {
+                format!(
+                    "watch: ws_event seq={} entity={:?}:{} op={:?}",
+                    ev.seq, ev.entity_type, ev.entity_id, ev.op
+                )
+            }
+        }
+        SyncNotification::GapDetected {
+            expected_min_seq,
+            received_seq,
+        } => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "gap_detected",
+                    "expected_min_seq": expected_min_seq,
+                    "received_seq": received_seq
+                }))
+                .unwrap_or_default()
+            } else {
+                format!(
+                    "watch: gap_detected expected_min_seq={expected_min_seq} received_seq={received_seq}"
+                )
+            }
+        }
+        SyncNotification::PongSeqBehind {
+            local_seq,
+            remote_seq,
+        } => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "pong_seq_behind",
+                    "local_seq": local_seq,
+                    "remote_seq": remote_seq
+                }))
+                .unwrap_or_default()
+            } else {
+                format!("watch: pong_seq_behind local_seq={local_seq} remote_seq={remote_seq}")
+            }
+        }
+        SyncNotification::DeltaSynced(rep) => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "delta_synced",
+                    "starting_seq": rep.starting_seq,
+                    "latest_seq": rep.latest_seq,
+                    "entries_applied": rep.entries_applied,
+                    "items_upserted": rep.items_upserted,
+                    "items_deleted": rep.items_deleted
+                }))
+                .unwrap_or_default()
+            } else {
+                format!(
+                    "watch: delta_synced seq={}->{} entries={}",
+                    rep.starting_seq, rep.latest_seq, rep.entries_applied
+                )
+            }
+        }
+        SyncNotification::OutboxPushed(rep) => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "outbox_pushed",
+                    "applied_count": rep.applied_count,
+                    "conflict_count": rep.conflict_count,
+                    "failed_count": rep.failed_count,
+                    "latest_seq": rep.latest_seq
+                }))
+                .unwrap_or_default()
+            } else {
+                format!(
+                    "watch: outbox_pushed applied={} conflicts={} failed={}",
+                    rep.applied_count, rep.conflict_count, rep.failed_count
+                )
+            }
+        }
+        SyncNotification::Disconnected { reason } => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "disconnected",
+                    "reason": reason
+                }))
+                .unwrap_or_default()
+            } else {
+                format!("watch: disconnected ({reason})")
+            }
+        }
+        SyncNotification::Reconnecting { attempt, delay_ms } => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "reconnecting",
+                    "attempt": attempt,
+                    "delay_ms": delay_ms
+                }))
+                .unwrap_or_default()
+            } else {
+                format!("watch: reconnecting attempt={attempt} delay_ms={delay_ms}")
+            }
+        }
+        SyncNotification::Error { message } => {
+            if as_json {
+                serde_json::to_string(&json!({
+                    "event": "error",
+                    "message": message
+                }))
+                .unwrap_or_default()
+            } else {
+                format!("watch: error {message}")
+            }
+        }
+    };
+    if !line.is_empty() {
+        eprintln!("{line}");
+    }
+}
+
 async fn cmd_sync(
     storage: Arc<Storage>,
     blobs_dir: &Path,
     args: SyncArgs,
     server: Option<&str>,
     token: Option<&str>,
+    as_json: bool,
 ) -> Result<Value, CliError> {
     if args.pull_only && args.push_only {
         return Err(CliError::InvalidInput(
             "--pull-only and --push-only cannot be combined".to_string(),
+        ));
+    }
+    if args.push_only && args.watch {
+        return Err(CliError::InvalidInput(
+            "--push-only and --watch cannot be combined".to_string(),
+        ));
+    }
+    if !args.watch && (args.max_events.is_some() || args.watch_timeout_secs.is_some()) {
+        return Err(CliError::InvalidInput(
+            "--max-events and --watch-timeout-secs require --watch".to_string(),
         ));
     }
     let engine = build_sync_engine(storage.clone(), blobs_dir, server, token, args.blob_max_mb)?;
@@ -1249,6 +1406,43 @@ async fn cmd_sync(
             }
         }
         engine.set_vault_master_key(Some(vmk));
+    }
+    if args.watch {
+        if !args.pull_only {
+            upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
+        }
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let watch_rep = Arc::new(engine)
+            .watch_with_callback(
+                WatchOptions {
+                    pull_only: args.pull_only,
+                    max_events: args.max_events,
+                    timeout: args.watch_timeout_secs.map(std::time::Duration::from_secs),
+                },
+                shutdown_rx,
+                |note| emit_watch_stderr(as_json, note),
+            )
+            .await?;
+        let eviction = BlobCache::new(blobs_dir, args.blob_max_mb.saturating_mul(1024 * 1024))?
+            .evict_to_budget_for_sync(&storage)?;
+        let seq = storage.last_synced_seq()?;
+        let pending = storage.count_outbox_pending()?;
+        return Ok(json!({
+            "watched": true,
+            "pulled_changes": watch_rep.entries_applied,
+            "pushed_acked": watch_rep.pushed_acked,
+            "pushed_rejected": watch_rep.pushed_rejected,
+            "pushed_conflicts": watch_rep.pushed_conflicts,
+            "conflict_item_ids": watch_rep.conflict_item_ids,
+            "events_received": watch_rep.events_received,
+            "deltas_pulled": watch_rep.deltas_pulled,
+            "reconnect_count": watch_rep.reconnect_count,
+            "stop_reason": watch_rep.stop_reason,
+            "last_synced_seq": seq,
+            "outbox_pending": pending,
+            "cache_evicted_blobs": eviction.evicted_sha256s.len(),
+            "cache_evicted_bytes": eviction.evicted_bytes
+        }));
     }
     let (pulled, pushed_acked, pushed_rejected, pushed_conflicts, conflict_item_ids) =
         if args.pull_only {

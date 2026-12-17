@@ -1,5 +1,6 @@
 use crate::error::SyncError;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use typica_model::{BlobMeta, ConfigEntry, Folder, ItemDetail, SyncEntityType, SyncOp, Tag};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,6 +9,16 @@ pub struct PresignBlobRequest {
     pub mime_type: String,
     pub byte_size: u64,
     pub is_encrypted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartPresignInfo {
+    #[serde(default)]
+    pub create_url: Option<String>,
+    #[serde(default)]
+    pub part_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub threshold_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +40,74 @@ pub struct PresignBlobResponse {
     pub commit_url: Option<String>,
     #[serde(default)]
     pub blob: Option<BlobMeta>,
+    #[serde(default)]
+    pub multipart: Option<MultipartPresignInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCreateRequest {
+    pub sha256: String,
+    pub mime_type: String,
+    pub byte_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCreateResponse {
+    #[serde(default)]
+    pub deduplicated: bool,
+    #[serde(default)]
+    pub exists: bool,
+    #[serde(default)]
+    pub upload_id: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub r2_key: Option<String>,
+    pub sha256: String,
+    #[serde(default)]
+    pub blob: Option<BlobMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartPartResponse {
+    pub part_number: u32,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCompletePart {
+    pub part_number: u32,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCompleteRequest {
+    pub sha256: String,
+    pub parts: Vec<MultipartCompletePart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultipartCompleteResponse {
+    pub sha256: String,
+    pub r2_key: String,
+    pub byte_size: u64,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MultipartAbortResponse {
+    #[serde(default)]
+    pub aborted: bool,
+    #[serde(default)]
+    pub upload_id: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub r2_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,4 +449,35 @@ pub enum SyncNotification {
     Error {
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WatchOptions {
+    pub pull_only: bool,
+    pub max_events: Option<usize>,
+    pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchStopReason {
+    MaxEvents,
+    Timeout,
+    Shutdown,
+    #[default]
+    Completed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WatchReport {
+    pub events_received: usize,
+    pub deltas_pulled: usize,
+    pub entries_applied: usize,
+    pub pushed_acked: usize,
+    pub pushed_rejected: usize,
+    pub pushed_conflicts: usize,
+    pub conflict_item_ids: Vec<String>,
+    pub reconnect_count: u32,
+    pub final_seq: u64,
+    pub stop_reason: WatchStopReason,
 }

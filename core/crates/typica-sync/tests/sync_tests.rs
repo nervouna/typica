@@ -26,8 +26,9 @@ use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
     ByteRange, ContentRange, DeltaPullConfig, OutboxPushConfig, PushOutcomeKind, SyncClientConfig,
     SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent,
-    SyncWsMessage, WsListenerConfig, apply_delta_page, apply_delta_page_with_vmk, pull_delta_all,
-    pull_delta_once, push_outbox_all, push_outbox_once, sha256_hex,
+    SyncWsMessage, WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page,
+    apply_delta_page_with_vmk, pull_delta_all, pull_delta_once, push_outbox_all, push_outbox_once,
+    sha256_hex,
 };
 
 struct PrefixedStream {
@@ -105,6 +106,13 @@ struct RecordedRequest {
     body: Vec<u8>,
 }
 
+struct MockMultipartUpload {
+    sha256: String,
+    mime_type: String,
+    expected_byte_size: u64,
+    parts: HashMap<u32, (String, Vec<u8>)>,
+}
+
 struct MockState {
     expected_token: String,
     seq: u64,
@@ -115,6 +123,15 @@ struct MockState {
     configs: HashMap<String, ConfigEntry>,
     blobs: HashMap<String, (Vec<u8>, String)>,
     staged_r2: HashMap<String, (Vec<u8>, String)>,
+    multipart_uploads: HashMap<String, MockMultipartUpload>,
+    aborted_multipart_uploads: Vec<String>,
+    multipart_threshold_bytes: Option<u64>,
+    multipart_part_size_bytes: Option<u64>,
+    omit_presign_upload_method: bool,
+    forced_multipart_upload_id: Option<String>,
+    multipart_upload_seq: usize,
+    queued_part_failures: VecDeque<(u32, MockHttpResponse)>,
+    queued_complete_failures: VecDeque<MockHttpResponse>,
     applied_mutations: HashMap<String, Value>,
     queued_push_failures: VecDeque<MockHttpResponse>,
     queued_delta_responses: VecDeque<SyncDeltaResponse>,
@@ -139,6 +156,15 @@ impl MockState {
             configs: HashMap::new(),
             blobs: HashMap::new(),
             staged_r2: HashMap::new(),
+            multipart_uploads: HashMap::new(),
+            aborted_multipart_uploads: Vec::new(),
+            multipart_threshold_bytes: None,
+            multipart_part_size_bytes: None,
+            omit_presign_upload_method: false,
+            forced_multipart_upload_id: None,
+            multipart_upload_seq: 0,
+            queued_part_failures: VecDeque::new(),
+            queued_complete_failures: VecDeque::new(),
             applied_mutations: HashMap::new(),
             queued_push_failures: VecDeque::new(),
             queued_delta_responses: VecDeque::new(),
@@ -454,6 +480,18 @@ fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) ->
         ("GET", "/v1/sync/delta") => handle_delta(&mut guard, &req.query),
         ("POST", "/v1/sync/push") => handle_push(&mut guard, &req.body),
         ("POST", "/v1/blobs/presign") => handle_blob_presign(&mut guard, &req.body),
+        ("POST", "/v1/blobs/multipart/create") => handle_multipart_create(&mut guard, &req.body),
+        ("PUT", path) if path.starts_with("/v1/blobs/multipart/") && path.contains("/part/") => {
+            handle_multipart_part(&mut guard, path, &req.query, &req.body)
+        }
+        ("POST", path)
+            if path.starts_with("/v1/blobs/multipart/") && path.ends_with("/complete") =>
+        {
+            handle_multipart_complete(&mut guard, path, &req.body)
+        }
+        ("DELETE", path) if path.starts_with("/v1/blobs/multipart/") => {
+            handle_multipart_abort(&mut guard, path, &req.query)
+        }
         ("POST", "/v1/blobs/commit") => handle_blob_commit(&mut guard, &req.body),
         ("PUT", path) if path.starts_with("/v1/blobs/upload/") => {
             let sha = path.trim_start_matches("/v1/blobs/upload/");
@@ -1086,6 +1124,47 @@ fn handle_blob_presign(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
         );
     }
 
+    if state.omit_presign_upload_method {
+        return MockHttpResponse::json(
+            200,
+            &json!({
+                "exists": false,
+                "deduplicated": false,
+                "sha256": sha,
+                "r2_key": r2_key,
+                "mime_type": mime_type,
+                "byte_size": byte_size,
+                "upload_method": Value::Null,
+                "upload_url": Value::Null,
+                "commit_url": "/v1/blobs/commit"
+            }),
+        );
+    }
+
+    let threshold = state.multipart_threshold_bytes.unwrap_or(20 * 1024 * 1024);
+    if byte_size > threshold {
+        let part_size = state.multipart_part_size_bytes.unwrap_or(5 * 1024 * 1024);
+        return MockHttpResponse::json(
+            200,
+            &json!({
+                "exists": false,
+                "deduplicated": false,
+                "sha256": sha,
+                "r2_key": r2_key,
+                "mime_type": mime_type,
+                "byte_size": byte_size,
+                "upload_method": "MULTIPART",
+                "upload_url": Value::Null,
+                "commit_url": "/v1/blobs/commit",
+                "multipart": {
+                    "create_url": "/v1/blobs/multipart/create",
+                    "part_size_bytes": part_size,
+                    "threshold_bytes": threshold
+                }
+            }),
+        );
+    }
+
     let upload_url = state
         .external_upload_url
         .clone()
@@ -1102,6 +1181,252 @@ fn handle_blob_presign(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
             "upload_method": "PUT",
             "upload_url": upload_url,
             "commit_url": "/v1/blobs/commit"
+        }),
+    )
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                char::from(bytes[i + 1]).to_digit(16),
+                char::from(bytes[i + 2]).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn handle_multipart_create(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
+    let parsed: Value = serde_json::from_slice(body).unwrap();
+    let sha = parsed["sha256"].as_str().unwrap().to_owned();
+    let mime_type = parsed["mime_type"]
+        .as_str()
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let byte_size = parsed["byte_size"].as_u64().unwrap_or(0);
+    let r2_key = format!("blobs/{}/{}/{sha}", &sha[0..2], &sha[2..4]);
+
+    if let Some((bytes, stored_mime)) = state.blobs.get(&sha) {
+        return MockHttpResponse::json(
+            200,
+            &json!({
+                "deduplicated": true,
+                "exists": true,
+                "upload_id": Value::Null,
+                "key": r2_key,
+                "r2_key": r2_key,
+                "sha256": sha,
+                "blob": {
+                    "sha256": sha,
+                    "r2_key": r2_key,
+                    "mime_type": stored_mime,
+                    "byte_size": bytes.len(),
+                    "is_encrypted": false,
+                    "thumb_r2_key": Value::Null,
+                    "created_at": 1_000
+                }
+            }),
+        );
+    }
+
+    if state.staged_r2.contains_key(&sha) {
+        return MockHttpResponse::json(
+            200,
+            &json!({
+                "deduplicated": true,
+                "exists": true,
+                "upload_id": Value::Null,
+                "key": r2_key,
+                "r2_key": r2_key,
+                "sha256": sha
+            }),
+        );
+    }
+
+    state.multipart_upload_seq += 1;
+    let upload_id = state
+        .forced_multipart_upload_id
+        .take()
+        .unwrap_or_else(|| format!("mp-upload-{}", state.multipart_upload_seq));
+    state.multipart_uploads.insert(
+        upload_id.clone(),
+        MockMultipartUpload {
+            sha256: sha.clone(),
+            mime_type,
+            expected_byte_size: byte_size,
+            parts: HashMap::new(),
+        },
+    );
+
+    MockHttpResponse::json(
+        201,
+        &json!({
+            "deduplicated": false,
+            "exists": false,
+            "upload_id": upload_id,
+            "key": r2_key,
+            "r2_key": r2_key,
+            "sha256": sha
+        }),
+    )
+}
+
+fn handle_multipart_part(
+    state: &mut MockState,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> MockHttpResponse {
+    let rest = path.trim_start_matches("/v1/blobs/multipart/");
+    let Some((raw_upload_id, raw_part_num)) = rest.rsplit_once("/part/") else {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid multipart part path" }));
+    };
+    let upload_id = percent_decode(raw_upload_id);
+    let Ok(part_number) = raw_part_num.parse::<u32>() else {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid partNumber" }));
+    };
+    let params = parse_query_params(query);
+    let sha = params.get("sha256").map(String::as_str).unwrap_or("");
+
+    if let Some((fail_part, _)) = state.queued_part_failures.front()
+        && *fail_part == part_number
+    {
+        let (_, resp) = state.queued_part_failures.pop_front().unwrap();
+        return resp;
+    }
+
+    let Some(upload) = state.multipart_uploads.get_mut(&upload_id) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Multipart upload not found" }));
+    };
+    if upload.sha256 != sha {
+        return MockHttpResponse::json(400, &json!({ "error": "sha256 mismatch" }));
+    }
+    let etag = format!("etag-{part_number}-{}", sha256_hex(body));
+    upload
+        .parts
+        .insert(part_number, (etag.clone(), body.to_vec()));
+    MockHttpResponse::json(
+        200,
+        &json!({
+            "part_number": part_number,
+            "etag": etag
+        }),
+    )
+}
+
+fn handle_multipart_complete(state: &mut MockState, path: &str, body: &[u8]) -> MockHttpResponse {
+    let rest = path.trim_start_matches("/v1/blobs/multipart/");
+    let raw_upload_id = rest.trim_end_matches("/complete");
+    let upload_id = percent_decode(raw_upload_id);
+
+    if let Some(resp) = state.queued_complete_failures.pop_front() {
+        return resp;
+    }
+
+    let parsed: Value = serde_json::from_slice(body).unwrap();
+    let sha = parsed["sha256"].as_str().unwrap().to_owned();
+    let mime_override = parsed
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let byte_size_override = parsed.get("byte_size").and_then(Value::as_u64);
+    let parts_req = parsed["parts"].as_array().cloned().unwrap_or_default();
+
+    let Some(upload) = state.multipart_uploads.remove(&upload_id) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Multipart upload not found" }));
+    };
+    if upload.sha256 != sha {
+        return MockHttpResponse::json(422, &json!({ "error": "SHA-256 mismatch" }));
+    }
+
+    let mut ordered: Vec<(u32, String)> = parts_req
+        .iter()
+        .map(|p| {
+            (
+                p["part_number"].as_u64().unwrap() as u32,
+                p["etag"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    ordered.sort_by_key(|(num, _)| *num);
+
+    let mut assembled = Vec::new();
+    for (num, etag) in ordered {
+        let Some((stored_etag, part_bytes)) = upload.parts.get(&num) else {
+            return MockHttpResponse::json(400, &json!({ "error": "Missing part" }));
+        };
+        if stored_etag != &etag {
+            return MockHttpResponse::json(400, &json!({ "error": "ETag mismatch" }));
+        }
+        assembled.extend_from_slice(part_bytes);
+    }
+
+    if let Some(expected_len) = byte_size_override
+        && assembled.len() as u64 != expected_len
+    {
+        return MockHttpResponse::json(422, &json!({ "error": "Blob byte_size mismatch" }));
+    }
+    if assembled.len() as u64 != upload.expected_byte_size {
+        return MockHttpResponse::json(422, &json!({ "error": "Blob byte_size mismatch" }));
+    }
+    let actual_sha = sha256_hex(&assembled);
+    if actual_sha != sha {
+        return MockHttpResponse::json(
+            422,
+            &json!({ "error": "SHA-256 mismatch", "expected": sha, "actual": actual_sha }),
+        );
+    }
+
+    let resolved_mime = mime_override.unwrap_or(upload.mime_type);
+    let byte_len = assembled.len() as u64;
+    state
+        .staged_r2
+        .insert(sha.clone(), (assembled, resolved_mime.clone()));
+    let r2_key = format!("blobs/{}/{}/{sha}", &sha[0..2], &sha[2..4]);
+
+    MockHttpResponse::json(
+        200,
+        &json!({
+            "sha256": sha,
+            "r2_key": r2_key,
+            "byte_size": byte_len,
+            "mime_type": resolved_mime
+        }),
+    )
+}
+
+fn handle_multipart_abort(state: &mut MockState, path: &str, query: &str) -> MockHttpResponse {
+    let raw_upload_id = path.trim_start_matches("/v1/blobs/multipart/");
+    let upload_id = percent_decode(raw_upload_id);
+    let params = parse_query_params(query);
+    let sha = params.get("sha256").map(String::as_str).unwrap_or("");
+
+    let Some(upload) = state.multipart_uploads.remove(&upload_id) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Multipart upload not found" }));
+    };
+    if upload.sha256 != sha {
+        return MockHttpResponse::json(400, &json!({ "error": "sha256 mismatch" }));
+    }
+    state.aborted_multipart_uploads.push(upload_id.clone());
+    let r2_key = format!("blobs/{}/{}/{sha}", &sha[0..2], &sha[2..4]);
+    MockHttpResponse::json(
+        200,
+        &json!({
+            "aborted": true,
+            "upload_id": upload_id,
+            "sha256": sha,
+            "r2_key": r2_key
         }),
     )
 }
@@ -4617,6 +4942,418 @@ async fn unlock_rekey_survives_sync_now_initial_pull_and_fresh_client_recovery_a
         .unwrap();
     assert_eq!(plain.title, "Unlock Conflict");
     assert_eq!(plain.content_inline.as_deref(), Some("UnlockConflictBody"));
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn r2_multipart_upload_chunks_by_part_size_completes_commits_and_aborts_on_error() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client.clone(),
+        Arc::clone(&storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.multipart_threshold_bytes = Some(10);
+        s.multipart_part_size_bytes = Some(7);
+        s.forced_multipart_upload_id = Some("up/1+test=id".to_owned());
+    }
+
+    let payload = b"0123456789ABCDEFGH".to_vec();
+    let sha = sha256_hex(&payload);
+    let uploaded = engine
+        .upload_blob(&payload, "video/mp4", false, None)
+        .await
+        .unwrap();
+    assert!(uploaded.uploaded);
+    assert!(!uploaded.deduplicated);
+    assert_eq!(uploaded.blob.sha256, sha);
+    assert_eq!(uploaded.blob.byte_size, payload.len() as u64);
+    assert_eq!(
+        storage.get_blob_meta(&sha).unwrap().unwrap().byte_size,
+        payload.len() as u64
+    );
+
+    {
+        let s = server.state.lock().unwrap();
+        let part_reqs: Vec<&RecordedRequest> = s
+            .requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.contains("/part/"))
+            .collect();
+        assert_eq!(part_reqs.len(), 3);
+        assert_eq!(part_reqs[0].body, b"0123456");
+        assert_eq!(part_reqs[1].body, b"789ABCD");
+        assert_eq!(part_reqs[2].body, b"EFGH");
+        assert!(part_reqs[0].path.contains("up%2F1+test=id"));
+        assert!(part_reqs[0].query.contains(&format!("sha256={sha}")));
+        assert!(s.multipart_uploads.is_empty());
+        assert!(s.aborted_multipart_uploads.is_empty());
+    }
+
+    let ranged = client
+        .download_blob_range(&sha, ByteRange::Inclusive { start: 5, end: 11 })
+        .await
+        .unwrap();
+    assert_eq!(ranged.status, 206);
+    assert_eq!(ranged.bytes, b"56789AB");
+
+    let dedup = engine
+        .upload_blob(&payload, "video/mp4", false, None)
+        .await
+        .unwrap();
+    assert!(!dedup.uploaded);
+    assert!(dedup.deduplicated);
+
+    let staged_only = b"staged-but-uncommitted-payload".to_vec();
+    let staged_sha = sha256_hex(&staged_only);
+    {
+        let mut s = server.state.lock().unwrap();
+        s.staged_r2.insert(
+            staged_sha.clone(),
+            (staged_only.clone(), "video/mp4".to_owned()),
+        );
+        s.requests.clear();
+    }
+    let committed_staged = client
+        .upload_blob(&staged_only, "video/mp4", false, None)
+        .await
+        .unwrap();
+    assert!(!committed_staged.uploaded);
+    assert_eq!(committed_staged.blob.sha256, staged_sha);
+    {
+        let s = server.state.lock().unwrap();
+        assert_eq!(
+            s.requests
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/part/"))
+                .count(),
+            0
+        );
+        assert_eq!(
+            s.requests
+                .iter()
+                .filter(|r| r.path == "/v1/blobs/commit")
+                .count(),
+            1
+        );
+    }
+
+    let fail_part_payload = b"part-failure-abort-payload".to_vec();
+    {
+        let mut s = server.state.lock().unwrap();
+        s.requests.clear();
+        s.aborted_multipart_uploads.clear();
+        s.queued_part_failures.push_back((
+            2,
+            MockHttpResponse::json(500, &json!({ "error": "Transient R2 part failure" })),
+        ));
+    }
+    let part_err = client
+        .upload_blob(&fail_part_payload, "video/mp4", false, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        part_err,
+        SyncError::HttpStatus { status: 500, .. }
+    ));
+    {
+        let s = server.state.lock().unwrap();
+        assert_eq!(s.aborted_multipart_uploads.len(), 1);
+        assert!(s.multipart_uploads.is_empty());
+        assert_eq!(
+            s.requests
+                .iter()
+                .filter(|r| r.method == "PUT" && r.path.contains("/part/"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            s.requests
+                .iter()
+                .filter(|r| r.path.ends_with("/complete") || r.path == "/v1/blobs/commit")
+                .count(),
+            0
+        );
+    }
+
+    let fail_complete_payload = b"complete-failure-abort-payload".to_vec();
+    {
+        let mut s = server.state.lock().unwrap();
+        s.requests.clear();
+        s.aborted_multipart_uploads.clear();
+        s.queued_complete_failures.push_back(MockHttpResponse::json(
+            400,
+            &json!({ "error": "Simulated complete failure" }),
+        ));
+    }
+    let complete_err = client
+        .upload_blob(&fail_complete_payload, "video/mp4", false, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        complete_err,
+        SyncError::HttpStatus { status: 400, .. }
+    ));
+    {
+        let s = server.state.lock().unwrap();
+        assert_eq!(s.aborted_multipart_uploads.len(), 1);
+        assert!(s.multipart_uploads.is_empty());
+        assert_eq!(
+            s.requests
+                .iter()
+                .filter(|r| r.path == "/v1/blobs/commit")
+                .count(),
+            0
+        );
+    }
+
+    let over_threshold = vec![0x5Au8; 20 * 1024 * 1024 + 17];
+    let over_sha = sha256_hex(&over_threshold);
+    {
+        let mut s = server.state.lock().unwrap();
+        s.requests.clear();
+        s.aborted_multipart_uploads.clear();
+        s.omit_presign_upload_method = true;
+    }
+    let over_res = client
+        .upload_blob(&over_threshold, "application/octet-stream", false, None)
+        .await
+        .unwrap();
+    assert!(over_res.uploaded);
+    assert_eq!(over_res.blob.sha256, over_sha);
+    assert_eq!(over_res.blob.byte_size, over_threshold.len() as u64);
+    {
+        let s = server.state.lock().unwrap();
+        let part_reqs: Vec<&RecordedRequest> = s
+            .requests
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path.contains("/part/"))
+            .collect();
+        assert_eq!(part_reqs.len(), 5);
+        assert_eq!(part_reqs[0].body.len(), 5 * 1024 * 1024);
+        assert_eq!(part_reqs[4].body.len(), 17);
+    }
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn watch_mode_syncs_live_ws_events_reconnects_with_backoff_and_respects_bounds() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "mut-local-pending".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("local.only".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "value": 1 })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                delta: DeltaPullConfig::default(),
+                outbox: OutboxPushConfig::default(),
+                ws: WsListenerConfig {
+                    ping_interval: Some(Duration::from_millis(50)),
+                    pong_timeout: Some(Duration::from_millis(500)),
+                    reconnect_base_delay_ms: 25,
+                    reconnect_max_delay_ms: 100,
+                    sync_on_connect: true,
+                },
+                poll_interval: None,
+            },
+        )
+        .unwrap(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (connected_tx, mut connected_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let engine_task = Arc::clone(&engine);
+    let watch_handle = tokio::spawn(async move {
+        engine_task
+            .watch_with_callback(
+                WatchOptions {
+                    pull_only: true,
+                    max_events: Some(2),
+                    timeout: Some(Duration::from_secs(5)),
+                },
+                shutdown_rx,
+                move |note| {
+                    if let SyncNotification::Connected { reconnect_attempt } = note {
+                        let _ = connected_tx.send(*reconnect_attempt);
+                    }
+                },
+            )
+            .await
+    });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), connected_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq1 = s.next_seq();
+        s.items.insert(
+            "watch-item-1".to_owned(),
+            make_item("watch-item-1", None, "Watch 1", "body 1", 1, None),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq1,
+            entity_type: SyncEntityType::Item,
+            entity_id: "watch-item-1".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 1_000,
+        });
+    }
+    server.broadcast_event(&SyncWsEvent {
+        seq: 1,
+        entity_type: SyncEntityType::Item,
+        entity_id: "watch-item-1".to_owned(),
+        op: SyncOp::Upsert,
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while storage.get_item("watch-item-1").unwrap().is_none() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    server.drop_ws_connections();
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq2 = s.next_seq();
+        s.items.insert(
+            "watch-item-2".to_owned(),
+            make_item(
+                "watch-item-2",
+                None,
+                "Watch 2",
+                "missed during drop",
+                1,
+                None,
+            ),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq2,
+            entity_type: SyncEntityType::Item,
+            entity_id: "watch-item-2".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 2_000,
+        });
+    }
+
+    let reconnect_attempt = tokio::time::timeout(Duration::from_secs(2), connected_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reconnect_attempt >= 1);
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let seq3 = s.next_seq();
+        s.items.insert(
+            "watch-item-3".to_owned(),
+            make_item("watch-item-3", None, "Watch 3", "after reconnect", 1, None),
+        );
+        s.sync_log.push(SyncLogEntry {
+            seq: seq3,
+            entity_type: SyncEntityType::Item,
+            entity_id: "watch-item-3".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 3_000,
+        });
+    }
+    server.broadcast_event(&SyncWsEvent {
+        seq: 3,
+        entity_type: SyncEntityType::Item,
+        entity_id: "watch-item-3".to_owned(),
+        op: SyncOp::Upsert,
+    });
+
+    let report = watch_handle.await.unwrap().unwrap();
+    assert_eq!(report.stop_reason, WatchStopReason::MaxEvents);
+    assert_eq!(report.events_received, 2);
+    assert!(report.reconnect_count >= 1);
+    assert_eq!(report.final_seq, 3);
+    assert_eq!(
+        storage.get_item("watch-item-1").unwrap().unwrap().title,
+        "Watch 1"
+    );
+    assert_eq!(
+        storage.get_item("watch-item-2").unwrap().unwrap().title,
+        "Watch 2"
+    );
+    assert_eq!(
+        storage.get_item("watch-item-3").unwrap().unwrap().title,
+        "Watch 3"
+    );
+    assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+    assert!(server.state.lock().unwrap().configs.is_empty());
+
+    let (_shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+    let timeout_report = engine
+        .watch(
+            WatchOptions {
+                pull_only: true,
+                max_events: Some(5),
+                timeout: Some(Duration::from_millis(80)),
+            },
+            shutdown_rx2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(timeout_report.stop_reason, WatchStopReason::Timeout);
+    assert_eq!(timeout_report.events_received, 0);
+
+    let _ = shutdown_tx.send(true);
+    let (shutdown_tx3, shutdown_rx3) = tokio::sync::watch::channel(false);
+    let shutdown_task = {
+        let engine_ref = Arc::clone(&engine);
+        tokio::spawn(async move {
+            engine_ref
+                .watch(WatchOptions::default(), shutdown_rx3)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = shutdown_tx3.send(true);
+    let shutdown_report = shutdown_task.await.unwrap().unwrap();
+    assert_eq!(shutdown_report.stop_reason, WatchStopReason::Shutdown);
 
     server.shutdown();
 }

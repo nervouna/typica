@@ -2,7 +2,10 @@ use crate::config::SyncClientConfig;
 use crate::error::SyncError;
 use crate::types::{
     BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DownloadedBlob,
-    PresignBlobRequest, PresignBlobResponse, UploadBlobResponse, UploadBlobResult,
+    MultipartAbortResponse, MultipartCompletePart, MultipartCompleteRequest,
+    MultipartCompleteResponse, MultipartCreateRequest, MultipartCreateResponse,
+    MultipartPartResponse, PresignBlobRequest, PresignBlobResponse, UploadBlobResponse,
+    UploadBlobResult,
 };
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE, RETRY_AFTER};
@@ -13,6 +16,16 @@ use typica_model::{
 };
 use typica_storage::{BlobCache, Storage};
 use url::Url;
+
+pub const DEFAULT_MULTIPART_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_MULTIPART_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_MULTIPART_PARTS: usize = 10_000;
+
+enum MultipartUploadOutcome {
+    ExistingBlob(BlobMeta),
+    AlreadyStagedInR2,
+    Completed,
+}
 
 #[derive(Clone)]
 pub struct SyncHttpClient {
@@ -160,15 +173,135 @@ impl SyncHttpClient {
         &self,
         request: &CommitBlobRequest,
     ) -> Result<CommitBlobResponse, SyncError> {
+        self.commit_blob_at("/v1/blobs/commit", request).await
+    }
+
+    async fn commit_blob_at(
+        &self,
+        commit_path: &str,
+        request: &CommitBlobRequest,
+    ) -> Result<CommitBlobResponse, SyncError> {
         validate_sha256(&request.sha256)?;
-        let url = self.endpoint_url("v1/blobs/commit")?;
+        let commit_url = self.base_url.join(commit_path)?;
+        let attach_auth = self.same_origin(&commit_url);
+        let resp = self
+            .request_builder(Method::POST, commit_url, attach_auth)
+            .json(request)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<CommitBlobResponse>().await?)
+    }
+
+    pub async fn create_multipart_upload(
+        &self,
+        request: &MultipartCreateRequest,
+    ) -> Result<MultipartCreateResponse, SyncError> {
+        self.create_multipart_upload_at("/v1/blobs/multipart/create", request)
+            .await
+    }
+
+    async fn create_multipart_upload_at(
+        &self,
+        create_path: &str,
+        request: &MultipartCreateRequest,
+    ) -> Result<MultipartCreateResponse, SyncError> {
+        validate_sha256(&request.sha256)?;
+        let url = self.base_url.join(create_path)?;
+        let attach_auth = self.same_origin(&url);
+        let resp = self
+            .request_builder(Method::POST, url, attach_auth)
+            .json(request)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<MultipartCreateResponse>().await?)
+    }
+
+    pub async fn upload_multipart_part(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+        sha256: &str,
+        bytes: &[u8],
+    ) -> Result<MultipartPartResponse, SyncError> {
+        let trimmed_id = validate_upload_id(upload_id)?;
+        if !(1..=MAX_MULTIPART_PARTS as u32).contains(&part_number) {
+            return Err(SyncError::InvalidResponse(format!(
+                "multipart part_number out of range: {part_number}"
+            )));
+        }
+        validate_sha256(sha256)?;
+        let mut url = self.multipart_upload_url(trimmed_id, &["part", &part_number.to_string()])?;
+        url.query_pairs_mut().append_pair("sha256", sha256);
+        let resp = self
+            .request_builder(Method::PUT, url, true)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(bytes.to_vec())
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        let part = ok_resp.json::<MultipartPartResponse>().await?;
+        if part.etag.trim().is_empty() {
+            return Err(SyncError::InvalidResponse(
+                "multipart part response missing etag".to_owned(),
+            ));
+        }
+        if part.part_number != part_number {
+            return Err(SyncError::InvalidResponse(format!(
+                "multipart part_number mismatch: expected {part_number}, got {}",
+                part.part_number
+            )));
+        }
+        Ok(part)
+    }
+
+    pub async fn complete_multipart_upload(
+        &self,
+        upload_id: &str,
+        request: &MultipartCompleteRequest,
+    ) -> Result<MultipartCompleteResponse, SyncError> {
+        let trimmed_id = validate_upload_id(upload_id)?;
+        validate_sha256(&request.sha256)?;
+        if request.parts.is_empty() {
+            return Err(SyncError::InvalidResponse(
+                "multipart complete requires at least one part".to_owned(),
+            ));
+        }
+        let url = self.multipart_upload_url(trimmed_id, &["complete"])?;
         let resp = self
             .request_builder(Method::POST, url, true)
             .json(request)
             .send()
             .await?;
         let ok_resp = ensure_success(resp).await?;
-        Ok(ok_resp.json::<CommitBlobResponse>().await?)
+        Ok(ok_resp.json::<MultipartCompleteResponse>().await?)
+    }
+
+    pub async fn abort_multipart_upload(
+        &self,
+        upload_id: &str,
+        sha256: &str,
+    ) -> Result<MultipartAbortResponse, SyncError> {
+        let trimmed_id = validate_upload_id(upload_id)?;
+        validate_sha256(sha256)?;
+        let mut url = self.multipart_upload_url(trimmed_id, &[])?;
+        url.query_pairs_mut().append_pair("sha256", sha256);
+        let resp = self
+            .request_builder(Method::DELETE, url, true)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        let body = ok_resp.bytes().await?;
+        if body.is_empty() {
+            return Ok(MultipartAbortResponse {
+                aborted: true,
+                upload_id: trimmed_id.to_owned(),
+                sha256: sha256.to_owned(),
+                r2_key: None,
+            });
+        }
+        Ok(serde_json::from_slice::<MultipartAbortResponse>(&body)?)
     }
 
     pub async fn upload_blob(
@@ -201,21 +334,52 @@ impl SyncHttpClient {
 
         let mut uploaded = false;
         if !presign.exists {
-            let upload_url = presign.upload_url.as_deref().ok_or_else(|| {
-                SyncError::InvalidResponse("presign response missing upload_url".to_owned())
-            })?;
-            self.upload_blob_to_url(
-                upload_url,
-                presign.upload_method.as_deref(),
-                mime_type,
-                bytes,
-            )
-            .await?;
-            uploaded = true;
+            let threshold_bytes = presign
+                .multipart
+                .as_ref()
+                .and_then(|m| m.threshold_bytes)
+                .unwrap_or(DEFAULT_MULTIPART_THRESHOLD_BYTES);
+            let use_multipart = presign
+                .upload_method
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("MULTIPART"))
+                || (presign.upload_method.is_none()
+                    && (presign.multipart.is_some() || byte_size > threshold_bytes))
+                || (presign.upload_url.is_none() && byte_size > threshold_bytes);
+
+            if use_multipart {
+                match self
+                    .upload_blob_multipart(&presign, &sha256, mime_type, bytes)
+                    .await?
+                {
+                    MultipartUploadOutcome::ExistingBlob(blob) => {
+                        return Ok(UploadBlobResult {
+                            blob,
+                            deduplicated: true,
+                            uploaded: false,
+                        });
+                    }
+                    MultipartUploadOutcome::AlreadyStagedInR2 => {}
+                    MultipartUploadOutcome::Completed => {
+                        uploaded = true;
+                    }
+                }
+            } else {
+                let upload_url = presign.upload_url.as_deref().ok_or_else(|| {
+                    SyncError::InvalidResponse("presign response missing upload_url".to_owned())
+                })?;
+                self.upload_blob_to_url(
+                    upload_url,
+                    presign.upload_method.as_deref(),
+                    mime_type,
+                    bytes,
+                )
+                .await?;
+                uploaded = true;
+            }
         }
 
         let commit_target = presign.commit_url.as_deref().unwrap_or("/v1/blobs/commit");
-        let commit_url = self.base_url.join(commit_target)?;
         let commit_req = CommitBlobRequest {
             sha256,
             mime_type: mime_type.to_owned(),
@@ -223,20 +387,145 @@ impl SyncHttpClient {
             is_encrypted,
             thumb_r2_key: thumb_r2_key.map(ToOwned::to_owned),
         };
-        let attach_auth = self.same_origin(&commit_url);
-        let resp = self
-            .request_builder(Method::POST, commit_url, attach_auth)
-            .json(&commit_req)
-            .send()
-            .await?;
-        let ok_resp = ensure_success(resp).await?;
-        let committed = ok_resp.json::<CommitBlobResponse>().await?;
+        let committed = self.commit_blob_at(commit_target, &commit_req).await?;
 
         Ok(UploadBlobResult {
             blob: committed.blob,
             deduplicated: committed.deduplicated,
             uploaded,
         })
+    }
+
+    async fn upload_blob_multipart(
+        &self,
+        presign: &PresignBlobResponse,
+        sha256: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<MultipartUploadOutcome, SyncError> {
+        let create_path = presign
+            .multipart
+            .as_ref()
+            .and_then(|m| m.create_url.as_deref())
+            .unwrap_or("/v1/blobs/multipart/create");
+        let byte_size = bytes.len() as u64;
+        let created = self
+            .create_multipart_upload_at(
+                create_path,
+                &MultipartCreateRequest {
+                    sha256: sha256.to_owned(),
+                    mime_type: mime_type.to_owned(),
+                    byte_size,
+                },
+            )
+            .await?;
+
+        if created.deduplicated || created.exists {
+            if let Some(blob) = created.blob {
+                return Ok(MultipartUploadOutcome::ExistingBlob(blob));
+            }
+            return Ok(MultipartUploadOutcome::AlreadyStagedInR2);
+        }
+
+        let upload_id = created
+            .upload_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SyncError::InvalidResponse("multipart create response missing upload_id".to_owned())
+            })?
+            .to_owned();
+
+        let part_size_u64 = presign
+            .multipart
+            .as_ref()
+            .and_then(|m| m.part_size_bytes)
+            .unwrap_or(DEFAULT_MULTIPART_PART_SIZE_BYTES);
+
+        match self
+            .upload_multipart_parts_and_complete(
+                &upload_id,
+                part_size_u64,
+                sha256,
+                mime_type,
+                bytes,
+            )
+            .await
+        {
+            Ok(()) => Ok(MultipartUploadOutcome::Completed),
+            Err(err) => {
+                let _ = self.abort_multipart_upload(&upload_id, sha256).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn upload_multipart_parts_and_complete(
+        &self,
+        upload_id: &str,
+        part_size_u64: u64,
+        sha256: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> Result<(), SyncError> {
+        if part_size_u64 == 0 {
+            return Err(SyncError::InvalidResponse(
+                "multipart part_size_bytes must be > 0".to_owned(),
+            ));
+        }
+        let part_size = usize::try_from(part_size_u64).unwrap_or(usize::MAX);
+        let chunks: Vec<&[u8]> = if bytes.is_empty() {
+            vec![&bytes[..0]]
+        } else {
+            bytes.chunks(part_size).collect()
+        };
+        if chunks.len() > MAX_MULTIPART_PARTS {
+            return Err(SyncError::InvalidResponse(format!(
+                "multipart upload requires {} parts, exceeding max {}",
+                chunks.len(),
+                MAX_MULTIPART_PARTS
+            )));
+        }
+
+        let mut parts = Vec::with_capacity(chunks.len());
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let part_number = (idx + 1) as u32;
+            let uploaded_part = self
+                .upload_multipart_part(upload_id, part_number, sha256, chunk)
+                .await?;
+            parts.push(MultipartCompletePart {
+                part_number: uploaded_part.part_number,
+                etag: uploaded_part.etag,
+            });
+        }
+
+        let completed = self
+            .complete_multipart_upload(
+                upload_id,
+                &MultipartCompleteRequest {
+                    sha256: sha256.to_owned(),
+                    parts,
+                    mime_type: Some(mime_type.to_owned()),
+                    byte_size: Some(bytes.len() as u64),
+                },
+            )
+            .await?;
+
+        if completed.sha256 != sha256 {
+            return Err(SyncError::Sha256Mismatch {
+                expected: sha256.to_owned(),
+                actual: completed.sha256,
+            });
+        }
+        if completed.byte_size != bytes.len() as u64 {
+            return Err(SyncError::InvalidResponse(format!(
+                "multipart complete byte_size mismatch: expected {}, got {}",
+                bytes.len(),
+                completed.byte_size
+            )));
+        }
+        Ok(())
     }
 
     pub async fn download_blob(&self, sha256: &str) -> Result<DownloadedBlob, SyncError> {
@@ -411,6 +700,20 @@ impl SyncHttpClient {
         Ok(self.base_url.join(clean)?)
     }
 
+    fn multipart_upload_url(&self, upload_id: &str, suffix: &[&str]) -> Result<Url, SyncError> {
+        let mut url = self.endpoint_url("v1/blobs/multipart")?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| {
+                SyncError::InvalidResponse("base_url cannot be a base for multipart URL".to_owned())
+            })?;
+            segments.push(upload_id);
+            for seg in suffix {
+                segments.push(seg);
+            }
+        }
+        Ok(url)
+    }
+
     fn same_origin(&self, target: &Url) -> bool {
         self.base_url.scheme() == target.scheme()
             && self.base_url.host_str() == target.host_str()
@@ -445,6 +748,16 @@ fn validate_sha256(sha256: &str) -> Result<(), SyncError> {
         )));
     }
     Ok(())
+}
+
+fn validate_upload_id(upload_id: &str) -> Result<&str, SyncError> {
+    let trimmed = upload_id.trim();
+    if trimmed.is_empty() {
+        return Err(SyncError::InvalidResponse(
+            "multipart upload_id must not be empty".to_owned(),
+        ));
+    }
+    Ok(trimmed)
 }
 
 fn header_str(

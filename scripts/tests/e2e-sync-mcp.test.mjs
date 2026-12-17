@@ -2379,3 +2379,314 @@ test("Live E2E large/binary attachment push, R2 LRU cache eviction/clear, and SH
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+function startWatchCli(binPath, profileDir, extraArgs = []) {
+  const fullArgs = [
+    "--config-dir",
+    path.join(profileDir, "config"),
+    "--db",
+    path.join(profileDir, "typica.db"),
+    "--blobs-dir",
+    path.join(profileDir, "blobs"),
+    "--json",
+    "sync",
+    "--watch",
+    ...extraArgs,
+  ];
+  const child = spawn(binPath, fullArgs, { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  const stderrEvents = [];
+  const waiters = [];
+  let closeInfo = null;
+  const closePromise = new Promise((resolve) => {
+    child.once("close", (code, signal) => {
+      closeInfo = { code, signal };
+      resolve(closeInfo);
+    });
+  });
+
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk.toString("utf8");
+  });
+
+  const rl = readline.createInterface({ input: child.stderr });
+  rl.on("line", (line) => {
+    stderr += `${line}\n`;
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(trimmed);
+      stderrEvents.push(parsed);
+      while (waiters.length > 0) {
+        waiters.shift()();
+      }
+    } catch {}
+  });
+
+  async function waitForStderrEvent(predicate, timeoutMs = 15_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      const found = stderrEvents.find(predicate);
+      if (found) {
+        return found;
+      }
+      if (closeInfo !== null) {
+        throw new Error(
+          `typica sync --watch exited prematurely (${closeInfo.code}/${closeInfo.signal}): stderr=${stderr} stdout=${stdout}`
+        );
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`Timed out waiting for watch stderr event; stderr=${stderr}`);
+      }
+      await Promise.race([
+        new Promise((resolve) => waiters.push(resolve)),
+        new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 100))),
+      ]);
+    }
+  }
+
+  async function waitForExit(timeoutMs = 20_000) {
+    const exitResult = await new Promise((resolve, reject) => {
+      if (closeInfo !== null) {
+        resolve(closeInfo);
+        return;
+      }
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for watch CLI exit; stderr=${stderr} stdout=${stdout}`));
+      }, timeoutMs);
+      closePromise.then((info) => {
+        clearTimeout(timer);
+        resolve(info);
+      });
+    });
+    rl.close();
+    const trimmed = stdout.trim();
+    const data = trimmed.length > 0 ? JSON.parse(trimmed) : null;
+    return {
+      code: exitResult.code,
+      signal: exitResult.signal,
+      data,
+      stdout,
+      stderr,
+      stderrEvents,
+    };
+  }
+
+  async function kill() {
+    rl.close();
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    child.kill("SIGKILL");
+    await new Promise((resolve) => child.once("exit", resolve));
+  }
+
+  return { child, waitForStderrEvent, waitForExit, kill };
+}
+
+test("Live E2E >20 MB multipart blob upload/commit/range-read and typica sync --watch live delta sync", async () => {
+  const binPath = buildTypicaCliBinary();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "typica-e2e-multipart-watch-"));
+  const persistDir = path.join(tmpRoot, "wrangler-persist");
+  const profileA = path.join(tmpRoot, "profile-a");
+  const profileB = path.join(tmpRoot, "profile-b");
+  const fixturesDir = path.join(tmpRoot, "fixtures");
+  fs.mkdirSync(persistDir, { recursive: true });
+  fs.mkdirSync(profileA, { recursive: true });
+  fs.mkdirSync(profileB, { recursive: true });
+  fs.mkdirSync(fixturesDir, { recursive: true });
+
+  let server = null;
+  const openCleanups = [];
+
+  try {
+    server = await startWranglerServer(persistDir);
+    const baseUrl = server.baseUrl;
+
+    const setupRes = await httpJson(baseUrl, "/v1/auth/setup", {
+      method: "POST",
+      headers: { "X-Bootstrap-Secret": BOOTSTRAP_SECRET },
+      body: { username: "owner", password: OWNER_PASSWORD, device_name: "Multipart Watch Setup" },
+    });
+    assert.equal(setupRes.status, 201);
+
+    const loginA = await runCli(binPath, profileA, [
+      "auth",
+      "login",
+      "--server",
+      baseUrl,
+      "--username",
+      "owner",
+      "--password",
+      OWNER_PASSWORD,
+    ]);
+    assert.equal(loginA.ok, true);
+
+    const loginB = await runCli(binPath, profileB, [
+      "auth",
+      "login",
+      "--server",
+      baseUrl,
+      "--username",
+      "owner",
+      "--password",
+      OWNER_PASSWORD,
+    ]);
+    assert.equal(loginB.ok, true);
+
+    const folderRes = await httpJson(baseUrl, "/v1/folders", {
+      method: "POST",
+      token: loginA.data.token,
+      body: { name: "Multipart Watch", is_vault: false },
+    });
+    assert.equal(folderRes.status, 201);
+    const folderId = folderRes.data.id;
+
+    assert.equal((await runCli(binPath, profileA, ["sync", "--pull-only"])).ok, true);
+    assert.equal((await runCli(binPath, profileB, ["sync", "--pull-only"])).ok, true);
+
+    const thresholdBytes = 20 * 1024 * 1024;
+    const partSizeBytes = 5 * 1024 * 1024;
+    const totalSize = thresholdBytes + 12_345;
+    const largeBytes = Buffer.allocUnsafe(totalSize);
+    for (let i = 0; i < totalSize; i += 1) {
+      largeBytes[i] = (i * 31 + (i >> 8) + (i >> 16)) & 0xff;
+    }
+    const boundaryMarker = Buffer.from("MULTIPART_5MB_BOUNDARY_MARKER_OK");
+    boundaryMarker.copy(largeBytes, partSizeBytes - 16);
+    const expectedSha = sha256Hex(largeBytes);
+
+    const videoFixture = path.join(fixturesDir, "multipart-sample.mp4");
+    fs.writeFileSync(videoFixture, largeBytes);
+
+    const pushVideoA = await runCli(binPath, profileA, [
+      "push",
+      videoFixture,
+      "--title",
+      "Multipart 20MB Video",
+      "--folder",
+      folderId,
+    ]);
+    assert.equal(pushVideoA.ok, true, `multipart push failed: ${pushVideoA.stderr}`);
+    const videoItemId = pushVideoA.data.id;
+    assert.equal(pushVideoA.data.kind, "video");
+    assert.equal(pushVideoA.data.blob_sha256, expectedSha);
+    assert.equal(pushVideoA.data.byte_size, totalSize);
+
+    const syncVideoA = await runCli(binPath, profileA, ["sync"]);
+    assert.equal(syncVideoA.ok, true, `sync after multipart push failed: ${syncVideoA.stderr}`);
+    assert.equal(syncVideoA.data.pushed_acked, 1);
+    assert.equal(syncVideoA.data.outbox_pending, 0);
+
+    const boundaryStart = partSizeBytes - 16;
+    const boundaryEnd = boundaryStart + boundaryMarker.length - 1;
+    const boundaryRangeResp = await fetch(`${baseUrl}/v1/blobs/${expectedSha}`, {
+      headers: {
+        Authorization: `Bearer ${loginA.data.token}`,
+        Range: `bytes=${boundaryStart}-${boundaryEnd}`,
+      },
+    });
+    assert.equal(boundaryRangeResp.status, 206);
+    assert.equal(
+      boundaryRangeResp.headers.get("content-range"),
+      `bytes ${boundaryStart}-${boundaryEnd}/${totalSize}`
+    );
+    const boundaryBuf = Buffer.from(await boundaryRangeResp.arrayBuffer());
+    assert.deepEqual(boundaryBuf, boundaryMarker);
+
+    const tailStart = totalSize - 64;
+    const tailEnd = totalSize - 1;
+    const tailRangeResp = await fetch(`${baseUrl}/v1/blobs/${expectedSha}`, {
+      headers: {
+        Authorization: `Bearer ${loginA.data.token}`,
+        Range: `bytes=${tailStart}-${tailEnd}`,
+      },
+    });
+    assert.equal(tailRangeResp.status, 206);
+    assert.equal(
+      tailRangeResp.headers.get("content-range"),
+      `bytes ${tailStart}-${tailEnd}/${totalSize}`
+    );
+    const tailBuf = Buffer.from(await tailRangeResp.arrayBuffer());
+    assert.deepEqual(tailBuf, largeBytes.subarray(tailStart, totalSize));
+
+    assert.equal((await runCli(binPath, profileB, ["sync", "--pull-only"])).ok, true);
+    const downloadedVideoOut = path.join(tmpRoot, "profile-b-multipart.mp4");
+    const getVideoB = await runCli(binPath, profileB, [
+      "get",
+      videoItemId,
+      "--output",
+      downloadedVideoOut,
+    ]);
+    assert.equal(getVideoB.ok, true, `Profile B get multipart video failed: ${getVideoB.stderr}`);
+    assert.equal(sha256Hex(fs.readFileSync(downloadedVideoOut)), expectedSha);
+
+    const watcherB = startWatchCli(binPath, profileB, [
+      "--pull-only",
+      "--max-events",
+      "1",
+      "--watch-timeout-secs",
+      "20",
+    ]);
+    openCleanups.push(() => watcherB.kill());
+
+    await watcherB.waitForStderrEvent((ev) => ev.event === "connected");
+
+    const liveNoteContent = "Delivered live via SyncHub WebSocket to typica sync --watch";
+    const liveServerRes = await httpJson(baseUrl, "/v1/items", {
+      method: "POST",
+      token: loginA.data.token,
+      body: {
+        folder_id: folderId,
+        kind: "markdown",
+        title: "Live Watch Server Mutation",
+        content_inline: liveNoteContent,
+      },
+    });
+    assert.equal(liveServerRes.status, 201);
+    const liveItemId = liveServerRes.data.id;
+
+    const watchOutcome = await watcherB.waitForExit();
+    assert.equal(watchOutcome.code, 0, `watch CLI failed: ${watchOutcome.stderr}`);
+    assert.equal(watchOutcome.data.watched, true);
+    assert.equal(watchOutcome.data.stop_reason, "max_events");
+    assert.equal(watchOutcome.data.events_received, 1);
+    assert.ok(watchOutcome.data.pulled_changes >= 1);
+    assert.ok(
+      watchOutcome.stderrEvents.some(
+        (ev) => ev.event === "ws_event" && ev.entity_type === "item" && ev.entity_id === liveItemId
+      )
+    );
+
+    const getWatchedItemB = await runCli(binPath, profileB, ["get", liveItemId]);
+    assert.equal(getWatchedItemB.ok, true, `Profile B failed to read watched item: ${getWatchedItemB.stderr}`);
+    assert.equal(getWatchedItemB.data.title, "Live Watch Server Mutation");
+    assert.equal(getWatchedItemB.data.content_inline, liveNoteContent);
+
+    const watchTimeoutRes = await runCli(binPath, profileB, [
+      "sync",
+      "--watch",
+      "--pull-only",
+      "--watch-timeout-secs",
+      "1",
+    ]);
+    assert.equal(watchTimeoutRes.ok, true, `watch timeout run failed: ${watchTimeoutRes.stderr}`);
+    assert.equal(watchTimeoutRes.data.watched, true);
+    assert.equal(watchTimeoutRes.data.stop_reason, "timeout");
+    assert.equal(watchTimeoutRes.data.events_received, 0);
+  } finally {
+    for (const cleanup of openCleanups) {
+      try {
+        await cleanup();
+      } catch {}
+    }
+    if (server) {
+      await server.stop();
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

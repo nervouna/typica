@@ -184,6 +184,9 @@ struct MockServerState {
     vault_params: Option<Value>,
     last_seq: i64,
     push_override_statuses: VecDeque<u16>,
+    multipart_threshold_bytes: Option<u64>,
+    multipart_part_size_bytes: Option<u64>,
+    multipart_parts: HashMap<String, Vec<(u32, Vec<u8>)>>,
 }
 
 fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
@@ -252,6 +255,40 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                             .expect("lock")
                             .blobs
                             .insert(sha, body_bytes.to_vec());
+                    }
+                    if method == "PUT"
+                        && route.starts_with("/v1/blobs/multipart/")
+                        && route.contains("/part/")
+                    {
+                        let rest = route.trim_start_matches("/v1/blobs/multipart/");
+                        let (upload_id, part_raw) = rest.rsplit_once("/part/").unwrap_or(("", "0"));
+                        let part_number = part_raw.parse::<u32>().unwrap_or(0);
+                        {
+                            let mut guard = st.lock().expect("lock");
+                            guard.requests.push((
+                                method.to_string(),
+                                path.to_string(),
+                                format!("len={}", body_bytes.len()),
+                            ));
+                            guard
+                                .multipart_parts
+                                .entry(upload_id.to_string())
+                                .or_default()
+                                .push((part_number, body_bytes.to_vec()));
+                        }
+                        let resp_body = serde_json::to_string(&json!({
+                            "part_number": part_number,
+                            "etag": format!("mock-etag-{part_number}")
+                        }))
+                        .expect("part json");
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(raw.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
                     }
                     if method == "GET" && route.starts_with("/v1/blobs/") {
                         let sha = route.trim_start_matches("/v1/blobs/").to_string();
@@ -541,9 +578,32 @@ fn handle_mock_request(
         ("POST", "/v1/blobs/presign") => {
             let v: Value = serde_json::from_str(body).unwrap_or_default();
             let sha = v["sha256"].as_str().unwrap_or("00").to_string();
+            let byte_size = v["byte_size"].as_u64().unwrap_or(0);
             let prefix1: String = sha.chars().take(2).collect();
             let prefix2: String = sha.chars().skip(2).take(2).collect();
             let r2_key = format!("blobs/{prefix1}/{prefix2}/{sha}");
+            if let Some(threshold) = guard.multipart_threshold_bytes
+                && byte_size > threshold
+            {
+                let part_size = guard.multipart_part_size_bytes.unwrap_or(5 * 1024 * 1024);
+                return (
+                    200,
+                    json!({
+                        "exists": false,
+                        "deduplicated": false,
+                        "sha256": sha,
+                        "r2_key": r2_key,
+                        "upload_method": "MULTIPART",
+                        "upload_url": null,
+                        "commit_url": "/v1/blobs/commit",
+                        "multipart": {
+                            "create_url": "/v1/blobs/multipart/create",
+                            "part_size_bytes": part_size,
+                            "threshold_bytes": threshold
+                        }
+                    }),
+                );
+            }
             (
                 200,
                 json!({
@@ -554,6 +614,57 @@ fn handle_mock_request(
                     "upload_method": "PUT",
                     "upload_url": format!("/v1/blobs/upload/{sha}"),
                     "commit_url": "/v1/blobs/commit"
+                }),
+            )
+        }
+        ("POST", "/v1/blobs/multipart/create") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let sha = v["sha256"].as_str().unwrap_or("00").to_string();
+            let prefix1: String = sha.chars().take(2).collect();
+            let prefix2: String = sha.chars().skip(2).take(2).collect();
+            let r2_key = format!("blobs/{prefix1}/{prefix2}/{sha}");
+            let upload_id = format!("cli-mp-{}", guard.multipart_parts.len() + 1);
+            guard.multipart_parts.insert(upload_id.clone(), Vec::new());
+            (
+                201,
+                json!({
+                    "deduplicated": false,
+                    "exists": false,
+                    "upload_id": upload_id,
+                    "key": r2_key,
+                    "r2_key": r2_key,
+                    "sha256": sha
+                }),
+            )
+        }
+        ("POST", p) if p.starts_with("/v1/blobs/multipart/") && p.ends_with("/complete") => {
+            let upload_id = p
+                .trim_start_matches("/v1/blobs/multipart/")
+                .trim_end_matches("/complete");
+            let v: Value = serde_json::from_str(body).unwrap_or_default();
+            let sha = v["sha256"].as_str().unwrap_or("00").to_string();
+            let mime = v["mime_type"]
+                .as_str()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let mut parts = guard.multipart_parts.remove(upload_id).unwrap_or_default();
+            parts.sort_by_key(|(num, _)| *num);
+            let mut assembled = Vec::new();
+            for (_, chunk) in parts {
+                assembled.extend_from_slice(&chunk);
+            }
+            let total_len = assembled.len() as u64;
+            guard.blobs.insert(sha.clone(), assembled);
+            let prefix1: String = sha.chars().take(2).collect();
+            let prefix2: String = sha.chars().skip(2).take(2).collect();
+            let r2_key = format!("blobs/{prefix1}/{prefix2}/{sha}");
+            (
+                200,
+                json!({
+                    "sha256": sha,
+                    "r2_key": r2_key,
+                    "byte_size": total_len,
+                    "mime_type": mime
                 }),
             )
         }
@@ -3951,4 +4062,78 @@ fn cli_vault_rotate_rejects_unwrappable_remote_revision_before_setup() {
         storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
         Some(initial_salt.as_str())
     );
+}
+
+#[test]
+fn cli_push_multipart_and_sync_watch_flag_validation_and_timeout() {
+    let (url, state, _srv) = spawn_mock_server();
+    {
+        let mut guard = state.lock().unwrap();
+        guard.multipart_threshold_bytes = Some(100);
+        guard.multipart_part_size_bytes = Some(64);
+    }
+    let env = TestEnv::new();
+
+    assert!(
+        env.run_cli(&[
+            "auth",
+            "login",
+            "--server",
+            &url,
+            "--username",
+            "owner",
+            "--password",
+            "pw",
+        ])
+        .0
+    );
+
+    let payload = vec![0x4Du8; 200];
+    let file_path = env.dir.path().join("multipart-clip.mp4");
+    std::fs::write(&file_path, &payload).unwrap();
+    let (ok_push, push_res, err_push) = env.run_cli(&[
+        "push",
+        file_path.to_str().unwrap(),
+        "--title",
+        "Multipart Clip",
+    ]);
+    assert!(ok_push, "multipart push failed: {err_push}");
+    let sha = push_res["blob_sha256"].as_str().unwrap().to_string();
+    assert_eq!(state.lock().unwrap().blobs.get(&sha), Some(&payload));
+
+    {
+        let guard = state.lock().unwrap();
+        let part_puts = guard
+            .requests
+            .iter()
+            .filter(|(m, p, _)| {
+                m == "PUT" && p.contains("/v1/blobs/multipart/") && p.contains("/part/")
+            })
+            .count();
+        assert_eq!(part_puts, 4);
+    }
+
+    let (ok_bad1, _, err_bad1) = env.run_cli(&["sync", "--push-only", "--watch"]);
+    assert!(!ok_bad1);
+    assert!(err_bad1.contains("--push-only and --watch"), "{err_bad1}");
+
+    let (ok_bad2, _, err_bad2) = env.run_cli(&["sync", "--max-events", "1"]);
+    assert!(!ok_bad2);
+    assert!(err_bad2.contains("--watch"), "{err_bad2}");
+
+    let (ok_bad3, _, err_bad3) = env.run_cli(&["sync", "--watch-timeout-secs", "1"]);
+    assert!(!ok_bad3);
+    assert!(err_bad3.contains("--watch"), "{err_bad3}");
+
+    let (ok_watch, watch_res, err_watch) = env.run_cli(&[
+        "sync",
+        "--watch",
+        "--pull-only",
+        "--watch-timeout-secs",
+        "1",
+    ]);
+    assert!(ok_watch, "watch timeout failed: {err_watch}");
+    assert_eq!(watch_res["watched"], true);
+    assert_eq!(watch_res["stop_reason"], "timeout");
+    assert_eq!(watch_res["events_received"], 0);
 }
