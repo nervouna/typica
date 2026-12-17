@@ -97,6 +97,7 @@ data class WorkspaceUiState(
     val searchFellBackToLocal: Boolean = false,
     val searchTotal: ULong = 0uL,
     val isSearchingRemote: Boolean = false,
+    val isOpeningRemoteItem: Boolean = false,
     val searchStatusMessage: String? = null,
     val isGraphVisible: Boolean = false,
     val graphSource: GraphSource = GraphSource.LOCAL,
@@ -168,22 +169,24 @@ class TypicaWorkspaceState(
     private val activeWatchJob = AtomicReference<Job?>(null)
     private val activeSearchJob = AtomicReference<Job?>(null)
     private val activeGraphJob = AtomicReference<Job?>(null)
-    private val activeAiJob = AtomicReference<Job?>(null)
+    private val activeItemResolutionJob = AtomicReference<Job?>(null)
+    private val activeAiStatusJob = AtomicReference<Job?>(null)
+    private val activeAiReindexJob = AtomicReference<Job?>(null)
     private val searchGeneration = AtomicLong(0L)
     private val graphGeneration = AtomicLong(0L)
-    private val aiGeneration = AtomicLong(0L)
+    private val itemSelectionGeneration = AtomicLong(0L)
+    private val aiStatusGeneration = AtomicLong(0L)
+    private val aiReindexGeneration = AtomicLong(0L)
     private val watchCycleMutex = Mutex()
     private val syncExecutionLock = Any()
-    private var detailSyncCounter: Long = 0L
+    private val editorDraftLock = Any()
+    private val detailSyncCounter = AtomicLong(0L)
     private var hasAuthenticatedPinGateThisSession: Boolean = false
     private var lockedSnapshot: FfiColdStartSnapshot? = null
     private var pendingUnsavedDraftBeforeLock: EditorDraftState? = null
     private var pendingLockSaveError: String? = null
 
-    private fun nextDetailSyncToken(): Long {
-        detailSyncCounter += 1L
-        return detailSyncCounter
-    }
+    private fun nextDetailSyncToken(): Long = detailSyncCounter.incrementAndGet()
 
     private fun ensureAppCommands(base: List<FfiCommandDescriptor>): List<FfiCommandDescriptor> {
         val existingIds = base.mapTo(mutableSetOf()) { it.id }
@@ -210,120 +213,125 @@ class TypicaWorkspaceState(
     }
 
     fun bootstrapColdStart(recentLimit: UInt = 50u) {
-        val loaded = repository.loadColdStartSnapshot(recentLimit)
-        val snap = loaded.snapshot
-        val presets = repository.listThemePresets()
-        val resolvedActiveTheme = repository.resolveConfiguredActiveTheme(snap.theme)
-        val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
-        val commands = ensureAppCommands(repository.listCommands())
-        val shouldLock = snap.pinConfigured && (_uiState.value.isAppLocked || !hasAuthenticatedPinGateThisSession)
-        val failedAttempts = repository.pinFailedAttempts()
-        val lockoutRemaining = repository.pinLockoutRemainingSeconds()
+        synchronized(editorDraftLock) {
+            val loaded = repository.loadColdStartSnapshot(recentLimit)
+            val snap = loaded.snapshot
+            val presets = repository.listThemePresets()
+            val resolvedActiveTheme = repository.resolveConfiguredActiveTheme(snap.theme)
+            val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
+            val commands = ensureAppCommands(repository.listCommands())
+            val shouldLock = snap.pinConfigured && (_uiState.value.isAppLocked || !hasAuthenticatedPinGateThisSession)
+            val failedAttempts = repository.pinFailedAttempts()
+            val lockoutRemaining = repository.pinLockoutRemainingSeconds()
 
-        if (shouldLock) {
-            lockedSnapshot = snap
-            val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
+            if (shouldLock) {
+                cancelRemoteItemResolution()
+                cancelAiOperations()
+                lockedSnapshot = snap
+                val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
+                _uiState.update { current ->
+                    current.copy(
+                        folders = emptyList(),
+                        tags = emptyList(),
+                        items = emptyList(),
+                        selectedFolderId = null,
+                        selectedTagName = null,
+                        pinnedOnly = false,
+                        selectedKindFilter = null,
+                        selectedItemId = null,
+                        selectedItemDetail = null,
+                        editorDraft = redactedDraft,
+                        searchQuery = "",
+                        searchHits = emptyList(),
+                        remoteSearchHits = emptyMap(),
+                        searchModeUsed = null,
+                        searchDegraded = false,
+                        searchFellBackToLocal = false,
+                        searchTotal = 0uL,
+                        isSearchingRemote = false,
+                        isOpeningRemoteItem = false,
+                        searchStatusMessage = null,
+                        isGraphVisible = false,
+                        graphIncludeVault = false,
+                        rawGraphSnapshot = null,
+                        graphSnapshot = FfiGraphSnapshot(emptyList(), emptyList()),
+                        selectedGraphNodeId = null,
+                        isGraphLoading = false,
+                        graphFellBackToLocal = false,
+                        graphFallbackReason = null,
+                        graphError = null,
+                        aiIndexStatus = null,
+                        lastAiReindexResult = null,
+                        isAiStatusLoading = false,
+                        isAiReindexing = false,
+                        aiExcludedByVault = false,
+                        aiStatusOfflineFallback = false,
+                        aiStatusMessage = null,
+                        activeTheme = resolvedActiveTheme,
+                        themePresets = presets,
+                        customThemes = customThemes,
+                        keymapMode = snap.keymapMode,
+                        commands = commands,
+                        isCommandPaletteVisible = false,
+                        isThemeStudioVisible = false,
+                        isAuthVisible = false,
+                        isShareSheetVisible = false,
+                        isInspectorVisible = false,
+                        coldStartLatencyMs = loaded.elapsedMs,
+                        outboxPending = snap.outboxPending,
+                        lastSyncedSeq = snap.lastSyncedSeq,
+                        vaultConfigured = snap.vaultConfigured,
+                        vaultUnlocked = snap.vaultUnlocked,
+                        pinConfigured = snap.pinConfigured,
+                        isAppLocked = true,
+                        pinFailedAttempts = failedAttempts,
+                        pinLockoutRemainingSeconds = lockoutRemaining,
+                        lastError = null,
+                    )
+                }
+                return
+            }
+
+            lockedSnapshot = null
+            val lastDetail = snap.lastOpenItem
+            val initialDraft = draftFromDetail(lastDetail)
             _uiState.update { current ->
+                val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
+                    CompactRoute.EDITOR
+                } else {
+                    current.compactRoute
+                }
+                val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && lastDetail != null) {
+                    false
+                } else {
+                    current.isSidebarVisible
+                }
                 current.copy(
-                    folders = emptyList(),
-                    tags = emptyList(),
-                    items = emptyList(),
-                    selectedFolderId = null,
-                    selectedTagName = null,
-                    pinnedOnly = false,
-                    selectedKindFilter = null,
-                    selectedItemId = null,
-                    selectedItemDetail = null,
-                    editorDraft = redactedDraft,
-                    searchQuery = "",
-                    searchHits = emptyList(),
-                    remoteSearchHits = emptyMap(),
-                    searchModeUsed = null,
-                    searchDegraded = false,
-                    searchFellBackToLocal = false,
-                    searchTotal = 0uL,
-                    isSearchingRemote = false,
-                    searchStatusMessage = null,
-                    isGraphVisible = false,
-                    graphIncludeVault = false,
-                    rawGraphSnapshot = null,
-                    graphSnapshot = FfiGraphSnapshot(emptyList(), emptyList()),
-                    selectedGraphNodeId = null,
-                    isGraphLoading = false,
-                    graphFellBackToLocal = false,
-                    graphFallbackReason = null,
-                    graphError = null,
-                    aiIndexStatus = null,
-                    lastAiReindexResult = null,
-                    isAiStatusLoading = false,
-                    isAiReindexing = false,
-                    aiExcludedByVault = false,
-                    aiStatusOfflineFallback = false,
-                    aiStatusMessage = null,
+                    folders = snap.folders,
+                    tags = snap.tags,
+                    items = snap.recentItems,
+                    selectedItemId = snap.lastOpenItemId,
+                    selectedItemDetail = lastDetail,
+                    editorDraft = initialDraft,
                     activeTheme = resolvedActiveTheme,
                     themePresets = presets,
                     customThemes = customThemes,
                     keymapMode = snap.keymapMode,
                     commands = commands,
-                    isCommandPaletteVisible = false,
-                    isThemeStudioVisible = false,
-                    isAuthVisible = false,
-                    isShareSheetVisible = false,
-                    isInspectorVisible = false,
+                    isSidebarVisible = nextSidebarVisible,
                     coldStartLatencyMs = loaded.elapsedMs,
                     outboxPending = snap.outboxPending,
                     lastSyncedSeq = snap.lastSyncedSeq,
                     vaultConfigured = snap.vaultConfigured,
                     vaultUnlocked = snap.vaultUnlocked,
                     pinConfigured = snap.pinConfigured,
-                    isAppLocked = true,
+                    isAppLocked = false,
                     pinFailedAttempts = failedAttempts,
                     pinLockoutRemainingSeconds = lockoutRemaining,
+                    compactRoute = nextCompactRoute,
                     lastError = null,
                 )
             }
-            return
-        }
-
-        lockedSnapshot = null
-        val lastDetail = snap.lastOpenItem
-        val initialDraft = draftFromDetail(lastDetail)
-        _uiState.update { current ->
-            val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
-                CompactRoute.EDITOR
-            } else {
-                current.compactRoute
-            }
-            val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && lastDetail != null) {
-                false
-            } else {
-                current.isSidebarVisible
-            }
-            current.copy(
-                folders = snap.folders,
-                tags = snap.tags,
-                items = snap.recentItems,
-                selectedItemId = snap.lastOpenItemId,
-                selectedItemDetail = lastDetail,
-                editorDraft = initialDraft,
-                activeTheme = resolvedActiveTheme,
-                themePresets = presets,
-                customThemes = customThemes,
-                keymapMode = snap.keymapMode,
-                commands = commands,
-                isSidebarVisible = nextSidebarVisible,
-                coldStartLatencyMs = loaded.elapsedMs,
-                outboxPending = snap.outboxPending,
-                lastSyncedSeq = snap.lastSyncedSeq,
-                vaultConfigured = snap.vaultConfigured,
-                vaultUnlocked = snap.vaultUnlocked,
-                pinConfigured = snap.pinConfigured,
-                isAppLocked = false,
-                pinFailedAttempts = failedAttempts,
-                pinLockoutRemainingSeconds = lockoutRemaining,
-                compactRoute = nextCompactRoute,
-                lastError = null,
-            )
         }
     }
 
@@ -426,33 +434,191 @@ class TypicaWorkspaceState(
     }
 
     fun selectItem(itemId: String?) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        if (itemId == _uiState.value.selectedItemId) {
-            if (itemId != null) {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            if (itemId == _uiState.value.selectedItemId) {
+                cancelRemoteItemResolution()
                 _uiState.update { current ->
-                    when (current.layoutMode) {
-                        AdaptiveLayoutMode.COMPACT -> current.copy(compactRoute = CompactRoute.EDITOR)
-                        AdaptiveLayoutMode.MEDIUM -> current.copy(isSidebarVisible = false)
-                        AdaptiveLayoutMode.EXPANDED -> current
+                    val updated = current.copy(isOpeningRemoteItem = false)
+                    if (itemId != null) {
+                        when (updated.layoutMode) {
+                            AdaptiveLayoutMode.COMPACT -> updated.copy(compactRoute = CompactRoute.EDITOR)
+                            AdaptiveLayoutMode.MEDIUM -> updated.copy(isSidebarVisible = false)
+                            AdaptiveLayoutMode.EXPANDED -> updated
+                        }
+                    } else {
+                        updated
                     }
                 }
+                return
             }
-            return
+            if (!saveCurrentDraft()) {
+                return
+            }
+            if (itemId == null) {
+                cancelRemoteItemResolution()
+                try {
+                    applyOpenedItemDetail(null)
+                } catch (err: Throwable) {
+                    _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+                }
+                return
+            }
+            try {
+                val detail = repository.getItem(itemId)
+                if (detail != null) {
+                    cancelRemoteItemResolution()
+                    applyOpenedItemDetail(detail)
+                    return
+                }
+                if (!_uiState.value.syncConfigured) {
+                    cancelRemoteItemResolution()
+                    _uiState.update {
+                        it.copy(
+                            isOpeningRemoteItem = false,
+                            lastError = "Remote item is not synced locally. Connect sync to download it before opening.",
+                        )
+                    }
+                    return
+                }
+                val gen = cancelRemoteItemResolution()
+                _uiState.update { it.copy(isOpeningRemoteItem = true, lastError = null) }
+                val job = stateScope.launch {
+                    resolveRemoteItemInternal(itemId, gen)
+                }
+                job.invokeOnCompletion {
+                    activeItemResolutionJob.compareAndSet(job, null)
+                }
+                if (!activeItemResolutionJob.compareAndSet(null, job)) {
+                    job.cancel()
+                } else if (job.isCompleted || itemSelectionGeneration.get() != gen) {
+                    activeItemResolutionJob.compareAndSet(job, null)
+                    if (itemSelectionGeneration.get() != gen) {
+                        job.cancel()
+                    }
+                }
+            } catch (err: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isOpeningRemoteItem = false,
+                        lastError = err.message ?: "Failed to open item",
+                    )
+                }
+            }
         }
-        if (!saveCurrentDraft()) {
-            return
+    }
+
+    suspend fun selectItemNow(itemId: String?): Boolean {
+        val earlyResult: Boolean? = synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return@synchronized false
+            }
+            if (itemId == _uiState.value.selectedItemId) {
+                cancelRemoteItemResolution()
+                _uiState.update { current ->
+                    val updated = current.copy(isOpeningRemoteItem = false)
+                    if (itemId != null) {
+                        when (updated.layoutMode) {
+                            AdaptiveLayoutMode.COMPACT -> updated.copy(compactRoute = CompactRoute.EDITOR)
+                            AdaptiveLayoutMode.MEDIUM -> updated.copy(isSidebarVisible = false)
+                            AdaptiveLayoutMode.EXPANDED -> updated
+                        }
+                    } else {
+                        updated
+                    }
+                }
+                return@synchronized true
+            }
+            if (!saveCurrentDraft()) {
+                return@synchronized false
+            }
+            if (itemId == null) {
+                cancelRemoteItemResolution()
+                return@synchronized try {
+                    applyOpenedItemDetail(null)
+                } catch (err: Throwable) {
+                    _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+                    false
+                }
+            }
+            null
         }
-        try {
-            repository.setLastOpenItemId(itemId)
-            val detail = itemId?.let { repository.getItem(it) }
+        if (earlyResult != null) {
+            return earlyResult
+        }
+        val targetId = itemId ?: return false
+        val localItem = try {
+            withContext(ioDispatcher) {
+                repository.getItem(targetId)
+            }
+        } catch (err: Throwable) {
+            _uiState.update {
+                it.copy(
+                    isOpeningRemoteItem = false,
+                    lastError = err.message ?: "Failed to open item",
+                )
+            }
+            return false
+        }
+        if (localItem != null) {
+            return synchronized(editorDraftLock) {
+                if (isClosed.get() || _uiState.value.isAppLocked) {
+                    return@synchronized false
+                }
+                if (!saveCurrentDraft()) {
+                    return@synchronized false
+                }
+                cancelRemoteItemResolution()
+                try {
+                    applyOpenedItemDetail(localItem)
+                } catch (err: Throwable) {
+                    _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+                    false
+                }
+            }
+        }
+        if (!_uiState.value.syncConfigured) {
+            cancelRemoteItemResolution()
+            _uiState.update {
+                it.copy(
+                    isOpeningRemoteItem = false,
+                    lastError = "Remote item is not synced locally. Connect sync to download it before opening.",
+                )
+            }
+            return false
+        }
+        val gen = cancelRemoteItemResolution()
+        _uiState.update { it.copy(isOpeningRemoteItem = true, lastError = null) }
+        return withContext(ioDispatcher) {
+            resolveRemoteItemInternal(targetId, gen)
+        }
+    }
+
+    private fun applyOpenedItemDetail(
+        detail: FfiItemDetail?,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (expectedGeneration != null && itemSelectionGeneration.get() != expectedGeneration) {
+                return false
+            }
             val nextDraft = draftFromDetail(detail)
             val isVaultExcluded = detail != null && isDetailVaultExcluded(detail)
-            aiGeneration.incrementAndGet()
-            activeAiJob.getAndSet(null)?.cancel()
+            cancelAiOperations()
+            var applied = false
             var shouldFetchAi = false
             _uiState.update { current ->
+                if (expectedGeneration != null && itemSelectionGeneration.get() != expectedGeneration) {
+                    applied = false
+                    shouldFetchAi = false
+                    return@update current
+                }
+                applied = true
                 val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) {
                     CompactRoute.EDITOR
                 } else {
@@ -472,6 +638,7 @@ class TypicaWorkspaceState(
                     isGraphVisible = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) false else current.isGraphVisible,
                     isSidebarVisible = nextSidebarVisible,
                     isShareSheetVisible = false,
+                    isOpeningRemoteItem = false,
                     aiIndexStatus = null,
                     lastAiReindexResult = null,
                     isAiStatusLoading = shouldFetchAi,
@@ -487,12 +654,73 @@ class TypicaWorkspaceState(
                     lastError = null,
                 )
             }
+            if (!applied) {
+                return false
+            }
+            repository.setLastOpenItemId(detail?.item?.id)
             if (shouldFetchAi && detail != null) {
                 launchAiStatusFetch(detail.item.id)
             }
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+            return true
         }
+    }
+
+    private fun resolveRemoteItemInternal(itemId: String, gen: Long): Boolean {
+        return try {
+            val report = pullRemoteAndRefreshStorageLocked()
+            if (report == null || isClosed.get() || _uiState.value.isAppLocked || itemSelectionGeneration.get() != gen) {
+                if (!isClosed.get() && itemSelectionGeneration.get() == gen) {
+                    _uiState.update { it.copy(isOpeningRemoteItem = false) }
+                }
+                return false
+            }
+            val syncedItem = repository.getItem(itemId)
+            if (syncedItem != null) {
+                synchronized(editorDraftLock) {
+                    if (isClosed.get() || _uiState.value.isAppLocked || itemSelectionGeneration.get() != gen) {
+                        if (!isClosed.get() && itemSelectionGeneration.get() == gen) {
+                            _uiState.update { it.copy(isOpeningRemoteItem = false) }
+                        }
+                        return@synchronized false
+                    }
+                    if (!saveCurrentDraft()) {
+                        _uiState.update { it.copy(isOpeningRemoteItem = false) }
+                        return@synchronized false
+                    }
+                    applyOpenedItemDetail(syncedItem, expectedGeneration = gen)
+                }
+            } else {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && itemSelectionGeneration.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            isOpeningRemoteItem = false,
+                            lastError = "Remote item '$itemId' is not available locally after sync (seq ${report.lastSyncedSeq}).",
+                        )
+                    }
+                }
+                false
+            }
+        } catch (err: CancellationException) {
+            if (!isClosed.get() && itemSelectionGeneration.get() == gen) {
+                _uiState.update { it.copy(isOpeningRemoteItem = false) }
+            }
+            throw err
+        } catch (err: Throwable) {
+            if (!isClosed.get() && !_uiState.value.isAppLocked && itemSelectionGeneration.get() == gen) {
+                _uiState.update {
+                    it.copy(
+                        isOpeningRemoteItem = false,
+                        lastError = err.message ?: "Failed to sync remote item",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    private fun cancelRemoteItemResolution(): Long {
+        activeItemResolutionJob.getAndSet(null)?.cancel()
+        return itemSelectionGeneration.incrementAndGet()
     }
 
     fun createFolder(name: String, parentId: String? = null, isVault: Boolean = false): FfiFolder? {
@@ -530,108 +758,113 @@ class TypicaWorkspaceState(
         pinned: Boolean = false,
         encrypt: Boolean = false,
     ): FfiItemDetail? {
-        if (_uiState.value.isAppLocked) {
-            return null
-        }
-        if (!saveCurrentDraft()) {
-            return null
-        }
-        return try {
-            val created = repository.createItem(
-                title = title,
-                content = content,
-                kind = kind,
-                folderId = folderId,
-                tagNames = tagNames,
-                pinned = pinned,
-                encrypt = encrypt,
-            )
-            repository.setLastOpenItemId(created.item.id)
-            val current = _uiState.value
-            val refresh = refreshItemsAndModeAwareSearch(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-                searchQuery = current.searchQuery,
-                searchMode = current.searchMode,
-                currentHits = current.searchHits,
-            )
-            val refreshedTags = repository.listTags()
-            val outbox = repository.outboxPendingCount()
-            val nextDraft = draftFromDetail(created)
-            _uiState.update { state ->
-                val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
-                    state.searchMode != SearchMode.LOCAL &&
-                    state.searchQuery.isNotBlank()
-                val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
-                val nextRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) {
-                    CompactRoute.EDITOR
-                } else {
-                    state.compactRoute
-                }
-                val nextSidebarVisible = if (state.layoutMode == AdaptiveLayoutMode.MEDIUM) {
-                    false
-                } else {
-                    state.isSidebarVisible
-                }
-                val isVaultExcluded = isDetailVaultExcluded(created)
-                aiGeneration.incrementAndGet()
-                activeAiJob.getAndSet(null)?.cancel()
-                state.copy(
-                    items = refresh.items,
-                    searchHits = nextHits,
-                    searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
-                        nextHits.size.toULong()
-                    } else {
-                        state.searchTotal
-                    },
-                    isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
-                    tags = refreshedTags,
-                    selectedItemId = created.item.id,
-                    selectedItemDetail = created,
-                    editorDraft = nextDraft,
-                    outboxPending = outbox,
-                    compactRoute = nextRoute,
-                    isGraphVisible = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) false else state.isGraphVisible,
-                    isSidebarVisible = nextSidebarVisible,
-                    isShareSheetVisible = false,
-                    aiIndexStatus = null,
-                    lastAiReindexResult = null,
-                    isAiStatusLoading = false,
-                    isAiReindexing = false,
-                    aiExcludedByVault = isVaultExcluded,
-                    aiStatusOfflineFallback = false,
-                    aiStatusMessage = if (isVaultExcluded) {
-                        "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing."
-                    } else {
-                        null
-                    },
-                    lastError = null,
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return null
+            }
+            if (!saveCurrentDraft()) {
+                return null
+            }
+            return try {
+                val created = repository.createItem(
+                    title = title,
+                    content = content,
+                    kind = kind,
+                    folderId = folderId,
+                    tagNames = tagNames,
+                    pinned = pinned,
+                    encrypt = encrypt,
                 )
+                repository.setLastOpenItemId(created.item.id)
+                val current = _uiState.value
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val refreshedTags = repository.listTags()
+                val outbox = repository.outboxPendingCount()
+                val nextDraft = draftFromDetail(created)
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    val nextRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                        CompactRoute.EDITOR
+                    } else {
+                        state.compactRoute
+                    }
+                    val nextSidebarVisible = if (state.layoutMode == AdaptiveLayoutMode.MEDIUM) {
+                        false
+                    } else {
+                        state.isSidebarVisible
+                    }
+                    val isVaultExcluded = isDetailVaultExcluded(created)
+                    cancelRemoteItemResolution()
+                    cancelAiOperations()
+                    state.copy(
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        isOpeningRemoteItem = false,
+                        tags = refreshedTags,
+                        selectedItemId = created.item.id,
+                        selectedItemDetail = created,
+                        editorDraft = nextDraft,
+                        outboxPending = outbox,
+                        compactRoute = nextRoute,
+                        isGraphVisible = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) false else state.isGraphVisible,
+                        isSidebarVisible = nextSidebarVisible,
+                        isShareSheetVisible = false,
+                        aiIndexStatus = null,
+                        lastAiReindexResult = null,
+                        isAiStatusLoading = false,
+                        isAiReindexing = false,
+                        aiExcludedByVault = isVaultExcluded,
+                        aiStatusOfflineFallback = false,
+                        aiStatusMessage = if (isVaultExcluded) {
+                            "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing."
+                        } else {
+                            null
+                        },
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                created
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to create note") }
+                null
             }
-            if (current.isGraphVisible) {
-                refreshGraphViewAfterMutation()
-            }
-            if (refresh.shouldTriggerRemoteSearch) {
-                launchSearch()
-            }
-            created
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to create note") }
-            null
         }
     }
 
     fun updateEditorTitle(title: String) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        _uiState.update { current ->
-            if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
-                return@update current
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
             }
-            current.copy(editorDraft = current.editorDraft.copy(title = title))
+            _uiState.update { current ->
+                if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
+                    return@update current
+                }
+                current.copy(editorDraft = current.editorDraft.copy(title = title))
+            }
         }
     }
 
@@ -642,72 +875,80 @@ class TypicaWorkspaceState(
         compositionStart: Int? = null,
         compositionEnd: Int? = null,
     ) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        _uiState.update { current ->
-            if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
-                return@update current
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
             }
-            val maxLen = content.length
-            val nextCompStart = if (compositionStart != null && compositionEnd != null) {
-                compositionStart.coerceIn(0, maxLen)
-            } else {
-                null
-            }
-            val nextCompEnd = if (compositionStart != null && compositionEnd != null) {
-                compositionEnd.coerceIn(0, maxLen)
-            } else {
-                null
-            }
-            current.copy(
-                editorDraft = current.editorDraft.copy(
-                    content = content,
-                    selectionStart = selectionStart.coerceIn(0, maxLen),
-                    selectionEnd = selectionEnd.coerceIn(0, maxLen),
-                    compositionStart = nextCompStart,
-                    compositionEnd = nextCompEnd,
+            _uiState.update { current ->
+                if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
+                    return@update current
+                }
+                val maxLen = content.length
+                val nextCompStart = if (compositionStart != null && compositionEnd != null) {
+                    compositionStart.coerceIn(0, maxLen)
+                } else {
+                    null
+                }
+                val nextCompEnd = if (compositionStart != null && compositionEnd != null) {
+                    compositionEnd.coerceIn(0, maxLen)
+                } else {
+                    null
+                }
+                current.copy(
+                    editorDraft = current.editorDraft.copy(
+                        content = content,
+                        selectionStart = selectionStart.coerceIn(0, maxLen),
+                        selectionEnd = selectionEnd.coerceIn(0, maxLen),
+                        compositionStart = nextCompStart,
+                        compositionEnd = nextCompEnd,
+                    )
                 )
-            )
+            }
         }
     }
 
     fun updateEditorSelection(start: Int, end: Int) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        _uiState.update { current ->
-            val maxLen = current.editorDraft.content.length
-            current.copy(
-                editorDraft = current.editorDraft.copy(
-                    selectionStart = start.coerceIn(0, maxLen),
-                    selectionEnd = end.coerceIn(0, maxLen),
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { current ->
+                val maxLen = current.editorDraft.content.length
+                current.copy(
+                    editorDraft = current.editorDraft.copy(
+                        selectionStart = start.coerceIn(0, maxLen),
+                        selectionEnd = end.coerceIn(0, maxLen),
+                    )
                 )
-            )
+            }
         }
     }
 
     fun updateEditorScroll(offsetPx: Int) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        _uiState.update { current ->
-            current.copy(
-                editorDraft = current.editorDraft.copy(
-                    scrollOffsetPx = offsetPx.coerceAtLeast(0),
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { current ->
+                current.copy(
+                    editorDraft = current.editorDraft.copy(
+                        scrollOffsetPx = offsetPx.coerceAtLeast(0),
+                    )
                 )
-            )
+            }
         }
     }
 
     fun updateEditorFocus(focused: Boolean) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        _uiState.update { current ->
-            current.copy(
-                editorDraft = current.editorDraft.copy(isFocused = focused)
-            )
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { current ->
+                current.copy(
+                    editorDraft = current.editorDraft.copy(isFocused = focused)
+                )
+            }
         }
     }
 
@@ -721,238 +962,245 @@ class TypicaWorkspaceState(
     }
 
     fun saveCurrentDraft(): Boolean {
-        val current = _uiState.value
-        if (current.isAppLocked) {
-            return false
-        }
-        val draft = current.editorDraft
-        val itemId = draft.itemId ?: return true
-        val baseRev = draft.baseRevision ?: current.selectedItemDetail?.item?.revision ?: return true
-        if (!draft.isDirty) {
-            return true
-        }
-        return try {
-            val updated = repository.patchItem(
-                id = itemId,
-                baseRevision = baseRev,
-                title = draft.title,
-                contentInline = draft.content,
-            )
-            val refresh = refreshItemsAndModeAwareSearch(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-                searchQuery = current.searchQuery,
-                searchMode = current.searchMode,
-                currentHits = current.searchHits,
-            )
-            val outbox = repository.outboxPendingCount()
-            _uiState.update { state ->
-                val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
-                    state.searchMode != SearchMode.LOCAL &&
-                    state.searchQuery.isNotBlank()
-                val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
-                val backendContent = updated.item.contentInline ?: ""
-                val contentMatchesDraft = backendContent == state.editorDraft.content
-                val preservedScroll = state.editorDraft.scrollOffsetPx
-                val preservedStart = if (contentMatchesDraft) {
-                    state.editorDraft.selectionStart.coerceIn(0, backendContent.length)
-                } else {
-                    backendContent.length
-                }
-                val preservedEnd = if (contentMatchesDraft) {
-                    state.editorDraft.selectionEnd.coerceIn(0, backendContent.length)
-                } else {
-                    backendContent.length
-                }
-                val preservedCompStart = if (contentMatchesDraft) {
-                    state.editorDraft.compositionStart?.coerceIn(0, backendContent.length)
-                } else {
-                    null
-                }
-                val preservedCompEnd = if (contentMatchesDraft && preservedCompStart != null) {
-                    state.editorDraft.compositionEnd?.coerceIn(0, backendContent.length)
-                } else {
-                    null
-                }
-                val nextSyncToken = if (contentMatchesDraft) {
-                    state.editorDraft.detailSyncToken
-                } else {
-                    nextDetailSyncToken()
-                }
-                val preservedFocus = state.editorDraft.isFocused
-                state.copy(
-                    items = refresh.items,
-                    searchHits = nextHits,
-                    searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
-                        nextHits.size.toULong()
-                    } else {
-                        state.searchTotal
-                    },
-                    isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
-                    selectedItemDetail = updated,
-                    editorDraft = EditorDraftState(
-                        itemId = updated.item.id,
-                        title = updated.item.title,
-                        content = backendContent,
-                        cleanTitle = updated.item.title,
-                        cleanContent = backendContent,
-                        baseRevision = updated.item.revision,
-                        selectionStart = preservedStart,
-                        selectionEnd = preservedEnd,
-                        compositionStart = preservedCompStart,
-                        compositionEnd = preservedCompEnd,
-                        detailSyncToken = nextSyncToken,
-                        scrollOffsetPx = preservedScroll,
-                        isFocused = preservedFocus,
-                        isLocked = updated.item.decryptionLocked,
-                    ),
-                    outboxPending = outbox,
-                    lastError = null,
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            val draft = current.editorDraft
+            val itemId = draft.itemId ?: return true
+            val baseRev = draft.baseRevision ?: current.selectedItemDetail?.item?.revision ?: return true
+            if (!draft.isDirty) {
+                return true
+            }
+            return try {
+                val updated = repository.patchItem(
+                    id = itemId,
+                    baseRevision = baseRev,
+                    title = draft.title,
+                    contentInline = draft.content,
                 )
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val outbox = repository.outboxPendingCount()
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    val backendContent = updated.item.contentInline ?: ""
+                    val contentMatchesDraft = backendContent == state.editorDraft.content
+                    val preservedScroll = state.editorDraft.scrollOffsetPx
+                    val preservedStart = if (contentMatchesDraft) {
+                        state.editorDraft.selectionStart.coerceIn(0, backendContent.length)
+                    } else {
+                        backendContent.length
+                    }
+                    val preservedEnd = if (contentMatchesDraft) {
+                        state.editorDraft.selectionEnd.coerceIn(0, backendContent.length)
+                    } else {
+                        backendContent.length
+                    }
+                    val preservedCompStart = if (contentMatchesDraft) {
+                        state.editorDraft.compositionStart?.coerceIn(0, backendContent.length)
+                    } else {
+                        null
+                    }
+                    val preservedCompEnd = if (contentMatchesDraft && preservedCompStart != null) {
+                        state.editorDraft.compositionEnd?.coerceIn(0, backendContent.length)
+                    } else {
+                        null
+                    }
+                    val nextSyncToken = if (contentMatchesDraft) {
+                        state.editorDraft.detailSyncToken
+                    } else {
+                        nextDetailSyncToken()
+                    }
+                    val preservedFocus = state.editorDraft.isFocused
+                    state.copy(
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemDetail = updated,
+                        editorDraft = EditorDraftState(
+                            itemId = updated.item.id,
+                            title = updated.item.title,
+                            content = backendContent,
+                            cleanTitle = updated.item.title,
+                            cleanContent = backendContent,
+                            baseRevision = updated.item.revision,
+                            selectionStart = preservedStart,
+                            selectionEnd = preservedEnd,
+                            compositionStart = preservedCompStart,
+                            compositionEnd = preservedCompEnd,
+                            detailSyncToken = nextSyncToken,
+                            scrollOffsetPx = preservedScroll,
+                            isFocused = preservedFocus,
+                            isLocked = updated.item.decryptionLocked,
+                        ),
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                true
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to save note") }
+                false
             }
-            if (refresh.shouldTriggerRemoteSearch) {
-                launchSearch()
-            }
-            true
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to save note") }
-            false
         }
     }
 
     fun togglePinSelectedItem() {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        val detail = _uiState.value.selectedItemDetail ?: return
-        if (!saveCurrentDraft()) {
-            return
-        }
-        val latest = repository.getItem(detail.item.id) ?: detail
-        try {
-            val updated = repository.patchItem(
-                id = latest.item.id,
-                baseRevision = latest.item.revision,
-                pinned = !latest.item.pinned,
-            )
-            val current = _uiState.value
-            val refresh = refreshItemsAndModeAwareSearch(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-                searchQuery = current.searchQuery,
-                searchMode = current.searchMode,
-                currentHits = current.searchHits,
-            )
-            val outbox = repository.outboxPendingCount()
-            _uiState.update {
-                val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
-                    it.searchMode != SearchMode.LOCAL &&
-                    it.searchQuery.isNotBlank()
-                val nextHits = if (preserveRemoteHits) it.searchHits else refresh.hits
-                it.copy(
-                    items = refresh.items,
-                    searchHits = nextHits,
-                    searchTotal = if (!preserveRemoteHits && it.searchMode == SearchMode.LOCAL && it.searchQuery.isNotBlank()) {
-                        nextHits.size.toULong()
-                    } else {
-                        it.searchTotal
-                    },
-                    isSearchingRemote = if (preserveRemoteHits) true else it.isSearchingRemote,
-                    selectedItemDetail = updated,
-                    editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
-                    outboxPending = outbox,
-                    lastError = null,
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            val detail = _uiState.value.selectedItemDetail ?: return
+            if (!saveCurrentDraft()) {
+                return
+            }
+            val latest = repository.getItem(detail.item.id) ?: detail
+            try {
+                val updated = repository.patchItem(
+                    id = latest.item.id,
+                    baseRevision = latest.item.revision,
+                    pinned = !latest.item.pinned,
                 )
+                val current = _uiState.value
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val outbox = repository.outboxPendingCount()
+                _uiState.update {
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        it.searchMode != SearchMode.LOCAL &&
+                        it.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) it.searchHits else refresh.hits
+                    it.copy(
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && it.searchMode == SearchMode.LOCAL && it.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            it.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else it.isSearchingRemote,
+                        selectedItemDetail = updated,
+                        editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to update pin") }
             }
-            if (refresh.shouldTriggerRemoteSearch) {
-                launchSearch()
-            }
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to update pin") }
         }
     }
 
     fun deleteSelectedItem() {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        val itemId = _uiState.value.selectedItemId ?: return
-        try {
-            repository.deleteItem(itemId)
-            repository.setLastOpenItemId(null)
-            val current = _uiState.value
-            val refresh = refreshItemsAndModeAwareSearch(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-                searchQuery = current.searchQuery,
-                searchMode = current.searchMode,
-                currentHits = current.searchHits,
-            )
-            val outbox = repository.outboxPendingCount()
-            _uiState.update { state ->
-                val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
-                    state.searchMode != SearchMode.LOCAL &&
-                    state.searchQuery.isNotBlank()
-                val nextHits = if (preserveRemoteHits) {
-                    state.searchHits.filterNot { it.itemId == itemId }
-                } else {
-                    refresh.hits
-                }
-                val nextRemoteHits = if (preserveRemoteHits) {
-                    state.remoteSearchHits - itemId
-                } else {
-                    state.remoteSearchHits
-                }
-                val nextTotal = when {
-                    preserveRemoteHits && state.searchHits.any { it.itemId == itemId } && state.searchTotal > 0uL ->
-                        state.searchTotal - 1uL
-                    !preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank() ->
-                        nextHits.size.toULong()
-                    else -> state.searchTotal
-                }
-                val nextRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) {
-                    CompactRoute.ITEM_LIST
-                } else {
-                    state.compactRoute
-                }
-                aiGeneration.incrementAndGet()
-                activeAiJob.getAndSet(null)?.cancel()
-                state.copy(
-                    items = refresh.items,
-                    searchHits = nextHits,
-                    remoteSearchHits = nextRemoteHits,
-                    searchTotal = nextTotal,
-                    isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
-                    selectedItemId = null,
-                    selectedItemDetail = null,
-                    editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
-                    outboxPending = outbox,
-                    compactRoute = nextRoute,
-                    isShareSheetVisible = false,
-                    aiIndexStatus = null,
-                    lastAiReindexResult = null,
-                    isAiStatusLoading = false,
-                    isAiReindexing = false,
-                    aiExcludedByVault = false,
-                    aiStatusOfflineFallback = false,
-                    aiStatusMessage = null,
-                    lastError = null,
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            val itemId = _uiState.value.selectedItemId ?: return
+            try {
+                repository.deleteItem(itemId)
+                repository.setLastOpenItemId(null)
+                val current = _uiState.value
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
                 )
+                val outbox = repository.outboxPendingCount()
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) {
+                        state.searchHits.filterNot { it.itemId == itemId }
+                    } else {
+                        refresh.hits
+                    }
+                    val nextRemoteHits = if (preserveRemoteHits) {
+                        state.remoteSearchHits - itemId
+                    } else {
+                        state.remoteSearchHits
+                    }
+                    val nextTotal = when {
+                        preserveRemoteHits && state.searchHits.any { it.itemId == itemId } && state.searchTotal > 0uL ->
+                            state.searchTotal - 1uL
+                        !preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank() ->
+                            nextHits.size.toULong()
+                        else -> state.searchTotal
+                    }
+                    val nextRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                        CompactRoute.ITEM_LIST
+                    } else {
+                        state.compactRoute
+                    }
+                    cancelRemoteItemResolution()
+                    cancelAiOperations()
+                    state.copy(
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        remoteSearchHits = nextRemoteHits,
+                        searchTotal = nextTotal,
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        isOpeningRemoteItem = false,
+                        selectedItemId = null,
+                        selectedItemDetail = null,
+                        editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
+                        outboxPending = outbox,
+                        compactRoute = nextRoute,
+                        isShareSheetVisible = false,
+                        aiIndexStatus = null,
+                        lastAiReindexResult = null,
+                        isAiStatusLoading = false,
+                        isAiReindexing = false,
+                        aiExcludedByVault = false,
+                        aiStatusOfflineFallback = false,
+                        aiStatusMessage = null,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to delete item") }
             }
-            if (current.isGraphVisible) {
-                refreshGraphViewAfterMutation()
-            }
-            if (refresh.shouldTriggerRemoteSearch) {
-                launchSearch()
-            }
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to delete item") }
         }
     }
 
@@ -1141,7 +1389,7 @@ class TypicaWorkspaceState(
         }
     }
 
-    private fun launchSearch(): Job? {
+    private fun launchSearch(clearErrorOnSuccess: Boolean = true): Job? {
         if (isClosed.get() || _uiState.value.isAppLocked) {
             return null
         }
@@ -1152,6 +1400,7 @@ class TypicaWorkspaceState(
         if (trimmed.isEmpty()) {
             return null
         }
+        val initialError = snapshot.lastError
         val job = stateScope.launch {
             try {
                 val result = repository.searchWithMode(
@@ -1173,7 +1422,11 @@ class TypicaWorkspaceState(
                             searchTotal = result.total,
                             isSearchingRemote = false,
                             searchStatusMessage = result.fallbackReason,
-                            lastError = null,
+                            lastError = if (clearErrorOnSuccess && it.lastError == initialError) {
+                                null
+                            } else {
+                                it.lastError
+                            },
                         )
                     }
                 }
@@ -1184,7 +1437,11 @@ class TypicaWorkspaceState(
                     _uiState.update {
                         it.copy(
                             isSearchingRemote = false,
-                            lastError = err.message ?: "Search failed",
+                            lastError = if (clearErrorOnSuccess && it.lastError == initialError) {
+                                err.message ?: "Search failed"
+                            } else {
+                                it.lastError ?: (err.message ?: "Search failed")
+                            },
                         )
                     }
                 }
@@ -1357,6 +1614,7 @@ class TypicaWorkspaceState(
             }
             return
         }
+        cancelRemoteItemResolution()
         activeGraphJob.getAndSet(null)?.cancel()
         val gen = graphGeneration.incrementAndGet()
         _uiState.update { it.copy(isGraphLoading = true, graphError = null) }
@@ -1389,6 +1647,7 @@ class TypicaWorkspaceState(
             }
             return false
         }
+        cancelRemoteItemResolution()
         activeGraphJob.getAndSet(null)?.cancel()
         val gen = graphGeneration.incrementAndGet()
         _uiState.update { it.copy(isGraphLoading = true, graphError = null) }
@@ -1399,21 +1658,7 @@ class TypicaWorkspaceState(
 
     private fun resolveRemoteGraphNodeInternal(nodeId: String, gen: Long): Boolean {
         return try {
-            val report = synchronized(syncExecutionLock) {
-                if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
-                    null
-                } else {
-                    val pullReport = repository.pullNow()
-                    if (!isClosed.get() && !_uiState.value.isAppLocked) {
-                        refreshFromStorageInternal(
-                            outboxPending = pullReport.outboxPending,
-                            lastSyncedSeq = pullReport.lastSyncedSeq,
-                            clearSyncing = false,
-                        )
-                    }
-                    pullReport
-                }
-            }
+            val report = pullRemoteAndRefreshStorageLocked()
             if (report == null || isClosed.get() || _uiState.value.isAppLocked || graphGeneration.get() != gen) {
                 if (!isClosed.get() && graphGeneration.get() == gen) {
                     _uiState.update { it.copy(isGraphLoading = false) }
@@ -1422,17 +1667,22 @@ class TypicaWorkspaceState(
             }
             val syncedItem = repository.getItem(nodeId)
             if (syncedItem != null) {
+                if (isClosed.get() || _uiState.value.isAppLocked || graphGeneration.get() != gen) {
+                    return false
+                }
                 activeGraphJob.set(null)
                 _uiState.update { it.copy(isGraphLoading = false, graphError = null) }
                 closeGraphView()
                 selectItem(nodeId)
                 true
             } else {
-                _uiState.update {
-                    it.copy(
-                        isGraphLoading = false,
-                        graphError = "Remote item '$nodeId' is not available locally after sync (seq ${report.lastSyncedSeq}).",
-                    )
+                if (!isClosed.get() && !_uiState.value.isAppLocked && graphGeneration.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            isGraphLoading = false,
+                            graphError = "Remote item '$nodeId' is not available locally after sync (seq ${report.lastSyncedSeq}).",
+                        )
+                    }
                 }
                 false
             }
@@ -1608,13 +1858,34 @@ class TypicaWorkspaceState(
         return FfiGraphSnapshot(nodes = nodes, edges = edges)
     }
 
+    private fun pullRemoteAndRefreshStorageLocked(): FfiSyncReport? {
+        return synchronized(syncExecutionLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+                null
+            } else {
+                val pullReport = repository.pullNow()
+                if (!isClosed.get() && !_uiState.value.isAppLocked) {
+                    refreshFromStorageInternal(
+                        outboxPending = pullReport.outboxPending,
+                        lastSyncedSeq = pullReport.lastSyncedSeq,
+                        clearSyncing = false,
+                    )
+                }
+                pullReport
+            }
+        }
+    }
+
     fun refreshAiIndexStatus() {
-        if (_uiState.value.isAppLocked) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
             return
         }
         val itemId = _uiState.value.selectedItemId ?: return
         val detail = _uiState.value.selectedItemDetail
-        if (detail != null && isDetailVaultExcluded(detail)) {
+        if ((detail != null && detail.item.id == itemId && isDetailVaultExcluded(detail)) ||
+            repository.isItemVaultIsolated(itemId)
+        ) {
+            cancelAiStatusFetch()
             _uiState.update {
                 it.copy(
                     aiIndexStatus = null,
@@ -1634,7 +1905,7 @@ class TypicaWorkspaceState(
             return null
         }
         val targetId = itemId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val gen = aiGeneration.incrementAndGet()
+        val gen = cancelAiStatusFetch()
         val detail = _uiState.value.selectedItemDetail
         if ((detail != null && detail.item.id == targetId && isDetailVaultExcluded(detail)) ||
             repository.isItemVaultIsolated(targetId)
@@ -1645,7 +1916,7 @@ class TypicaWorkspaceState(
                 offlineFallback = false,
                 message = "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing.",
             )
-            if (_uiState.value.selectedItemId == targetId) {
+            if (_uiState.value.selectedItemId == targetId && aiStatusGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
                         aiIndexStatus = null,
@@ -1666,10 +1937,28 @@ class TypicaWorkspaceState(
                 aiStatusMessage = null,
             )
         }
-        val res = withContext(ioDispatcher) {
-            repository.getAiIndexStatus(targetId)
+        val res = try {
+            withContext(ioDispatcher) {
+                repository.getAiIndexStatus(targetId)
+            }
+        } catch (err: CancellationException) {
+            if (!isClosed.get() && aiStatusGeneration.get() == gen) {
+                _uiState.update { it.copy(isAiStatusLoading = false) }
+            }
+            throw err
+        } catch (err: Throwable) {
+            if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+                _uiState.update {
+                    it.copy(
+                        isAiStatusLoading = false,
+                        aiStatusOfflineFallback = true,
+                        aiStatusMessage = err.message ?: "Offline: AI index status unavailable.",
+                    )
+                }
+            }
+            return null
         }
-        if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+        if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
             _uiState.update {
                 it.copy(
                     aiIndexStatus = res.status,
@@ -1684,7 +1973,7 @@ class TypicaWorkspaceState(
     }
 
     fun triggerAiReindex() {
-        if (_uiState.value.isAppLocked) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
             return
         }
         val itemId = _uiState.value.selectedItemId ?: return
@@ -1692,10 +1981,12 @@ class TypicaWorkspaceState(
         if ((detail != null && detail.item.id == itemId && isDetailVaultExcluded(detail)) ||
             repository.isItemVaultIsolated(itemId)
         ) {
+            cancelAiOperations()
             _uiState.update {
                 it.copy(
                     aiIndexStatus = null,
                     lastAiReindexResult = null,
+                    isAiStatusLoading = false,
                     isAiReindexing = false,
                     aiExcludedByVault = true,
                     aiStatusOfflineFallback = false,
@@ -1704,9 +1995,12 @@ class TypicaWorkspaceState(
             }
             return
         }
-        val gen = aiGeneration.incrementAndGet()
+        cancelAiStatusFetch()
+        activeAiReindexJob.getAndSet(null)?.cancel()
+        val gen = aiReindexGeneration.incrementAndGet()
         _uiState.update {
             it.copy(
+                isAiStatusLoading = false,
                 isAiReindexing = true,
                 aiExcludedByVault = false,
                 aiStatusOfflineFallback = false,
@@ -1716,13 +2010,16 @@ class TypicaWorkspaceState(
         val job = stateScope.launch {
             try {
                 val res = repository.triggerAiReindex(itemId)
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     applyAiReindexResult(res)
                 }
             } catch (err: CancellationException) {
+                if (!isClosed.get() && aiReindexGeneration.get() == gen) {
+                    _uiState.update { it.copy(isAiReindexing = false) }
+                }
                 throw err
             } catch (err: Throwable) {
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     _uiState.update {
                         it.copy(
                             isAiReindexing = false,
@@ -1733,7 +2030,17 @@ class TypicaWorkspaceState(
                 }
             }
         }
-        activeAiJob.getAndSet(job)?.cancel()
+        job.invokeOnCompletion {
+            activeAiReindexJob.compareAndSet(job, null)
+        }
+        if (!activeAiReindexJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || aiReindexGeneration.get() != gen) {
+            activeAiReindexJob.compareAndSet(job, null)
+            if (aiReindexGeneration.get() != gen) {
+                job.cancel()
+            }
+        }
     }
 
     suspend fun triggerAiReindexNow(itemId: String? = _uiState.value.selectedItemId): AiReindexActionResult? {
@@ -1741,7 +2048,9 @@ class TypicaWorkspaceState(
             return null
         }
         val targetId = itemId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        val gen = aiGeneration.incrementAndGet()
+        cancelAiStatusFetch()
+        activeAiReindexJob.getAndSet(null)?.cancel()
+        val gen = aiReindexGeneration.incrementAndGet()
         val detail = _uiState.value.selectedItemDetail
         if ((detail != null && detail.item.id == targetId && isDetailVaultExcluded(detail)) ||
             repository.isItemVaultIsolated(targetId)
@@ -1752,11 +2061,12 @@ class TypicaWorkspaceState(
                 offlineFallback = false,
                 message = "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing.",
             )
-            if (_uiState.value.selectedItemId == targetId) {
+            if (_uiState.value.selectedItemId == targetId && aiReindexGeneration.get() == gen) {
                 _uiState.update {
                     it.copy(
                         aiIndexStatus = null,
                         lastAiReindexResult = null,
+                        isAiStatusLoading = false,
                         isAiReindexing = false,
                         aiExcludedByVault = true,
                         aiStatusOfflineFallback = false,
@@ -1768,22 +2078,42 @@ class TypicaWorkspaceState(
         }
         _uiState.update {
             it.copy(
+                isAiStatusLoading = false,
                 isAiReindexing = true,
                 aiExcludedByVault = false,
                 aiStatusOfflineFallback = false,
                 aiStatusMessage = null,
             )
         }
-        val res = withContext(ioDispatcher) {
-            repository.triggerAiReindex(targetId)
+        val res = try {
+            withContext(ioDispatcher) {
+                repository.triggerAiReindex(targetId)
+            }
+        } catch (err: CancellationException) {
+            if (!isClosed.get() && aiReindexGeneration.get() == gen) {
+                _uiState.update { it.copy(isAiReindexing = false) }
+            }
+            throw err
+        } catch (err: Throwable) {
+            if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+                _uiState.update {
+                    it.copy(
+                        isAiReindexing = false,
+                        aiStatusOfflineFallback = true,
+                        aiStatusMessage = err.message ?: "Offline: AI reindex failed.",
+                    )
+                }
+            }
+            return null
         }
-        if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
+        if (!isClosed.get() && !_uiState.value.isAppLocked && aiReindexGeneration.get() == gen && _uiState.value.selectedItemId == targetId) {
             applyAiReindexResult(res)
         }
         return res
     }
 
     private fun applyAiReindexResult(res: AiReindexActionResult) {
+        cancelAiStatusFetch()
         _uiState.update { current ->
             val updatedStatus = res.result?.let { actionRes ->
                 val existing = current.aiIndexStatus
@@ -1806,6 +2136,7 @@ class TypicaWorkspaceState(
             current.copy(
                 aiIndexStatus = if (res.excludedByVault) null else updatedStatus,
                 lastAiReindexResult = res.result,
+                isAiStatusLoading = false,
                 isAiReindexing = false,
                 aiExcludedByVault = res.excludedByVault,
                 aiStatusOfflineFallback = res.offlineFallback,
@@ -1818,7 +2149,7 @@ class TypicaWorkspaceState(
         if (isClosed.get() || _uiState.value.isAppLocked) {
             return null
         }
-        val gen = aiGeneration.incrementAndGet()
+        val gen = cancelAiStatusFetch()
         _uiState.update {
             it.copy(
                 isAiStatusLoading = true,
@@ -1830,7 +2161,7 @@ class TypicaWorkspaceState(
         val job = stateScope.launch {
             try {
                 val res = repository.getAiIndexStatus(itemId)
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     _uiState.update {
                         it.copy(
                             aiIndexStatus = res.status,
@@ -1842,9 +2173,12 @@ class TypicaWorkspaceState(
                     }
                 }
             } catch (err: CancellationException) {
+                if (!isClosed.get() && aiStatusGeneration.get() == gen) {
+                    _uiState.update { it.copy(isAiStatusLoading = false) }
+                }
                 throw err
             } catch (err: Throwable) {
-                if (!isClosed.get() && !_uiState.value.isAppLocked && aiGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && aiStatusGeneration.get() == gen && _uiState.value.selectedItemId == itemId) {
                     _uiState.update {
                         it.copy(
                             isAiStatusLoading = false,
@@ -1855,8 +2189,30 @@ class TypicaWorkspaceState(
                 }
             }
         }
-        activeAiJob.getAndSet(job)?.cancel()
+        job.invokeOnCompletion {
+            activeAiStatusJob.compareAndSet(job, null)
+        }
+        if (!activeAiStatusJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || aiStatusGeneration.get() != gen) {
+            activeAiStatusJob.compareAndSet(job, null)
+            if (aiStatusGeneration.get() != gen) {
+                job.cancel()
+            }
+        }
         return job
+    }
+
+    private fun cancelAiStatusFetch(): Long {
+        activeAiStatusJob.getAndSet(null)?.cancel()
+        return aiStatusGeneration.incrementAndGet()
+    }
+
+    private fun cancelAiOperations() {
+        aiStatusGeneration.incrementAndGet()
+        aiReindexGeneration.incrementAndGet()
+        activeAiStatusJob.getAndSet(null)?.cancel()
+        activeAiReindexJob.getAndSet(null)?.cancel()
     }
 
     private fun isDetailVaultExcluded(detail: FfiItemDetail): Boolean {
@@ -2154,89 +2510,92 @@ class TypicaWorkspaceState(
     fun lockApp() {
         check(_uiState.value.pinConfigured) { "Configure a local PIN before locking the workspace" }
         stopBackgroundWatchLoop()
-        val beforeLock = _uiState.value
-        if (!beforeLock.isAppLocked) {
-            val activeItemId = beforeLock.selectedItemId
-            if (activeItemId != null) {
-                runCatching { repository.setLastOpenItemId(activeItemId) }
-            }
-            if (beforeLock.editorDraft.isDirty) {
-                val isVaultProtectedDraft =
-                    beforeLock.selectedItemDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
-                val saved = saveCurrentDraft()
-                if (saved) {
+        synchronized(editorDraftLock) {
+            val beforeLock = _uiState.value
+            if (!beforeLock.isAppLocked) {
+                val activeItemId = beforeLock.selectedItemId
+                if (activeItemId != null) {
+                    runCatching { repository.setLastOpenItemId(activeItemId) }
+                }
+                if (beforeLock.editorDraft.isDirty) {
+                    val isVaultProtectedDraft =
+                        beforeLock.selectedItemDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
+                    val saved = saveCurrentDraft()
+                    if (saved) {
+                        pendingUnsavedDraftBeforeLock = null
+                        pendingLockSaveError = null
+                    } else {
+                        val afterFailedSave = _uiState.value
+                        pendingUnsavedDraftBeforeLock = if (isVaultProtectedDraft) {
+                            null
+                        } else {
+                            afterFailedSave.editorDraft
+                        }
+                        pendingLockSaveError = afterFailedSave.lastError
+                    }
+                } else {
                     pendingUnsavedDraftBeforeLock = null
                     pendingLockSaveError = null
-                } else {
-                    val afterFailedSave = _uiState.value
-                    pendingUnsavedDraftBeforeLock = if (isVaultProtectedDraft) {
-                        null
-                    } else {
-                        afterFailedSave.editorDraft
-                    }
-                    pendingLockSaveError = afterFailedSave.lastError
                 }
-            } else {
-                pendingUnsavedDraftBeforeLock = null
-                pendingLockSaveError = null
             }
-        }
-        activeSearchJob.getAndSet(null)?.cancel()
-        activeGraphJob.getAndSet(null)?.cancel()
-        activeAiJob.getAndSet(null)?.cancel()
-        searchGeneration.incrementAndGet()
-        graphGeneration.incrementAndGet()
-        aiGeneration.incrementAndGet()
-        hasAuthenticatedPinGateThisSession = false
-        lockedSnapshot = null
-        val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
-        _uiState.update { current ->
-            current.copy(
-                folders = emptyList(),
-                tags = emptyList(),
-                items = emptyList(),
-                selectedFolderId = null,
-                selectedTagName = null,
-                pinnedOnly = false,
-                selectedKindFilter = null,
-                selectedItemId = null,
-                selectedItemDetail = null,
-                editorDraft = redactedDraft,
-                searchQuery = "",
-                searchHits = emptyList(),
-                remoteSearchHits = emptyMap(),
-                searchModeUsed = null,
-                searchDegraded = false,
-                searchFellBackToLocal = false,
-                searchTotal = 0uL,
-                isSearchingRemote = false,
-                searchStatusMessage = null,
-                isGraphVisible = false,
-                graphIncludeVault = false,
-                rawGraphSnapshot = null,
-                graphSnapshot = FfiGraphSnapshot(emptyList(), emptyList()),
-                selectedGraphNodeId = null,
-                isGraphLoading = false,
-                graphFellBackToLocal = false,
-                graphFallbackReason = null,
-                graphError = null,
-                aiIndexStatus = null,
-                lastAiReindexResult = null,
-                isAiStatusLoading = false,
-                isAiReindexing = false,
-                aiExcludedByVault = false,
-                aiStatusOfflineFallback = false,
-                aiStatusMessage = null,
-                isCommandPaletteVisible = false,
-                isThemeStudioVisible = false,
-                isAuthVisible = false,
-                isShareSheetVisible = false,
-                isInspectorVisible = false,
-                isAppLocked = true,
-                pinFailedAttempts = repository.pinFailedAttempts(),
-                pinLockoutRemainingSeconds = repository.pinLockoutRemainingSeconds(),
-                lastError = null,
-            )
+            activeSearchJob.getAndSet(null)?.cancel()
+            activeGraphJob.getAndSet(null)?.cancel()
+            searchGeneration.incrementAndGet()
+            graphGeneration.incrementAndGet()
+            cancelRemoteItemResolution()
+            cancelAiOperations()
+            hasAuthenticatedPinGateThisSession = false
+            lockedSnapshot = null
+            val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
+            _uiState.update { current ->
+                current.copy(
+                    folders = emptyList(),
+                    tags = emptyList(),
+                    items = emptyList(),
+                    selectedFolderId = null,
+                    selectedTagName = null,
+                    pinnedOnly = false,
+                    selectedKindFilter = null,
+                    selectedItemId = null,
+                    selectedItemDetail = null,
+                    editorDraft = redactedDraft,
+                    searchQuery = "",
+                    searchHits = emptyList(),
+                    remoteSearchHits = emptyMap(),
+                    searchModeUsed = null,
+                    searchDegraded = false,
+                    searchFellBackToLocal = false,
+                    searchTotal = 0uL,
+                    isSearchingRemote = false,
+                    isOpeningRemoteItem = false,
+                    searchStatusMessage = null,
+                    isGraphVisible = false,
+                    graphIncludeVault = false,
+                    rawGraphSnapshot = null,
+                    graphSnapshot = FfiGraphSnapshot(emptyList(), emptyList()),
+                    selectedGraphNodeId = null,
+                    isGraphLoading = false,
+                    graphFellBackToLocal = false,
+                    graphFallbackReason = null,
+                    graphError = null,
+                    aiIndexStatus = null,
+                    lastAiReindexResult = null,
+                    isAiStatusLoading = false,
+                    isAiReindexing = false,
+                    aiExcludedByVault = false,
+                    aiStatusOfflineFallback = false,
+                    aiStatusMessage = null,
+                    isCommandPaletteVisible = false,
+                    isThemeStudioVisible = false,
+                    isAuthVisible = false,
+                    isShareSheetVisible = false,
+                    isInspectorVisible = false,
+                    isAppLocked = true,
+                    pinFailedAttempts = repository.pinFailedAttempts(),
+                    pinLockoutRemainingSeconds = repository.pinLockoutRemainingSeconds(),
+                    lastError = null,
+                )
+            }
         }
     }
 
@@ -2266,55 +2625,143 @@ class TypicaWorkspaceState(
     }
 
     fun unlockVault(passphrase: String): Boolean {
-        check(!_uiState.value.isAppLocked) { "Workspace is locked" }
-        val unlocked = repository.unlockVault(passphrase)
-        val isUnlockedNow = repository.isVaultUnlocked()
-        if (unlocked) {
-            val current = _uiState.value
-            val refresh = refreshItemsAndModeAwareSearch(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-                searchQuery = current.searchQuery,
-                searchMode = current.searchMode,
-                currentHits = current.searchHits,
-            )
-            val refreshedDetail = current.selectedItemId?.let { repository.getItem(it) }
-            val draftWasLocked = current.editorDraft.isLocked ||
-                current.selectedItemDetail?.item?.decryptionLocked == true
-            val canRefreshUnmodifiedVaultItem = !current.editorDraft.isDirty &&
-                refreshedDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
-            val shouldReplaceDraft = current.selectedItemId != null && (
-                current.editorDraft.itemId != current.selectedItemId ||
-                    draftWasLocked ||
-                    canRefreshUnmodifiedVaultItem
+        synchronized(editorDraftLock) {
+            check(!_uiState.value.isAppLocked) { "Workspace is locked" }
+            val unlocked = repository.unlockVault(passphrase)
+            val isUnlockedNow = repository.isVaultUnlocked()
+            if (unlocked) {
+                val current = _uiState.value
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
                 )
-            val nextDraft = if (shouldReplaceDraft) {
-                draftFromDetail(refreshedDetail)
+                val refreshedDetail = current.selectedItemId?.let { repository.getItem(it) }
+                val draftWasLocked = current.editorDraft.isLocked ||
+                    current.selectedItemDetail?.item?.decryptionLocked == true
+                val canRefreshUnmodifiedVaultItem = !current.editorDraft.isDirty &&
+                    refreshedDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
+                val shouldReplaceDraft = current.selectedItemId != null && (
+                    current.editorDraft.itemId != current.selectedItemId ||
+                        draftWasLocked ||
+                        canRefreshUnmodifiedVaultItem
+                    )
+                val nextDraft = if (shouldReplaceDraft) {
+                    draftFromDetail(refreshedDetail)
+                } else {
+                    current.editorDraft
+                }
+                val nextDetail = if (current.editorDraft.isDirty && !current.editorDraft.isLocked && current.selectedItemDetail != null) {
+                    current.selectedItemDetail
+                } else {
+                    refreshedDetail
+                }
+                _uiState.update {
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        it.searchMode != SearchMode.LOCAL &&
+                        it.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) it.searchHits else refresh.hits
+                    it.copy(
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && it.searchMode == SearchMode.LOCAL && it.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            it.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else it.isSearchingRemote,
+                        selectedItemDetail = nextDetail,
+                        editorDraft = nextDraft,
+                        vaultUnlocked = isUnlockedNow,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible && current.graphSource == GraphSource.LOCAL) {
+                    loadLocalGraphSync()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
             } else {
-                current.editorDraft
+                _uiState.update { it.copy(vaultUnlocked = isUnlockedNow) }
             }
-            val nextDetail = if (current.editorDraft.isDirty && !current.editorDraft.isLocked && current.selectedItemDetail != null) {
-                current.selectedItemDetail
-            } else {
-                refreshedDetail
+            return unlocked
+        }
+    }
+
+    fun lockVault(): Boolean {
+        synchronized(editorDraftLock) {
+            val beforeLock = _uiState.value
+            if (beforeLock.editorDraft.isDirty && !beforeLock.editorDraft.isLocked) {
+                if (!saveCurrentDraft()) {
+                    return false
+                }
             }
+            repository.lockVault()
+            val isUnlockedNow = repository.isVaultUnlocked()
+            val current = _uiState.value
+            val refreshedItems = runCatching {
+                queryFilteredItems(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    kind = current.selectedKindFilter,
+                )
+            }.getOrElse {
+                current.items.filter { item -> item.encryptionMode != FfiEncryptionMode.E2EE_V1 }
+            }
+            activeSearchJob.getAndSet(null)?.cancel()
+            searchGeneration.incrementAndGet()
+            val activeId = current.selectedItemId
+            val refreshedDetail = activeId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+            val nextDraft = when {
+                activeId == null -> EditorDraftState(detailSyncToken = nextDetailSyncToken())
+                refreshedDetail == null ||
+                    refreshedDetail.item.decryptionLocked ||
+                    refreshedDetail.item.encryptionMode == FfiEncryptionMode.E2EE_V1 -> EditorDraftState(
+                    itemId = activeId,
+                    baseRevision = refreshedDetail?.item?.revision,
+                    detailSyncToken = nextDetailSyncToken(),
+                    isLocked = true,
+                )
+                else -> current.editorDraft
+            }
+            val sanitizedRawGraph = current.rawGraphSnapshot?.let { raw ->
+                filterGraphSnapshot(
+                    raw = raw,
+                    kindFilter = null,
+                    query = "",
+                    allowVault = false,
+                )
+            }
+            val sanitizedFilteredGraph = filterGraphSnapshot(
+                raw = sanitizedRawGraph,
+                kindFilter = current.graphKindFilter,
+                query = current.graphQuery,
+                allowVault = false,
+            )
+            val keptGraphIds = sanitizedFilteredGraph.nodes.mapTo(mutableSetOf()) { it.id }
             _uiState.update {
-                val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
-                    it.searchMode != SearchMode.LOCAL &&
-                    it.searchQuery.isNotBlank()
-                val nextHits = if (preserveRemoteHits) it.searchHits else refresh.hits
                 it.copy(
-                    items = refresh.items,
-                    searchHits = nextHits,
-                    searchTotal = if (!preserveRemoteHits && it.searchMode == SearchMode.LOCAL && it.searchQuery.isNotBlank()) {
-                        nextHits.size.toULong()
-                    } else {
-                        it.searchTotal
-                    },
-                    isSearchingRemote = if (preserveRemoteHits) true else it.isSearchingRemote,
-                    selectedItemDetail = nextDetail,
+                    items = refreshedItems,
+                    searchQuery = "",
+                    searchHits = emptyList(),
+                    remoteSearchHits = emptyMap(),
+                    searchModeUsed = null,
+                    searchDegraded = false,
+                    searchFellBackToLocal = false,
+                    searchTotal = 0uL,
+                    isSearchingRemote = false,
+                    searchStatusMessage = null,
+                    graphIncludeVault = false,
+                    rawGraphSnapshot = sanitizedRawGraph,
+                    graphSnapshot = sanitizedFilteredGraph,
+                    selectedGraphNodeId = it.selectedGraphNodeId?.takeIf { id -> id in keptGraphIds },
+                    selectedItemDetail = refreshedDetail,
                     editorDraft = nextDraft,
                     vaultUnlocked = isUnlockedNow,
                     lastError = null,
@@ -2323,92 +2770,8 @@ class TypicaWorkspaceState(
             if (current.isGraphVisible && current.graphSource == GraphSource.LOCAL) {
                 loadLocalGraphSync()
             }
-            if (refresh.shouldTriggerRemoteSearch) {
-                launchSearch()
-            }
-        } else {
-            _uiState.update { it.copy(vaultUnlocked = isUnlockedNow) }
+            return true
         }
-        return unlocked
-    }
-
-    fun lockVault(): Boolean {
-        val beforeLock = _uiState.value
-        if (beforeLock.editorDraft.isDirty && !beforeLock.editorDraft.isLocked) {
-            if (!saveCurrentDraft()) {
-                return false
-            }
-        }
-        repository.lockVault()
-        val isUnlockedNow = repository.isVaultUnlocked()
-        val current = _uiState.value
-        val refreshedItems = runCatching {
-            queryFilteredItems(
-                folderId = current.selectedFolderId,
-                tagName = current.selectedTagName,
-                pinnedOnly = current.pinnedOnly,
-                kind = current.selectedKindFilter,
-            )
-        }.getOrElse {
-            current.items.filter { item -> item.encryptionMode != FfiEncryptionMode.E2EE_V1 }
-        }
-        activeSearchJob.getAndSet(null)?.cancel()
-        searchGeneration.incrementAndGet()
-        val activeId = current.selectedItemId
-        val refreshedDetail = activeId?.let { runCatching { repository.getItem(it) }.getOrNull() }
-        val nextDraft = when {
-            activeId == null -> EditorDraftState(detailSyncToken = nextDetailSyncToken())
-            refreshedDetail == null ||
-                refreshedDetail.item.decryptionLocked ||
-                refreshedDetail.item.encryptionMode == FfiEncryptionMode.E2EE_V1 -> EditorDraftState(
-                itemId = activeId,
-                baseRevision = refreshedDetail?.item?.revision,
-                detailSyncToken = nextDetailSyncToken(),
-                isLocked = true,
-            )
-            else -> current.editorDraft
-        }
-        val sanitizedRawGraph = current.rawGraphSnapshot?.let { raw ->
-            filterGraphSnapshot(
-                raw = raw,
-                kindFilter = null,
-                query = "",
-                allowVault = false,
-            )
-        }
-        val sanitizedFilteredGraph = filterGraphSnapshot(
-            raw = sanitizedRawGraph,
-            kindFilter = current.graphKindFilter,
-            query = current.graphQuery,
-            allowVault = false,
-        )
-        val keptGraphIds = sanitizedFilteredGraph.nodes.mapTo(mutableSetOf()) { it.id }
-        _uiState.update {
-            it.copy(
-                items = refreshedItems,
-                searchQuery = "",
-                searchHits = emptyList(),
-                remoteSearchHits = emptyMap(),
-                searchModeUsed = null,
-                searchDegraded = false,
-                searchFellBackToLocal = false,
-                searchTotal = 0uL,
-                isSearchingRemote = false,
-                searchStatusMessage = null,
-                graphIncludeVault = false,
-                rawGraphSnapshot = sanitizedRawGraph,
-                graphSnapshot = sanitizedFilteredGraph,
-                selectedGraphNodeId = it.selectedGraphNodeId?.takeIf { id -> id in keptGraphIds },
-                selectedItemDetail = refreshedDetail,
-                editorDraft = nextDraft,
-                vaultUnlocked = isUnlockedNow,
-                lastError = null,
-            )
-        }
-        if (current.isGraphVisible && current.graphSource == GraphSource.LOCAL) {
-            loadLocalGraphSync()
-        }
-        return true
     }
 
     fun configureSync(
@@ -2688,7 +3051,9 @@ class TypicaWorkspaceState(
                 val canApplyRefreshedNote = refreshedDraft != null &&
                     latest.selectedItemId == selectedId &&
                     !latest.editorDraft.isDirty &&
-                    latest.editorDraft.itemId == selectedId
+                    latest.editorDraft.itemId == selectedId &&
+                    latest.editorDraft.baseRevision == current.editorDraft.baseRevision &&
+                    latest.editorDraft.detailSyncToken == current.editorDraft.detailSyncToken
                 latest.copy(
                     folders = snap.folders,
                     tags = snap.tags,
@@ -2714,38 +3079,40 @@ class TypicaWorkspaceState(
             }
         }
         if (shouldTriggerRemoteSearch && !isClosed.get() && !_uiState.value.isAppLocked) {
-            launchSearch()
+            launchSearch(clearErrorOnSuccess = false)
         }
     }
 
     fun updateSelectedItemTags(tagNames: List<String>) {
-        if (_uiState.value.isAppLocked) {
-            return
-        }
-        val detail = _uiState.value.selectedItemDetail ?: return
-        if (!saveCurrentDraft()) {
-            return
-        }
-        val latest = repository.getItem(detail.item.id) ?: detail
-        try {
-            val updated = repository.patchItem(
-                id = latest.item.id,
-                baseRevision = latest.item.revision,
-                tagNames = tagNames,
-            )
-            val refreshedTags = repository.listTags()
-            val outbox = repository.outboxPendingCount()
-            _uiState.update {
-                it.copy(
-                    tags = refreshedTags,
-                    selectedItemDetail = updated,
-                    editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
-                    outboxPending = outbox,
-                    lastError = null,
-                )
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
             }
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to update tags") }
+            val detail = _uiState.value.selectedItemDetail ?: return
+            if (!saveCurrentDraft()) {
+                return
+            }
+            val latest = repository.getItem(detail.item.id) ?: detail
+            try {
+                val updated = repository.patchItem(
+                    id = latest.item.id,
+                    baseRevision = latest.item.revision,
+                    tagNames = tagNames,
+                )
+                val refreshedTags = repository.listTags()
+                val outbox = repository.outboxPendingCount()
+                _uiState.update {
+                    it.copy(
+                        tags = refreshedTags,
+                        selectedItemDetail = updated,
+                        editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to update tags") }
+            }
         }
     }
 
@@ -2773,58 +3140,60 @@ class TypicaWorkspaceState(
     }
 
     private fun completeAppUnlock() {
-        hasAuthenticatedPinGateThisSession = true
-        val snap = lockedSnapshot ?: repository.loadColdStartSnapshot(50u).snapshot
-        lockedSnapshot = null
-        val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
-        val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
-        val lastDetail = snap.lastOpenItemId?.let { repository.getItem(it) } ?: snap.lastOpenItem
-        val savedPendingDraft = pendingUnsavedDraftBeforeLock
-        val savedPendingError = pendingLockSaveError
-        pendingUnsavedDraftBeforeLock = null
-        pendingLockSaveError = null
-        val restoredDraft = savedPendingDraft?.takeIf { pending ->
-            pending.itemId != null &&
-                pending.itemId == lastDetail?.item?.id &&
-                !lastDetail.item.decryptionLocked &&
-                lastDetail.item.encryptionMode != FfiEncryptionMode.E2EE_V1
-        }
-        val initialDraft = restoredDraft?.copy(detailSyncToken = nextDetailSyncToken())
-            ?: draftFromDetail(lastDetail)
-        val restoredError = if (restoredDraft != null) savedPendingError else null
-        _uiState.update { current ->
-            val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
-                CompactRoute.EDITOR
-            } else {
-                current.compactRoute
+        synchronized(editorDraftLock) {
+            hasAuthenticatedPinGateThisSession = true
+            val snap = lockedSnapshot ?: repository.loadColdStartSnapshot(50u).snapshot
+            lockedSnapshot = null
+            val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
+            val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
+            val lastDetail = snap.lastOpenItemId?.let { repository.getItem(it) } ?: snap.lastOpenItem
+            val savedPendingDraft = pendingUnsavedDraftBeforeLock
+            val savedPendingError = pendingLockSaveError
+            pendingUnsavedDraftBeforeLock = null
+            pendingLockSaveError = null
+            val restoredDraft = savedPendingDraft?.takeIf { pending ->
+                pending.itemId != null &&
+                    pending.itemId == lastDetail?.item?.id &&
+                    !lastDetail.item.decryptionLocked &&
+                    lastDetail.item.encryptionMode != FfiEncryptionMode.E2EE_V1
             }
-            val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && lastDetail != null) {
-                false
-            } else {
-                current.isSidebarVisible
+            val initialDraft = restoredDraft?.copy(detailSyncToken = nextDetailSyncToken())
+                ?: draftFromDetail(lastDetail)
+            val restoredError = if (restoredDraft != null) savedPendingError else null
+            _uiState.update { current ->
+                val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
+                    CompactRoute.EDITOR
+                } else {
+                    current.compactRoute
+                }
+                val nextSidebarVisible = if (current.layoutMode == AdaptiveLayoutMode.MEDIUM && lastDetail != null) {
+                    false
+                } else {
+                    current.isSidebarVisible
+                }
+                current.copy(
+                    folders = snap.folders,
+                    tags = snap.tags,
+                    items = snap.recentItems,
+                    selectedItemId = snap.lastOpenItemId,
+                    selectedItemDetail = lastDetail,
+                    editorDraft = initialDraft,
+                    activeTheme = resolvedTheme,
+                    customThemes = customThemes,
+                    keymapMode = snap.keymapMode,
+                    isSidebarVisible = nextSidebarVisible,
+                    outboxPending = snap.outboxPending,
+                    lastSyncedSeq = snap.lastSyncedSeq,
+                    vaultConfigured = snap.vaultConfigured,
+                    vaultUnlocked = snap.vaultUnlocked,
+                    pinConfigured = snap.pinConfigured,
+                    isAppLocked = false,
+                    pinFailedAttempts = 0,
+                    pinLockoutRemainingSeconds = 0,
+                    compactRoute = nextCompactRoute,
+                    lastError = restoredError,
+                )
             }
-            current.copy(
-                folders = snap.folders,
-                tags = snap.tags,
-                items = snap.recentItems,
-                selectedItemId = snap.lastOpenItemId,
-                selectedItemDetail = lastDetail,
-                editorDraft = initialDraft,
-                activeTheme = resolvedTheme,
-                customThemes = customThemes,
-                keymapMode = snap.keymapMode,
-                isSidebarVisible = nextSidebarVisible,
-                outboxPending = snap.outboxPending,
-                lastSyncedSeq = snap.lastSyncedSeq,
-                vaultConfigured = snap.vaultConfigured,
-                vaultUnlocked = snap.vaultUnlocked,
-                pinConfigured = snap.pinConfigured,
-                isAppLocked = false,
-                pinFailedAttempts = 0,
-                pinLockoutRemainingSeconds = 0,
-                compactRoute = nextCompactRoute,
-                lastError = restoredError,
-            )
         }
     }
 
@@ -3020,7 +3389,9 @@ class TypicaWorkspaceState(
         activeSyncJob.getAndSet(null)?.cancel()
         activeSearchJob.getAndSet(null)?.cancel()
         activeGraphJob.getAndSet(null)?.cancel()
-        activeAiJob.getAndSet(null)?.cancel()
+        activeItemResolutionJob.getAndSet(null)?.cancel()
+        activeAiStatusJob.getAndSet(null)?.cancel()
+        activeAiReindexJob.getAndSet(null)?.cancel()
         pendingUnsavedDraftBeforeLock = null
         pendingLockSaveError = null
         repository.close()

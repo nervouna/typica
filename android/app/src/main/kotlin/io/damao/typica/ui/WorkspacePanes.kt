@@ -407,7 +407,7 @@ fun ItemListPane(
                     label = { Text(mode.label) },
                 )
             }
-            if (state.isSearchingRemote) {
+            if (state.isSearchingRemote || state.isOpeningRemoteItem) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
@@ -451,6 +451,16 @@ fun ItemListPane(
                     )
                 }
             }
+        }
+
+        state.lastError?.takeIf { it.isNotBlank() }?.let { error ->
+            Text(
+                text = error,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.error,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
 
         Row(
