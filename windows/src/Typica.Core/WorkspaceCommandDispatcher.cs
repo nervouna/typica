@@ -67,6 +67,10 @@ public sealed class WorkspaceCommandDispatcher
                 _onFocusSearch?.Invoke();
                 return true;
 
+            case "graph.open":
+                _layout.OpenGraphDialog();
+                return true;
+
             case "item.new":
                 return CreateEmptyItemInActiveScope() is not null;
 

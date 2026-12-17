@@ -7,7 +7,8 @@ public enum SelectItemOutcome
     Switched,
     SameItemPreserved,
     AbortedConflict,
-    AbortedSaveError
+    AbortedSaveError,
+    NotFound
 }
 
 public sealed record EmbedPreviewModel(
@@ -57,6 +58,42 @@ public sealed class EditorSessionCoordinator
 
         _store.SelectItem(nextItemId);
         return SelectItemOutcome.Switched;
+    }
+
+    public async Task<SelectItemOutcome> SelectItemAsync(
+        string? nextItemId,
+        CancellationToken cancellationToken = default)
+    {
+        var currentId = ActiveItemId;
+        if (string.Equals(currentId, nextItemId, StringComparison.Ordinal))
+        {
+            return SelectItemOutcome.SameItemPreserved;
+        }
+
+        if (_store.ActiveConflict is not null)
+        {
+            return SelectItemOutcome.AbortedConflict;
+        }
+
+        if (_store.HasUnsavedChanges && !string.IsNullOrWhiteSpace(currentId))
+        {
+            var saved = _store.SaveDraft();
+            if (!saved)
+            {
+                return _store.ActiveConflict is not null
+                    ? SelectItemOutcome.AbortedConflict
+                    : SelectItemOutcome.AbortedSaveError;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(nextItemId))
+        {
+            _store.SelectItem(null);
+            return SelectItemOutcome.Switched;
+        }
+
+        var loaded = await _store.SelectItemOrPullAsync(nextItemId, cancellationToken);
+        return loaded ? SelectItemOutcome.Switched : SelectItemOutcome.NotFound;
     }
 
     public FfiItemDetail? ResolveConflictAsCopy()

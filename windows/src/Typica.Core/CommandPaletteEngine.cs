@@ -34,6 +34,7 @@ public static class CommandPaletteEngine
         new PaletteCommandEntry("nav.toggle_sidebar", "Toggle Sidebar", "Navigation", "Ctrl+B"),
         new PaletteCommandEntry("nav.toggle_inspector", "Toggle Inspector", "Navigation", "Ctrl+Shift+I"),
         new PaletteCommandEntry("nav.search", "Search Workspace", "Navigation", "Ctrl+Shift+F"),
+        new PaletteCommandEntry("graph.open", "Open Knowledge Graph", "Navigation", "Ctrl+G"),
         new PaletteCommandEntry("item.new", "New Note", "Items", "Ctrl+N"),
         new PaletteCommandEntry("item.quick_capture", "Quick Capture", "Items", "Ctrl+Shift+N"),
         new PaletteCommandEntry("item.save", "Save Current Item", "Items", "Ctrl+S"),
