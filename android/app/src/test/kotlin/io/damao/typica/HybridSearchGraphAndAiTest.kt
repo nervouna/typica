@@ -2362,4 +2362,154 @@ class HybridSearchGraphAndAiTest {
             }
         }
     }
+
+    @Test
+    fun offlineAiPolicyPendingMutationPersistsPerEndpointAndDeliversOnSyncWithoutCrossEndpointLeak() = runBlocking {
+        val root = tempFolder.newFolder("offline-policy-outbox-delivery")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { serverA ->
+            M13LoopbackMockServer().use { serverB ->
+                serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 5L)
+                serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+                    val state1 = TypicaWorkspaceState(repo1)
+                    state1.bootstrapColdStart()
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    val policyA = state1.getAiGlobalEnabledNow()
+                    assertTrue(policyA.enabled)
+                    assertEquals(5uL, policyA.revision)
+
+                    state1.configureSync(serverB.baseUrl, "pat_b")
+                    val policyB = state1.getAiGlobalEnabledNow()
+                    assertTrue(policyB.enabled)
+                    assertEquals(1uL, policyB.revision)
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    state1.clearSyncConfiguration()
+                    val offlinePolicy = state1.setLocalAiGlobalEnabled(false, baseRevision = 5uL)
+                    assertFalse(offlinePolicy.enabled)
+                    assertEquals(6uL, offlinePolicy.revision)
+                    assertEquals(1uL, repo1.outboxPendingCount())
+                    assertEquals(1uL, state1.uiState.value.outboxPending)
+
+                    state1.configureSync(serverB.baseUrl, "pat_b")
+                    assertEquals(0uL, repo1.outboxPendingCount())
+                    assertEquals(0uL, state1.uiState.value.outboxPending)
+                    assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(1uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    val bRequestsBefore = serverB.requests.size
+                    val pushB = repo1.pushNow()
+                    assertEquals(0uL, pushB.pushedAcked)
+                    assertEquals(0uL, pushB.outboxPending)
+                    val syncB = state1.triggerSyncBlocking()
+                    assertNotNull(syncB)
+                    assertEquals(0uL, syncB?.pushedAcked)
+                    val watchB = repo1.watchSyncOnce(maxEvents = 0uL, timeoutSecs = 1uL, pullOnly = false)
+                    assertEquals(0uL, watchB.pushesRun)
+                    val bNewRequests = serverB.requests.drop(bRequestsBefore)
+                    assertFalse(bNewRequests.any { it.method == "PUT" && it.target.contains("/v1/config/") })
+                    assertFalse(bNewRequests.any { it.method == "POST" && it.target == "/v1/sync/push" })
+                    assertEquals(true, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(1L, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    assertEquals(1uL, repo1.outboxPendingCount())
+                    assertEquals(1uL, state1.uiState.value.outboxPending)
+                    assertFalse(repo1.getCachedAiGlobalEnabled().enabled)
+                }
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+                    val state2 = TypicaWorkspaceState(repo2)
+                    state2.bootstrapColdStart()
+                    assertEquals(1uL, repo2.outboxPendingCount())
+                    assertEquals(1uL, state2.uiState.value.outboxPending)
+                    assertFalse(repo2.getCachedAiGlobalEnabled().enabled)
+
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    assertEquals(1uL, repo2.outboxPendingCount())
+                    assertEquals(1uL, state2.uiState.value.outboxPending)
+
+                    val fetchedBeforeSync = state2.getAiGlobalEnabledNow()
+                    assertTrue(fetchedBeforeSync.enabled)
+                    assertEquals(5uL, fetchedBeforeSync.revision)
+                    assertFalse(repo2.getCachedAiGlobalEnabled().enabled)
+                    assertEquals(6uL, repo2.getCachedAiGlobalEnabled().revision)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    val watchPullOnly = repo2.watchSyncOnce(maxEvents = 0uL, timeoutSecs = 1uL, pullOnly = true)
+                    assertEquals(0uL, watchPullOnly.pushesRun)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+                    assertEquals(true, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+
+                    val syncA = state2.triggerSyncBlocking()
+                    assertNotNull(syncA)
+                    assertEquals(1uL, syncA?.pushedAcked)
+                    assertEquals(0uL, syncA?.pushedRejected)
+                    assertEquals(0uL, syncA?.outboxPending)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(0uL, state2.uiState.value.outboxPending)
+                    assertEquals(false, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(6L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+                    assertFalse(state2.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(6uL, state2.uiState.value.aiGlobalPolicy.revision)
+
+                    state2.clearSyncConfiguration()
+                    val offlineReenable = state2.setLocalAiGlobalEnabled(true, baseRevision = 6uL)
+                    assertTrue(offlineReenable.enabled)
+                    assertEquals(7uL, offlineReenable.revision)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    val pushA = repo2.pushNow()
+                    assertEquals(1uL, pushA.pushedAcked)
+                    assertEquals(0uL, pushA.outboxPending)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(true, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(7L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    state2.clearSyncConfiguration()
+                    state2.setLocalAiGlobalEnabled(false, baseRevision = 7uL)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    val watchPush = state2.watchSyncOnce(maxEvents = 0uL, timeoutSecs = 1uL, pullOnly = false)
+                    assertNotNull(watchPush)
+                    assertTrue((watchPush?.pushesRun ?: 0uL) >= 1uL)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(0uL, state2.uiState.value.outboxPending)
+                    assertEquals(false, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(8L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    state2.clearSyncConfiguration()
+                    val firstOffline = state2.setLocalAiGlobalEnabled(true, baseRevision = 8uL)
+                    assertTrue(firstOffline.enabled)
+                    assertEquals(9uL, firstOffline.revision)
+                    val secondOffline = state2.setLocalAiGlobalEnabled(false, baseRevision = 9uL)
+                    assertFalse(secondOffline.enabled)
+                    assertEquals(10uL, secondOffline.revision)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 9L)
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    val conflictSync = state2.triggerSyncBlocking()
+                    assertNotNull(conflictSync)
+                    assertEquals(0uL, conflictSync?.pushedAcked)
+                    assertEquals(1uL, conflictSync?.pushedRejected)
+                    assertEquals(0uL, conflictSync?.outboxPending)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(0uL, state2.uiState.value.outboxPending)
+                    assertTrue(state2.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(9uL, state2.uiState.value.aiGlobalPolicy.revision)
+                }
+            }
+        }
+    }
 }
