@@ -5,6 +5,7 @@ pub mod keymap;
 pub mod keyring;
 pub mod layout;
 pub mod markdown_tags;
+pub mod search_graph_ai;
 pub mod shares;
 pub mod theme_css;
 pub mod tokens;
@@ -39,6 +40,14 @@ pub use layout::{
 pub use markdown_tags::{
     MAX_CJK_AUTO_SPACING_BOUNDARIES, MAX_DECORATOR_TAGS, MAX_LIVE_PREVIEW_BYTES,
     MarkdownDecoratorPlan, MarkdownTagKind, MarkdownTagRun, cjk_latin_boundary_byte_ranges,
+};
+pub use search_graph_ai::{
+    AiIndexState, AiIndexStatusResponse, AiReindexResponse, AiReindexRunner, AiReindexTicket,
+    AiStatusRunner, AiStatusTicket, DirectAiReindexRunner, DirectAiStatusRunner, GraphEdge,
+    GraphLoadRunner, GraphLoadTicket, GraphNode, GraphOutcome, GraphResolveRunner,
+    GraphResolveTicket, GraphSnapshot, GraphSource, GraphState, RemoteGraphRunner,
+    RemoteSearchRunner, SearchMode, SearchOutcome, SearchRunner, SearchState, SearchTicket,
+    WorkspaceSearchHit,
 };
 pub use shares::{
     CreatePublicShareRequest, PublicShareListResponse, PublicShareRecord, PublicShareState,

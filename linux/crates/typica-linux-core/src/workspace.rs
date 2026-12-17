@@ -20,12 +20,13 @@ use typica_model::{
     PushMutation, SyncEntityType, SyncOp, Tag, TagSummary,
 };
 use typica_storage::{
-    BlobCache, DateFilterField, ItemFilter, LocalSearchHit, LocalSearchQuery, Storage,
-    StorageError, VaultSearchIndex,
+    BlobCache, DateFilterField, GraphSnapshot, ItemFilter, LocalSearchHit, LocalSearchQuery,
+    Storage, StorageError, VaultSearchIndex,
 };
 use typica_sync::{
-    DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
-    SyncNotification, WatchOptions, WatchStopReason,
+    AiIndexStatusResponse, AiReindexResponse, DeltaPullReport, RemoteSearchRequest,
+    RemoteSearchResponse, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError,
+    SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
 };
 use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets, resolve_custom_theme_json};
 
@@ -38,6 +39,13 @@ use crate::keyring::{
     SecretKeyring,
 };
 use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
+use crate::search_graph_ai::{
+    AiIndexState, AiReindexRunner, AiReindexTicket, AiStatusRunner, AiStatusTicket,
+    DirectAiReindexRunner, DirectAiStatusRunner, GraphLoadRunner, GraphLoadTicket, GraphOutcome,
+    GraphResolveRunner, GraphResolveTicket, GraphState, RemoteGraphRunner, RemoteSearchRunner,
+    SearchBeginParams, SearchMode, SearchOutcome, SearchRunner, SearchState, SearchTicket,
+    normalize_folder_id, sanitize_error,
+};
 use crate::shares::{
     CreatePublicShareRequest, PublicShareRecord, PublicShareState, RevokePublicShareResponse,
     ShareCreateTicket, ShareHttpClient, ShareLoadTicket, ShareRevokeTicket, ShareSyncContext,
@@ -149,6 +157,12 @@ pub struct FilterCriteria {
     pub tag_name: Option<String>,
     pub pinned_only: bool,
     pub kind: Option<ItemKind>,
+}
+
+impl FilterCriteria {
+    pub fn normalized_folder_id(&self) -> Option<String> {
+        normalize_folder_id(self.folder_id.as_deref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -536,7 +550,11 @@ impl LinuxSyncRunner {
     }
 }
 
-fn install_vault_index_parts(
+pub(crate) fn delta_pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
+    rep.items_upserted > 0 || rep.items_deleted > 0 || rep.tags_upserted > 0 || rep.tags_deleted > 0
+}
+
+pub(crate) fn install_vault_index_parts(
     storage: &Arc<Storage>,
     vault_vmk: &Arc<Mutex<Option<VaultMasterKey>>>,
     vault_index: &Arc<Mutex<Option<VaultSearchIndex>>>,
@@ -616,6 +634,9 @@ pub struct LinuxWorkspaceState {
     layout: AdaptiveLayoutState,
     share_state: PublicShareState,
     token_state: TokenManagementState,
+    search_state: SearchState,
+    graph_state: GraphState,
+    ai_state: AiIndexState,
     sealed_pending_draft: Option<SealedPendingDraft>,
     vault_configured: bool,
     vault_unlocked: bool,
@@ -698,6 +719,9 @@ impl LinuxWorkspaceState {
             layout: AdaptiveLayoutState::default(),
             share_state: PublicShareState::default(),
             token_state: TokenManagementState::default(),
+            search_state: SearchState::default(),
+            graph_state: GraphState::default(),
+            ai_state: AiIndexState::default(),
             sealed_pending_draft: None,
             vault_configured: false,
             vault_unlocked: false,
@@ -763,6 +787,30 @@ impl LinuxWorkspaceState {
 
     pub fn token_state_mut(&mut self) -> &mut TokenManagementState {
         &mut self.token_state
+    }
+
+    pub fn search_state(&self) -> &SearchState {
+        &self.search_state
+    }
+
+    pub fn search_state_mut(&mut self) -> &mut SearchState {
+        &mut self.search_state
+    }
+
+    pub fn graph_state(&self) -> &GraphState {
+        &self.graph_state
+    }
+
+    pub fn graph_state_mut(&mut self) -> &mut GraphState {
+        &mut self.graph_state
+    }
+
+    pub fn ai_state(&self) -> &AiIndexState {
+        &self.ai_state
+    }
+
+    pub fn ai_state_mut(&mut self) -> &mut AiIndexState {
+        &mut self.ai_state
     }
 
     pub fn vault_configured(&self) -> bool {
@@ -893,6 +941,16 @@ impl LinuxWorkspaceState {
         self.last_synced_seq = last_synced_seq;
         self.cold_start_latency_ms = Some(elapsed_ms);
         self.layout.draft.reconcile(last_open_item.as_ref());
+        if self.app_locked {
+            self.ai_state.reset_for_lock_or_logout();
+        } else {
+            let is_vault = last_open_item_id
+                .as_deref()
+                .and_then(|id| self.is_item_id_vault_isolated(id).ok())
+                .unwrap_or(false);
+            self.ai_state
+                .prepare_active_item_context(last_open_item_id.as_deref(), is_vault);
+        }
 
         Ok(ColdStartSnapshot {
             last_open_item_id,
@@ -924,34 +982,59 @@ impl LinuxWorkspaceState {
         Ok(())
     }
 
+    fn invalidate_search_if_scope_changed(
+        &mut self,
+        prev_kind: Option<ItemKind>,
+        prev_folder_id: Option<&str>,
+    ) {
+        if self.filter.kind != prev_kind
+            || normalize_folder_id(self.filter.folder_id.as_deref())
+                != normalize_folder_id(prev_folder_id)
+        {
+            self.search_state.invalidate_scope();
+        }
+    }
+
     pub fn select_folder(&mut self, folder_id: Option<String>) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.folder_id = folder_id.clone();
         self.filter.tag_name = None;
         self.filter.pinned_only = false;
         self.layout.selected_folder_id = folder_id;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
     pub fn select_tag(&mut self, tag_name: Option<String>) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.tag_name = tag_name;
         self.filter.folder_id = None;
         self.filter.pinned_only = false;
         self.layout.selected_folder_id = None;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
     pub fn set_pinned_only(&mut self, pinned_only: bool) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.pinned_only = pinned_only;
         if pinned_only {
             self.filter.folder_id = None;
             self.filter.tag_name = None;
             self.layout.selected_folder_id = None;
         }
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
     pub fn set_kind_filter(&mut self, kind: Option<ItemKind>) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.kind = kind;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
@@ -991,6 +1074,7 @@ impl LinuxWorkspaceState {
         actor: &str,
     ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
         if self.layout.draft.selected_item_id.as_deref() == item_id {
+            self.graph_state.cancel_resolve();
             return match item_id {
                 Some(id) => self.get_item_snapshot(id),
                 None => Ok(None),
@@ -1007,11 +1091,14 @@ impl LinuxWorkspaceState {
             }
         }
 
+        self.graph_state.cancel_resolve();
+
         let Some(id) = item_id else {
             self.layout.draft.select_none();
             self.layout.reset_cursor_tracking();
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
+            self.ai_state.prepare_active_item_context(None, false);
             self.set_last_open_item_id(None)?;
             return Ok(None);
         };
@@ -1020,12 +1107,17 @@ impl LinuxWorkspaceState {
         self.layout.reset_cursor_tracking();
         self.layout.close_share_sheet();
         self.share_state.prepare_active_item_context(id, false);
-        if let Some(ref d) = detail
-            && (d.item.encryption_mode == EncryptionMode::E2eeV1
-                || self.is_vault_folder(d.item.folder_id.as_deref())?)
-        {
+        let is_vault = if let Some(ref d) = detail {
+            d.item.encryption_mode == EncryptionMode::E2eeV1
+                || self.is_vault_folder(d.item.folder_id.as_deref())?
+        } else {
+            self.is_item_id_vault_isolated(id)?
+        };
+        if is_vault {
             self.share_state.is_vault_blocked = true;
         }
+        self.ai_state
+            .prepare_active_item_context(Some(id), is_vault);
         let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
         if let Some(vmk) = vmk {
             let _ = self.restore_sealed_pending_draft(&vmk)?;
@@ -1225,6 +1317,7 @@ impl LinuxWorkspaceState {
         self.enqueue_item_upsert(&detail, None, ts)?;
         let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
         let view = self.to_item_view_detail(reloaded)?;
+        self.search_state.invalidate_results();
         self.reload_filtered_items()?;
         Ok(view)
     }
@@ -1385,6 +1478,7 @@ impl LinuxWorkspaceState {
         }
         self.enqueue_item_upsert(&updated, Some(existing.item.revision), ts)?;
         let view = self.to_item_view_detail(updated)?;
+        self.search_state.invalidate_results();
         self.reload_filtered_items()?;
         Ok(view)
     }
@@ -1507,6 +1601,7 @@ impl LinuxWorkspaceState {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
         }
+        self.search_state.invalidate_results();
         self.reload_filtered_items()
     }
 
@@ -1616,6 +1711,7 @@ impl LinuxWorkspaceState {
             )?;
             self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
             let view = self.to_item_view_detail(restored)?;
+            self.search_state.invalidate_results();
             self.reload_filtered_items()?;
             return Ok(view);
         }
@@ -1645,6 +1741,7 @@ impl LinuxWorkspaceState {
         }
         self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
         let view = self.to_item_view_detail(restored)?;
+        self.search_state.invalidate_results();
         self.reload_filtered_items()?;
         Ok(view)
     }
@@ -1839,6 +1936,7 @@ impl LinuxWorkspaceState {
         self.install_vault_index(Some(bundle.vmk))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         Ok(VaultSetupOutput {
             vault_kdf_salt: bundle.vault_kdf_salt,
             vault_key_check: bundle.vault_key_check,
@@ -1879,6 +1977,7 @@ impl LinuxWorkspaceState {
         }
         self.install_vault_index(Some(vmk.clone()))?;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
         {
@@ -1968,6 +2067,7 @@ impl LinuxWorkspaceState {
         self.install_vault_index(Some(new_bundle.vmk.clone()))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&new_bundle.vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
         {
@@ -2008,6 +2108,7 @@ impl LinuxWorkspaceState {
         }
         self.install_vault_index(Some(vmk.clone()))?;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
         {
@@ -2032,6 +2133,14 @@ impl LinuxWorkspaceState {
             }
         }
         self.vault_unlocked = false;
+        self.search_state.strip_vault_hits_on_lock();
+        self.graph_state.strip_vault_on_lock(&self.storage);
+        if let Some(active_id) = self.ai_state.active_item_id.clone()
+            && self.is_item_id_vault_isolated(&active_id).unwrap_or(false)
+        {
+            self.ai_state
+                .prepare_active_item_context(Some(&active_id), true);
+        }
         if sealed_draft {
             self.layout
                 .draft
@@ -2097,8 +2206,12 @@ impl LinuxWorkspaceState {
         }
         let _ = self.save_dirty_draft("owner");
         self.layout.close_share_sheet();
+        self.layout.close_graph_dialog();
         self.share_state.reset_for_item_change();
         self.token_state.reset_for_endpoint_or_logout();
+        self.search_state.reset_for_lock_or_logout();
+        self.graph_state.reset_for_lock_or_logout();
+        self.ai_state.reset_for_lock_or_logout();
         self.app_locked = true;
         Ok(())
     }
@@ -2229,8 +2342,12 @@ impl LinuxWorkspaceState {
         self.signed_in_username = None;
         self.is_signed_in = false;
         self.layout.close_share_sheet();
+        self.layout.close_graph_dialog();
         self.share_state.reset_for_item_change();
         self.token_state.reset_for_endpoint_or_logout();
+        self.search_state.reset_for_lock_or_logout();
+        self.graph_state.reset_for_lock_or_logout();
+        self.ai_state.reset_for_lock_or_logout();
         Ok(())
     }
 
@@ -2279,6 +2396,12 @@ impl LinuxWorkspaceState {
         {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
+        }
+        if endpoint_changed {
+            self.layout.close_graph_dialog();
+            self.search_state.reset_for_lock_or_logout();
+            self.graph_state.reset_for_lock_or_logout();
+            self.ai_state.reset_for_lock_or_logout();
         }
         if endpoint_changed
             || active_token_endpoint
@@ -2427,6 +2550,9 @@ impl LinuxWorkspaceState {
                 return Err(err.into());
             }
         };
+        if Self::pull_mutated_items_or_tags(&rep) || rep.entries_applied > 0 {
+            self.search_state.invalidate_results();
+        }
         self.reload_filtered_items()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
@@ -2489,8 +2615,12 @@ impl LinuxWorkspaceState {
         &mut self,
         outcome: Result<WatchRunOutcome, LinuxCoreError>,
     ) -> Result<WatchReport, LinuxCoreError> {
+        let prev_synced_seq = self.last_synced_seq;
         let res = outcome?;
         self.reload_filtered_items()?;
+        if res.report.last_synced_seq != prev_synced_seq || res.report.pulls_run > 0 {
+            self.search_state.invalidate_results();
+        }
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
@@ -2527,8 +2657,12 @@ impl LinuxWorkspaceState {
         &mut self,
         outcome: Result<SyncRunOutcome, LinuxCoreError>,
     ) -> Result<SyncReport, LinuxCoreError> {
+        let prev_synced_seq = self.last_synced_seq;
         let res = outcome?;
         self.reload_filtered_items()?;
+        if res.pulled_changes > 0 || self.last_synced_seq != prev_synced_seq {
+            self.search_state.invalidate_results();
+        }
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
@@ -3684,10 +3818,638 @@ impl LinuxWorkspaceState {
         }
     }
 
-    fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
-        rep.items_upserted > 0
-            || rep.items_deleted > 0
-            || rep.tags_upserted > 0
-            || rep.tags_deleted > 0
+    pub(crate) fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
+        delta_pull_mutated_items_or_tags(rep)
+    }
+
+    pub fn open_graph_dialog(&mut self) {
+        if !self.app_locked {
+            self.layout.open_graph_dialog();
+        }
+    }
+
+    pub fn close_graph_dialog(&mut self) {
+        self.layout.close_graph_dialog();
+    }
+
+    pub fn is_item_id_vault_isolated(&self, item_id: &str) -> Result<bool, LinuxCoreError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        if self.layout.draft.selected_item_id.as_deref() == Some(trimmed)
+            && self.layout.draft.is_encrypted
+        {
+            return Ok(true);
+        }
+        Ok(self.storage.is_item_vault_scoped(trimmed)?)
+    }
+
+    pub fn set_search_mode(&mut self, mode: SearchMode) {
+        self.search_state.mode = mode;
+    }
+
+    pub fn prepare_remote_search(
+        &self,
+        request: RemoteSearchRequest,
+    ) -> Result<RemoteSearchRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        if request.query.trim().is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "search query must not be empty".to_string(),
+            ));
+        }
+        if self.storage.is_vault_folder(request.folder_id.as_deref())? {
+            return Err(LinuxCoreError::Sync(SyncError::VaultForbidden(
+                "Privacy Vault folders cannot use remote search".to_string(),
+            )));
+        }
+        let engine = self.build_sync_engine()?;
+        Ok(RemoteSearchRunner {
+            engine,
+            storage: self.storage.clone(),
+            request,
+        })
+    }
+
+    pub fn remote_search(
+        &self,
+        request: &RemoteSearchRequest,
+    ) -> Result<RemoteSearchResponse, LinuxCoreError> {
+        let runner = self.prepare_remote_search(request.clone())?;
+        self.runtime.block_on(runner.run())
+    }
+
+    pub fn begin_search(
+        &mut self,
+        query: &str,
+        mode: SearchMode,
+        kind: Option<ItemKind>,
+        folder_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let endpoint = self.current_sync_endpoint();
+        let ticket = self.search_state.begin(SearchBeginParams {
+            query,
+            mode,
+            kind,
+            folder_id,
+            limit,
+            offset,
+            endpoint,
+        });
+        let force_local_reason = if mode != SearchMode::Local
+            && self.storage.is_vault_folder(ticket.folder_id.as_deref())?
+        {
+            Some("Privacy Vault folder selected — using Local FTS5 search.".to_string())
+        } else {
+            None
+        };
+        let engine = if mode == SearchMode::Local || force_local_reason.is_some() {
+            None
+        } else {
+            self.build_sync_engine().ok()
+        };
+        Ok(SearchRunner {
+            ticket,
+            engine,
+            storage: self.storage.clone(),
+            vault_index: self.vault_index.clone(),
+            force_local_reason,
+        })
+    }
+
+    pub fn finish_search(
+        &mut self,
+        ticket: &SearchTicket,
+        result: Result<SearchOutcome, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let endpoint = self.current_sync_endpoint();
+        let token = self.current_sync_token();
+        self.search_state.finish(
+            ticket,
+            result,
+            endpoint.as_deref(),
+            self.vault_unlocked,
+            token.as_deref(),
+        )
+    }
+
+    pub fn search_with_mode(
+        &mut self,
+        query: &str,
+        mode: SearchMode,
+        kind: Option<ItemKind>,
+        folder_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchOutcome, LinuxCoreError> {
+        let runner = self.begin_search(query, mode, kind, folder_id, limit, offset)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(outcome) => {
+                self.finish_search(&ticket, Ok(outcome.clone()));
+                Ok(outcome)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_search(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    pub fn query_graph(
+        &self,
+        folder_id: Option<&str>,
+        include_vault: bool,
+    ) -> Result<GraphSnapshot, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let normalized_folder = folder_id.map(str::trim).filter(|s| !s.is_empty());
+        if self.storage.is_vault_folder(normalized_folder)? && !self.vault_unlocked {
+            return Ok(GraphSnapshot::default());
+        }
+        let vmk = if include_vault && self.vault_unlocked {
+            self.vault_vmk.lock().expect("vmk lock").clone()
+        } else {
+            None
+        };
+        Ok(self
+            .storage
+            .query_graph_decrypted(normalized_folder, vmk.as_ref())?)
+    }
+
+    pub fn prepare_fetch_remote_graph(
+        &self,
+        folder_id: Option<&str>,
+    ) -> Result<RemoteGraphRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let normalized_folder = folder_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.storage.is_vault_folder(normalized_folder.as_deref())? {
+            return Err(LinuxCoreError::Sync(SyncError::VaultForbidden(
+                "Privacy Vault folders cannot use remote graph".to_string(),
+            )));
+        }
+        let engine = self.build_sync_engine()?;
+        Ok(RemoteGraphRunner {
+            engine,
+            storage: self.storage.clone(),
+            folder_id: normalized_folder,
+        })
+    }
+
+    pub fn fetch_remote_graph(
+        &self,
+        folder_id: Option<&str>,
+    ) -> Result<GraphSnapshot, LinuxCoreError> {
+        let runner = self.prepare_fetch_remote_graph(folder_id)?;
+        self.runtime.block_on(runner.run())
+    }
+
+    pub fn begin_graph_load(
+        &mut self,
+        folder_id: Option<&str>,
+        include_vault: bool,
+        prefer_remote: bool,
+    ) -> Result<GraphLoadRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let endpoint = self.current_sync_endpoint();
+        let effective_include_vault = if prefer_remote {
+            false
+        } else {
+            include_vault && self.vault_unlocked
+        };
+        let ticket = self.graph_state.begin_load(
+            folder_id,
+            effective_include_vault,
+            prefer_remote,
+            endpoint,
+        );
+        let is_vault_folder = self.storage.is_vault_folder(ticket.folder_id.as_deref())?;
+        let engine = if prefer_remote && !is_vault_folder {
+            self.build_sync_engine().ok()
+        } else {
+            None
+        };
+        Ok(GraphLoadRunner {
+            ticket,
+            engine,
+            storage: self.storage.clone(),
+            vault_vmk: self.vault_vmk.clone(),
+            is_vault_folder,
+            vault_unlocked_at_start: self.vault_unlocked,
+        })
+    }
+
+    pub fn finish_graph_load(
+        &mut self,
+        ticket: &GraphLoadTicket,
+        result: Result<GraphOutcome, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let endpoint = self.current_sync_endpoint();
+        let token = self.current_sync_token();
+        self.graph_state.finish_load(
+            ticket,
+            result,
+            endpoint.as_deref(),
+            self.vault_unlocked,
+            &self.storage,
+            token.as_deref(),
+        )
+    }
+
+    pub fn load_graph(
+        &mut self,
+        folder_id: Option<&str>,
+        include_vault: bool,
+        prefer_remote: bool,
+    ) -> Result<GraphSnapshot, LinuxCoreError> {
+        let runner = self.begin_graph_load(folder_id, include_vault, prefer_remote)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(outcome) => {
+                self.finish_graph_load(&ticket, Ok(outcome));
+                Ok(self.graph_state.snapshot.clone())
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_graph_load(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    pub fn cancel_graph_load(&mut self) {
+        self.graph_state.cancel_load();
+    }
+
+    pub fn clear_graph_error(&mut self) {
+        self.graph_state.error_message = None;
+    }
+
+    pub fn begin_resolve_graph_item(
+        &mut self,
+        item_id: &str,
+    ) -> Result<GraphResolveRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput("item_id must not be empty".to_string());
+            self.graph_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        if self.is_item_id_vault_isolated(trimmed)? && !self.vault_unlocked {
+            let err = LinuxCoreError::VaultLocked(
+                "Unlock the Privacy Vault to open this encrypted item.".to_string(),
+            );
+            self.graph_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        let needs_pull = self.get_item_snapshot(trimmed)?.is_none();
+        let endpoint = self.current_sync_endpoint();
+        let engine = if needs_pull {
+            match self.build_sync_engine() {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    self.graph_state.error_message = Some(err.to_string());
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let ticket = self
+            .graph_state
+            .begin_resolve(trimmed, needs_pull, endpoint);
+        Ok(GraphResolveRunner {
+            ticket,
+            engine,
+            sync_lock: Arc::clone(&self.sync_lock),
+            storage: self.storage.clone(),
+            vault_vmk: self.vault_vmk.clone(),
+            vault_index: self.vault_index.clone(),
+            vault_index_generation: self.vault_index_generation.clone(),
+        })
+    }
+
+    pub fn finish_resolve_graph_item(
+        &mut self,
+        ticket: &GraphResolveTicket,
+        result: Result<(), LinuxCoreError>,
+    ) -> Result<bool, LinuxCoreError> {
+        if self.app_locked {
+            return Ok(false);
+        }
+        let endpoint = self.current_sync_endpoint();
+        if !self
+            .graph_state
+            .is_resolve_ticket_current(ticket, endpoint.as_deref())
+        {
+            return Ok(false);
+        }
+        self.graph_state.resolving_item_id = None;
+
+        if let Err(err) = result {
+            let token = self.current_sync_token();
+            let redacted = sanitize_error(&err.to_string(), token.as_deref());
+            self.graph_state.error_message = Some(redacted);
+            return Err(err);
+        }
+
+        if self.is_item_id_vault_isolated(&ticket.item_id)? && !self.vault_unlocked {
+            let err = LinuxCoreError::VaultLocked(
+                "Unlock the Privacy Vault to open this encrypted item.".to_string(),
+            );
+            self.graph_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+
+        if self.get_item_snapshot(&ticket.item_id)?.is_none() {
+            let err = LinuxCoreError::NotFound(format!(
+                "Item {} was not found after syncing with the server.",
+                ticket.item_id
+            ));
+            self.graph_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+
+        if ticket.needs_pull {
+            self.search_state.invalidate_results();
+        }
+        self.reload_filtered_items()?;
+        if let Err(err) = self.select_item(Some(&ticket.item_id)) {
+            let token = self.current_sync_token();
+            self.graph_state.error_message =
+                Some(sanitize_error(&err.to_string(), token.as_deref()));
+            return Err(err);
+        }
+        self.graph_state.error_message = None;
+        Ok(true)
+    }
+
+    pub fn resolve_graph_item_sync(
+        &mut self,
+        item_id: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        let runner = self.begin_resolve_graph_item(item_id)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        let opened = self.finish_resolve_graph_item(&ticket, res)?;
+        if !opened {
+            return Err(LinuxCoreError::Conflict(
+                "item resolution was cancelled before completion".to_string(),
+            ));
+        }
+        self.get_item_snapshot(&ticket.item_id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item {} not found", ticket.item_id)))
+    }
+
+    pub fn cancel_graph_resolve(&mut self) {
+        self.graph_state.cancel_resolve();
+    }
+
+    pub fn prepare_get_ai_index_status(
+        &self,
+        item_id: &str,
+    ) -> Result<DirectAiStatusRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = self.ensure_item_not_vault_isolated(item_id)?;
+        let engine = self.build_sync_engine()?;
+        Ok(DirectAiStatusRunner {
+            engine,
+            item_id: trimmed,
+        })
+    }
+
+    pub fn get_ai_index_status(
+        &self,
+        item_id: &str,
+    ) -> Result<AiIndexStatusResponse, LinuxCoreError> {
+        let runner = self.prepare_get_ai_index_status(item_id)?;
+        self.runtime.block_on(runner.run())
+    }
+
+    pub fn prepare_trigger_ai_reindex(
+        &self,
+        item_id: &str,
+    ) -> Result<DirectAiReindexRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = self.ensure_item_not_vault_isolated(item_id)?;
+        let engine = self.build_sync_engine()?;
+        Ok(DirectAiReindexRunner {
+            engine,
+            item_id: trimmed,
+        })
+    }
+
+    pub fn trigger_ai_reindex(&self, item_id: &str) -> Result<AiReindexResponse, LinuxCoreError> {
+        let runner = self.prepare_trigger_ai_reindex(item_id)?;
+        self.runtime.block_on(runner.run())
+    }
+
+    pub fn begin_refresh_ai_status(
+        &mut self,
+        item_id: &str,
+    ) -> Result<AiStatusRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput("item_id must not be empty".to_string());
+            self.ai_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        if self.is_item_id_vault_isolated(trimmed)? {
+            self.ai_state
+                .prepare_active_item_context(Some(trimmed), true);
+            return Err(LinuxCoreError::Sync(SyncError::VaultForbidden(format!(
+                "Privacy Vault item {trimmed} is excluded from remote AI indexing"
+            ))));
+        }
+        let endpoint = self.current_sync_endpoint();
+        let engine = match self.build_sync_engine() {
+            Ok(engine) => Some(engine),
+            Err(err) => {
+                self.ai_state
+                    .prepare_active_item_context(Some(trimmed), false);
+                self.ai_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let ticket = self.ai_state.begin_status(trimmed, endpoint, false);
+        Ok(AiStatusRunner { ticket, engine })
+    }
+
+    pub fn finish_refresh_ai_status(
+        &mut self,
+        ticket: &AiStatusTicket,
+        result: Result<AiIndexStatusResponse, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let is_vault = self
+            .is_item_id_vault_isolated(&ticket.item_id)
+            .unwrap_or(true);
+        let endpoint = self.current_sync_endpoint();
+        let token = self.current_sync_token();
+        self.ai_state.finish_status(
+            ticket,
+            result,
+            endpoint.as_deref(),
+            is_vault,
+            token.as_deref(),
+        )
+    }
+
+    pub fn refresh_ai_status_sync(
+        &mut self,
+        item_id: &str,
+    ) -> Result<AiIndexStatusResponse, LinuxCoreError> {
+        let runner = self.begin_refresh_ai_status(item_id)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(status) => {
+                self.finish_refresh_ai_status(&ticket, Ok(status.clone()));
+                Ok(status)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_refresh_ai_status(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    pub fn begin_trigger_ai_reindex(
+        &mut self,
+        item_id: &str,
+    ) -> Result<AiReindexRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput("item_id must not be empty".to_string());
+            self.ai_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        if self.is_item_id_vault_isolated(trimmed)? {
+            self.ai_state
+                .prepare_active_item_context(Some(trimmed), true);
+            return Err(LinuxCoreError::Sync(SyncError::VaultForbidden(format!(
+                "Privacy Vault item {trimmed} is excluded from remote AI indexing"
+            ))));
+        }
+        let endpoint = self.current_sync_endpoint();
+        let engine = match self.build_sync_engine() {
+            Ok(engine) => Some(engine),
+            Err(err) => {
+                self.ai_state
+                    .prepare_active_item_context(Some(trimmed), false);
+                self.ai_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let ticket = self.ai_state.begin_reindex(trimmed, endpoint, false);
+        Ok(AiReindexRunner { ticket, engine })
+    }
+
+    pub fn finish_trigger_ai_reindex(
+        &mut self,
+        ticket: &AiReindexTicket,
+        result: Result<AiReindexResponse, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let is_vault = self
+            .is_item_id_vault_isolated(&ticket.item_id)
+            .unwrap_or(true);
+        let endpoint = self.current_sync_endpoint();
+        let token = self.current_sync_token();
+        self.ai_state.finish_reindex(
+            ticket,
+            result,
+            endpoint.as_deref(),
+            is_vault,
+            token.as_deref(),
+        )
+    }
+
+    pub fn trigger_ai_reindex_sync(
+        &mut self,
+        item_id: &str,
+    ) -> Result<AiReindexResponse, LinuxCoreError> {
+        let runner = self.begin_trigger_ai_reindex(item_id)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(resp) => {
+                self.finish_trigger_ai_reindex(&ticket, Ok(resp.clone()));
+                Ok(resp)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_trigger_ai_reindex(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    fn ensure_workspace_unlocked(&self) -> Result<(), LinuxCoreError> {
+        if self.app_locked {
+            return Err(LinuxCoreError::Auth(
+                "Workspace is locked. Enter your local PIN first.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_item_not_vault_isolated(&self, item_id: &str) -> Result<String, LinuxCoreError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "item_id must not be empty".to_string(),
+            ));
+        }
+        if self.is_item_id_vault_isolated(trimmed)? {
+            return Err(LinuxCoreError::Sync(SyncError::VaultForbidden(format!(
+                "Privacy Vault item {trimmed} is excluded from remote AI indexing"
+            ))));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn current_sync_endpoint(&self) -> Option<String> {
+        if let Some(cfg) = self.sync_config.lock().expect("sync config lock").as_ref() {
+            return EndpointValidator::normalize(&cfg.base_url).ok();
+        }
+        self.auth_endpoint_url
+            .as_deref()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok())
+    }
+
+    fn current_sync_token(&self) -> Option<String> {
+        if let Some(cfg) = self.sync_config.lock().expect("sync config lock").as_ref()
+            && let Some(ref tok) = cfg.bearer_token
+        {
+            return Some(tok.clone());
+        }
+        if self.is_signed_in {
+            return self.load_sync_token_from_keyring().ok().flatten();
+        }
+        None
     }
 }

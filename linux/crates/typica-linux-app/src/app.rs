@@ -11,23 +11,28 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_keymap::{CommandId, CommandInvocation, KeymapMode, VimMode};
 use typica_linux_core::{
-    AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
-    CreatePublicShareRequest, CreatedAuthTokenResponse, ImeAction, ImeCoordinator,
+    AiIndexState, AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
+    CreatePublicShareRequest, CreatedAuthTokenResponse, GraphLoadRunner, GraphLoadTicket,
+    GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction, ImeCoordinator,
     KEYRING_APPLICATION_ID, KeyController, KeyModifiers, LayoutMode, LinuxCoreError,
     LinuxItemCreate, LinuxWorkspaceState, PublicShareRecord, RevokeAuthTokenResponse,
-    RevokePublicShareResponse, SaveDraftOutcome, SecretKeyring, ShareCreateTicket,
+    RevokePublicShareResponse, SaveDraftOutcome, SearchMode, SecretKeyring, ShareCreateTicket,
     ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket,
-    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
+    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, WorkspaceSearchHit,
 };
-use typica_model::ItemKind;
+use typica_model::{AiIndexStatus, EncryptionMode, ItemKind};
 
 use crate::auth_dialog::{
     SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
     present_auth_security_dialog,
 };
 use crate::editor::MarkdownLiveDecorator;
+use crate::knowledge_graph::{
+    GraphDialogSnapshot, GraphFolderChoice, GraphUiContext, KnowledgeGraphHandle,
+    present_knowledge_graph_dialog,
+};
 use crate::libsecret_keyring::LibsecretKeyring;
-use crate::palette::present_command_palette;
+use crate::palette::{PaletteSelection, present_command_palette};
 use crate::quick_capture::present_quick_capture;
 use crate::share_dialog::{
     ShareDialogSnapshot, ShareUiContext, build_share_row_snapshots, present_share_dialog,
@@ -105,6 +110,9 @@ struct AppContext {
     inner_split: adw::NavigationSplitView,
     sidebar_list: gtk4::ListBox,
     item_list: gtk4::ListBox,
+    search_entry: gtk4::SearchEntry,
+    search_mode_dropdown: gtk4::DropDown,
+    search_notice_label: gtk4::Label,
     status_label: gtk4::Label,
     title_entry: gtk4::Entry,
     editor_view: gtk4::TextView,
@@ -114,11 +122,183 @@ struct AppContext {
     security_badge: gtk4::Label,
     inspector_box: gtk4::Box,
     inspector_meta_label: gtk4::Label,
+    ai_section_box: gtk4::Box,
+    ai_status_badge: gtk4::Label,
+    ai_detail_label: gtk4::Label,
+    ai_buttons_box: gtk4::Box,
+    ai_refresh_btn: gtk4::Button,
+    ai_reindex_btn: gtk4::Button,
+    graph_btn: gtk4::Button,
     share_btn: gtk4::Button,
     watch_btn: gtk4::Button,
+    active_graph_dialog: Option<KnowledgeGraphHandle>,
     watch_in_flight: bool,
     sync_in_flight: bool,
     sync_programmatic_edit: Rc<Cell<bool>>,
+}
+
+fn truncate_snippet(raw: &str, max_chars: usize) -> String {
+    let normalized: String = raw.split_whitespace().collect::<Vec<&str>>().join(" ");
+    if normalized.chars().count() <= max_chars || max_chars <= 1 {
+        return normalized;
+    }
+    let mut out: String = normalized.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn format_search_hit_badges(hit: &WorkspaceSearchHit) -> String {
+    let mut parts = Vec::new();
+    if let Some(rank) = hit.rank_badge() {
+        parts.push(rank);
+    }
+    if hit.is_remote {
+        parts.push("Remote".to_string());
+    }
+    if hit.is_vault {
+        parts.push("Vault".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn format_ai_status_label(ai_state: &AiIndexState, sync_configured: bool) -> &'static str {
+    if ai_state.is_vault_blocked {
+        "Vault Isolated"
+    } else if ai_state.is_reindexing {
+        "Reindexing..."
+    } else if ai_state.is_loading_status {
+        "Checking..."
+    } else if let Some(ref status) = ai_state.status {
+        match status.ai_index_status {
+            AiIndexStatus::Indexed => "Indexed",
+            AiIndexStatus::Pending => "Pending",
+            AiIndexStatus::Failed => "Failed",
+            AiIndexStatus::Disabled => "Disabled",
+        }
+    } else if !sync_configured {
+        "Offline"
+    } else {
+        "Unknown"
+    }
+}
+
+fn format_ai_detail(ai_state: &AiIndexState, sync_configured: bool) -> (Option<String>, bool) {
+    if ai_state.is_vault_blocked {
+        return (
+            Some("AI indexing is disabled for Privacy Vault (e2ee_v1) items.".to_string()),
+            false,
+        );
+    }
+    if let Some(ref err) = ai_state.error_message {
+        return (Some(err.clone()), true);
+    }
+    if let Some(ref msg) = ai_state.status_message {
+        return (Some(msg.clone()), false);
+    }
+    if let Some(reason) = ai_state
+        .status
+        .as_ref()
+        .and_then(|s| s.policy_reason.as_ref())
+        .filter(|r| !r.trim().is_empty())
+    {
+        return (Some(reason.clone()), false);
+    }
+    if !sync_configured {
+        return (
+            Some("Connect sync in Security settings to inspect remote AI indexing.".to_string()),
+            false,
+        );
+    }
+    (None, false)
+}
+
+impl GraphUiContext for AppContext {
+    fn snapshot_graph(&self) -> GraphDialogSnapshot {
+        let folders = self
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| GraphFolderChoice {
+                id: Some(f.id.clone()),
+                label: if f.is_vault {
+                    format!("Vault: {}", f.name)
+                } else {
+                    format!("Folder: {}", f.name)
+                },
+                is_vault: f.is_vault,
+            })
+            .collect();
+        let g = self.workspace.graph_state();
+        GraphDialogSnapshot {
+            is_app_locked: self.workspace.is_app_locked(),
+            vault_unlocked: self.workspace.is_vault_unlocked(),
+            is_signed_in_or_configured: self.workspace.is_signed_in()
+                || self.workspace.is_sync_configured(),
+            folders,
+            is_loading: g.is_loading,
+            resolving_item_id: g.resolving_item_id.clone(),
+            snapshot: g.snapshot.clone(),
+            is_remote: g.is_remote,
+            includes_vault: g.includes_vault,
+            degraded_fallback: g.degraded_fallback,
+            notice: g.notice.clone(),
+            error_message: g.error_message.clone(),
+        }
+    }
+
+    fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.workspace.tokio_handle()
+    }
+
+    fn begin_graph_load(
+        &mut self,
+        folder_id: Option<&str>,
+        include_vault: bool,
+        prefer_remote: bool,
+    ) -> Result<GraphLoadRunner, LinuxCoreError> {
+        self.workspace
+            .begin_graph_load(folder_id, include_vault, prefer_remote)
+    }
+
+    fn finish_graph_load(
+        &mut self,
+        ticket: &GraphLoadTicket,
+        result: Result<GraphOutcome, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_graph_load(ticket, result)
+    }
+
+    fn cancel_graph_load(&mut self) {
+        self.workspace.cancel_graph_load();
+    }
+
+    fn begin_resolve_graph_item(
+        &mut self,
+        item_id: &str,
+    ) -> Result<GraphResolveRunner, LinuxCoreError> {
+        self.workspace.begin_resolve_graph_item(item_id)
+    }
+
+    fn finish_resolve_graph_item(
+        &mut self,
+        ticket: &GraphResolveTicket,
+        result: Result<(), LinuxCoreError>,
+    ) -> Result<bool, LinuxCoreError> {
+        self.workspace.finish_resolve_graph_item(ticket, result)
+    }
+
+    fn cancel_graph_resolve(&mut self) {
+        self.workspace.cancel_graph_resolve();
+    }
+
+    fn clear_graph_error(&mut self) {
+        self.workspace.clear_graph_error();
+    }
+
+    fn close_graph_dialog_state(&mut self) {
+        self.workspace.close_graph_dialog();
+        self.active_graph_dialog = None;
+    }
 }
 
 impl ShareUiContext for AppContext {
@@ -258,16 +438,23 @@ impl SecurityUiContext for AppContext {
 
     fn lock_app(&mut self) -> Result<(), String> {
         self.workspace.lock_app().map_err(|e| e.to_string())?;
+        self.close_knowledge_graph_dialog();
         clear_list_box(&self.item_list);
         {
             let _edit_guard = ProgrammaticEditGuard::new(self.sync_programmatic_edit.clone());
+            self.search_entry.set_text("");
+            self.search_entry.set_sensitive(false);
+            self.search_mode_dropdown.set_sensitive(false);
+            self.search_notice_label.set_visible(false);
             self.title_entry.set_text("");
             self.editor_buffer.set_text("");
             self.title_entry.set_sensitive(false);
             self.editor_view.set_editable(false);
+            self.graph_btn.set_sensitive(false);
             self.share_btn.set_sensitive(false);
             self.watch_btn.set_sensitive(false);
         }
+        self.refresh_inspector();
         self.viewer_pane.load_item(None, "", None);
         self.sync_lock_gate_view();
         Ok(())
@@ -305,7 +492,9 @@ impl SecurityUiContext for AppContext {
     }
 
     fn lock_vault(&mut self) -> Result<(), String> {
-        self.workspace.lock_vault().map_err(|e| e.to_string())
+        self.workspace.lock_vault().map_err(|e| e.to_string())?;
+        self.close_knowledge_graph_dialog();
+        Ok(())
     }
 
     fn recover_vault(&mut self, recovery: &str, new_pass: &str) -> Result<String, String> {
@@ -455,6 +644,7 @@ impl AppContext {
         let sections = [
             ("all", "All Items"),
             ("pinned", "Pinned"),
+            ("graph", "Knowledge Graph..."),
             ("studio", "Open Theme Studio..."),
             ("security", "Auth, Tokens & Vault..."),
             ("theme:light", "Theme: Light"),
@@ -512,31 +702,116 @@ impl AppContext {
         }
     }
 
+    fn refresh_search_notice(&self) {
+        let state = self.workspace.search_state();
+        let active_q = self.search_entry.text();
+        if active_q.trim().is_empty() {
+            self.search_notice_label
+                .remove_css_class("typica-status-error");
+            self.search_notice_label.set_text("");
+            self.search_notice_label.set_visible(false);
+            return;
+        }
+        if let Some(ref err) = state.error_message {
+            self.search_notice_label
+                .add_css_class("typica-status-error");
+            self.search_notice_label.set_text(err);
+            self.search_notice_label.set_visible(true);
+        } else if state.is_searching {
+            self.search_notice_label
+                .remove_css_class("typica-status-error");
+            self.search_notice_label
+                .set_text(&format!("Searching {}...", state.mode.label()));
+            self.search_notice_label.set_visible(true);
+        } else if let Some(ref notice) = state.notice {
+            self.search_notice_label
+                .remove_css_class("typica-status-error");
+            self.search_notice_label.set_text(notice);
+            self.search_notice_label.set_visible(true);
+        } else {
+            self.search_notice_label
+                .remove_css_class("typica-status-error");
+            self.search_notice_label.set_text("");
+            self.search_notice_label.set_visible(false);
+        }
+    }
+
+    fn append_search_hit_row(&self, hit: &WorkspaceSearchHit, selected_id: Option<&str>) {
+        let row = gtk4::ListBoxRow::new();
+        row.set_widget_name(&hit.item_id);
+
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        col.add_css_class("typica-item-row");
+        if selected_id == Some(hit.item_id.as_str()) {
+            col.add_css_class("typica-item-row-selected");
+        }
+
+        let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let title_lbl = gtk4::Label::new(Some(if hit.title.trim().is_empty() {
+            "Untitled"
+        } else {
+            hit.title.as_str()
+        }));
+        title_lbl.set_halign(gtk4::Align::Start);
+        title_lbl.set_hexpand(true);
+        top_row.append(&title_lbl);
+
+        let badge_text = format_search_hit_badges(hit);
+        if !badge_text.is_empty() {
+            let badge = gtk4::Label::new(Some(&badge_text));
+            badge.add_css_class("typica-vim-badge");
+            badge.add_css_class("dim-label");
+            top_row.append(&badge);
+        }
+        col.append(&top_row);
+
+        let snippet = truncate_snippet(&hit.snippet, 80);
+        if !snippet.is_empty() {
+            let snippet_lbl = gtk4::Label::new(Some(&snippet));
+            snippet_lbl.set_halign(gtk4::Align::Start);
+            snippet_lbl.set_wrap(true);
+            snippet_lbl.add_css_class("dim-label");
+            col.append(&snippet_lbl);
+        }
+
+        row.set_child(Some(&col));
+        self.item_list.append(&row);
+        if selected_id == Some(hit.item_id.as_str()) {
+            self.item_list.select_row(Some(&row));
+        }
+    }
+
     fn refresh_item_list(&self, search_query: Option<&str>) {
         clear_list_box(&self.item_list);
         let selected_id = self.workspace.layout().draft.selected_item_id.as_deref();
+        let effective_query = match search_query {
+            Some(q) => q.to_string(),
+            None => self.search_entry.text().to_string(),
+        };
+        let q = effective_query.trim();
 
-        if let Some(q) = search_query.map(str::trim).filter(|s| !s.is_empty())
-            && let Ok(hits) = self.workspace.search(q, None, None, 100, 0)
-        {
-            for hit in hits {
-                let row = gtk4::ListBoxRow::new();
-                row.set_widget_name(&hit.item_id);
-                let title_lbl = gtk4::Label::new(Some(&hit.title));
-                title_lbl.set_halign(gtk4::Align::Start);
-                title_lbl.add_css_class("typica-item-row");
-                if selected_id == Some(hit.item_id.as_str()) {
-                    title_lbl.add_css_class("typica-item-row-selected");
+        if !q.is_empty() {
+            let state = self.workspace.search_state();
+            let filter = self.workspace.filter();
+            if state.matches_active_results(q, filter.kind, filter.folder_id.as_deref()) {
+                for hit in &state.hits {
+                    self.append_search_hit_row(hit, selected_id);
                 }
-                row.set_child(Some(&title_lbl));
-                self.item_list.append(&row);
-                if selected_id == Some(hit.item_id.as_str()) {
-                    self.item_list.select_row(Some(&row));
+            } else if let Ok(local_hits) =
+                self.workspace
+                    .search(q, filter.kind, filter.folder_id.as_deref(), 100, 0)
+            {
+                for hit in local_hits {
+                    let is_vault = hit.encryption_mode == EncryptionMode::E2eeV1;
+                    let wrapped = WorkspaceSearchHit::from_local(hit, is_vault);
+                    self.append_search_hit_row(&wrapped, selected_id);
                 }
             }
+            self.refresh_search_notice();
             return;
         }
 
+        self.refresh_search_notice();
         for item in self.workspace.items() {
             let row = gtk4::ListBoxRow::new();
             row.set_widget_name(&item.id);
@@ -589,6 +864,8 @@ impl AppContext {
             detail,
             cached_blob,
             active_theme,
+            search_entry,
+            search_mode_dropdown,
             title_entry,
             editor_buffer,
             editor_view,
@@ -596,9 +873,11 @@ impl AppContext {
             decorator,
             viewer_pane,
             window_width,
+            graph_btn,
             share_btn,
             watch_btn,
             watch_in_flight,
+            should_fetch_ai,
         ) = {
             let guard = ctx.borrow();
             guard.refresh_inspector();
@@ -624,6 +903,15 @@ impl AppContext {
             } else {
                 guard.window.default_width()
             };
+            let ai_state = guard.workspace.ai_state();
+            let should_fetch_ai = !app_locked
+                && guard.workspace.layout().is_inspector_open
+                && guard.workspace.layout().draft.selected_item_id.is_some()
+                && !ai_state.is_vault_blocked
+                && !ai_state.is_loading_status
+                && ai_state.status.is_none()
+                && ai_state.error_message.is_none()
+                && (guard.workspace.is_signed_in() || guard.workspace.is_sync_configured());
             (
                 app_locked,
                 if app_locked {
@@ -641,6 +929,8 @@ impl AppContext {
                 detail,
                 cached_blob,
                 guard.workspace.active_theme().clone(),
+                guard.search_entry.clone(),
+                guard.search_mode_dropdown.clone(),
                 guard.title_entry.clone(),
                 guard.editor_buffer.clone(),
                 guard.editor_view.clone(),
@@ -648,16 +938,21 @@ impl AppContext {
                 guard.decorator.clone(),
                 guard.viewer_pane.clone(),
                 width,
+                guard.graph_btn.clone(),
                 guard.share_btn.clone(),
                 guard.watch_btn.clone(),
                 guard.watch_in_flight,
+                should_fetch_ai,
             )
         };
         let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
+        search_entry.set_sensitive(!app_locked);
+        search_mode_dropdown.set_sensitive(!app_locked);
         title_entry.set_text(&title);
         editor_buffer.set_text(&content);
         title_entry.set_sensitive(has_item && !locked);
         editor_view.set_editable(has_item && !locked);
+        graph_btn.set_sensitive(!app_locked);
         share_btn.set_sensitive(has_item);
         watch_btn.set_sensitive(!app_locked && !watch_in_flight);
         if app_locked {
@@ -678,6 +973,9 @@ impl AppContext {
             }
         }
         viewer_pane.load_item(detail.as_ref(), &content, cached_blob.as_deref());
+        if should_fetch_ai {
+            Self::trigger_ai_status_refresh(ctx);
+        }
     }
 
     fn refresh_inspector(&self) {
@@ -685,6 +983,7 @@ impl AppContext {
             .set_visible(self.workspace.layout().is_inspector_open);
         let Some(item_id) = self.workspace.layout().draft.selected_item_id.as_deref() else {
             self.inspector_meta_label.set_text("No item selected");
+            self.ai_section_box.set_visible(false);
             return;
         };
         if let Ok(Some(detail)) = self.workspace.get_item_snapshot(item_id) {
@@ -703,6 +1002,43 @@ impl AppContext {
                 detail.outgoing_links.len()
             );
             self.inspector_meta_label.set_text(&summary);
+        }
+
+        self.ai_section_box.set_visible(true);
+        let sync_ready = self.workspace.is_signed_in() || self.workspace.is_sync_configured();
+        let ai_state = self.workspace.ai_state();
+        self.ai_status_badge
+            .set_text(format_ai_status_label(ai_state, sync_ready));
+        let (detail_opt, is_err) = format_ai_detail(ai_state, sync_ready);
+        if is_err {
+            self.ai_detail_label.add_css_class("typica-status-error");
+        } else {
+            self.ai_detail_label.remove_css_class("typica-status-error");
+        }
+        if let Some(detail_text) = detail_opt {
+            self.ai_detail_label.set_text(&detail_text);
+            self.ai_detail_label.set_visible(true);
+        } else {
+            self.ai_detail_label.set_text("");
+            self.ai_detail_label.set_visible(false);
+        }
+
+        if ai_state.is_vault_blocked {
+            self.ai_buttons_box.set_visible(false);
+            self.ai_refresh_btn.set_sensitive(false);
+            self.ai_reindex_btn.set_sensitive(false);
+        } else {
+            self.ai_buttons_box.set_visible(true);
+            let can_query = sync_ready && !self.workspace.is_app_locked();
+            self.ai_refresh_btn
+                .set_sensitive(can_query && !ai_state.is_loading_status);
+            self.ai_reindex_btn
+                .set_sensitive(can_query && !ai_state.is_reindexing);
+            self.ai_reindex_btn.set_label(if ai_state.is_reindexing {
+                "Reindexing..."
+            } else {
+                "Reindex AI"
+            });
         }
     }
 
@@ -819,6 +1155,42 @@ impl AppContext {
         );
     }
 
+    fn should_rerun_active_search(&self) -> bool {
+        if self.workspace.is_app_locked() {
+            return false;
+        }
+        let q = self.search_entry.text();
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let filter = self.workspace.filter();
+        let state = self.workspace.search_state();
+        !state.is_searching
+            && !state.matches_active_results(trimmed, filter.kind, filter.folder_id.as_deref())
+    }
+
+    fn refresh_item_list_and_rerun_search_if_stale(ctx: &Rc<RefCell<Self>>) {
+        let should_rerun = {
+            let guard = ctx.borrow();
+            guard.refresh_item_list(None);
+            guard.should_rerun_active_search()
+        };
+        if should_rerun {
+            Self::trigger_search(ctx);
+        }
+    }
+
+    fn close_knowledge_graph_dialog(&mut self) {
+        self.workspace.cancel_graph_load();
+        self.workspace.cancel_graph_resolve();
+        self.workspace.clear_graph_error();
+        self.workspace.close_graph_dialog();
+        if let Some(handle) = self.active_graph_dialog.take() {
+            handle.close_and_clear();
+        }
+    }
+
     fn open_security_dialog(ctx: &Rc<RefCell<Self>>) {
         let parent = ctx.borrow().window.clone();
         let ctx_refresh = ctx.clone();
@@ -829,10 +1201,10 @@ impl AppContext {
                 {
                     let guard = ctx_refresh.borrow();
                     guard.refresh_sidebar();
-                    guard.refresh_item_list(None);
                     guard.update_security_badge();
                     guard.sync_lock_gate_view();
                 }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
                 Self::sync_editor_from_draft(&ctx_refresh);
             }),
         );
@@ -856,14 +1228,226 @@ impl AppContext {
             &parent,
             ctx.clone(),
             Rc::new(move || {
-                {
-                    let guard = ctx_refresh.borrow();
-                    guard.refresh_item_list(None);
-                    guard.refresh_inspector();
-                }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
+                ctx_refresh.borrow().refresh_inspector();
                 Self::sync_editor_from_draft(&ctx_refresh);
             }),
         );
+    }
+
+    fn open_knowledge_graph(ctx: &Rc<RefCell<Self>>) {
+        let parent = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            guard.close_knowledge_graph_dialog();
+            guard.workspace.open_graph_dialog();
+            guard.window.clone()
+        };
+        let ctx_refresh = ctx.clone();
+        let handle = present_knowledge_graph_dialog(
+            &parent,
+            ctx.clone(),
+            Rc::new(move || {
+                {
+                    let guard = ctx_refresh.borrow();
+                    guard.refresh_sidebar();
+                    guard.update_security_badge();
+                }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
+                Self::sync_editor_from_draft(&ctx_refresh);
+            }),
+        );
+        ctx.borrow_mut().active_graph_dialog = Some(handle);
+    }
+
+    fn trigger_search(ctx: &Rc<RefCell<Self>>) {
+        let sync_opt = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let query = guard.search_entry.text().to_string();
+            let mode = SearchMode::from_index(guard.search_mode_dropdown.selected() as usize);
+            guard.workspace.set_search_mode(mode);
+            let kind = guard.workspace.filter().kind;
+            let folder_id = guard.workspace.filter().folder_id.clone();
+
+            if query.trim().is_empty() || mode == SearchMode::Local {
+                let _ = guard.workspace.search_with_mode(
+                    &query,
+                    mode,
+                    kind,
+                    folder_id.as_deref(),
+                    100,
+                    0,
+                );
+                guard.refresh_item_list(Some(&query));
+                return;
+            }
+
+            let runner =
+                match guard
+                    .workspace
+                    .begin_search(&query, mode, kind, folder_id.as_deref(), 100, 0)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        guard.set_error_status(&format!("Search failed: {err}"));
+                        guard.refresh_search_notice();
+                        return;
+                    }
+                };
+            guard.refresh_search_notice();
+            (runner, guard.workspace.tokio_handle())
+        };
+        let (runner, handle) = sync_opt;
+        let ticket = runner.ticket().clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = runner.run().await;
+            let _ = tx.send((ticket, res));
+        });
+        let ctx_done = ctx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok((ticket, res)) = rx.await
+                && let Ok(mut guard) = ctx_done.try_borrow_mut()
+                && guard.workspace.finish_search(&ticket, res)
+            {
+                let active_q = guard.search_entry.text().to_string();
+                guard.refresh_item_list(Some(&active_q));
+            }
+        });
+    }
+
+    fn resolve_and_open_remote_item(ctx: &Rc<RefCell<Self>>, item_id: &str) {
+        let (runner, handle) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            match guard.workspace.begin_resolve_graph_item(item_id) {
+                Ok(r) => {
+                    guard.set_info_status("Fetching remote item...");
+                    (r, guard.workspace.tokio_handle())
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Could not open remote item: {err}"));
+                    return;
+                }
+            }
+        };
+        let ticket = runner.ticket().clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = runner.run().await;
+            let _ = tx.send((ticket, res));
+        });
+        let ctx_done = ctx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let Ok((ticket, res)) = rx.await else {
+                return;
+            };
+            let opened = {
+                let Ok(mut guard) = ctx_done.try_borrow_mut() else {
+                    return;
+                };
+                match guard.workspace.finish_resolve_graph_item(&ticket, res) {
+                    Ok(true) => {
+                        guard.clear_status();
+                        guard.refresh_sidebar();
+                        guard.refresh_item_list(None);
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(err) => {
+                        guard.set_error_status(&format!("Could not open remote item: {err}"));
+                        false
+                    }
+                }
+            };
+            if opened {
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_done);
+                Self::sync_editor_from_draft(&ctx_done);
+            }
+        });
+    }
+
+    fn trigger_ai_status_refresh(ctx: &Rc<RefCell<Self>>) {
+        let (runner, handle) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
+                return;
+            };
+            let runner = match guard.workspace.begin_refresh_ai_status(&item_id) {
+                Ok(r) => {
+                    guard.refresh_inspector();
+                    r
+                }
+                Err(_) => {
+                    guard.refresh_inspector();
+                    return;
+                }
+            };
+            (runner, guard.workspace.tokio_handle())
+        };
+        let ticket = runner.ticket().clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = runner.run().await;
+            let _ = tx.send((ticket, res));
+        });
+        let ctx_done = ctx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok((ticket, res)) = rx.await
+                && let Ok(mut guard) = ctx_done.try_borrow_mut()
+                && guard.workspace.finish_refresh_ai_status(&ticket, res)
+            {
+                guard.refresh_inspector();
+            }
+        });
+    }
+
+    fn trigger_ai_reindex(ctx: &Rc<RefCell<Self>>) {
+        let (runner, handle) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
+                return;
+            };
+            let runner = match guard.workspace.begin_trigger_ai_reindex(&item_id) {
+                Ok(r) => {
+                    guard.refresh_inspector();
+                    r
+                }
+                Err(_) => {
+                    guard.refresh_inspector();
+                    return;
+                }
+            };
+            (runner, guard.workspace.tokio_handle())
+        };
+        let ticket = runner.ticket().clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = runner.run().await;
+            let _ = tx.send((ticket, res));
+        });
+        let ctx_done = ctx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok((ticket, res)) = rx.await
+                && let Ok(mut guard) = ctx_done.try_borrow_mut()
+                && guard.workspace.finish_trigger_ai_reindex(&ticket, res)
+            {
+                guard.refresh_inspector();
+            }
+        });
     }
 
     fn trigger_watch_sync(ctx: &Rc<RefCell<Self>>) {
@@ -920,6 +1504,9 @@ impl AppContext {
                         guard.refresh_item_list(None);
                     }
                 }
+                if ctx_done.borrow().should_rerun_active_search() {
+                    Self::trigger_search(&ctx_done);
+                }
                 Self::sync_editor_from_draft(&ctx_done);
             }
         });
@@ -967,6 +1554,9 @@ impl AppContext {
                         guard.refresh_item_list(None);
                     }
                 }
+                if ctx_done.borrow().should_rerun_active_search() {
+                    Self::trigger_search(&ctx_done);
+                }
                 Self::sync_editor_from_draft(&ctx_done);
             }
         });
@@ -1002,7 +1592,10 @@ impl AppContext {
                 let ctx_weak = Rc::downgrade(ctx);
                 present_command_palette(&parent, move |selected| {
                     if let Some(ctx_rc) = ctx_weak.upgrade() {
-                        Self::dispatch_command(&ctx_rc, selected);
+                        match selected {
+                            PaletteSelection::Command(cmd) => Self::dispatch_command(&ctx_rc, cmd),
+                            PaletteSelection::GraphOpen => Self::open_knowledge_graph(&ctx_rc),
+                        }
                     }
                 });
                 true
@@ -1023,9 +1616,19 @@ impl AppContext {
                 true
             }
             CommandId::NavToggleInspector => {
-                let mut guard = ctx.borrow_mut();
-                guard.workspace.layout_mut().toggle_inspector();
-                guard.refresh_inspector();
+                let should_refresh_ai = {
+                    let mut guard = ctx.borrow_mut();
+                    guard.workspace.layout_mut().toggle_inspector();
+                    guard.refresh_inspector();
+                    !guard.workspace.is_app_locked()
+                        && guard.workspace.layout().is_inspector_open
+                        && guard.workspace.layout().draft.selected_item_id.is_some()
+                        && !guard.workspace.ai_state().is_vault_blocked
+                        && (guard.workspace.is_signed_in() || guard.workspace.is_sync_configured())
+                };
+                if should_refresh_ai {
+                    Self::trigger_ai_status_refresh(ctx);
+                }
                 true
             }
             CommandId::ItemNew => {
@@ -1071,28 +1674,36 @@ impl AppContext {
                         if should_sync_editor {
                             Self::sync_editor_from_draft(&ctx_rc);
                         }
+                        if ctx_rc.borrow().should_rerun_active_search() {
+                            Self::trigger_search(&ctx_rc);
+                        }
                     }
                 });
                 true
             }
             CommandId::ItemSave | CommandId::EmacsSaveBuffer => {
-                let mut guard = ctx.borrow_mut();
-                match guard.workspace.save_dirty_draft("owner") {
-                    Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {
-                        guard.clear_status();
+                {
+                    let mut guard = ctx.borrow_mut();
+                    match guard.workspace.save_dirty_draft("owner") {
+                        Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {
+                            guard.clear_status();
+                        }
+                        Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
+                            guard.set_error_status(&format!(
+                                "Save conflict on item {} (incoming rev {})",
+                                conflict.item_id, conflict.incoming_revision
+                            ));
+                        }
+                        Err(err) => {
+                            guard.set_error_status(&format!("Failed to save draft: {err}"));
+                        }
                     }
-                    Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
-                        guard.set_error_status(&format!(
-                            "Save conflict on item {} (incoming rev {})",
-                            conflict.item_id, conflict.incoming_revision
-                        ));
-                    }
-                    Err(err) => {
-                        guard.set_error_status(&format!("Failed to save draft: {err}"));
-                    }
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
                 }
-                guard.refresh_item_list(None);
-                guard.refresh_inspector();
+                if ctx.borrow().should_rerun_active_search() {
+                    Self::trigger_search(ctx);
+                }
                 true
             }
             CommandId::ItemShare => {
@@ -1107,11 +1718,14 @@ impl AppContext {
                 {
                     let mut guard = ctx.borrow_mut();
                     match guard.workspace.lock_vault() {
-                        Ok(()) => guard.clear_status(),
+                        Ok(()) => {
+                            guard.close_knowledge_graph_dialog();
+                            guard.clear_status();
+                        }
                         Err(err) => guard.set_error_status(&format!("Lock vault failed: {err}")),
                     }
-                    guard.refresh_item_list(None);
                 }
+                Self::refresh_item_list_and_rerun_search_if_stale(ctx);
                 Self::sync_editor_from_draft(ctx);
                 true
             }
@@ -1119,6 +1733,7 @@ impl AppContext {
                 match inv.text_arg.as_deref().map(str::trim) {
                     Some("w" | "write") => Self::dispatch_command(ctx, CommandId::ItemSave),
                     Some("lock") => Self::dispatch_command(ctx, CommandId::AppLockVault),
+                    Some("graph") => Self::open_knowledge_graph(ctx),
                     Some("share") => Self::open_share_dialog(ctx),
                     Some("watch") => Self::trigger_watch_sync(ctx),
                     Some("theme") => Self::open_theme_studio(ctx),
@@ -1574,6 +2189,19 @@ pub fn build_application() -> adw::Application {
 
         let search_entry = gtk4::SearchEntry::new();
         search_entry.set_placeholder_text(Some("Search notes..."));
+        let search_mode_labels: Vec<&str> = SearchMode::all().iter().map(|m| m.label()).collect();
+        let search_mode_dropdown = gtk4::DropDown::from_strings(&search_mode_labels);
+        search_mode_dropdown.set_hexpand(true);
+        let search_mode_label = gtk4::Label::new(Some("Mode"));
+        search_mode_label.add_css_class("dim-label");
+        let search_mode_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        search_mode_row.append(&search_mode_label);
+        search_mode_row.append(&search_mode_dropdown);
+        let search_notice_label = gtk4::Label::new(None);
+        search_notice_label.set_halign(gtk4::Align::Start);
+        search_notice_label.set_wrap(true);
+        search_notice_label.add_css_class("typica-status-banner");
+        search_notice_label.set_visible(false);
         let item_list = gtk4::ListBox::new();
         item_list.add_css_class("typica-item-list");
         let item_scroller = gtk4::ScrolledWindow::builder()
@@ -1587,6 +2215,8 @@ pub fn build_application() -> adw::Application {
         item_list_box.set_margin_start(6);
         item_list_box.set_margin_end(6);
         item_list_box.append(&search_entry);
+        item_list_box.append(&search_mode_row);
+        item_list_box.append(&search_notice_label);
         item_list_box.append(&item_scroller);
 
         let new_note_btn = gtk4::Button::with_label("New");
@@ -1600,6 +2230,7 @@ pub fn build_application() -> adw::Application {
         let palette_btn = gtk4::Button::with_label("Commands");
         let theme_btn = gtk4::Button::with_label("Theme Studio");
         let security_btn = gtk4::Button::with_label("Security");
+        let graph_btn = gtk4::Button::with_label("Graph");
         let watch_btn = gtk4::Button::with_label("Watch");
         let share_btn = gtk4::Button::with_label("Share");
         let save_btn = gtk4::Button::with_label("Save");
@@ -1616,6 +2247,7 @@ pub fn build_application() -> adw::Application {
         detail_header.pack_end(&inspector_btn);
         detail_header.pack_end(&save_btn);
         detail_header.pack_end(&share_btn);
+        detail_header.pack_end(&graph_btn);
         detail_header.pack_end(&watch_btn);
         detail_header.pack_end(&security_btn);
         detail_header.pack_end(&theme_btn);
@@ -1673,6 +2305,30 @@ pub fn build_application() -> adw::Application {
         inspector_meta_label.set_halign(gtk4::Align::Start);
         inspector_meta_label.set_valign(gtk4::Align::Start);
         inspector_meta_label.set_wrap(true);
+        let ai_title_label = gtk4::Label::new(Some("AI Index"));
+        ai_title_label.set_halign(gtk4::Align::Start);
+        ai_title_label.add_css_class("heading");
+        let ai_status_badge = gtk4::Label::new(Some("Unknown"));
+        ai_status_badge.set_halign(gtk4::Align::Start);
+        ai_status_badge.add_css_class("typica-vim-badge");
+        let ai_detail_label = gtk4::Label::new(None);
+        ai_detail_label.set_halign(gtk4::Align::Start);
+        ai_detail_label.set_wrap(true);
+        ai_detail_label.add_css_class("dim-label");
+        ai_detail_label.set_visible(false);
+        let ai_refresh_btn = gtk4::Button::with_label("Refresh AI");
+        let ai_reindex_btn = gtk4::Button::with_label("Reindex AI");
+        ai_reindex_btn.add_css_class("suggested-action");
+        let ai_buttons_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        ai_buttons_box.append(&ai_refresh_btn);
+        ai_buttons_box.append(&ai_reindex_btn);
+        let ai_section_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        ai_section_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        ai_section_box.append(&ai_title_label);
+        ai_section_box.append(&ai_status_badge);
+        ai_section_box.append(&ai_detail_label);
+        ai_section_box.append(&ai_buttons_box);
+        ai_section_box.set_visible(false);
         let inspector_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         inspector_box.add_css_class("typica-inspector");
         inspector_box.set_width_request(240);
@@ -1682,6 +2338,7 @@ pub fn build_application() -> adw::Application {
         inspector_box.set_margin_end(12);
         inspector_box.set_visible(false);
         inspector_box.append(&inspector_meta_label);
+        inspector_box.append(&ai_section_box);
 
         let detail_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
         detail_paned.set_start_child(Some(&editor_column));
@@ -1740,6 +2397,9 @@ pub fn build_application() -> adw::Application {
             inner_split,
             sidebar_list: sidebar_list.clone(),
             item_list: item_list.clone(),
+            search_entry: search_entry.clone(),
+            search_mode_dropdown: search_mode_dropdown.clone(),
+            search_notice_label,
             status_label,
             title_entry: title_entry.clone(),
             editor_view: editor_view.clone(),
@@ -1749,8 +2409,16 @@ pub fn build_application() -> adw::Application {
             security_badge,
             inspector_box,
             inspector_meta_label,
+            ai_section_box,
+            ai_status_badge,
+            ai_detail_label,
+            ai_buttons_box,
+            ai_refresh_btn: ai_refresh_btn.clone(),
+            ai_reindex_btn: ai_reindex_btn.clone(),
+            graph_btn: graph_btn.clone(),
             share_btn: share_btn.clone(),
             watch_btn: watch_btn.clone(),
+            active_graph_dialog: None,
             watch_in_flight: false,
             sync_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
@@ -1988,6 +2656,10 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             sidebar_list.connect_row_activated(move |_list, row| {
                 let name = row.widget_name().to_string();
+                if name == "graph" {
+                    AppContext::open_knowledge_graph(&ctx_ref);
+                    return;
+                }
                 if name == "studio" {
                     AppContext::open_theme_studio(&ctx_ref);
                     return;
@@ -1997,8 +2669,10 @@ pub fn build_application() -> adw::Application {
                     return;
                 }
                 let mut theme_to_apply = None;
-                {
+                let filter_changed = {
                     let mut guard = ctx_ref.borrow_mut();
+                    let prev_kind = guard.workspace.filter().kind;
+                    let prev_folder_id = guard.workspace.filter().normalized_folder_id();
                     if name == "all" {
                         let _ = guard.workspace.select_folder(None);
                     } else if name == "pinned" {
@@ -2022,7 +2696,14 @@ pub fn build_application() -> adw::Application {
                             guard.update_mode_badge();
                         }
                     }
+                    let new_folder_id = guard.workspace.filter().normalized_folder_id();
+                    let changed = guard.workspace.filter().kind != prev_kind
+                        || new_folder_id != prev_folder_id;
                     guard.refresh_item_list(None);
+                    changed
+                };
+                if filter_changed && !ctx_ref.borrow().search_entry.text().trim().is_empty() {
+                    AppContext::trigger_search(&ctx_ref);
                 }
                 if let Some(resolved) = theme_to_apply {
                     AppContext::apply_theme_and_decorate(&ctx_ref, resolved);
@@ -2034,30 +2715,47 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             item_list.connect_row_activated(move |_list, row| {
                 let id = row.widget_name().to_string();
-                let should_sync_editor = {
+                let (should_sync_editor, remote_to_resolve) = {
                     let mut guard = ctx_ref.borrow_mut();
                     if guard.workspace.layout().draft.selected_item_id.as_deref()
                         == Some(id.as_str())
                     {
-                        false
-                    } else {
+                        if guard.workspace.graph_state().resolving_item_id.is_some() {
+                            guard.workspace.cancel_graph_resolve();
+                            guard.clear_status();
+                        }
+                        (false, None)
+                    } else if guard
+                        .workspace
+                        .get_item_snapshot(&id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
                         match guard.workspace.select_item(Some(&id)) {
                             Ok(_) => {
                                 guard.clear_status();
                                 guard.refresh_item_list(None);
-                                true
+                                (true, None)
                             }
                             Err(err) => {
                                 guard.set_error_status(&format!(
                                     "Could not switch item; unsaved draft preserved: {err}"
                                 ));
                                 guard.refresh_item_list(None);
-                                false
+                                (false, None)
                             }
                         }
+                    } else {
+                        (false, Some(id))
                     }
                 };
-                if should_sync_editor {
+                if let Some(remote_id) = remote_to_resolve {
+                    AppContext::resolve_and_open_remote_item(&ctx_ref, &remote_id);
+                } else if should_sync_editor {
+                    if ctx_ref.borrow().should_rerun_active_search() {
+                        AppContext::trigger_search(&ctx_ref);
+                    }
                     AppContext::sync_editor_from_draft(&ctx_ref);
                 }
             });
@@ -2065,9 +2763,22 @@ pub fn build_application() -> adw::Application {
 
         {
             let ctx_ref = ctx.clone();
-            search_entry.connect_search_changed(move |entry| {
-                let q = entry.text().to_string();
-                ctx_ref.borrow().refresh_item_list(Some(&q));
+            search_entry.connect_search_changed(move |_entry| {
+                AppContext::trigger_search(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            search_mode_dropdown.connect_selected_notify(move |_dd| {
+                let q_non_empty = !ctx_ref.borrow().search_entry.text().trim().is_empty();
+                if q_non_empty {
+                    AppContext::trigger_search(&ctx_ref);
+                } else {
+                    let mut guard = ctx_ref.borrow_mut();
+                    let mode =
+                        SearchMode::from_index(guard.search_mode_dropdown.selected() as usize);
+                    guard.workspace.set_search_mode(mode);
+                }
             });
         }
 
@@ -2261,10 +2972,20 @@ pub fn build_application() -> adw::Application {
                 let keyval = key.into_glib();
                 if let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods)
                     && ev.modifiers.ctrl
-                    && ev.code == typica_keymap::KeyCode::Char('k')
+                    && !ev.modifiers.alt
+                    && !ev.modifiers.meta
                 {
-                    AppContext::dispatch_command(&ctx_ref, CommandId::NavCommandPalette);
-                    return glib::Propagation::Stop;
+                    match ev.code {
+                        typica_keymap::KeyCode::Char('k') | typica_keymap::KeyCode::Char('K') => {
+                            AppContext::dispatch_command(&ctx_ref, CommandId::NavCommandPalette);
+                            return glib::Propagation::Stop;
+                        }
+                        typica_keymap::KeyCode::Char('g') | typica_keymap::KeyCode::Char('G') => {
+                            AppContext::open_knowledge_graph(&ctx_ref);
+                            return glib::Propagation::Stop;
+                        }
+                        _ => {}
+                    }
                 }
                 glib::Propagation::Proceed
             });
@@ -2305,6 +3026,24 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             share_btn.connect_clicked(move |_| {
                 AppContext::dispatch_command(&ctx_ref, CommandId::ItemShare);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            graph_btn.connect_clicked(move |_| {
+                AppContext::open_knowledge_graph(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            ai_refresh_btn.connect_clicked(move |_| {
+                AppContext::trigger_ai_status_refresh(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            ai_reindex_btn.connect_clicked(move |_| {
+                AppContext::trigger_ai_reindex(&ctx_ref);
             });
         }
         {
@@ -2379,4 +3118,61 @@ pub fn build_application() -> adw::Application {
     });
 
     app
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use typica_linux_core::AiIndexStatusResponse;
+
+    #[test]
+    fn search_hit_badge_and_snippet_helpers_format_cleanly() {
+        let hit = WorkspaceSearchHit {
+            item_id: "i1".to_string(),
+            title: "Alpha".to_string(),
+            kind: ItemKind::Markdown,
+            mime_type: "text/markdown".to_string(),
+            folder_id: None,
+            snippet: "  hello\n   world   from   search  ".to_string(),
+            score: 0.9,
+            fts_rank: Some(1),
+            vector_rank: Some(3),
+            vector_score: Some(0.88),
+            tags: Vec::new(),
+            created_at: 0,
+            updated_at: 0,
+            is_vault: false,
+            is_remote: true,
+        };
+        assert_eq!(format_search_hit_badges(&hit), "F#1 · V#3 · Remote");
+        assert_eq!(truncate_snippet(&hit.snippet, 18), "hello world from …");
+    }
+
+    #[test]
+    fn ai_status_and_detail_formatters_isolate_vault_and_show_messages() {
+        let mut st = AiIndexState::default();
+        st.is_vault_blocked = true;
+        assert_eq!(format_ai_status_label(&st, true), "Vault Isolated");
+        let (detail, is_err) = format_ai_detail(&st, true);
+        assert!(!is_err);
+        assert!(detail.expect("vault detail").contains("e2ee_v1"));
+
+        st.is_vault_blocked = false;
+        st.status = Some(AiIndexStatusResponse {
+            item_id: "i1".to_string(),
+            ai_index_status: AiIndexStatus::Indexed,
+            ai_enabled: true,
+            policy_reason: None,
+            revision: 1,
+            updated_at: 100,
+        });
+        assert_eq!(format_ai_status_label(&st, true), "Indexed");
+
+        st.is_reindexing = true;
+        assert_eq!(format_ai_status_label(&st, true), "Reindexing...");
+        st.error_message = Some("Server timeout".to_string());
+        let (err_msg, err_flag) = format_ai_detail(&st, true);
+        assert!(err_flag);
+        assert_eq!(err_msg.as_deref(), Some("Server timeout"));
+    }
 }
