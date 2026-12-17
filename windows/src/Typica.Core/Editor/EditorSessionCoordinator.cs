@@ -37,6 +37,7 @@ public sealed class EditorSessionCoordinator
         var currentId = ActiveItemId;
         if (string.Equals(currentId, nextItemId, StringComparison.Ordinal))
         {
+            _store.InvalidatePendingSelection();
             return SelectItemOutcome.SameItemPreserved;
         }
 
@@ -67,6 +68,7 @@ public sealed class EditorSessionCoordinator
         var currentId = ActiveItemId;
         if (string.Equals(currentId, nextItemId, StringComparison.Ordinal))
         {
+            _store.InvalidatePendingSelection();
             return SelectItemOutcome.SameItemPreserved;
         }
 
@@ -92,8 +94,7 @@ public sealed class EditorSessionCoordinator
             return SelectItemOutcome.Switched;
         }
 
-        var loaded = await _store.SelectItemOrPullAsync(nextItemId, cancellationToken);
-        return loaded ? SelectItemOutcome.Switched : SelectItemOutcome.NotFound;
+        return await _store.SelectItemOrPullOutcomeAsync(nextItemId, cancellationToken);
     }
 
     public FfiItemDetail? ResolveConflictAsCopy()

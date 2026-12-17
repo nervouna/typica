@@ -253,7 +253,7 @@ public sealed class HybridSearchGraphAiTests : IDisposable
             Assert.DoesNotContain(store.SearchHits, h => h.ItemId == vaultNote.Item.Id);
 
             store.SelectItem(publicNote.Item.Id);
-            store.UpdateDraft("Vector Architecture", "Updated body while in hybrid search mode");
+            store.UpdateDraft("Vector Architecture", "Updated quantum body while in hybrid search mode");
             Assert.True(store.SaveDraft());
             await Task.Delay(50);
             Assert.Equal(WorkspaceSearchMode.Hybrid, store.SearchMode);
@@ -546,5 +546,230 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         appLocked = true;
         Assert.False(dispatcher.Execute("graph.open"));
         Assert.False(layout.IsGraphDialogOpen);
+    }
+
+    [Fact]
+    public async Task RemoteOnlySelectionPreservesInFlightEditsAndRespectsSupersedingNavigation()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m13_sel");
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "sel.db"),
+            Path.Combine(_tempRoot, "sel-blobs"));
+        await using var syncCoordinator = new SyncHubCoordinator(bridge);
+        using var store = new WorkspaceStore(bridge, syncCoordinator);
+        store.BootstrapColdStart();
+        var editor = new EditorSessionCoordinator(bridge, store);
+
+        var noteA = store.CreateItem("Note A", "Initial body A", encrypt: false)!;
+        var noteB = store.CreateItem("Note B", "Initial body B", encrypt: false)!;
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m13_sel", "win-sel"));
+
+        Assert.Equal(SelectItemOutcome.Switched, editor.SelectItem(noteA.Item.Id));
+
+        server.SeedItem("remote-edit-guard", "markdown", "text/markdown", "Remote Guard", "Remote body");
+        var editArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var editRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetSyncDeltaGate(editArrival, editRelease);
+
+        var editPullTask = editor.SelectItemAsync("remote-edit-guard");
+        await editArrival.Task;
+
+        store.UpdateDraft("Note A Edited In Flight", "Unsaved edits must survive");
+        Assert.True(store.HasUnsavedChanges);
+
+        editRelease.TrySetResult();
+        var editOutcome = await editPullTask;
+        Assert.Equal(SelectItemOutcome.SameItemPreserved, editOutcome);
+        Assert.Equal(noteA.Item.Id, store.SelectedItemDetail?.Item.Id);
+        Assert.Equal("Note A Edited In Flight", store.DraftTitle);
+        Assert.Equal("Unsaved edits must survive", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+        Assert.Null(store.LastError);
+
+        Assert.True(store.SaveDraft());
+
+        server.SeedItem("remote-first", "markdown", "text/markdown", "Remote First", "First body");
+        var supArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var supRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetSyncDeltaGate(supArrival, supRelease);
+
+        var firstPullTask = editor.SelectItemAsync("remote-first");
+        await supArrival.Task;
+
+        server.SeedItem("remote-second", "markdown", "text/markdown", "Remote Second", "Second body");
+        var secondOutcome = await editor.SelectItemAsync("remote-second");
+        Assert.Equal(SelectItemOutcome.Switched, secondOutcome);
+        Assert.Equal("remote-second", store.SelectedItemDetail?.Item.Id);
+
+        supRelease.TrySetResult();
+        var firstOutcome = await firstPullTask;
+        Assert.Equal(SelectItemOutcome.SameItemPreserved, firstOutcome);
+        Assert.Equal("remote-second", store.SelectedItemDetail?.Item.Id);
+        Assert.Null(store.LastError);
+
+        server.SeedItem("remote-third", "markdown", "text/markdown", "Remote Third", "Third body");
+        var localSupArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var localSupRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetSyncDeltaGate(localSupArrival, localSupRelease);
+
+        var thirdPullTask = editor.SelectItemAsync("remote-third");
+        await localSupArrival.Task;
+
+        Assert.Equal(SelectItemOutcome.Switched, editor.SelectItem(noteB.Item.Id));
+        localSupRelease.TrySetResult();
+        var thirdOutcome = await thirdPullTask;
+        Assert.Equal(SelectItemOutcome.SameItemPreserved, thirdOutcome);
+        Assert.Equal(noteB.Item.Id, store.SelectedItemDetail?.Item.Id);
+    }
+
+    [Fact]
+    public async Task CancelingOrSupersedingGraphAndAiOperationsDoesNotThrowObjectDisposed()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m13_cts");
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "cts.db"),
+            Path.Combine(_tempRoot, "cts-blobs"));
+
+        var localArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var localRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateLocal = true;
+
+        using var store = new WorkspaceStore(
+            bridge,
+            localGraphExecutor: async (folderId, includeVault, ct) =>
+            {
+                if (gateLocal)
+                {
+                    gateLocal = false;
+                    localArrival.TrySetResult();
+                    await localRelease.Task;
+                    return bridge.QueryGraph(folderId, includeVault);
+                }
+                return await bridge.QueryGraphAsync(folderId, includeVault, ct);
+            });
+        store.BootstrapColdStart();
+
+        var noteA = store.CreateItem("Graph CTS A", "Body A", encrypt: false)!;
+        var noteB = store.CreateItem("Graph CTS B", "Body B", encrypt: false)!;
+
+        var localTask = store.LoadGraphAsync(folderId: null, includeVault: false, preferRemote: false);
+        await localArrival.Task;
+        store.CancelGraphLoad();
+        localRelease.TrySetResult();
+        await localTask;
+        Assert.Null(store.GraphError);
+        Assert.False(store.IsLoadingGraph);
+
+        server.SetRemoteGraph(
+            [new MockSyncHttpAndWsServer.MockGraphNode(noteA.Item.Id, "Graph CTS A", "markdown", null, false, 100)],
+            []);
+        server.SetAiStatus(noteA.Item.Id, "indexed", aiEnabled: true, revision: 1);
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m13_cts", "win-cts"));
+
+        var remoteCancelArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remoteCancelRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetGraphGate(remoteCancelArrival, remoteCancelRelease);
+
+        var remoteCancelTask = store.LoadGraphAsync(folderId: null, includeVault: false, preferRemote: true);
+        await remoteCancelArrival.Task;
+        store.CancelGraphLoad();
+        remoteCancelRelease.TrySetResult();
+        await remoteCancelTask;
+        Assert.Null(store.GraphError);
+
+        var remoteSupArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var remoteSupRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetGraphGate(remoteSupArrival, remoteSupRelease);
+
+        var remoteTask1 = store.LoadGraphAsync(folderId: null, includeVault: false, preferRemote: true);
+        await remoteSupArrival.Task;
+        var remoteTask2 = store.LoadGraphAsync(folderId: null, includeVault: false, preferRemote: true);
+        await remoteTask2;
+        remoteSupRelease.TrySetResult();
+        await remoteTask1;
+        Assert.Null(store.GraphError);
+        Assert.True(store.GraphIsRemote);
+        Assert.Contains(store.GraphSnapshot.Nodes, n => n.Id == noteA.Item.Id);
+
+        var aiStatusArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var aiStatusRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetAiStatusGate(aiStatusArrival, aiStatusRelease);
+
+        var statusTask1 = store.RefreshAiIndexStatusAsync(noteA.Item.Id);
+        await aiStatusArrival.Task;
+        var statusTask2 = store.RefreshAiIndexStatusAsync(noteA.Item.Id);
+        await statusTask2;
+        aiStatusRelease.TrySetResult();
+        await statusTask1;
+        Assert.Null(store.AiStatusError);
+        Assert.Equal(FfiAiIndexStatus.Indexed, store.AiIndexStatus?.AiIndexStatus);
+
+        var aiReindexArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var aiReindexRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetAiReindexGate(aiReindexArrival, aiReindexRelease);
+
+        store.SelectItem(noteA.Item.Id);
+        var reindexTask = store.TriggerAiReindexAsync(noteA.Item.Id);
+        await aiReindexArrival.Task;
+        store.SelectItem(noteB.Item.Id);
+        aiReindexRelease.TrySetResult();
+        var reindexResult = await reindexTask;
+        Assert.Null(reindexResult);
+        Assert.Null(store.AiStatusError);
+    }
+
+    [Fact]
+    public async Task ApplySelectedDetailResetsAiStateBeforePublishingSelectedItemDetail()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m13_ai_order");
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "ai-order.db"),
+            Path.Combine(_tempRoot, "ai-order-blobs"));
+        using var store = new WorkspaceStore(bridge);
+        store.BootstrapColdStart();
+
+        var noteA = store.CreateItem("AI Order Note A", "Body A", encrypt: false)!;
+        var noteB = store.CreateItem("AI Order Note B", "Body B", encrypt: false)!;
+
+        server.SetAiStatus(noteA.Item.Id, "indexed", aiEnabled: true, revision: 1);
+        server.SetAiStatus(noteB.Item.Id, "pending", aiEnabled: true, revision: 1);
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m13_ai_order", "win-ai-order"));
+
+        store.SelectItem(noteA.Item.Id);
+        await store.RefreshAiIndexStatusAsync(noteA.Item.Id);
+        Assert.Equal(noteA.Item.Id, store.AiIndexStatus?.ItemId);
+        Assert.Equal(FfiAiIndexStatus.Indexed, store.AiIndexStatus?.AiIndexStatus);
+
+        Task? observedRefreshTask = null;
+        FfiAiIndexStatusResult? statusSeenDuringPropertyChanged = store.AiIndexStatus;
+        string? messageSeenDuringPropertyChanged = "unset";
+        string? errorSeenDuringPropertyChanged = "unset";
+        var loadingSeenDuringPropertyChanged = true;
+
+        store.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(WorkspaceStore.SelectedItemDetail)
+                && store.SelectedItemDetail?.Item.Id == noteB.Item.Id)
+            {
+                statusSeenDuringPropertyChanged = store.AiIndexStatus;
+                messageSeenDuringPropertyChanged = store.AiStatusMessage;
+                errorSeenDuringPropertyChanged = store.AiStatusError;
+                loadingSeenDuringPropertyChanged = store.IsLoadingAiStatus;
+                observedRefreshTask = store.RefreshAiIndexStatusAsync(noteB.Item.Id);
+            }
+        };
+
+        store.SelectItem(noteB.Item.Id);
+
+        Assert.Null(statusSeenDuringPropertyChanged);
+        Assert.Null(messageSeenDuringPropertyChanged);
+        Assert.Null(errorSeenDuringPropertyChanged);
+        Assert.False(loadingSeenDuringPropertyChanged);
+        Assert.NotNull(observedRefreshTask);
+
+        await observedRefreshTask!;
+        Assert.Equal(noteB.Item.Id, store.AiIndexStatus?.ItemId);
+        Assert.Equal(FfiAiIndexStatus.Pending, store.AiIndexStatus?.AiIndexStatus);
+        Assert.Null(store.AiStatusError);
     }
 }

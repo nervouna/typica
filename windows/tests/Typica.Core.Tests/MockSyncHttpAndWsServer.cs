@@ -88,6 +88,10 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private string? _remoteSearchModeUsedOverride;
     private bool _remoteSearchDegraded;
     private int _aiReindexDelayMs;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _syncDeltaGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _graphGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiStatusGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiReindexGate;
     private long _latestSeq;
     private bool _disposed;
 
@@ -186,6 +190,38 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         lock (_syncGate)
         {
             _aiReindexDelayMs = Math.Max(0, delayMs);
+        }
+    }
+
+    public void SetSyncDeltaGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _syncDeltaGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetGraphGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _graphGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetAiStatusGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _aiStatusGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetAiReindexGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _aiReindexGate = arrival is not null && release is not null ? (arrival, release) : null;
         }
     }
 
@@ -386,6 +422,18 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     {
         if (method == "GET" && path == "/v1/sync/delta")
         {
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? deltaGate;
+            lock (_syncGate)
+            {
+                deltaGate = _syncDeltaGate;
+                _syncDeltaGate = null;
+            }
+            if (deltaGate is { } g)
+            {
+                g.Arrival.TrySetResult();
+                await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+
             long sinceSeq = 0;
             foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -761,6 +809,18 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
         if (method == "GET" && path == "/v1/graph")
         {
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? graphGate;
+            lock (_syncGate)
+            {
+                graphGate = _graphGate;
+                _graphGate = null;
+            }
+            if (graphGate is { } g)
+            {
+                g.Arrival.TrySetResult();
+                await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+
             string? folderFilter = null;
             foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -878,10 +938,30 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         {
             var itemId = Uri.UnescapeDataString(path["/v1/ai/reindex/".Length..]);
             int delayMs;
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? aiGate;
             lock (_syncGate)
             {
                 _recordedAiCalls.Add(new RecordedAiCall(method, itemId));
                 delayMs = method == "POST" ? _aiReindexDelayMs : 0;
+                if (method == "GET")
+                {
+                    aiGate = _aiStatusGate;
+                    _aiStatusGate = null;
+                }
+                else if (method == "POST")
+                {
+                    aiGate = _aiReindexGate;
+                    _aiReindexGate = null;
+                }
+                else
+                {
+                    aiGate = null;
+                }
+            }
+            if (aiGate is { } g)
+            {
+                g.Arrival.TrySetResult();
+                await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
             }
             if (delayMs > 0)
             {
