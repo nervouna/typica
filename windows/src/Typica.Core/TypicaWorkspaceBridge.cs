@@ -728,7 +728,7 @@ public sealed class TypicaWorkspaceBridge : IDisposable
 
     private bool IsSha256VaultProtected(string sha256)
     {
-        var folders = _workspace.ListFolders(includeDeleted: true);
+        var folders = _workspace.ListFolders(parentId: null, includeDeleted: true);
         var folderById = folders.ToDictionary(f => f.Id, StringComparer.Ordinal);
         var vaultFolderIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var folder in folders)
