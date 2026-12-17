@@ -458,16 +458,39 @@ impl WorkspaceConfigState {
         storage: &Storage,
         sync_configured: bool,
     ) -> Result<(), LinuxCoreError> {
-        self.cached_configs = storage.list_configs(None)?;
+        let mut listed = storage.list_configs(None)?;
         if sync_configured {
+            let mut previous_entries: BTreeMap<String, ConfigEntry> = BTreeMap::new();
+            for entry in &self.cached_configs {
+                previous_entries.insert(entry.key.clone(), entry.clone());
+            }
+            if let Some(inspected) = &self.inspected_config {
+                let replace = previous_entries
+                    .get(&inspected.key)
+                    .is_none_or(|prev| inspected.revision > prev.revision);
+                if replace {
+                    previous_entries.insert(inspected.key.clone(), inspected.clone());
+                }
+            }
             let mut present_keys = BTreeSet::new();
             let mut synced_revs: Vec<(String, u64)> = Vec::new();
-            for entry in &self.cached_configs {
+            for entry in &mut listed {
                 present_keys.insert(entry.key.clone());
                 if !storage
                     .has_pending_config_outbox(&entry.key)
                     .unwrap_or(false)
                 {
+                    if let Some(&prev) = self.applied_revisions.get(&entry.key)
+                        && entry.revision < prev
+                    {
+                        if let Some(prev_entry) = previous_entries.get(&entry.key)
+                            && prev_entry.revision >= prev
+                            && storage.upsert_config_from_sync(prev_entry).is_ok()
+                        {
+                            *entry = prev_entry.clone();
+                        }
+                        continue;
+                    }
                     synced_revs.push((entry.key.clone(), entry.revision));
                 }
             }
@@ -481,14 +504,10 @@ impl WorkspaceConfigState {
                 self.reset_key_incarnation_on_delete(&key);
             }
             for (key, revision) in synced_revs {
-                if let Some(&prev) = self.applied_revisions.get(&key)
-                    && revision < prev
-                {
-                    self.reset_key_incarnation_on_delete(&key);
-                }
                 self.record_applied_revision(&key, revision);
             }
         }
+        self.cached_configs = listed;
         if !self.is_updating_ai_policy && !self.is_saving_ai_policy_config() {
             let entry = storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
             let policy = AiGlobalPolicy::from_config_entry(entry.as_ref());
