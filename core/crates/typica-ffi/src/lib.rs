@@ -24,11 +24,11 @@ pub use theme::{
     builtin_theme_presets, resolve_custom_theme_json, resolve_theme,
 };
 pub use types::{
-    FfiAiIndexStatus, FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot,
-    FfiEncryptionMode, FfiFolder, FfiGraphEdge, FfiGraphNode, FfiGraphSnapshot, FfiItem,
-    FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch,
-    FfiItemRevision, FfiLinkType, FfiLinkedItemSummary, FfiRemoteSearchHit, FfiRemoteSearchMode,
-    FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
-    FfiVaultSetupResult, FfiWatchReport,
+    FfiAiGlobalPolicy, FfiAiIndexStatus, FfiAiIndexStatusResult, FfiAiReindexResult,
+    FfiColdStartSnapshot, FfiConfigEntry, FfiEncryptionMode, FfiFolder, FfiGraphEdge, FfiGraphNode,
+    FfiGraphSnapshot, FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind,
+    FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiLinkType, FfiLinkedItemSummary,
+    FfiRemoteSearchHit, FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig,
+    FfiSyncReport, FfiTag, FfiTagSummary, FfiVaultSetupResult, FfiWatchReport,
 };
 pub use workspace::TypicaWorkspace;

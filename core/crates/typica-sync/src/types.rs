@@ -611,3 +611,48 @@ pub struct AiReindexResponse {
     #[serde(default)]
     pub reason: Option<String>,
 }
+
+pub const AI_GLOBAL_ENABLED_KEY: &str = "ai.global_enabled";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiGlobalPolicy {
+    pub key: String,
+    pub enabled: bool,
+    pub configured: bool,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+impl AiGlobalPolicy {
+    pub fn parse_enabled_value(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Bool(enabled) => *enabled,
+            serde_json::Value::Object(map) => map
+                .get("enabled")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            _ => true,
+        }
+    }
+
+    pub fn from_config_entry(entry: Option<&ConfigEntry>) -> Self {
+        match entry {
+            Some(cfg) => Self {
+                key: AI_GLOBAL_ENABLED_KEY.to_owned(),
+                enabled: Self::parse_enabled_value(&cfg.value),
+                configured: true,
+                revision: Some(cfg.revision),
+                updated_at: Some(cfg.updated_at),
+            },
+            None => Self {
+                key: AI_GLOBAL_ENABLED_KEY.to_owned(),
+                enabled: true,
+                configured: false,
+                revision: None,
+                updated_at: None,
+            },
+        }
+    }
+}

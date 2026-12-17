@@ -1,19 +1,21 @@
 use crate::config::SyncClientConfig;
 use crate::error::SyncError;
 use crate::types::{
-    AiIndexStatusResponse, AiReindexResponse, BlobRangeChunk, ByteRange, CommitBlobRequest,
-    CommitBlobResponse, ContentRange, DownloadedBlob, MultipartAbortResponse,
-    MultipartCompletePart, MultipartCompleteRequest, MultipartCompleteResponse,
-    MultipartCreateRequest, MultipartCreateResponse, MultipartPartResponse, PresignBlobRequest,
-    PresignBlobResponse, RemoteSearchRequest, RemoteSearchResponse, UploadBlobResponse,
-    UploadBlobResult, UploadThumbnailResponse,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse,
+    BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DownloadedBlob,
+    MultipartAbortResponse, MultipartCompletePart, MultipartCompleteRequest,
+    MultipartCompleteResponse, MultipartCreateRequest, MultipartCreateResponse,
+    MultipartPartResponse, PresignBlobRequest, PresignBlobResponse, RemoteSearchRequest,
+    RemoteSearchResponse, UploadBlobResponse, UploadBlobResult, UploadThumbnailResponse,
 };
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE, RETRY_AFTER};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, RwLock};
 use typica_model::{
-    BlobMeta, ModelError, PushMutation, SyncDeltaResponse, SyncPushRequest, SyncPushResponse,
+    BlobMeta, ConfigEntry, ModelError, PushMutation, SyncDeltaResponse, SyncPushRequest,
+    SyncPushResponse,
 };
 use typica_storage::{BlobCache, GraphSnapshot, Storage};
 use url::Url;
@@ -803,6 +805,72 @@ impl SyncHttpClient {
         Ok(ok_resp.json::<AiReindexResponse>().await?)
     }
 
+    pub async fn get_remote_config(&self, key: &str) -> Result<Option<ConfigEntry>, SyncError> {
+        let trimmed = validate_config_key(key)?;
+        let url = self.config_url(trimmed)?;
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let ok_resp = ensure_config_success(resp, trimmed, None).await?;
+        Ok(Some(ok_resp.json::<ConfigEntry>().await?))
+    }
+
+    pub async fn put_remote_config(
+        &self,
+        key: &str,
+        value_json: &str,
+        base_revision: Option<u64>,
+    ) -> Result<ConfigEntry, SyncError> {
+        let trimmed = validate_config_key(key)?;
+        let parsed_value: serde_json::Value = serde_json::from_str(value_json).map_err(|err| {
+            SyncError::InvalidRequest(format!("invalid config JSON value: {err}"))
+        })?;
+        self.put_remote_config_value(trimmed, &parsed_value, base_revision)
+            .await
+    }
+
+    pub async fn put_remote_config_value(
+        &self,
+        key: &str,
+        value: &serde_json::Value,
+        base_revision: Option<u64>,
+    ) -> Result<ConfigEntry, SyncError> {
+        let trimmed = validate_config_key(key)?;
+        let url = self.config_url(trimmed)?;
+        let payload = PutConfigRequest {
+            value,
+            base_revision,
+        };
+        let resp = self
+            .request_builder(Method::PUT, url, true)
+            .json(&payload)
+            .send()
+            .await?;
+        let ok_resp = ensure_config_success(resp, trimmed, base_revision).await?;
+        Ok(ok_resp.json::<ConfigEntry>().await?)
+    }
+
+    pub async fn get_ai_global_enabled(&self) -> Result<AiGlobalPolicy, SyncError> {
+        let entry = self.get_remote_config(AI_GLOBAL_ENABLED_KEY).await?;
+        Ok(AiGlobalPolicy::from_config_entry(entry.as_ref()))
+    }
+
+    pub async fn set_ai_global_enabled(
+        &self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<AiGlobalPolicy, SyncError> {
+        let entry = self
+            .put_remote_config_value(
+                AI_GLOBAL_ENABLED_KEY,
+                &serde_json::Value::Bool(enabled),
+                base_revision,
+            )
+            .await?;
+        Ok(AiGlobalPolicy::from_config_entry(Some(&entry)))
+    }
+
     fn endpoint_url(&self, path: &str) -> Result<Url, SyncError> {
         let clean = path.trim_start_matches('/');
         Ok(self.base_url.join(clean)?)
@@ -837,6 +905,17 @@ impl SyncHttpClient {
                 )
             })?;
             segments.push(trimmed);
+        }
+        Ok(url)
+    }
+
+    fn config_url(&self, key: &str) -> Result<Url, SyncError> {
+        let mut url = self.endpoint_url("v1/config")?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| {
+                SyncError::InvalidResponse("base_url cannot be a base for config URL".to_owned())
+            })?;
+            segments.push(key);
         }
         Ok(url)
     }
@@ -929,16 +1008,47 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {
         .map(|secs| secs.max(0).saturating_mul(1000))
 }
 
-async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, SyncError> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
+pub(crate) fn validate_config_key(key: &str) -> Result<&str, SyncError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(SyncError::InvalidRequest(
+            "config key must be between 1 and 128 characters".to_owned(),
+        ));
     }
+    Ok(trimmed)
+}
+
+#[derive(Serialize)]
+struct PutConfigRequest<'a> {
+    value: &'a serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_revision: Option<u64>,
+}
+
+fn parse_revision_from_etag(etag: Option<&str>) -> Option<u64> {
+    let raw = etag?;
+    let stripped = raw.strip_prefix("W/").unwrap_or(raw).trim();
+    let unquoted = stripped.trim_matches('"').trim();
+    let numeric = unquoted.strip_prefix("rev-").unwrap_or(unquoted);
+    numeric.parse::<u64>().ok()
+}
+
+struct HttpErrorDetails {
+    status: u16,
+    message: String,
+    body: Option<serde_json::Value>,
+    retry_after_ms: Option<i64>,
+    etag: Option<String>,
+}
+
+async fn read_http_error(resp: reqwest::Response) -> HttpErrorDetails {
+    let status = resp.status();
     let code = status.as_u16();
     let retry_after_ms = parse_retry_after_ms(resp.headers());
+    let etag = header_str(resp.headers(), ETAG).map(ToOwned::to_owned);
     let body_bytes = resp.bytes().await.unwrap_or_default();
-    let parsed_json = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
-    let message = parsed_json
+    let body = serde_json::from_slice::<serde_json::Value>(&body_bytes).ok();
+    let message = body
         .as_ref()
         .and_then(|v| {
             v.get("message")
@@ -956,17 +1066,78 @@ async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, Sy
             }
         });
 
-    if code == 401 {
-        return Err(SyncError::Unauthorized {
-            status: code,
-            message,
-        });
-    }
-
-    Err(SyncError::HttpStatus {
+    HttpErrorDetails {
         status: code,
         message,
-        body: parsed_json,
+        body,
         retry_after_ms,
+        etag,
+    }
+}
+
+async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, SyncError> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let err = read_http_error(resp).await;
+    if err.status == 401 {
+        return Err(SyncError::Unauthorized {
+            status: err.status,
+            message: err.message,
+        });
+    }
+    Err(SyncError::HttpStatus {
+        status: err.status,
+        message: err.message,
+        body: err.body,
+        retry_after_ms: err.retry_after_ms,
     })
+}
+
+async fn ensure_config_success(
+    resp: reqwest::Response,
+    key: &str,
+    sent_base_revision: Option<u64>,
+) -> Result<reqwest::Response, SyncError> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let err = read_http_error(resp).await;
+    match err.status {
+        401 => Err(SyncError::Unauthorized {
+            status: err.status,
+            message: err.message,
+        }),
+        403 => Err(SyncError::ScopeForbidden {
+            status: err.status,
+            message: err.message,
+        }),
+        409 => {
+            let current_revision = err
+                .body
+                .as_ref()
+                .and_then(|v| v.get("current_revision"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| parse_revision_from_etag(err.etag.as_deref()));
+            let base_revision = err
+                .body
+                .as_ref()
+                .and_then(|v| v.get("base_revision"))
+                .and_then(serde_json::Value::as_u64)
+                .or(sent_base_revision);
+            Err(SyncError::ConfigConflict {
+                key: key.to_owned(),
+                base_revision,
+                current_revision,
+                etag: err.etag,
+                message: err.message,
+            })
+        }
+        _ => Err(SyncError::HttpStatus {
+            status: err.status,
+            message: err.message,
+            body: err.body,
+            retry_after_ms: err.retry_after_ms,
+        }),
+    }
 }

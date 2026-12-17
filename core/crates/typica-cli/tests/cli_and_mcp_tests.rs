@@ -190,6 +190,8 @@ struct MockServerState {
     remote_graph: Option<Value>,
     dynamic_search: bool,
     ai_statuses: HashMap<String, Value>,
+    configs: HashMap<String, Value>,
+    folder_scoped_token: Option<String>,
 }
 
 fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
@@ -231,16 +233,17 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                     let mut parts = req_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET").to_string();
                     let path = parts.next().unwrap_or("/").to_string();
-                    let content_len: usize = lines
-                        .find_map(|l| {
-                            let (k, v) = l.split_once(':')?;
+                    let mut content_len: usize = 0;
+                    let mut auth_header: Option<String> = None;
+                    for l in lines {
+                        if let Some((k, v)) = l.split_once(':') {
                             if k.eq_ignore_ascii_case("content-length") {
-                                v.trim().parse().ok()
-                            } else {
-                                None
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("authorization") {
+                                auth_header = Some(v.trim().to_string());
                             }
-                        })
-                        .unwrap_or(0);
+                        }
+                    }
                     while buf.len() < header_end + content_len {
                         let n = stream.read(&mut tmp).await.unwrap_or(0);
                         if n == 0 {
@@ -314,8 +317,19 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                         }
                     }
 
-                    let (status_code, resp_json) =
-                        handle_mock_request(&st, &method, &path, &body_str);
+                    let (status_code, resp_json, extra_etag) =
+                        if let Some(config_resp) = try_handle_config_mock_request(
+                            &st,
+                            &method,
+                            &path,
+                            auth_header.as_deref(),
+                            &body_str,
+                        ) {
+                            config_resp
+                        } else {
+                            let (code, json) = handle_mock_request(&st, &method, &path, &body_str);
+                            (code, json, None)
+                        };
                     let resp_body = serde_json::to_string(&resp_json).expect("resp json");
                     let status_text = match status_code {
                         200 => "OK",
@@ -329,8 +343,11 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                         503 => "Service Unavailable",
                         _ => "Bad Request",
                     };
+                    let etag_line = extra_etag
+                        .map(|etag| format!("ETag: {etag}\r\n"))
+                        .unwrap_or_default();
                     let raw = format!(
-                        "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 {status_code} {status_text}\r\nContent-Type: application/json\r\n{etag_line}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                         resp_body.len(),
                         resp_body
                     );
@@ -342,6 +359,99 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
     });
     let url = rx.recv().expect("url");
     (url, state, handle)
+}
+
+fn try_handle_config_mock_request(
+    state: &Arc<Mutex<MockServerState>>,
+    method: &str,
+    path: &str,
+    auth_header: Option<&str>,
+    body: &str,
+) -> Option<(u16, Value, Option<String>)> {
+    let route = path.split('?').next().unwrap_or(path);
+    if !route.starts_with("/v1/config/") {
+        return None;
+    }
+    let mut guard = state.lock().expect("lock");
+    guard
+        .requests
+        .push((method.to_string(), path.to_string(), body.to_string()));
+    let is_folder_scoped = guard
+        .folder_scoped_token
+        .as_ref()
+        .is_some_and(|tok| auth_header == Some(&format!("Bearer {tok}")));
+    if is_folder_scoped {
+        return Some((
+            403,
+            json!({
+                "error": "Forbidden",
+                "message": "Folder-scoped tokens cannot access global config"
+            }),
+            None,
+        ));
+    }
+    let key = route.trim_start_matches("/v1/config/").trim().to_string();
+    if key.is_empty() || key.len() > 128 {
+        return Some((400, json!({ "error": "Invalid config key" }), None));
+    }
+    if method == "GET" {
+        return Some(match guard.configs.get(&key) {
+            Some(entry) => {
+                let etag = entry["revision"].as_u64().map(|r| format!("\"{r}\""));
+                (200, entry.clone(), etag)
+            }
+            None => (404, json!({ "error": "Config entry not found" }), None),
+        });
+    }
+    if method == "PUT" {
+        let v: Value = serde_json::from_str(body).unwrap_or_default();
+        let Some(val) = v.get("value").cloned() else {
+            return Some((400, json!({ "error": "Config value is required" }), None));
+        };
+        let base_rev = v.get("base_revision").and_then(Value::as_u64);
+        if let Some(existing) = guard.configs.get(&key).cloned() {
+            let curr_rev = existing["revision"].as_u64().unwrap_or(1);
+            if let Some(expected) = base_rev
+                && expected != curr_rev
+            {
+                return Some((
+                    409,
+                    json!({
+                        "error": "Config revision conflict",
+                        "current_revision": curr_rev,
+                        "base_revision": expected
+                    }),
+                    Some(format!("\"{curr_rev}\"")),
+                ));
+            }
+            let next_rev = curr_rev + 1;
+            let entry = json!({
+                "key": key,
+                "value": val,
+                "revision": next_rev,
+                "updated_at": 1700000000000_i64 + (next_rev as i64)
+            });
+            guard.configs.insert(key, entry.clone());
+            return Some((200, entry, Some(format!("\"{next_rev}\""))));
+        } else {
+            if base_rev.is_some() {
+                return Some((
+                    409,
+                    json!({ "error": "Config entry not found for base_revision" }),
+                    None,
+                ));
+            }
+            let entry = json!({
+                "key": key,
+                "value": val,
+                "revision": 1,
+                "updated_at": 1700000000001_i64
+            });
+            guard.configs.insert(key, entry.clone());
+            return Some((200, entry, Some("\"1\"".to_string())));
+        }
+    }
+    None
 }
 
 fn handle_mock_request(
@@ -4511,4 +4621,136 @@ fn cli_graph_hybrid_search_and_ai_subcommands_with_vault_isolation() {
 
     let reqs = &state.lock().unwrap().requests;
     assert!(!reqs.iter().any(|(_, p, _)| p.contains("cli-node-vault")));
+}
+
+#[test]
+fn cli_config_get_set_and_ai_policy_commands() {
+    let env = TestEnv::new();
+    let (url, state, _srv) = spawn_mock_server();
+    {
+        let mut g = state.lock().unwrap();
+        g.folder_scoped_token = Some("scoped_cli_tok".to_string());
+    }
+
+    assert!(
+        env.run_cli(&[
+            "auth",
+            "login",
+            "--server",
+            &url,
+            "--token",
+            "owner_cli_tok",
+        ])
+        .0
+    );
+
+    let (ok_missing, _, err_missing) = env.run_cli(&["config", "get", "theme.active"]);
+    assert!(!ok_missing, "missing config key should fail");
+    assert!(
+        err_missing.to_ascii_lowercase().contains("not found"),
+        "expected not found error, got: {err_missing}"
+    );
+
+    let (ok_set1, set1, err_set1) = env.run_cli(&["config", "set", "theme.active", r#""nord""#]);
+    assert!(ok_set1, "config set failed: {err_set1}");
+    assert_eq!(set1["key"], "theme.active");
+    assert_eq!(set1["value"], "nord");
+    assert_eq!(set1["revision"], 1);
+
+    let (ok_get1, get1, err_get1) = env.run_cli(&["config", "get", "theme.active"]);
+    assert!(ok_get1, "config get failed: {err_get1}");
+    assert_eq!(get1["key"], "theme.active");
+    assert_eq!(get1["value"], "nord");
+    assert_eq!(get1["revision"], 1);
+
+    let (ok_local, local_val, err_local) =
+        env.run_cli(&["config", "get", "theme.active", "--local"]);
+    assert!(ok_local, "local cached config get failed: {err_local}");
+    assert_eq!(local_val["value"], "nord");
+    assert_eq!(local_val["revision"], 1);
+
+    let (ok_set2, set2, err_set2) = env.run_cli(&[
+        "config",
+        "set",
+        "theme.active",
+        r#"{"name":"dracula"}"#,
+        "--base-revision",
+        "1",
+    ]);
+    assert!(ok_set2, "config set with base_revision failed: {err_set2}");
+    assert_eq!(set2["revision"], 2);
+    assert_eq!(set2["value"]["name"], "dracula");
+
+    let (ok_conflict, _, err_conflict) = env.run_cli(&[
+        "config",
+        "set",
+        "theme.active",
+        r#""light""#,
+        "--base-revision",
+        "1",
+    ]);
+    assert!(
+        !ok_conflict,
+        "stale base_revision should fail with conflict"
+    );
+    assert!(
+        err_conflict.to_ascii_lowercase().contains("conflict"),
+        "expected conflict error, got: {err_conflict}"
+    );
+
+    let (ok_bad_json, _, _) = env.run_cli(&["config", "set", "theme.active", "not-json"]);
+    assert!(!ok_bad_json, "invalid JSON must fail");
+
+    let (ok_pol_def, pol_def, err_pol_def) = env.run_cli(&["ai", "policy"]);
+    assert!(ok_pol_def, "ai policy default get failed: {err_pol_def}");
+    assert_eq!(pol_def["key"], "ai.global_enabled");
+    assert_eq!(pol_def["enabled"], true);
+    assert_eq!(pol_def["configured"], false);
+
+    let (ok_pol_dis, pol_dis, err_pol_dis) = env.run_cli(&["ai", "policy", "--disable"]);
+    assert!(ok_pol_dis, "ai policy --disable failed: {err_pol_dis}");
+    assert_eq!(pol_dis["enabled"], false);
+    assert_eq!(pol_dis["configured"], true);
+    assert_eq!(pol_dis["revision"], 1);
+    assert_eq!(
+        state.lock().unwrap().configs["ai.global_enabled"]["value"],
+        json!(false)
+    );
+
+    let (ok_pol_get, pol_get, err_pol_get) = env.run_cli(&["ai", "policy"]);
+    assert!(
+        ok_pol_get,
+        "ai policy get after disable failed: {err_pol_get}"
+    );
+    assert_eq!(pol_get["enabled"], false);
+    assert_eq!(pol_get["revision"], 1);
+
+    let (ok_pol_en, pol_en, err_pol_en) =
+        env.run_cli(&["ai", "policy", "--enable", "--base-revision", "1"]);
+    assert!(ok_pol_en, "ai policy --enable failed: {err_pol_en}");
+    assert_eq!(pol_en["enabled"], true);
+    assert_eq!(pol_en["revision"], 2);
+    assert_eq!(
+        state.lock().unwrap().configs["ai.global_enabled"]["value"],
+        json!(true)
+    );
+
+    let (ok_both, _, _) = env.run_cli(&["ai", "policy", "--enable", "--disable"]);
+    assert!(!ok_both, "--enable and --disable must conflict");
+
+    let (ok_scope_get, _, err_scope_get) =
+        env.run_cli(&["--token", "scoped_cli_tok", "config", "get", "theme.active"]);
+    assert!(!ok_scope_get, "folder-scoped token config get must fail");
+    assert!(
+        err_scope_get.contains("403") || err_scope_get.to_ascii_lowercase().contains("forbidden"),
+        "expected 403 forbidden error, got: {err_scope_get}"
+    );
+
+    let (ok_scope_ai, _, err_scope_ai) =
+        env.run_cli(&["--token", "scoped_cli_tok", "ai", "policy", "--disable"]);
+    assert!(!ok_scope_ai, "folder-scoped token ai policy must fail");
+    assert!(
+        err_scope_ai.contains("403") || err_scope_ai.to_ascii_lowercase().contains("forbidden"),
+        "expected 403 forbidden error, got: {err_scope_ai}"
+    );
 }

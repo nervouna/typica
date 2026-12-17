@@ -11,14 +11,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
 use typica_ffi::{
-    FfiAiIndexStatus, FfiCommandInvocation, FfiCommandTarget, FfiEncryptionMode, FfiError,
-    FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch, FfiKeyModifiers, FfiKeymapEngine,
-    FfiKeymapMode, FfiLinkType, FfiMarkdownDocument, FfiRemoteSearchMode, FfiSyncConfig,
-    FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance, FfiVimMode, FfiVimMotion,
-    FfiVimOperator, FfiVimTextObject, FfiWatchReport, TypicaWorkspace, apply_json_patch_json,
-    builtin_theme_presets, evaluate_jsonpath_json, extract_links, format_json,
-    list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file, query_xml_nodes,
-    resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file, validate_json,
+    FfiAiGlobalPolicy, FfiAiIndexStatus, FfiCommandInvocation, FfiCommandTarget, FfiConfigEntry,
+    FfiEncryptionMode, FfiError, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch,
+    FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiLinkType, FfiMarkdownDocument,
+    FfiRemoteSearchMode, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance,
+    FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, FfiWatchReport, TypicaWorkspace,
+    apply_json_patch_json, builtin_theme_presets, evaluate_jsonpath_json, extract_links,
+    format_json, list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file,
+    query_xml_nodes, resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file,
+    validate_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -471,6 +472,14 @@ fn ffi_uniffi_swift_binding_generation_check() {
     assert!(swift_src.contains("struct FfiCommandInvocation"));
     assert!(swift_src.contains("struct FfiWatchReport"));
     assert!(swift_src.contains("class FfiMarkdownDocument"));
+    assert!(swift_src.contains("struct FfiConfigEntry"));
+    assert!(swift_src.contains("struct FfiAiGlobalPolicy"));
+    assert!(swift_src.contains("func getRemoteConfig"));
+    assert!(swift_src.contains("func putRemoteConfig"));
+    assert!(swift_src.contains("func getAiGlobalEnabled"));
+    assert!(swift_src.contains("func setAiGlobalEnabled"));
+    assert!(swift_src.contains("func getCachedConfig"));
+    assert!(swift_src.contains("func getCachedAiGlobalEnabled"));
     assert!(swift_src.contains("builtinThemePresets"));
     assert!(swift_src.contains("func uploadBlob("));
     assert!(swift_src.contains("func fetchBlob("));
@@ -2819,6 +2828,8 @@ struct FfiMockState {
     remote_search_results: Vec<Value>,
     ai_statuses: HashMap<String, Value>,
     last_search_body: Option<Value>,
+    configs: HashMap<String, Value>,
+    folder_scoped_token: Option<String>,
 }
 
 impl FfiMockState {
@@ -2843,6 +2854,8 @@ impl FfiMockState {
             remote_search_results: Vec::new(),
             ai_statuses: HashMap::new(),
             last_search_body: None,
+            configs: HashMap::new(),
+            folder_scoped_token: None,
         }
     }
 
@@ -3108,7 +3121,13 @@ fn ffi_mock_dispatch(
     let mut g = state.lock().unwrap();
     g.requests.push((method.to_owned(), path.to_owned()));
     let expected_auth = format!("Bearer {}", g.expected_token);
-    if headers.get("authorization") != Some(&expected_auth) {
+    let scoped_auth = g
+        .folder_scoped_token
+        .as_ref()
+        .map(|tok| format!("Bearer {tok}"));
+    let auth_header = headers.get("authorization");
+    let is_folder_scoped = scoped_auth.as_ref().is_some_and(|s| auth_header == Some(s));
+    if auth_header != Some(&expected_auth) && !is_folder_scoped {
         return FfiMockResponse::json(401, &json!({ "error": "Unauthorized" }));
     }
 
@@ -3627,6 +3646,98 @@ fn ffi_mock_dispatch(
                 )
             } else {
                 FfiMockResponse::json(404, &json!({ "error": "Item not found" }))
+            }
+        }
+        ("GET", p) if p.starts_with("/v1/config/") => {
+            if is_folder_scoped {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Folder-scoped tokens cannot access global config"
+                    }),
+                );
+            }
+            let key = p.trim_start_matches("/v1/config/").trim();
+            if key.is_empty() || key.len() > 128 {
+                return FfiMockResponse::json(400, &json!({ "error": "Invalid config key" }));
+            }
+            if let Some(entry) = g.configs.get(key) {
+                let mut resp = FfiMockResponse::json(200, entry);
+                if let Some(rev) = entry["revision"].as_u64() {
+                    resp.headers.push(("ETag".to_owned(), format!("\"{rev}\"")));
+                }
+                resp
+            } else {
+                FfiMockResponse::json(404, &json!({ "error": "Config entry not found" }))
+            }
+        }
+        ("PUT", p) if p.starts_with("/v1/config/") => {
+            if is_folder_scoped {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Folder-scoped tokens cannot access global config"
+                    }),
+                );
+            }
+            let key = p.trim_start_matches("/v1/config/").trim().to_owned();
+            if key.is_empty() || key.len() > 128 {
+                return FfiMockResponse::json(400, &json!({ "error": "Invalid config key" }));
+            }
+            let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+            let Some(value) = parsed.get("value").cloned() else {
+                return FfiMockResponse::json(400, &json!({ "error": "Config value is required" }));
+            };
+            let base_rev = parsed.get("base_revision").and_then(Value::as_u64);
+            let updated_at = 6_000 + g.seq as i64;
+            if let Some(existing) = g.configs.get(&key).cloned() {
+                let current_rev = existing["revision"].as_u64().unwrap_or(1);
+                if let Some(expected) = base_rev
+                    && expected != current_rev
+                {
+                    let mut resp = FfiMockResponse::json(
+                        409,
+                        &json!({
+                            "error": "Config revision conflict",
+                            "current_revision": current_rev,
+                            "base_revision": expected
+                        }),
+                    );
+                    resp.headers
+                        .push(("ETag".to_owned(), format!("\"{current_rev}\"")));
+                    return resp;
+                }
+                let next_rev = current_rev + 1;
+                let next_entry = json!({
+                    "key": key,
+                    "value": value,
+                    "revision": next_rev,
+                    "updated_at": updated_at
+                });
+                g.configs.insert(key, next_entry.clone());
+                let mut resp = FfiMockResponse::json(200, &next_entry);
+                resp.headers
+                    .push(("ETag".to_owned(), format!("\"{next_rev}\"")));
+                resp
+            } else {
+                if base_rev.is_some() {
+                    return FfiMockResponse::json(
+                        409,
+                        &json!({ "error": "Config entry not found for base_revision" }),
+                    );
+                }
+                let entry = json!({
+                    "key": key,
+                    "value": value,
+                    "revision": 1,
+                    "updated_at": updated_at
+                });
+                g.configs.insert(key, entry.clone());
+                let mut resp = FfiMockResponse::json(200, &entry);
+                resp.headers.push(("ETag".to_owned(), "\"1\"".to_owned()));
+                resp
             }
         }
         _ => FfiMockResponse::json(404, &json!({ "error": "Not found" })),
@@ -4879,6 +4990,156 @@ fn ffi_graph_remote_search_and_ai_reindex_enforce_vault_isolation_and_typed_erro
             .any(|(_, p)| p.contains(&vault_item.item.id))
     );
     drop(g);
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_remote_config_ai_global_policy_conflict_scope_and_cache() {
+    let dir = TempDir::new().expect("tempdir");
+    let ws = TypicaWorkspace::open_in_memory(dir.path().to_string_lossy().to_string())
+        .expect("open workspace");
+
+    let initial_cached = ws
+        .get_cached_ai_global_enabled()
+        .expect("default cached policy");
+    assert_eq!(initial_cached.key, "ai.global_enabled");
+    assert!(initial_cached.enabled);
+    assert!(!initial_cached.configured);
+    assert_eq!(initial_cached.revision, None);
+
+    assert!(matches!(
+        ws.get_ai_global_enabled(),
+        Err(FfiError::Auth { .. })
+    ));
+
+    let server = FfiMockServer::start("pat_cfg_owner");
+    {
+        let mut g = server.state.lock().unwrap();
+        g.folder_scoped_token = Some("pat_cfg_scoped".to_owned());
+    }
+
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_cfg_owner".to_string()),
+        device_id: Some("apple-1".to_string()),
+    })
+    .expect("configure owner sync");
+
+    assert!(
+        ws.get_remote_config("theme.active".to_string())
+            .expect("missing remote config")
+            .is_none()
+    );
+    let default_remote: FfiAiGlobalPolicy = ws
+        .get_ai_global_enabled()
+        .expect("default remote ai policy");
+    assert!(default_remote.enabled);
+    assert!(!default_remote.configured);
+    assert_eq!(default_remote.revision, None);
+
+    assert!(matches!(
+        ws.put_remote_config("theme.active".to_string(), "{bad".to_string(), None),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let created: FfiConfigEntry = ws
+        .put_remote_config(
+            "theme.active".to_string(),
+            r#"{"name":"nord","fontSize":16}"#.to_string(),
+            None,
+        )
+        .expect("put_remote_config create");
+    assert_eq!(created.key, "theme.active");
+    assert_eq!(created.revision, 1);
+    let created_val: Value = serde_json::from_str(&created.value_json).expect("json");
+    assert_eq!(created_val, json!({ "name": "nord", "fontSize": 16 }));
+
+    let cached_cfg = ws
+        .get_cached_config("theme.active".to_string())
+        .expect("get_cached_config")
+        .expect("cached entry");
+    assert_eq!(cached_cfg.revision, 1);
+
+    let conflict = ws.put_remote_config(
+        "theme.active".to_string(),
+        r#"{"name":"dracula"}"#.to_string(),
+        Some(99),
+    );
+    assert!(matches!(conflict, Err(FfiError::Conflict { .. })));
+
+    let updated = ws
+        .put_remote_config(
+            "theme.active".to_string(),
+            r#"{"name":"dracula"}"#.to_string(),
+            Some(1),
+        )
+        .expect("put_remote_config update");
+    assert_eq!(updated.revision, 2);
+    assert_eq!(
+        ws.get_remote_config("theme.active".to_string())
+            .expect("get_remote_config")
+            .expect("present")
+            .revision,
+        2
+    );
+
+    let disabled = ws
+        .set_ai_global_enabled(false, None)
+        .expect("set_ai_global_enabled false");
+    assert!(!disabled.enabled);
+    assert!(disabled.configured);
+    assert_eq!(disabled.revision, Some(1));
+    assert_eq!(
+        server.state.lock().unwrap().configs["ai.global_enabled"]["value"],
+        json!(false)
+    );
+
+    let cached_after_disable = ws
+        .get_cached_ai_global_enabled()
+        .expect("cached ai policy after disable");
+    assert!(!cached_after_disable.enabled);
+    assert!(cached_after_disable.configured);
+    assert_eq!(cached_after_disable.revision, Some(1));
+
+    let ai_conflict = ws.set_ai_global_enabled(true, Some(99));
+    assert!(matches!(ai_conflict, Err(FfiError::Conflict { .. })));
+
+    let enabled = ws
+        .set_ai_global_enabled(true, Some(1))
+        .expect("set_ai_global_enabled true");
+    assert!(enabled.enabled);
+    assert_eq!(enabled.revision, Some(2));
+
+    let listed = ws
+        .list_cached_configs(Some("ai.".to_string()))
+        .expect("list_cached_configs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key, "ai.global_enabled");
+
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_cfg_scoped".to_string()),
+        device_id: Some("mcp-scoped".to_string()),
+    })
+    .expect("configure scoped sync");
+
+    assert!(matches!(
+        ws.get_remote_config("theme.active".to_string()),
+        Err(FfiError::Auth { .. })
+    ));
+    assert!(matches!(
+        ws.set_ai_global_enabled(false, None),
+        Err(FfiError::Auth { .. })
+    ));
+
+    let local_off = ws
+        .set_local_ai_global_enabled(false, Some(2))
+        .expect("set_local_ai_global_enabled");
+    assert!(!local_off.enabled);
+    assert_eq!(local_off.revision, Some(3));
+    assert!(!ws.get_cached_ai_global_enabled().unwrap().enabled);
+    assert_eq!(ws.outbox_pending_count().unwrap(), 1);
 
     server.shutdown();
 }

@@ -1,11 +1,11 @@
 use std::str::FromStr;
 use typica_model::{
-    AiIndexStatus, EncryptionMode, Folder, Item, ItemDetail, ItemKind, ItemLinkNeighbor,
-    ItemRevision, LinkType, LinkedItemSummary, Tag, TagSummary,
+    AiIndexStatus, ConfigEntry, EncryptionMode, Folder, Item, ItemDetail, ItemKind,
+    ItemLinkNeighbor, ItemRevision, LinkType, LinkedItemSummary, Tag, TagSummary,
 };
 use typica_storage::{GraphEdge, GraphNode, GraphSnapshot, LocalSearchHit};
 use typica_sync::{
-    AiIndexStatusResponse, AiReindexResponse, RemoteSearchHit, RemoteSearchMode,
+    AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse, RemoteSearchHit, RemoteSearchMode,
     RemoteSearchResponse,
 };
 
@@ -638,6 +638,48 @@ impl From<AiReindexResponse> for FfiAiReindexResult {
             queued: resp.queued,
             ai_index_status: resp.ai_index_status.into(),
             reason: resp.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiConfigEntry {
+    pub key: String,
+    pub value_json: String,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+impl TryFrom<ConfigEntry> for FfiConfigEntry {
+    type Error = serde_json::Error;
+
+    fn try_from(entry: ConfigEntry) -> Result<Self, Self::Error> {
+        Ok(Self {
+            key: entry.key,
+            value_json: serde_json::to_string(&entry.value)?,
+            revision: entry.revision,
+            updated_at: entry.updated_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAiGlobalPolicy {
+    pub key: String,
+    pub enabled: bool,
+    pub configured: bool,
+    pub revision: Option<u64>,
+    pub updated_at: Option<i64>,
+}
+
+impl From<AiGlobalPolicy> for FfiAiGlobalPolicy {
+    fn from(policy: AiGlobalPolicy) -> Self {
+        Self {
+            key: policy.key,
+            enabled: policy.enabled,
+            configured: policy.configured,
+            revision: policy.revision,
+            updated_at: policy.updated_at,
         }
     }
 }
