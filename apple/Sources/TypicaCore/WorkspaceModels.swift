@@ -503,6 +503,161 @@ public struct WorkspaceItemPatch: Hashable, Sendable {
     }
 }
 
+public enum SearchMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case localFts
+    case hybrid
+    case semantic
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .localFts: return "Local FTS"
+        case .hybrid: return "Hybrid"
+        case .semantic: return "Semantic"
+        }
+    }
+
+    public var remoteMode: RemoteSearchMode? {
+        switch self {
+        case .localFts: return nil
+        case .hybrid: return .hybrid
+        case .semantic: return .semantic
+        }
+    }
+}
+
+public enum RemoteSearchMode: String, CaseIterable, Hashable, Sendable {
+    case fts
+    case semantic
+    case hybrid
+
+    init(ffi: FfiRemoteSearchMode) {
+        switch ffi {
+        case .fts: self = .fts
+        case .semantic: self = .semantic
+        case .hybrid: self = .hybrid
+        }
+    }
+
+    var ffiValue: FfiRemoteSearchMode {
+        switch self {
+        case .fts: return .fts
+        case .semantic: return .semantic
+        case .hybrid: return .hybrid
+        }
+    }
+}
+
+public struct WorkspaceRemoteSearchHit: Identifiable, Hashable, Sendable {
+    public var id: String { itemId }
+    public let itemId: String
+    public let title: String
+    public let kind: ItemKind
+    public let mimeType: String
+    public let folderId: String?
+    public let snippet: String
+    public let score: Double
+    public let ftsRank: UInt32?
+    public let vectorRank: UInt32?
+    public let vectorScore: Double?
+    public let tags: [String]
+    public let fromVault: Bool
+    public let createdAt: Int64
+    public let updatedAt: Int64
+
+    public init(
+        itemId: String,
+        title: String,
+        kind: ItemKind,
+        mimeType: String,
+        folderId: String?,
+        snippet: String,
+        score: Double,
+        ftsRank: UInt32? = nil,
+        vectorRank: UInt32? = nil,
+        vectorScore: Double? = nil,
+        tags: [String] = [],
+        fromVault: Bool = false,
+        createdAt: Int64 = 0,
+        updatedAt: Int64 = 0
+    ) {
+        self.itemId = itemId
+        self.title = title
+        self.kind = kind
+        self.mimeType = mimeType
+        self.folderId = folderId
+        self.snippet = snippet
+        self.score = score
+        self.ftsRank = ftsRank
+        self.vectorRank = vectorRank
+        self.vectorScore = vectorScore
+        self.tags = tags
+        self.fromVault = fromVault
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(ffi: FfiRemoteSearchHit) {
+        self.itemId = ffi.itemId
+        self.title = ffi.title
+        self.kind = ItemKind(ffi: ffi.kind)
+        self.mimeType = ffi.mimeType
+        self.folderId = ffi.folderId
+        self.snippet = ffi.snippet
+        self.score = ffi.score
+        self.ftsRank = ffi.ftsRank
+        self.vectorRank = ffi.vectorRank
+        self.vectorScore = ffi.vectorScore
+        self.tags = ffi.tags
+        self.fromVault = ffi.fromVault
+        self.createdAt = ffi.createdAt
+        self.updatedAt = ffi.updatedAt
+    }
+}
+
+public struct WorkspaceRemoteSearchResult: Hashable, Sendable {
+    public let query: String
+    public let modeRequested: RemoteSearchMode
+    public let modeUsed: String
+    public let degraded: Bool
+    public let total: UInt64
+    public let limit: UInt32
+    public let offset: UInt32
+    public let results: [WorkspaceRemoteSearchHit]
+
+    public init(
+        query: String,
+        modeRequested: RemoteSearchMode,
+        modeUsed: String,
+        degraded: Bool,
+        total: UInt64,
+        limit: UInt32,
+        offset: UInt32,
+        results: [WorkspaceRemoteSearchHit]
+    ) {
+        self.query = query
+        self.modeRequested = modeRequested
+        self.modeUsed = modeUsed
+        self.degraded = degraded
+        self.total = total
+        self.limit = limit
+        self.offset = offset
+        self.results = results
+    }
+
+    init(ffi: FfiRemoteSearchResult) {
+        self.query = ffi.query
+        self.modeRequested = RemoteSearchMode(ffi: ffi.modeRequested)
+        self.modeUsed = ffi.modeUsed
+        self.degraded = ffi.degraded
+        self.total = ffi.total
+        self.limit = ffi.limit
+        self.offset = ffi.offset
+        self.results = ffi.results.map(WorkspaceRemoteSearchHit.init(ffi:))
+    }
+}
+
 public struct WorkspaceSearchHit: Identifiable, Hashable, Sendable {
     public var id: String { itemId }
     public let itemId: String
@@ -512,6 +667,36 @@ public struct WorkspaceSearchHit: Identifiable, Hashable, Sendable {
     public let snippet: String
     public let score: Double
     public let fromVault: Bool
+    public let ftsRank: UInt32?
+    public let vectorRank: UInt32?
+    public let vectorScore: Double?
+    public let isRemote: Bool
+
+    public init(
+        itemId: String,
+        title: String,
+        kind: ItemKind,
+        folderId: String?,
+        snippet: String,
+        score: Double,
+        fromVault: Bool = false,
+        ftsRank: UInt32? = nil,
+        vectorRank: UInt32? = nil,
+        vectorScore: Double? = nil,
+        isRemote: Bool = false
+    ) {
+        self.itemId = itemId
+        self.title = title
+        self.kind = kind
+        self.folderId = folderId
+        self.snippet = snippet
+        self.score = score
+        self.fromVault = fromVault
+        self.ftsRank = ftsRank
+        self.vectorRank = vectorRank
+        self.vectorScore = vectorScore
+        self.isRemote = isRemote
+    }
 
     init(ffi: FfiSearchHit) {
         self.itemId = ffi.itemId
@@ -521,6 +706,198 @@ public struct WorkspaceSearchHit: Identifiable, Hashable, Sendable {
         self.snippet = ffi.snippet
         self.score = ffi.score
         self.fromVault = ffi.fromVault
+        self.ftsRank = nil
+        self.vectorRank = nil
+        self.vectorScore = nil
+        self.isRemote = false
+    }
+
+    public init(remote: WorkspaceRemoteSearchHit) {
+        self.itemId = remote.itemId
+        self.title = remote.title
+        self.kind = remote.kind
+        self.folderId = remote.folderId
+        self.snippet = remote.snippet
+        self.score = remote.score
+        self.fromVault = remote.fromVault
+        self.ftsRank = remote.ftsRank
+        self.vectorRank = remote.vectorRank
+        self.vectorScore = remote.vectorScore
+        self.isRemote = true
+    }
+}
+
+public struct WorkspaceGraphNode: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let kind: ItemKind
+    public let folderId: String?
+    public let pinned: Bool
+    public let updatedAt: Int64
+    public let fromVault: Bool
+
+    public init(
+        id: String,
+        title: String,
+        kind: ItemKind,
+        folderId: String? = nil,
+        pinned: Bool = false,
+        updatedAt: Int64 = 0,
+        fromVault: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.kind = kind
+        self.folderId = folderId
+        self.pinned = pinned
+        self.updatedAt = updatedAt
+        self.fromVault = fromVault
+    }
+
+    init(ffi: FfiGraphNode) {
+        self.id = ffi.id
+        self.title = ffi.title
+        self.kind = ItemKind(ffi: ffi.kind)
+        self.folderId = ffi.folderId
+        self.pinned = ffi.pinned
+        self.updatedAt = ffi.updatedAt
+        self.fromVault = ffi.fromVault
+    }
+}
+
+public struct WorkspaceGraphEdge: Identifiable, Hashable, Sendable {
+    public var id: String { "\(source)->\(target):\(linkType.rawValue)" }
+    public let source: String
+    public let target: String
+    public let linkType: LinkType
+    public let contextSnippet: String?
+
+    public init(
+        source: String,
+        target: String,
+        linkType: LinkType,
+        contextSnippet: String? = nil
+    ) {
+        self.source = source
+        self.target = target
+        self.linkType = linkType
+        self.contextSnippet = contextSnippet
+    }
+
+    init(ffi: FfiGraphEdge) {
+        self.source = ffi.source
+        self.target = ffi.target
+        self.linkType = LinkType(ffi: ffi.linkType)
+        self.contextSnippet = ffi.contextSnippet
+    }
+}
+
+public struct WorkspaceGraphSnapshot: Hashable, Sendable {
+    public let nodes: [WorkspaceGraphNode]
+    public let edges: [WorkspaceGraphEdge]
+
+    public init(nodes: [WorkspaceGraphNode] = [], edges: [WorkspaceGraphEdge] = []) {
+        self.nodes = nodes
+        self.edges = edges
+    }
+
+    init(ffi: FfiGraphSnapshot) {
+        self.nodes = ffi.nodes.map(WorkspaceGraphNode.init(ffi:))
+        self.edges = ffi.edges.map(WorkspaceGraphEdge.init(ffi:))
+    }
+}
+
+public enum AiIndexStatus: String, CaseIterable, Hashable, Sendable {
+    case disabled
+    case pending
+    case indexed
+    case failed
+
+    init(ffi: FfiAiIndexStatus) {
+        switch ffi {
+        case .disabled: self = .disabled
+        case .pending: self = .pending
+        case .indexed: self = .indexed
+        case .failed: self = .failed
+        }
+    }
+
+    var ffiValue: FfiAiIndexStatus {
+        switch self {
+        case .disabled: return .disabled
+        case .pending: return .pending
+        case .indexed: return .indexed
+        case .failed: return .failed
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .disabled: return "Disabled"
+        case .pending: return "Pending"
+        case .indexed: return "Indexed"
+        case .failed: return "Failed"
+        }
+    }
+}
+
+public struct WorkspaceAiIndexStatus: Equatable, Sendable {
+    public let itemId: String
+    public let status: AiIndexStatus
+    public let aiEnabled: Bool
+    public let policyReason: String?
+    public let revision: UInt64
+    public let updatedAt: Int64
+
+    public init(
+        itemId: String,
+        status: AiIndexStatus,
+        aiEnabled: Bool,
+        policyReason: String? = nil,
+        revision: UInt64 = 1,
+        updatedAt: Int64 = 0
+    ) {
+        self.itemId = itemId
+        self.status = status
+        self.aiEnabled = aiEnabled
+        self.policyReason = policyReason
+        self.revision = revision
+        self.updatedAt = updatedAt
+    }
+
+    init(ffi: FfiAiIndexStatusResult) {
+        self.itemId = ffi.itemId
+        self.status = AiIndexStatus(ffi: ffi.aiIndexStatus)
+        self.aiEnabled = ffi.aiEnabled
+        self.policyReason = ffi.policyReason
+        self.revision = ffi.revision
+        self.updatedAt = ffi.updatedAt
+    }
+}
+
+public struct WorkspaceAiReindexResult: Equatable, Sendable {
+    public let itemId: String
+    public let queued: Bool
+    public let status: AiIndexStatus
+    public let reason: String?
+
+    public init(
+        itemId: String,
+        queued: Bool,
+        status: AiIndexStatus,
+        reason: String? = nil
+    ) {
+        self.itemId = itemId
+        self.queued = queued
+        self.status = status
+        self.reason = reason
+    }
+
+    init(ffi: FfiAiReindexResult) {
+        self.itemId = ffi.itemId
+        self.queued = ffi.queued
+        self.status = AiIndexStatus(ffi: ffi.aiIndexStatus)
+        self.reason = ffi.reason
     }
 }
 

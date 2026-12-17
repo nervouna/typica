@@ -67,11 +67,31 @@ public final class TypicaWorkspaceStore {
     public private(set) var lastWatchReport: WorkspaceWatchReport?
     public private(set) var coldStartLatencyMs: Double?
     public private(set) var searchQuery: String = ""
+    public private(set) var searchMode: SearchMode = .localFts
     public private(set) var searchHits: [WorkspaceSearchHit] = []
+    public private(set) var isSearching: Bool = false
+    public private(set) var searchIsDegradedFallback: Bool = false
+    public private(set) var searchUsedModeLabel: String?
+    public private(set) var searchNotice: String?
+    public private(set) var graphSnapshot: WorkspaceGraphSnapshot = WorkspaceGraphSnapshot()
+    public private(set) var isLoadingGraph: Bool = false
+    public private(set) var graphIsRemote: Bool = false
+    public private(set) var graphIncludesVault: Bool = false
+    public private(set) var graphNotice: String?
+    public private(set) var graphError: String?
+    public private(set) var aiIndexStatus: WorkspaceAiIndexStatus?
+    public private(set) var isLoadingAiStatus: Bool = false
+    public private(set) var isReindexingAi: Bool = false
+    public private(set) var aiStatusMessage: String?
+    public private(set) var aiStatusError: String?
     public private(set) var commands: [WorkspaceCommand] = []
     public var lastError: String?
 
     private var refreshTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var searchGeneration: UInt64 = 0
+    private var graphGeneration: UInt64 = 0
+    private var aiGeneration: UInt64 = 0
     private var hasAuthenticatedPinGateThisSession: Bool = false
     private var lockedSnapshot: WorkspaceColdStartSnapshot?
     private let defaults: UserDefaults
@@ -245,6 +265,7 @@ public final class TypicaWorkspaceStore {
             }
             selectedItemId = itemId
             selectedItemDetail = detail
+            resetAiStatusState()
             lastError = nil
             notifySelectionUpdated()
         } catch {
@@ -426,16 +447,386 @@ public final class TypicaWorkspaceStore {
             return
         }
         searchQuery = query
+        if searchMode == .localFts {
+            searchTask?.cancel()
+            searchTask = nil
+            searchGeneration &+= 1
+            isSearching = false
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                searchHits = []
+                searchIsDegradedFallback = false
+                searchUsedModeLabel = nil
+                searchNotice = nil
+                return
+            }
+            do {
+                searchHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+                searchIsDegradedFallback = false
+                searchUsedModeLabel = "local_fts"
+                searchNotice = nil
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+            }
+            return
+        }
+
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            await self?.performSearchAsync(query, mode: nil)
+        }
+    }
+
+    public func setSearchMode(_ mode: SearchMode) {
+        guard !isAppLocked else {
+            return
+        }
+        searchMode = mode
+        if mode == .localFts {
+            performSearch(searchQuery)
+            return
+        }
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performSearchAsync(self.searchQuery, mode: mode)
+        }
+    }
+
+    public func setSearchModeAsync(_ mode: SearchMode) async {
+        await performSearchAsync(searchQuery, mode: mode)
+    }
+
+    public func performSearchAsync(_ query: String, mode: SearchMode? = nil) async {
+        guard !isAppLocked else {
+            return
+        }
+        searchQuery = query
+        if let mode {
+            searchMode = mode
+        }
+        let effectiveMode = mode ?? searchMode
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        let gen = searchGeneration
+
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             searchHits = []
+            isSearching = false
+            searchIsDegradedFallback = false
+            searchUsedModeLabel = nil
+            searchNotice = nil
             return
         }
+
+        if effectiveMode == .localFts {
+            isSearching = false
+            do {
+                searchHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+                searchIsDegradedFallback = false
+                searchUsedModeLabel = "local_fts"
+                searchNotice = nil
+                lastError = nil
+            } catch {
+                lastError = error.localizedDescription
+            }
+            return
+        }
+
+        guard let remoteMode = effectiveMode.remoteMode else {
+            return
+        }
+
+        if !syncStatus.isConfigured {
+            do {
+                let localHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+                guard searchGeneration == gen, !isAppLocked else { return }
+                searchHits = localHits
+                searchIsDegradedFallback = true
+                searchUsedModeLabel = "local_fts"
+                searchNotice = "Sync not configured — showing Local FTS5 results."
+                isSearching = false
+                lastError = nil
+            } catch {
+                guard searchGeneration == gen, !isAppLocked else { return }
+                isSearching = false
+                lastError = error.localizedDescription
+            }
+            return
+        }
+
+        isSearching = true
+        searchNotice = nil
+        let targetFolder = selectedFolderId
+
         do {
-            searchHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+            let remoteResult = try await bridge.remoteSearchAsync(
+                query: trimmed,
+                mode: remoteMode,
+                folderId: targetFolder
+            )
+            guard searchGeneration == gen, !isAppLocked else {
+                return
+            }
+            let filteredHits = remoteResult.results
+                .filter { !$0.fromVault && !isItemIdVaultIsolated($0.itemId) && !isFolderVaultIsolated($0.folderId) }
+                .map(WorkspaceSearchHit.init(remote:))
+            searchHits = filteredHits
+            searchUsedModeLabel = remoteResult.modeUsed
+            searchIsDegradedFallback = remoteResult.degraded
+            searchNotice = remoteResult.degraded
+                ? "Semantic index unavailable on server — showing \(remoteResult.modeUsed) results."
+                : nil
+            isSearching = false
             lastError = nil
+        } catch is CancellationError {
+            if searchGeneration == gen {
+                isSearching = false
+            }
         } catch {
-            lastError = error.localizedDescription
+            guard searchGeneration == gen, !isAppLocked else {
+                return
+            }
+            do {
+                let localHits = try bridge.search(query: trimmed, folderId: targetFolder)
+                guard searchGeneration == gen, !isAppLocked else { return }
+                searchHits = localHits
+                searchIsDegradedFallback = true
+                searchUsedModeLabel = "local_fts"
+                searchNotice = "Remote \(effectiveMode.displayTitle.lowercased()) search unavailable — showing Local FTS5 results."
+                isSearching = false
+                lastError = nil
+            } catch {
+                guard searchGeneration == gen, !isAppLocked else { return }
+                isSearching = false
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
+    public func loadGraph(
+        folderId: String? = nil,
+        includeVault: Bool = false,
+        preferRemote: Bool = false
+    ) async {
+        guard !isAppLocked else {
+            return
+        }
+        graphGeneration &+= 1
+        let gen = graphGeneration
+        isLoadingGraph = true
+        graphError = nil
+
+        if preferRemote {
+            if !syncStatus.isConfigured {
+                await loadLocalGraphFallback(
+                    folderId: folderId,
+                    notice: "Sync not configured — showing local SQLite graph.",
+                    generation: gen
+                )
+                return
+            }
+            do {
+                let rawRemote = try await bridge.fetchRemoteGraphAsync(folderId: folderId)
+                guard graphGeneration == gen, !isAppLocked else {
+                    return
+                }
+                let sanitized = sanitizeRemoteGraph(rawRemote)
+                graphSnapshot = sanitized
+                graphIsRemote = true
+                graphIncludesVault = false
+                graphNotice = nil
+                isLoadingGraph = false
+            } catch is CancellationError {
+                if graphGeneration == gen {
+                    isLoadingGraph = false
+                }
+            } catch {
+                guard graphGeneration == gen, !isAppLocked else {
+                    return
+                }
+                await loadLocalGraphFallback(
+                    folderId: folderId,
+                    notice: "Remote graph unavailable — showing local SQLite graph.",
+                    generation: gen
+                )
+            }
+            return
+        }
+
+        let effectiveIncludeVault = includeVault && vaultUnlocked
+        do {
+            let local = try await bridge.queryGraphAsync(
+                folderId: folderId,
+                includeVault: effectiveIncludeVault
+            )
+            guard graphGeneration == gen, !isAppLocked else {
+                return
+            }
+            graphSnapshot = local
+            graphIsRemote = false
+            graphIncludesVault = effectiveIncludeVault
+            graphNotice = nil
+            isLoadingGraph = false
+        } catch is CancellationError {
+            if graphGeneration == gen {
+                isLoadingGraph = false
+            }
+        } catch {
+            guard graphGeneration == gen, !isAppLocked else {
+                return
+            }
+            graphError = error.localizedDescription
+            isLoadingGraph = false
+        }
+    }
+
+    public func isFolderVaultIsolated(_ folderId: String?) -> Bool {
+        guard var currentId = folderId else {
+            return false
+        }
+        var visited = Set<String>()
+        while visited.insert(currentId).inserted {
+            guard let folder = folders.first(where: { $0.id == currentId }) else {
+                if let fetchedFolders = try? bridge.listFolders(includeDeleted: true),
+                   let fetched = fetchedFolders.first(where: { $0.id == currentId }) {
+                    if fetched.isVault {
+                        return true
+                    }
+                    if let parentId = fetched.parentId {
+                        currentId = parentId
+                        continue
+                    }
+                }
+                return false
+            }
+            if folder.isVault {
+                return true
+            }
+            guard let parentId = folder.parentId else {
+                return false
+            }
+            currentId = parentId
+        }
+        return false
+    }
+
+    public func isItemVaultIsolated(_ item: WorkspaceItem) -> Bool {
+        item.encryptionMode == .e2eeV1 || isFolderVaultIsolated(item.folderId)
+    }
+
+    public func isItemIdVaultIsolated(_ itemId: String) -> Bool {
+        if let selected = selectedItemDetail, selected.item.id == itemId {
+            return isItemVaultIsolated(selected.item)
+        }
+        if let cached = items.first(where: { $0.id == itemId }) {
+            return isItemVaultIsolated(cached)
+        }
+        if let fetched = try? bridge.getItem(id: itemId) {
+            return isItemVaultIsolated(fetched.item)
+        }
+        return false
+    }
+
+    public func refreshAiIndexStatus(for itemId: String) async {
+        guard !isAppLocked else {
+            return
+        }
+        aiGeneration &+= 1
+        let gen = aiGeneration
+        aiStatusError = nil
+        aiStatusMessage = nil
+
+        if isItemIdVaultIsolated(itemId) {
+            aiIndexStatus = nil
+            isLoadingAiStatus = false
+            return
+        }
+
+        guard syncStatus.isConfigured else {
+            aiIndexStatus = nil
+            isLoadingAiStatus = false
+            aiStatusMessage = "Sync not configured — connect to a server to inspect AI index status."
+            return
+        }
+
+        isLoadingAiStatus = true
+        do {
+            let status = try await bridge.getAiIndexStatusAsync(itemId: itemId)
+            guard aiGeneration == gen, !isAppLocked else {
+                return
+            }
+            aiIndexStatus = status
+            isLoadingAiStatus = false
+        } catch is CancellationError {
+            if aiGeneration == gen {
+                isLoadingAiStatus = false
+            }
+        } catch {
+            guard aiGeneration == gen, !isAppLocked else {
+                return
+            }
+            aiStatusError = error.localizedDescription
+            isLoadingAiStatus = false
+        }
+    }
+
+    @discardableResult
+    public func triggerAiReindex(for itemId: String) async -> WorkspaceAiReindexResult? {
+        guard !isAppLocked else {
+            return nil
+        }
+        aiGeneration &+= 1
+        let gen = aiGeneration
+        aiStatusError = nil
+        aiStatusMessage = nil
+
+        if isItemIdVaultIsolated(itemId) {
+            aiIndexStatus = nil
+            isReindexingAi = false
+            aiStatusError = "Encrypted Privacy Vault (e2ee_v1) items are excluded from AI indexing."
+            return nil
+        }
+
+        guard syncStatus.isConfigured else {
+            isReindexingAi = false
+            aiStatusError = "Sync not configured — connect to a server to reindex items."
+            return nil
+        }
+
+        isReindexingAi = true
+        do {
+            let result = try await bridge.triggerAiReindexAsync(itemId: itemId)
+            guard aiGeneration == gen, !isAppLocked else {
+                return nil
+            }
+            let prev = aiIndexStatus
+            aiIndexStatus = WorkspaceAiIndexStatus(
+                itemId: result.itemId,
+                status: result.status,
+                aiEnabled: prev?.aiEnabled ?? (result.status != .disabled),
+                policyReason: result.reason ?? prev?.policyReason,
+                revision: prev?.revision ?? (selectedItemDetail?.item.revision ?? 1),
+                updatedAt: prev?.updatedAt ?? 0
+            )
+            aiStatusMessage = result.queued ? "Reindex queued." : (result.reason ?? "Reindex skipped.")
+            isReindexingAi = false
+            return result
+        } catch is CancellationError {
+            if aiGeneration == gen {
+                isReindexingAi = false
+            }
+            return nil
+        } catch {
+            guard aiGeneration == gen, !isAppLocked else {
+                return nil
+            }
+            aiStatusError = error.localizedDescription
+            isReindexingAi = false
+            return nil
         }
     }
 
@@ -498,8 +889,19 @@ public final class TypicaWorkspaceStore {
     public func lockVault() {
         bridge.lockVault()
         vaultUnlocked = bridge.isVaultUnlocked()
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        isSearching = false
         searchQuery = ""
         searchHits = []
+        searchIsDegradedFallback = false
+        searchUsedModeLabel = nil
+        searchNotice = nil
+        stripVaultNodesFromGraph()
+        if let selectedItemDetail, isItemVaultIsolated(selectedItemDetail.item) {
+            resetAiStatusState()
+        }
         do {
             try reloadFilteredItems()
         } catch {
@@ -507,9 +909,9 @@ public final class TypicaWorkspaceStore {
             lastError = error.localizedDescription
         }
         if let selectedItemId {
-            selectedItemDetail = try? bridge.getItem(id: selectedItemId)
+            self.selectedItemDetail = try? bridge.getItem(id: selectedItemId)
         } else {
-            selectedItemDetail = nil
+            self.selectedItemDetail = nil
         }
         notifyVaultLocked()
     }
@@ -575,6 +977,10 @@ public final class TypicaWorkspaceStore {
         hasAuthenticatedPinGateThisSession = false
         isAppLocked = true
         lockedSnapshot = nil
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        graphGeneration &+= 1
         folders = []
         tags = []
         items = []
@@ -585,6 +991,17 @@ public final class TypicaWorkspaceStore {
         selectedItemDetail = nil
         searchQuery = ""
         searchHits = []
+        isSearching = false
+        searchIsDegradedFallback = false
+        searchUsedModeLabel = nil
+        searchNotice = nil
+        graphSnapshot = WorkspaceGraphSnapshot()
+        isLoadingGraph = false
+        graphIsRemote = false
+        graphIncludesVault = false
+        graphNotice = nil
+        graphError = nil
+        resetAiStatusState()
         lastError = nil
         notifyAppLocked()
     }
@@ -644,6 +1061,7 @@ public final class TypicaWorkspaceStore {
         )
         syncStatus.isConfigured = false
         syncStatus.lastError = nil
+        resetAiStatusState()
     }
 
     public func recordSyncError(_ message: String) {
@@ -736,6 +1154,10 @@ public final class TypicaWorkspaceStore {
         if shouldLock {
             isAppLocked = true
             lockedSnapshot = snapshot
+            searchTask?.cancel()
+            searchTask = nil
+            searchGeneration &+= 1
+            graphGeneration &+= 1
             folders = []
             tags = []
             items = []
@@ -743,6 +1165,17 @@ public final class TypicaWorkspaceStore {
             selectedItemDetail = nil
             searchQuery = ""
             searchHits = []
+            isSearching = false
+            searchIsDegradedFallback = false
+            searchUsedModeLabel = nil
+            searchNotice = nil
+            graphSnapshot = WorkspaceGraphSnapshot()
+            isLoadingGraph = false
+            graphIsRemote = false
+            graphIncludesVault = false
+            graphNotice = nil
+            graphError = nil
+            resetAiStatusState()
             return
         }
 
@@ -753,9 +1186,17 @@ public final class TypicaWorkspaceStore {
         items = snapshot.recentItems
 
         if !snapshot.vaultUnlocked {
+            stripVaultNodesFromGraph()
             if wasUnlocked {
+                searchTask?.cancel()
+                searchTask = nil
+                searchGeneration &+= 1
+                isSearching = false
                 searchQuery = ""
                 searchHits = []
+                searchIsDegradedFallback = false
+                searchUsedModeLabel = nil
+                searchNotice = nil
             } else if searchHits.contains(where: { $0.fromVault }) {
                 searchHits.removeAll { $0.fromVault }
             }
@@ -817,9 +1258,83 @@ public final class TypicaWorkspaceStore {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             searchHits = []
+            searchIsDegradedFallback = false
+            searchUsedModeLabel = nil
+            searchNotice = nil
             return
         }
-        searchHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+        if searchMode == .localFts {
+            searchHits = try bridge.search(query: trimmed, folderId: selectedFolderId)
+            searchIsDegradedFallback = false
+            searchUsedModeLabel = "local_fts"
+            searchNotice = nil
+            return
+        }
+        searchTask?.cancel()
+        searchTask = Task { [weak self] in
+            guard let self else { return }
+            await self.performSearchAsync(self.searchQuery, mode: self.searchMode)
+        }
+    }
+
+    private func loadLocalGraphFallback(
+        folderId: String?,
+        notice: String,
+        generation: UInt64
+    ) async {
+        do {
+            let local = try await bridge.queryGraphAsync(folderId: folderId, includeVault: false)
+            guard graphGeneration == generation, !isAppLocked else {
+                return
+            }
+            graphSnapshot = local
+            graphIsRemote = false
+            graphIncludesVault = false
+            graphNotice = notice
+            isLoadingGraph = false
+        } catch is CancellationError {
+            if graphGeneration == generation {
+                isLoadingGraph = false
+            }
+        } catch {
+            guard graphGeneration == generation, !isAppLocked else {
+                return
+            }
+            graphError = error.localizedDescription
+            isLoadingGraph = false
+        }
+    }
+
+    private func sanitizeRemoteGraph(_ snapshot: WorkspaceGraphSnapshot) -> WorkspaceGraphSnapshot {
+        let allowedNodes = snapshot.nodes.filter { node in
+            !node.fromVault && !isItemIdVaultIsolated(node.id) && !isFolderVaultIsolated(node.folderId)
+        }
+        let allowedIds = Set(allowedNodes.map(\.id))
+        let allowedEdges = snapshot.edges.filter { edge in
+            allowedIds.contains(edge.source) && allowedIds.contains(edge.target)
+        }
+        return WorkspaceGraphSnapshot(nodes: allowedNodes, edges: allowedEdges)
+    }
+
+    private func stripVaultNodesFromGraph() {
+        graphIncludesVault = false
+        let remainingNodes = graphSnapshot.nodes.filter { node in
+            !node.fromVault && !isItemIdVaultIsolated(node.id) && !isFolderVaultIsolated(node.folderId)
+        }
+        let remainingIds = Set(remainingNodes.map(\.id))
+        let remainingEdges = graphSnapshot.edges.filter { edge in
+            remainingIds.contains(edge.source) && remainingIds.contains(edge.target)
+        }
+        graphSnapshot = WorkspaceGraphSnapshot(nodes: remainingNodes, edges: remainingEdges)
+    }
+
+    private func resetAiStatusState() {
+        aiGeneration &+= 1
+        aiIndexStatus = nil
+        isLoadingAiStatus = false
+        isReindexingAi = false
+        aiStatusMessage = nil
+        aiStatusError = nil
     }
 
     private func reloadFilteredItems() throws {

@@ -1,0 +1,589 @@
+import Foundation
+import SwiftUI
+import XCTest
+@testable import TypicaCore
+@testable import TypicaUI
+
+final class HybridSearchGraphAiTests: XCTestCase {
+    private var tempRoot: URL!
+    private var dbURL: URL!
+    private var blobsURL: URL!
+
+    override func setUpWithError() throws {
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-m13-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        dbURL = tempRoot.appendingPathComponent("workspace.db", isDirectory: false)
+        blobsURL = tempRoot.appendingPathComponent("blobs", isDirectory: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let tempRoot {
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+    }
+
+    func testBridgeRemoteSearchGraphAndAiReindexEnforceVaultIsolation() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_bridge")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+
+        let workFolder = try bridge.createFolder(name: "Work", isVault: false)
+        let vaultFolder = try bridge.createFolder(name: "VaultRoot", isVault: true)
+        let vaultChild = try bridge.createFolder(name: "VaultChild", parentId: vaultFolder.id, isVault: false)
+
+        let target = try bridge.createItem(
+            WorkspaceItemCreate(
+                id: "m13-target",
+                kind: .markdown,
+                title: "Semantic Retrieval Spec",
+                contentInline: "Hybrid RRF search details.",
+                folderId: workFolder.id,
+                pinned: true
+            )
+        )
+        let source = try bridge.createItem(
+            WorkspaceItemCreate(
+                id: "m13-source",
+                kind: .markdown,
+                title: "Overview Note",
+                contentInline: "See [[m13-target|Semantic Retrieval Spec]] for details.",
+                folderId: workFolder.id
+            )
+        )
+        let vaultItem = try bridge.createItem(
+            WorkspaceItemCreate(
+                id: "m13-vault-item",
+                kind: .markdown,
+                title: "Vault Secret Note",
+                contentInline: "Hidden secret content.",
+                folderId: vaultChild.id,
+                encrypt: false
+            )
+        )
+        XCTAssertEqual(vaultItem.item.encryptionMode, .e2eeV1)
+
+        let localExcl = try bridge.queryGraph(folderId: nil, includeVault: false)
+        XCTAssertEqual(Set(localExcl.nodes.map(\.id)), Set([target.item.id, source.item.id]))
+        XCTAssertEqual(localExcl.edges.count, 1)
+
+        let localIncl = try bridge.queryGraph(folderId: nil, includeVault: true)
+        XCTAssertTrue(localIncl.nodes.contains(where: { $0.id == vaultItem.item.id && $0.fromVault }))
+
+        bridge.lockVault()
+        let lockedIncl = try bridge.queryGraph(folderId: nil, includeVault: true)
+        XCTAssertFalse(lockedIncl.nodes.contains(where: { $0.id == vaultItem.item.id }))
+
+        server.setRemoteGraph(
+            nodes: [
+                [
+                    "id": target.item.id,
+                    "title": "Semantic Retrieval Spec",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": true,
+                    "updated_at": 100,
+                ],
+                [
+                    "id": "m13-remote-only",
+                    "title": "Remote Knowledge Node",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": false,
+                    "updated_at": 101,
+                ],
+                [
+                    "id": vaultItem.item.id,
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "folder_id": vaultChild.id,
+                    "pinned": false,
+                    "updated_at": 102,
+                ],
+            ],
+            edges: [
+                [
+                    "source": "m13-remote-only",
+                    "target": target.item.id,
+                    "link_type": "reference",
+                    "context_snippet": "[[m13-target]]",
+                ],
+                [
+                    "source": vaultItem.item.id,
+                    "target": target.item.id,
+                    "link_type": "reference",
+                    "context_snippet": NSNull(),
+                ],
+            ]
+        )
+        server.setRemoteSearchResponse(
+            results: [
+                [
+                    "item_id": target.item.id,
+                    "title": "Semantic Retrieval Spec",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "folder_id": workFolder.id,
+                    "snippet": "Hybrid RRF search details.",
+                    "score": 0.042,
+                    "fts_rank": 1,
+                    "vector_rank": 1,
+                    "vector_score": 0.94,
+                    "tags": ["search"],
+                    "created_at": 100,
+                    "updated_at": 100,
+                ],
+                [
+                    "item_id": vaultItem.item.id,
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "folder_id": vaultChild.id,
+                    "snippet": "",
+                    "score": 0.01,
+                    "fts_rank": NSNull(),
+                    "vector_rank": NSNull(),
+                    "vector_score": NSNull(),
+                    "tags": [Any](),
+                    "created_at": 102,
+                    "updated_at": 102,
+                ],
+            ]
+        )
+        server.setAiStatus(itemId: target.item.id, status: "indexed", aiEnabled: true, revision: 1)
+
+        try bridge.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_bridge",
+                deviceId: "apple-test"
+            )
+        )
+
+        let remoteGraph = try await bridge.fetchRemoteGraphAsync(folderId: nil)
+        XCTAssertEqual(Set(remoteGraph.nodes.map(\.id)), Set([target.item.id, "m13-remote-only"]))
+        XCTAssertEqual(remoteGraph.edges.count, 1)
+
+        let hybridRes = try await bridge.remoteSearchAsync(
+            query: "retrieval",
+            mode: .hybrid,
+            folderId: workFolder.id,
+            kind: .markdown,
+            limit: 20,
+            offset: 0
+        )
+        XCTAssertEqual(hybridRes.modeRequested, .hybrid)
+        XCTAssertEqual(hybridRes.modeUsed, "hybrid")
+        XCTAssertEqual(hybridRes.results.map(\.itemId), [target.item.id])
+        XCTAssertEqual(hybridRes.results.first?.vectorRank, 1)
+        XCTAssertEqual(hybridRes.results.first?.ftsRank, 1)
+
+        let aiStatus = try await bridge.getAiIndexStatusAsync(itemId: target.item.id)
+        XCTAssertEqual(aiStatus.status, .indexed)
+        XCTAssertTrue(aiStatus.aiEnabled)
+
+        let reindexRes = try await bridge.triggerAiReindexAsync(itemId: target.item.id)
+        XCTAssertTrue(reindexRes.queued)
+        XCTAssertEqual(reindexRes.status, .pending)
+
+        do {
+            _ = try await bridge.getAiIndexStatusAsync(itemId: vaultItem.item.id)
+            XCTFail("Expected vault item AI status lookup to fail")
+        } catch let err as WorkspaceError {
+            guard case .invalidInput = err else {
+                return XCTFail("Expected invalidInput, got \(err)")
+            }
+        }
+
+        do {
+            _ = try await bridge.triggerAiReindexAsync(itemId: vaultItem.item.id)
+            XCTFail("Expected vault item AI reindex to fail")
+        } catch let err as WorkspaceError {
+            guard case .invalidInput = err else {
+                return XCTFail("Expected invalidInput, got \(err)")
+            }
+        }
+
+        XCTAssertFalse(server.recordedAiRequests().contains(where: { $0.itemId == vaultItem.item.id }))
+    }
+
+    @MainActor
+    func testStoreSearchModeSwitchingHybridSemanticAndOfflineFallback() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_search")
+        var serverStopped = false
+        defer {
+            if !serverStopped {
+                server.stop()
+            }
+        }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let vaultFolder = try store.createFolder(name: "Private", isVault: true)
+        let publicNote = try store.createItem(
+            title: "Vector Architecture",
+            content: "Local FTS5 keyword quantum anchor.",
+            encrypt: false
+        )
+        let vaultNote = try store.createItem(
+            title: "Vault Quantum Secret",
+            content: "Encrypted quantum secret.",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        XCTAssertEqual(store.searchMode, .localFts)
+        store.performSearch("quantum")
+        XCTAssertEqual(
+            Set(store.searchHits.map(\.itemId)),
+            Set([publicNote.item.id, vaultNote.item.id])
+        )
+        XCTAssertFalse(store.searchIsDegradedFallback)
+
+        await store.setSearchModeAsync(.hybrid)
+        XCTAssertEqual(store.searchMode, .hybrid)
+        XCTAssertTrue(store.searchIsDegradedFallback)
+        XCTAssertNotNil(store.searchNotice)
+        XCTAssertNil(store.lastError)
+        XCTAssertTrue(store.searchHits.contains(where: { $0.itemId == publicNote.item.id }))
+
+        server.setRemoteSearchResponse(
+            results: [
+                [
+                    "item_id": publicNote.item.id,
+                    "title": "Vector Architecture",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "folder_id": NSNull(),
+                    "snippet": "Semantic match for distributed embeddings",
+                    "score": 0.088,
+                    "fts_rank": 1,
+                    "vector_rank": 2,
+                    "vector_score": 0.89,
+                    "tags": ["ai"],
+                    "created_at": 100,
+                    "updated_at": 100,
+                ],
+                [
+                    "item_id": vaultNote.item.id,
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "folder_id": vaultFolder.id,
+                    "snippet": "",
+                    "score": 0.01,
+                    "fts_rank": NSNull(),
+                    "vector_rank": NSNull(),
+                    "vector_score": NSNull(),
+                    "tags": [Any](),
+                    "created_at": 100,
+                    "updated_at": 100,
+                ],
+            ]
+        )
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_search",
+                deviceId: "apple-store-test"
+            )
+        )
+
+        await store.performSearchAsync("distributed embeddings", mode: .hybrid)
+        XCTAssertEqual(store.searchMode, .hybrid)
+        XCTAssertFalse(store.searchIsDegradedFallback)
+        XCTAssertNil(store.searchNotice)
+        XCTAssertEqual(store.searchHits.map(\.itemId), [publicNote.item.id])
+        XCTAssertEqual(store.searchHits.first?.isRemote, true)
+        XCTAssertEqual(store.searchHits.first?.vectorRank, 2)
+        XCTAssertFalse(store.searchHits.contains(where: { $0.itemId == vaultNote.item.id }))
+
+        await store.setSearchModeAsync(.semantic)
+        XCTAssertEqual(store.searchMode, .semantic)
+        XCTAssertEqual(server.recordedSearchRequests().last?.mode, "semantic")
+
+        server.setRemoteSearchResponse(
+            results: [
+                [
+                    "item_id": publicNote.item.id,
+                    "title": "Vector Architecture",
+                    "kind": "markdown",
+                    "mime_type": "text/markdown",
+                    "folder_id": NSNull(),
+                    "snippet": "Fallback FTS5 hit",
+                    "score": 0.02,
+                    "fts_rank": 1,
+                    "vector_rank": NSNull(),
+                    "vector_score": NSNull(),
+                    "tags": [Any](),
+                    "created_at": 100,
+                    "updated_at": 100,
+                ]
+            ],
+            modeUsedOverride: "fts5_only",
+            degraded: true
+        )
+        await store.performSearchAsync("quantum", mode: .semantic)
+        XCTAssertTrue(store.searchIsDegradedFallback)
+        XCTAssertEqual(store.searchUsedModeLabel, "fts5_only")
+        XCTAssertNotNil(store.searchNotice)
+
+        server.stop()
+        serverStopped = true
+        await store.performSearchAsync("quantum", mode: .hybrid)
+        XCTAssertTrue(store.searchIsDegradedFallback)
+        XCTAssertNotNil(store.searchNotice)
+        XCTAssertNil(store.lastError)
+        XCTAssertTrue(store.searchHits.contains(where: { $0.itemId == publicNote.item.id }))
+
+        await store.setSearchModeAsync(.localFts)
+        XCTAssertEqual(store.searchMode, .localFts)
+        XCTAssertFalse(store.searchIsDegradedFallback)
+        XCTAssertNil(store.searchNotice)
+        XCTAssertTrue(store.searchHits.contains(where: { $0.itemId == vaultNote.item.id && $0.fromVault }))
+    }
+
+    @MainActor
+    func testStoreKnowledgeGraphLocalVaultFilteringRemoteAndOfflineFallback() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_graph")
+        var serverStopped = false
+        defer {
+            if !serverStopped {
+                server.stop()
+            }
+        }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let workFolder = try store.createFolder(name: "Work", isVault: false)
+        let vaultFolder = try store.createFolder(name: "Vault", isVault: true)
+
+        let noteA = try store.createItem(
+            title: "Graph Node A",
+            content: "Target node",
+            folderId: workFolder.id
+        )
+        let noteB = try store.createItem(
+            title: "Graph Node B",
+            content: "Links to [[\(noteA.item.id)]]",
+            folderId: workFolder.id
+        )
+        let vaultNote = try store.createItem(
+            title: "Secret Graph Node",
+            content: "Private note",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        await store.loadGraph(folderId: nil, includeVault: false, preferRemote: false)
+        XCTAssertFalse(store.graphIsRemote)
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([noteA.item.id, noteB.item.id]))
+        XCTAssertEqual(store.graphSnapshot.edges.count, 1)
+
+        await store.loadGraph(folderId: nil, includeVault: true, preferRemote: false)
+        XCTAssertTrue(store.graphIncludesVault)
+        XCTAssertTrue(store.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id && $0.fromVault }))
+
+        store.lockVault()
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertFalse(store.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id || $0.fromVault }))
+
+        _ = try store.unlockVault(passphrase: "correct horse battery staple")
+        await store.loadGraph(folderId: workFolder.id, includeVault: true, preferRemote: false)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([noteA.item.id, noteB.item.id]))
+
+        await store.loadGraph(folderId: nil, includeVault: true, preferRemote: true)
+        XCTAssertFalse(store.graphIsRemote)
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertNotNil(store.graphNotice)
+        XCTAssertFalse(store.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id }))
+
+        server.setRemoteGraph(
+            nodes: [
+                [
+                    "id": noteA.item.id,
+                    "title": "Graph Node A",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": false,
+                    "updated_at": 100,
+                ],
+                [
+                    "id": "remote-graph-node",
+                    "title": "Remote Only Node",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": false,
+                    "updated_at": 101,
+                ],
+                [
+                    "id": vaultNote.item.id,
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "folder_id": vaultFolder.id,
+                    "pinned": false,
+                    "updated_at": 102,
+                ],
+            ],
+            edges: [
+                [
+                    "source": "remote-graph-node",
+                    "target": noteA.item.id,
+                    "link_type": "reference",
+                    "context_snippet": "ref",
+                ]
+            ]
+        )
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_graph",
+                deviceId: "apple-graph-test"
+            )
+        )
+
+        await store.loadGraph(folderId: nil, includeVault: true, preferRemote: true)
+        XCTAssertTrue(store.graphIsRemote)
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertNil(store.graphNotice)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([noteA.item.id, "remote-graph-node"]))
+
+        server.stop()
+        serverStopped = true
+        await store.loadGraph(folderId: nil, includeVault: false, preferRemote: true)
+        XCTAssertFalse(store.graphIsRemote)
+        XCTAssertNotNil(store.graphNotice)
+        XCTAssertNil(store.graphError)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([noteA.item.id, noteB.item.id]))
+    }
+
+    @MainActor
+    func testStoreAiIndexStatusAndReindexE2eeIsolationAndStateTransitions() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_ai")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let vaultRoot = try store.createFolder(name: "VaultRoot", isVault: true)
+        let vaultNested = try store.createFolder(name: "VaultNested", parentId: vaultRoot.id, isVault: false)
+        let publicNote = try store.createItem(
+            title: "Public AI Note",
+            content: "Multimodal indexing target.",
+            encrypt: false
+        )
+        let vaultItem = try store.createItem(
+            title: "Vault Direct Note",
+            content: "Secret E2EE content.",
+            folderId: vaultNested.id,
+            encrypt: false
+        )
+
+        XCTAssertFalse(store.isItemVaultIsolated(publicNote.item))
+        XCTAssertTrue(store.isItemVaultIsolated(vaultItem.item))
+
+        await store.refreshAiIndexStatus(for: publicNote.item.id)
+        XCTAssertNil(store.aiIndexStatus)
+        XCTAssertNotNil(store.aiStatusMessage)
+        XCTAssertNil(store.aiStatusError)
+
+        server.setAiStatus(itemId: publicNote.item.id, status: "indexed", aiEnabled: true, revision: 1)
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_ai",
+                deviceId: "apple-ai-test"
+            )
+        )
+
+        await store.refreshAiIndexStatus(for: publicNote.item.id)
+        XCTAssertEqual(store.aiIndexStatus?.status, .indexed)
+        XCTAssertEqual(store.aiIndexStatus?.aiEnabled, true)
+        XCTAssertNil(store.aiStatusError)
+
+        let reindex = await store.triggerAiReindex(for: publicNote.item.id)
+        XCTAssertEqual(reindex?.queued, true)
+        XCTAssertEqual(reindex?.status, .pending)
+        XCTAssertEqual(store.aiIndexStatus?.status, .pending)
+        XCTAssertNil(store.aiStatusError)
+
+        await store.refreshAiIndexStatus(for: vaultItem.item.id)
+        XCTAssertNil(store.aiIndexStatus)
+        XCTAssertNil(store.aiStatusError)
+
+        let blockedReindex = await store.triggerAiReindex(for: vaultItem.item.id)
+        XCTAssertNil(blockedReindex)
+        XCTAssertNotNil(store.aiStatusError)
+        XCTAssertFalse(server.recordedAiRequests().contains(where: { $0.itemId == vaultItem.item.id }))
+    }
+
+    @MainActor
+    func testLayoutGraphPresentationResetsOnAppLock() throws {
+        let bridge = try TypicaWorkspaceBridge(inMemoryBlobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+        try store.setLocalPin("135790")
+
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        layout.bind(to: store)
+        layout.isGraphPresented = true
+        XCTAssertTrue(layout.isGraphPresented)
+
+        try store.lockApp()
+        XCTAssertFalse(layout.isGraphPresented)
+    }
+
+    @MainActor
+    func testKnowledgeGraphAndWorkspaceViewConstructAcrossStates() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let vaultFolder = try store.createFolder(name: "Vault", isVault: true)
+        let publicNote = try store.createItem(
+            title: "Public Graph Note",
+            content: "Body with search term",
+            encrypt: false
+        )
+        let vaultNote = try store.createItem(
+            title: "Vault Graph Note",
+            content: "Private body",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        await store.loadGraph(folderId: nil, includeVault: true, preferRemote: false)
+        await store.setSearchModeAsync(.hybrid)
+        await store.performSearchAsync("search")
+
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        layout.bind(to: store)
+        layout.isInspectorPresented = true
+        layout.isGraphPresented = true
+
+        store.selectItem(publicNote.item.id)
+        let workspacePublic = TypicaWorkspaceView(store: store, layout: layout)
+        XCTAssertNotNil(workspacePublic.body)
+
+        store.selectItem(vaultNote.item.id)
+        let workspaceVault = TypicaWorkspaceView(store: store, layout: layout)
+        XCTAssertNotNil(workspaceVault.body)
+
+        let graphView = KnowledgeGraphView(store: store) { selectedId in
+            store.selectItem(selectedId)
+        }
+        XCTAssertNotNil(graphView.body)
+    }
+}

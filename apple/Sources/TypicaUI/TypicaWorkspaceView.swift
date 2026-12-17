@@ -155,6 +155,11 @@ public struct TypicaWorkspaceView: View {
                         )
                     }
                 }
+                .sheet(isPresented: $layout.isGraphPresented) {
+                    KnowledgeGraphView(store: store) { selectedId in
+                        selectItem(selectedId)
+                    }
+                }
                 .background(
                     Button("") {
                         layout.openCommandPalette()
@@ -269,6 +274,11 @@ public struct TypicaWorkspaceView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        layout.isGraphPresented = true
+                    } label: {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                    }
+                    Button {
                         layout.isSettingsPresented = true
                     } label: {
                         Image(systemName: "paintpalette")
@@ -332,6 +342,12 @@ public struct TypicaWorkspaceView: View {
                     store.selectPinnedFilter()
                 } label: {
                     Label("Pinned", systemImage: "pin")
+                }
+                .buttonStyle(.plain)
+                Button {
+                    layout.isGraphPresented = true
+                } label: {
+                    Label("Knowledge Graph", systemImage: "point.3.connected.trianglepath.dotted")
                 }
                 .buttonStyle(.plain)
             }
@@ -437,19 +453,68 @@ public struct TypicaWorkspaceView: View {
         }
     }
 
+    private var searchPlaceholder: String {
+        switch store.searchMode {
+        case .localFts:
+            return "Search Local FTS5 & Vault..."
+        case .hybrid:
+            return "Search Hybrid (FTS5 + Semantic)..."
+        case .semantic:
+            return "Search Semantic Vectors..."
+        }
+    }
+
     private var itemListView: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                TextField(
-                    "Search FTS5 & Vault...",
-                    text: Binding(
-                        get: { store.searchQuery },
-                        set: { store.performSearch($0) }
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    TextField(
+                        searchPlaceholder,
+                        text: Binding(
+                            get: { store.searchQuery },
+                            set: { store.performSearch($0) }
+                        )
                     )
-                )
-                .textFieldStyle(.plain)
+                    .textFieldStyle(.plain)
+                    if store.isSearching {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else if !store.searchQuery.isEmpty {
+                        Button {
+                            store.performSearch("")
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Picker(
+                    "Search Mode",
+                    selection: Binding(
+                        get: { store.searchMode },
+                        set: { store.setSearchMode($0) }
+                    )
+                ) {
+                    ForEach(SearchMode.allCases) { mode in
+                        Text(mode.displayTitle).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                if let searchNotice = store.searchNotice {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                        Text(searchNotice)
+                            .lineLimit(2)
+                        Spacer()
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                }
             }
             .padding(10)
             .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
@@ -469,6 +534,16 @@ public struct TypicaWorkspaceView: View {
                                 if hit.fromVault {
                                     Image(systemName: "lock.fill")
                                         .font(.caption)
+                                }
+                                Spacer()
+                                if hit.isRemote {
+                                    Text(searchHitBadgeText(hit))
+                                        .font(.caption2.monospaced())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color(typicaHex: store.activeTheme.tokens.bgElevated))
+                                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
                                 }
                             }
                             if !hit.snippet.isEmpty {
@@ -504,6 +579,19 @@ public struct TypicaWorkspaceView: View {
                 }
             }
         }
+    }
+
+    private func searchHitBadgeText(_ hit: WorkspaceSearchHit) -> String {
+        if let vRank = hit.vectorRank, let fRank = hit.ftsRank {
+            return "F#\(fRank) V#\(vRank)"
+        }
+        if let vRank = hit.vectorRank {
+            return "V#\(vRank)"
+        }
+        if let fRank = hit.ftsRank {
+            return "F#\(fRank)"
+        }
+        return String(format: "%.2f", hit.score)
     }
 
     private func itemRowLabel(_ item: WorkspaceItem) -> some View {
@@ -654,6 +742,12 @@ public struct TypicaWorkspaceView: View {
                 .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
 
                 Button {
+                    layout.isGraphPresented = true
+                } label: {
+                    Label("Graph", systemImage: "point.3.connected.trianglepath.dotted")
+                }
+
+                Button {
                     dispatcher.execute(commandId: "nav.toggle_inspector")
                 } label: {
                     Label("Inspector", systemImage: "sidebar.right")
@@ -696,6 +790,94 @@ public struct TypicaWorkspaceView: View {
                                 selectItem(link.item.id)
                             }
                         }
+                    }
+                }
+                Section("AI Index") {
+                    if store.isItemVaultIsolated(detail.item) {
+                        Label(
+                            "AI indexing is disabled for Privacy Vault (e2ee_v1) items.",
+                            systemImage: "lock.shield"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                    } else {
+                        if let status = store.aiIndexStatus, status.itemId == detail.item.id {
+                            HStack {
+                                Text("Status")
+                                Spacer()
+                                aiStatusBadge(status.status)
+                            }
+                            if let reason = status.policyReason, !reason.isEmpty {
+                                Text(reason)
+                                    .font(.caption)
+                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                            }
+                        } else if store.isLoadingAiStatus {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Checking AI index status...")
+                                    .font(.caption)
+                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                            }
+                        } else if !store.syncStatus.isConfigured {
+                            Text("Configure sync to inspect or reindex AI vectors.")
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        } else {
+                            Text("AI status unavailable.")
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        }
+
+                        if let aiError = store.aiStatusError {
+                            Text(aiError)
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                        } else if let aiMessage = store.aiStatusMessage {
+                            Text(aiMessage)
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                        }
+
+                        HStack {
+                            Button {
+                                Task {
+                                    _ = await store.triggerAiReindex(for: detail.item.id)
+                                }
+                            } label: {
+                                if store.isReindexingAi {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Label("Reindex", systemImage: "sparkles")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(
+                                !store.syncStatus.isConfigured
+                                    || store.isLoadingAiStatus
+                                    || store.isReindexingAi
+                                    || detail.item.decryptionLocked
+                            )
+
+                            Spacer()
+
+                            Button {
+                                Task {
+                                    await store.refreshAiIndexStatus(for: detail.item.id)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(!store.syncStatus.isConfigured || store.isLoadingAiStatus || store.isReindexingAi)
+                        }
+                    }
+                }
+                .task(id: "\(detail.item.id)-\(layout.isInspectorPresented)-\(store.syncStatus.isConfigured)") {
+                    if layout.isInspectorPresented && !store.isItemVaultIsolated(detail.item) {
+                        await store.refreshAiIndexStatus(for: detail.item.id)
                     }
                 }
                 Section("Public Share") {
@@ -797,6 +979,27 @@ public struct TypicaWorkspaceView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial)
+    }
+
+    private func aiStatusBadge(_ status: AiIndexStatus) -> some View {
+        let tint: Color
+        switch status {
+        case .indexed:
+            tint = Color(typicaHex: store.activeTheme.tokens.success)
+        case .pending:
+            tint = Color(typicaHex: store.activeTheme.tokens.info)
+        case .failed:
+            tint = Color(typicaHex: store.activeTheme.tokens.error)
+        case .disabled:
+            tint = Color(typicaHex: store.activeTheme.tokens.fgMuted)
+        }
+        return Text(status.displayTitle)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14))
+            .foregroundStyle(tint)
+            .clipShape(Capsule())
     }
 
     private func submitQuickCapture() {

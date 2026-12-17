@@ -259,6 +259,58 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         return hits.map(WorkspaceSearchHit.init(ffi:))
     }
 
+    public func remoteSearch(
+        query: String,
+        mode: RemoteSearchMode = .hybrid,
+        folderId: String? = nil,
+        kind: ItemKind? = nil,
+        limit: UInt32 = 50,
+        offset: UInt32 = 0
+    ) throws -> WorkspaceRemoteSearchResult {
+        let result = try Self.mapFfiCall {
+            try workspace.remoteSearch(
+                query: query,
+                mode: mode.ffiValue,
+                folderId: folderId,
+                kind: kind?.ffiValue,
+                limit: limit,
+                offset: offset
+            )
+        }
+        return WorkspaceRemoteSearchResult(ffi: result)
+    }
+
+    public func queryGraph(
+        folderId: String? = nil,
+        includeVault: Bool = false
+    ) throws -> WorkspaceGraphSnapshot {
+        let snapshot = try Self.mapFfiCall {
+            try workspace.queryGraph(folderId: folderId, includeVault: includeVault)
+        }
+        return WorkspaceGraphSnapshot(ffi: snapshot)
+    }
+
+    public func fetchRemoteGraph(folderId: String? = nil) throws -> WorkspaceGraphSnapshot {
+        let snapshot = try Self.mapFfiCall {
+            try workspace.fetchRemoteGraph(folderId: folderId)
+        }
+        return WorkspaceGraphSnapshot(ffi: snapshot)
+    }
+
+    public func getAiIndexStatus(itemId: String) throws -> WorkspaceAiIndexStatus {
+        let status = try Self.mapFfiCall {
+            try workspace.getAiIndexStatus(itemId: itemId)
+        }
+        return WorkspaceAiIndexStatus(ffi: status)
+    }
+
+    public func triggerAiReindex(itemId: String) throws -> WorkspaceAiReindexResult {
+        let result = try Self.mapFfiCall {
+            try workspace.triggerAiReindex(itemId: itemId)
+        }
+        return WorkspaceAiReindexResult(ffi: result)
+    }
+
     public func setupVault(passphrase: String) throws -> WorkspaceVaultSetup {
         let result = try Self.mapFfiCall {
             try workspace.setupVault(passphrase: passphrase)
@@ -525,6 +577,53 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
                 timeoutSecs: timeoutSecs,
                 pullOnly: pullOnly
             )
+        }.value
+    }
+
+    public func remoteSearchAsync(
+        query: String,
+        mode: RemoteSearchMode = .hybrid,
+        folderId: String? = nil,
+        kind: ItemKind? = nil,
+        limit: UInt32 = 50,
+        offset: UInt32 = 0
+    ) async throws -> WorkspaceRemoteSearchResult {
+        try await Task.detached(priority: .userInitiated) {
+            try self.remoteSearch(
+                query: query,
+                mode: mode,
+                folderId: folderId,
+                kind: kind,
+                limit: limit,
+                offset: offset
+            )
+        }.value
+    }
+
+    public func queryGraphAsync(
+        folderId: String? = nil,
+        includeVault: Bool = false
+    ) async throws -> WorkspaceGraphSnapshot {
+        try await Task.detached(priority: .userInitiated) {
+            try self.queryGraph(folderId: folderId, includeVault: includeVault)
+        }.value
+    }
+
+    public func fetchRemoteGraphAsync(folderId: String? = nil) async throws -> WorkspaceGraphSnapshot {
+        try await Task.detached(priority: .userInitiated) {
+            try self.fetchRemoteGraph(folderId: folderId)
+        }.value
+    }
+
+    public func getAiIndexStatusAsync(itemId: String) async throws -> WorkspaceAiIndexStatus {
+        try await Task.detached(priority: .utility) {
+            try self.getAiIndexStatus(itemId: itemId)
+        }.value
+    }
+
+    public func triggerAiReindexAsync(itemId: String) async throws -> WorkspaceAiReindexResult {
+        try await Task.detached(priority: .userInitiated) {
+            try self.triggerAiReindex(itemId: itemId)
         }.value
     }
 

@@ -105,6 +105,14 @@ struct TypicaApp: App {
                 .keyboardShortcut("i", modifiers: [.command, .option])
                 .disabled(store == nil || store?.isAppLocked == true)
 
+                Button("Knowledge Graph...") {
+                    if let store, !store.isAppLocked {
+                        layout.isGraphPresented = true
+                    }
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(store == nil || store?.isAppLocked == true)
+
                 Button("Sync Now") {
                     if let store, let authStore, !store.isAppLocked {
                         WorkspaceCommandDispatcher(
