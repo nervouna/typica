@@ -45,14 +45,34 @@ pub enum CliError {
     Crypto(#[from] typica_crypto::CryptoError),
     #[error(transparent)]
     Format(#[from] typica_formats::FormatError),
-    #[error(transparent)]
-    Sync(#[from] typica_sync::SyncError),
+    #[error("{0}")]
+    Sync(typica_sync::SyncError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Reqwest(#[from] reqwest::Error),
+}
+
+impl From<typica_sync::SyncError> for CliError {
+    fn from(err: typica_sync::SyncError) -> Self {
+        let message = err.to_string();
+        match err {
+            typica_sync::SyncError::Unauthorized { .. }
+            | typica_sync::SyncError::ScopeForbidden { .. }
+            | typica_sync::SyncError::HttpStatus {
+                status: 401 | 403, ..
+            } => Self::Auth(message),
+            typica_sync::SyncError::ConfigConflict { .. }
+            | typica_sync::SyncError::HttpStatus { status: 409, .. } => Self::Conflict(message),
+            typica_sync::SyncError::HttpStatus { status: 404, .. } => Self::NotFound(message),
+            typica_sync::SyncError::InvalidRequest(_)
+            | typica_sync::SyncError::InvalidRange(_)
+            | typica_sync::SyncError::VaultForbidden(_) => Self::InvalidInput(message),
+            other => Self::Sync(other),
+        }
+    }
 }
 
 impl From<typica_storage::StorageError> for CliError {

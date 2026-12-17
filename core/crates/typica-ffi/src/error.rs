@@ -68,11 +68,13 @@ impl From<typica_sync::SyncError> for FfiError {
         let message = err.to_string();
         match err {
             typica_sync::SyncError::Unauthorized { .. }
+            | typica_sync::SyncError::ScopeForbidden { .. }
             | typica_sync::SyncError::HttpStatus {
                 status: 401 | 403, ..
             } => Self::Auth { message },
             typica_sync::SyncError::HttpStatus { status: 404, .. } => Self::NotFound { message },
-            typica_sync::SyncError::HttpStatus { status: 409, .. } => Self::Conflict { message },
+            typica_sync::SyncError::ConfigConflict { .. }
+            | typica_sync::SyncError::HttpStatus { status: 409, .. } => Self::Conflict { message },
             typica_sync::SyncError::HttpStatus {
                 status: 400 | 413 | 416 | 422,
                 ..

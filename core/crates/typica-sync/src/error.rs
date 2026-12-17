@@ -20,6 +20,16 @@ pub enum SyncError {
     Io(#[from] std::io::Error),
     #[error("unauthorized ({status}): {message}")]
     Unauthorized { status: u16, message: String },
+    #[error("forbidden ({status}): {message}")]
+    ScopeForbidden { status: u16, message: String },
+    #[error("config conflict for '{key}': {message}")]
+    ConfigConflict {
+        key: String,
+        base_revision: Option<u64>,
+        current_revision: Option<u64>,
+        etag: Option<String>,
+        message: String,
+    },
     #[error("http status {status}: {message}")]
     HttpStatus {
         status: u16,
@@ -44,6 +54,14 @@ pub enum SyncError {
 impl SyncError {
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Unauthorized { .. })
+    }
+
+    pub fn is_scope_forbidden(&self) -> bool {
+        matches!(self, Self::ScopeForbidden { .. })
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::ConfigConflict { .. })
     }
 
     pub fn is_transient(&self) -> bool {

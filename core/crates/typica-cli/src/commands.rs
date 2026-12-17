@@ -13,15 +13,16 @@ use typica_crypto::{
     unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check, wrap_dek,
 };
 use typica_model::{
-    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate,
-    ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES,
+    AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item,
+    ItemCreate, ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType,
+    SyncOp,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
 use typica_sync::{
-    RemoteSearchMode, RemoteSearchRequest, SyncClientConfig, SyncEngine, SyncEngineConfig,
-    SyncHttpClient, SyncNotification, WatchOptions,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, RemoteSearchMode, RemoteSearchRequest, SyncClientConfig,
+    SyncEngine, SyncEngineConfig, SyncHttpClient, SyncNotification, WatchOptions,
 };
 
 use crate::config::{
@@ -67,6 +68,7 @@ pub enum Command {
     Search(SearchArgs),
     Graph(GraphArgs),
     Ai(AiArgs),
+    Config(ConfigArgs),
     Sync(SyncArgs),
     Push(PushArgs),
     Export(ExportArgs),
@@ -269,8 +271,45 @@ pub struct AiArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AiCommand {
-    Status { item_id: String },
-    Reindex { item_id: String },
+    Status {
+        item_id: String,
+    },
+    Reindex {
+        item_id: String,
+    },
+    Policy {
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+        #[arg(long)]
+        base_revision: Option<u64>,
+        #[arg(long)]
+        local: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    Get {
+        key: String,
+        #[arg(long)]
+        local: bool,
+    },
+    Set {
+        key: String,
+        value: String,
+        #[arg(long)]
+        base_revision: Option<u64>,
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -581,6 +620,18 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Command::Ai(args) => {
             let storage = Arc::new(Storage::open(&paths.db_path)?);
             let out = cmd_ai(
+                storage,
+                &paths.blobs_dir,
+                args,
+                server_override.as_deref(),
+                token_override.as_deref(),
+            )
+            .await?;
+            print_output(cli.json, &out)
+        }
+        Command::Config(args) => {
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
+            let out = cmd_config(
                 storage,
                 &paths.blobs_dir,
                 args,
@@ -1308,7 +1359,134 @@ async fn cmd_ai(
             let res = engine.trigger_ai_reindex(&item_id).await?;
             Ok(serde_json::to_value(res)?)
         }
+        AiCommand::Policy {
+            enable,
+            disable,
+            base_revision,
+            local,
+        } => {
+            let desired = match (enable, disable) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+                (true, true) => {
+                    return Err(CliError::InvalidInput(
+                        "--enable and --disable cannot be used together".to_string(),
+                    ));
+                }
+            };
+            if desired.is_none() && base_revision.is_some() {
+                return Err(CliError::InvalidInput(
+                    "--base-revision requires --enable or --disable".to_string(),
+                ));
+            }
+            if local {
+                return match desired {
+                    Some(enabled) => {
+                        let entry = set_local_config_with_outbox(
+                            &storage,
+                            AI_GLOBAL_ENABLED_KEY,
+                            Value::Bool(enabled),
+                            base_revision,
+                        )?;
+                        Ok(serde_json::to_value(AiGlobalPolicy::from_config_entry(
+                            Some(&entry),
+                        ))?)
+                    }
+                    None => {
+                        let entry = storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
+                        Ok(serde_json::to_value(AiGlobalPolicy::from_config_entry(
+                            entry.as_ref(),
+                        ))?)
+                    }
+                };
+            }
+            let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+            let policy = match desired {
+                Some(enabled) => engine.set_ai_global_enabled(enabled, base_revision).await?,
+                None => engine.get_ai_global_enabled().await?,
+            };
+            Ok(serde_json::to_value(policy)?)
+        }
     }
+}
+
+async fn cmd_config(
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
+    args: ConfigArgs,
+    server: Option<&str>,
+    token: Option<&str>,
+) -> Result<Value, CliError> {
+    match args.command {
+        ConfigCommand::Get { key, local } => {
+            let trimmed = validate_cli_config_key(&key)?;
+            let entry = if local {
+                storage.get_config(trimmed)?
+            } else {
+                let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+                engine.get_remote_config(trimmed).await?
+            };
+            let entry = entry
+                .ok_or_else(|| CliError::NotFound(format!("config entry not found: {trimmed}")))?;
+            Ok(serde_json::to_value(entry)?)
+        }
+        ConfigCommand::Set {
+            key,
+            value,
+            base_revision,
+            local,
+        } => {
+            let trimmed = validate_cli_config_key(&key)?;
+            let parsed_val: Value = serde_json::from_str(&value)?;
+            let entry = if local {
+                set_local_config_with_outbox(&storage, trimmed, parsed_val, base_revision)?
+            } else {
+                let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+                engine
+                    .put_remote_config(trimmed, &value, base_revision)
+                    .await?
+            };
+            Ok(serde_json::to_value(entry)?)
+        }
+    }
+}
+
+fn validate_cli_config_key(key: &str) -> Result<&str, CliError> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(CliError::InvalidInput(
+            "config key must be between 1 and 128 characters".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn set_local_config_with_outbox(
+    storage: &Storage,
+    key: &str,
+    value: Value,
+    base_revision: Option<u64>,
+) -> Result<ConfigEntry, CliError> {
+    let trimmed = key.trim();
+    let ts = now_ms();
+    let effective_base_revision = match base_revision {
+        Some(rev) => Some(rev),
+        None => storage.get_config(trimmed)?.map(|entry| entry.revision),
+    };
+    let entry = storage.set_config(trimmed, value, effective_base_revision, ts)?;
+    let mutation = PushMutation {
+        client_mutation_id: new_uuid()?,
+        entity_type: SyncEntityType::Config,
+        entity_id: Some(entry.key.clone()),
+        op: SyncOp::Upsert,
+        base_revision: effective_base_revision,
+        permanent: None,
+        data: Some(serde_json::to_value(&entry)?),
+        payload: None,
+    };
+    storage.enqueue_outbox(&mutation, ts)?;
+    Ok(entry)
 }
 
 fn build_authed_sync_engine(
