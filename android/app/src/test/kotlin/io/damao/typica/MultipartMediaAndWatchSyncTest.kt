@@ -222,7 +222,7 @@ private class LoopbackTestServer : AutoCloseable {
                                     "mime_type" to (blobMimes[sha] ?: mime),
                                     "byte_size" to existing.size,
                                     "is_encrypted" to false,
-                                    "thumb_r2_key" to null,
+                                    "thumb_r2_key" to if (thumbnails.containsKey(sha)) "thumbs/${sha.take(2)}/${sha.drop(2).take(2)}/$sha.webp" else null,
                                     "created_at" to System.currentTimeMillis(),
                                 ),
                             ),
@@ -570,7 +570,7 @@ private class LoopbackTestServer : AutoCloseable {
 
     private fun computeWsAccept(key: String): String {
         val sha1 = MessageDigest.getInstance("SHA-1")
-            .digest((key + "258EAFA5-E914-47D6-95CA-C5AB0DC85B11").toByteArray(StandardCharsets.US_ASCII))
+            .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray(StandardCharsets.US_ASCII))
         return Base64.getEncoder().encodeToString(sha1)
     }
 

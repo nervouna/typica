@@ -80,6 +80,18 @@ class ShareBlobUploadCoordinator(
         endpointUrl: String,
         bearerToken: String,
     ): Int {
+        return uploadPendingBlobsInternal(
+            endpointUrl = endpointUrl,
+            bearerToken = bearerToken,
+            deferCachedFfiBlobUploadToSync = false,
+        )
+    }
+
+    private suspend fun uploadPendingBlobsInternal(
+        endpointUrl: String,
+        bearerToken: String,
+        deferCachedFfiBlobUploadToSync: Boolean,
+    ): Int {
         val baseUri = EndpointValidator.normalizedEndpointUrl(endpointUrl)
             ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are rejected")
         val pending = ingestionCoordinator.pendingStagedBlobs()
@@ -105,13 +117,15 @@ class ShareBlobUploadCoordinator(
                 }
                 if (repo.getCachedBlob(descriptor.sha256) != null) {
                     withContext(Dispatchers.IO) {
-                        repo.uploadBlob(descriptor.sha256)
                         if (stagedThumb != null) {
                             repo.uploadBlobThumbnail(
                                 sha256 = descriptor.sha256,
                                 bytes = stagedThumb.first,
                                 mimeType = stagedThumb.second,
                             )
+                        }
+                        if (!deferCachedFfiBlobUploadToSync || repo.outboxPendingCount() == 0uL) {
+                            repo.uploadBlob(descriptor.sha256)
                         }
                     }
                 } else {
@@ -159,14 +173,19 @@ class ShareBlobUploadCoordinator(
         endpointUrl: String,
         bearerToken: String,
     ): BlobSyncFlushResult {
-        return flushBlobsAndSync(
+        val uploaded = uploadPendingBlobsInternal(
             endpointUrl = endpointUrl,
             bearerToken = bearerToken,
-            onSync = {
-                repository.configureSync(endpointUrl, bearerToken)
-                repository.syncNow()
-            },
+            deferCachedFfiBlobUploadToSync = transport == null,
         )
+        if (ingestionCoordinator.pendingStagedBlobs().isNotEmpty()) {
+            throw IllegalStateException("Pending staged blobs remain; aborting sync to preserve blob-before-sync ordering")
+        }
+        repository.configureSync(endpointUrl, bearerToken)
+        withContext(Dispatchers.IO) {
+            repository.syncNow()
+        }
+        return BlobSyncFlushResult(uploadedBlobs = uploaded, syncInvoked = true)
     }
 
     private data class MultipartPresignInfo(

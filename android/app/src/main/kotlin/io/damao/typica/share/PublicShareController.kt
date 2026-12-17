@@ -433,15 +433,14 @@ class PublicShareController(
                 }
                 val wasLoading = _state.value.isLoading
                 loadGeneration += 1L
-                val refreshItemId = ticket.itemId
-                val shouldRefresh = wasLoading && refreshItemId != null
+                val refreshItemId = ticket.itemId.takeIf { wasLoading }
                 _state.value = _state.value.copy(
                     activeShares = _state.value.activeShares.filterNot { it.slug == ticket.slug },
-                    isLoading = shouldRefresh,
+                    isLoading = refreshItemId != null,
                     statusMessage = "Revoked share link ${ticket.slug}.",
                     errorMessage = null,
                 )
-                if (shouldRefresh && refreshItemId != null) {
+                if (refreshItemId != null) {
                     LoadTicket(
                         itemId = refreshItemId,
                         epoch = ticket.epoch,
