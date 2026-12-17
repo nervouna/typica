@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,7 +13,7 @@ use typica_crypto::{
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item, ItemCreate,
-    ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES, SyncEntityType,
+    ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -1208,12 +1207,12 @@ fn build_sync_engine(
         cfg.bearer_token = Some(tok.to_string());
     }
     let client = SyncHttpClient::new(cfg)?;
-    let _ = (blobs_dir, blob_max_mb);
-    Ok(SyncEngine::new(
-        client,
-        storage,
-        SyncEngineConfig::default(),
-    )?)
+    let engine_cfg = SyncEngineConfig {
+        blobs_dir: Some(blobs_dir.to_path_buf()),
+        blob_max_bytes: blob_max_mb.saturating_mul(1024 * 1024),
+        ..SyncEngineConfig::default()
+    };
+    Ok(SyncEngine::new(client, storage, engine_cfg)?)
 }
 
 fn emit_watch_stderr(as_json: bool, note: &SyncNotification) {
@@ -1408,9 +1407,6 @@ async fn cmd_sync(
         engine.set_vault_master_key(Some(vmk));
     }
     if args.watch {
-        if !args.pull_only {
-            upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
-        }
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let watch_rep = Arc::new(engine)
             .watch_with_callback(
@@ -1449,7 +1445,6 @@ async fn cmd_sync(
             let p = engine.pull_now().await?;
             (p.entries_applied, 0usize, 0usize, 0usize, Vec::new())
         } else if args.push_only {
-            upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
             let ps = engine.push_now().await?;
             (
                 0usize,
@@ -1459,7 +1454,6 @@ async fn cmd_sync(
                 collect_conflict_item_ids(&ps),
             )
         } else {
-            upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
             let rep = engine.sync_now().await?;
             let total_pulled = rep.initial_pull.entries_applied
                 + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
@@ -1525,7 +1519,6 @@ async fn cmd_push(
 ) -> Result<Value, CliError> {
     let Some(file_path) = args.file else {
         let engine = build_sync_engine(storage.clone(), blobs_dir, server, token, 256)?;
-        upload_pending_outbox_blobs(&engine, &storage, blobs_dir).await?;
         let pushed = engine.push_now().await?;
         let pending = storage.count_outbox_pending()?;
         return Ok(json!({
@@ -2748,56 +2741,6 @@ async fn verify_remote_vault_params_match_local(
             "remote vault parameters do not match local vault credentials; run `typica auth vault-sync` and `typica sync` before rotating"
                 .to_string(),
         ));
-    }
-    Ok(())
-}
-
-async fn upload_pending_outbox_blobs(
-    engine: &SyncEngine,
-    storage: &Storage,
-    blobs_dir: &Path,
-) -> Result<(), CliError> {
-    let pending = storage.peek_outbox(10_000, i64::MAX)?;
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let cache = BlobCache::new(blobs_dir, 512 * 1024 * 1024)?;
-    let mut uploaded = HashSet::new();
-    let ts = now_ms();
-    for entry in pending {
-        if entry.entity_type != SyncEntityType::Item {
-            continue;
-        }
-        let sha_opt = entry
-            .data
-            .as_ref()
-            .and_then(|d| d.get("blob_sha256"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                entry
-                    .entity_id
-                    .as_deref()
-                    .and_then(|id| storage.get_item(id).ok().flatten())
-                    .and_then(|item| item.blob_sha256)
-            });
-        let Some(sha) = sha_opt else {
-            continue;
-        };
-        if !uploaded.insert(sha.clone()) {
-            continue;
-        }
-        if let Some(bytes) = cache.get(storage, &sha, ts)? {
-            let meta = storage.get_blob_meta(&sha)?;
-            let mime = meta
-                .as_ref()
-                .map_or("application/octet-stream", |m| m.mime_type.as_str());
-            let is_encrypted = meta.as_ref().is_some_and(|m| m.is_encrypted);
-            let thumb_r2_key = meta.as_ref().and_then(|m| m.thumb_r2_key.as_deref());
-            let _ = engine
-                .upload_blob(&bytes, mime, is_encrypted, thumb_r2_key)
-                .await?;
-        }
     }
     Ok(())
 }

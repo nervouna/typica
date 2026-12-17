@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,4 +98,6 @@ pub struct SyncEngineConfig {
     pub outbox: OutboxPushConfig,
     pub ws: WsListenerConfig,
     pub poll_interval: Option<Duration>,
+    pub blobs_dir: Option<PathBuf>,
+    pub blob_max_bytes: u64,
 }

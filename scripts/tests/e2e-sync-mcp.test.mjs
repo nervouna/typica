@@ -2678,6 +2678,63 @@ test("Live E2E >20 MB multipart blob upload/commit/range-read and typica sync --
     assert.equal(watchTimeoutRes.data.watched, true);
     assert.equal(watchTimeoutRes.data.stop_reason, "timeout");
     assert.equal(watchTimeoutRes.data.events_received, 0);
+
+    const watcherA = startWatchCli(binPath, profileA, ["--watch-timeout-secs", "20"]);
+    openCleanups.push(() => watcherA.kill());
+    await watcherA.waitForStderrEvent((ev) => ev.event === "connected");
+
+    const postWatchBytes = Buffer.alloc(300 * 1024, 0x6d);
+    const postWatchSha = sha256Hex(postWatchBytes);
+    const postWatchFixture = path.join(fixturesDir, "post-watch-local-only.bin");
+    fs.writeFileSync(postWatchFixture, postWatchBytes);
+
+    const pushPostWatchA = await runCli(binPath, profileA, [
+      "push",
+      postWatchFixture,
+      "--title",
+      "Post-Watch External Blob",
+      "--folder",
+      folderId,
+      "--local-only",
+    ]);
+    assert.equal(
+      pushPostWatchA.ok,
+      true,
+      `post-watch push --local-only failed: ${pushPostWatchA.stderr}`
+    );
+    const postWatchItemId = pushPostWatchA.data.id;
+    assert.equal(pushPostWatchA.data.blob_sha256, postWatchSha);
+
+    const pushedEvent = await watcherA.waitForStderrEvent(
+      (ev) => ev.event === "outbox_pushed" && ev.applied_count >= 1
+    );
+    assert.equal(pushedEvent.failed_count, 0);
+    await watcherA.kill();
+
+    const outboxAfterWatch = await runCli(binPath, profileA, ["ls", "outbox"]);
+    assert.equal(outboxAfterWatch.ok, true);
+    assert.equal(outboxAfterWatch.data.count, 0);
+
+    const postWatchBlobResp = await fetch(`${baseUrl}/v1/blobs/${postWatchSha}`, {
+      headers: { Authorization: `Bearer ${loginA.data.token}` },
+    });
+    assert.equal(postWatchBlobResp.status, 200);
+    assert.deepEqual(Buffer.from(await postWatchBlobResp.arrayBuffer()), postWatchBytes);
+
+    assert.equal((await runCli(binPath, profileB, ["sync", "--pull-only"])).ok, true);
+    const postWatchOutB = path.join(tmpRoot, "profile-b-post-watch.bin");
+    const getPostWatchB = await runCli(binPath, profileB, [
+      "get",
+      postWatchItemId,
+      "--output",
+      postWatchOutB,
+    ]);
+    assert.equal(
+      getPostWatchB.ok,
+      true,
+      `Profile B get post-watch blob failed: ${getPostWatchB.stderr}`
+    );
+    assert.equal(sha256Hex(fs.readFileSync(postWatchOutB)), postWatchSha);
   } finally {
     for (const cleanup of openCleanups) {
       try {

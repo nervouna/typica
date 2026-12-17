@@ -2,7 +2,7 @@ use crate::client::SyncHttpClient;
 use crate::config::SyncEngineConfig;
 use crate::delta::{current_epoch_ms, pull_delta_all_with_vmk};
 use crate::error::SyncError;
-use crate::outbox::push_outbox_all_with_vmk;
+use crate::outbox::push_outbox_all_with_vmk_and_blobs;
 use crate::types::{
     DeltaPullReport, OutboxPushReport, PushOutcomeKind, SyncCycleReport, SyncNotification,
     SyncWsMessage, UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
@@ -22,6 +22,7 @@ use typica_storage::{BlobCache, Storage, exponential_backoff_ms};
 
 const MAX_RETRY_SLEEP_MS: u64 = 3_600_000;
 const IN_FLIGHT_POLL_MS: u64 = 200;
+const IDLE_OUTBOX_POLL_MS: u64 = 250;
 
 pub struct SyncEngine {
     client: SyncHttpClient,
@@ -109,11 +110,18 @@ impl SyncEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let res = push_outbox_all_with_vmk(
+        let blob_cache = self
+            .config
+            .blobs_dir
+            .as_deref()
+            .map(|dir| BlobCache::new(dir, self.config.blob_max_bytes))
+            .transpose()?;
+        let res = push_outbox_all_with_vmk_and_blobs(
             &self.client,
             &self.storage,
             &self.config.outbox,
             vmk.as_ref(),
+            blob_cache.as_ref(),
         )
         .await;
         self.push_gen_tx
@@ -460,7 +468,10 @@ async fn run_background_worker(
             }
             WorkerEvent::RetryDue => {
                 if !pull_only {
-                    execute_session_push(&engine, false, &mut retry_state).await;
+                    retry_state.idle_poll_at = None;
+                    if !matches!(engine.storage.count_outbox_pending(), Ok(0)) {
+                        execute_session_push(&engine, false, &mut retry_state).await;
+                    }
                 }
             }
             WorkerEvent::ExternalPush => {}
@@ -724,6 +735,7 @@ async fn handle_ws_text(engine: &SyncEngine, awaiting_pong_since: &mut Option<In
 struct OutboxRetryState {
     consecutive_errors: u32,
     min_not_before: Option<Instant>,
+    idle_poll_at: Option<Instant>,
     push_gen_rx: watch::Receiver<u64>,
     seen_push_gen: u64,
 }
@@ -735,6 +747,7 @@ impl OutboxRetryState {
         Self {
             consecutive_errors: 0,
             min_not_before: None,
+            idle_poll_at: None,
             push_gen_rx,
             seen_push_gen,
         }
@@ -796,8 +809,17 @@ impl OutboxRetryState {
         if pending_count == 0 {
             self.consecutive_errors = 0;
             self.min_not_before = None;
-            return None;
+            let now_instant = Instant::now();
+            if let Some(at) = self.idle_poll_at
+                && at > now_instant
+            {
+                return Some(at);
+            }
+            let next = now_instant + Duration::from_millis(IDLE_OUTBOX_POLL_MS);
+            self.idle_poll_at = Some(next);
+            return Some(next);
         }
+        self.idle_poll_at = None;
 
         let head = match engine.storage.peek_outbox(1, i64::MAX) {
             Ok(entries) => entries.into_iter().next(),

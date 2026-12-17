@@ -17,10 +17,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use typica_crypto::{KdfParams, decrypt_inline_item, encrypt_inline_item, setup_vault_credentials};
 use typica_model::{
-    AiIndexPolicy, AiIndexStatus, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder,
-    Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, LinkType,
-    LinkedItemSummary, MAX_INLINE_CONTENT_BYTES, ModelError, PushMutation, SyncDeltaEntities,
-    SyncDeltaResponse, SyncEntityType, SyncLogEntry, SyncOp, SyncPushResponse, Tag, TagSummary,
+    AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
+    EncryptionMode, Folder, Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor,
+    LinkType, LinkedItemSummary, MAX_INLINE_CONTENT_BYTES, ModelError, PushMutation,
+    SyncDeltaEntities, SyncDeltaResponse, SyncEntityType, SyncLogEntry, SyncOp, SyncPushResponse,
+    Tag, TagSummary,
 };
 use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
@@ -790,6 +791,23 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                             updated.item.byte_size =
                                 updated.item.content_inline.as_deref().map_or(0, str::len) as u64;
                         }
+                        if let Some(blob_val) = data.get("blob_sha256") {
+                            if let Some(sha) = blob_val.as_str() {
+                                let Some((blob_bytes, _)) = state.blobs.get(sha) else {
+                                    return MockHttpResponse::json(
+                                        404,
+                                        &json!({ "error": "Referenced blob not found" }),
+                                    );
+                                };
+                                updated.item.blob_sha256 = Some(sha.to_owned());
+                                updated.item.byte_size = blob_bytes.len() as u64;
+                            } else if blob_val.is_null() {
+                                updated.item.blob_sha256 = None;
+                            }
+                        }
+                        if let Some(mime) = data.get("mime_type").and_then(Value::as_str) {
+                            updated.item.mime_type = mime.to_owned();
+                        }
                         if let Some(mode_val) = data.get("encryption_mode")
                             && let Ok(mode) =
                                 serde_json::from_value::<EncryptionMode>(mode_val.clone())
@@ -877,16 +895,37 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                             &json!({ "error": "Folder not found" }),
                         );
                     }
-                    let byte_size = content_inline.as_deref().map_or(0, str::len) as u64;
+                    let blob_sha256 = data
+                        .get("blob_sha256")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let blob_byte_size = if let Some(ref sha) = blob_sha256 {
+                        let Some((blob_bytes, _)) = state.blobs.get(sha) else {
+                            return MockHttpResponse::json(
+                                404,
+                                &json!({ "error": "Referenced blob not found" }),
+                            );
+                        };
+                        Some(blob_bytes.len() as u64)
+                    } else {
+                        None
+                    };
+                    let mime_type = data
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| kind.default_mime_type().to_owned());
+                    let byte_size = blob_byte_size
+                        .unwrap_or_else(|| content_inline.as_deref().map_or(0, str::len) as u64);
                     let created = ItemDetail {
                         item: Item {
                             id: entity_id.clone(),
                             folder_id,
                             kind,
-                            mime_type: kind.default_mime_type().to_owned(),
+                            mime_type,
                             title,
                             content_inline,
-                            blob_sha256: None,
+                            blob_sha256,
                             blob_url: None,
                             byte_size,
                             metadata: json!({}),
@@ -2342,6 +2381,7 @@ async fn ws_listener_handles_events_triggers_delta_on_gaps_and_catches_up_on_rec
                     sync_on_connect: true,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -2828,6 +2868,7 @@ async fn outbox_max_attempts_caps_retries_and_engine_notify_outbox_and_pong_catc
                     sync_on_connect: true,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -3072,6 +3113,7 @@ async fn background_engine_retries_transient_push_failures_after_backoff_without
                     sync_on_connect: true,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -3202,6 +3244,7 @@ async fn background_engine_backs_off_on_unauthorized_and_picks_up_existing_outbo
                     sync_on_connect: false,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -3953,6 +3996,7 @@ async fn background_engine_defers_dependent_mutation_behind_head_backoff_without
                     sync_on_connect: false,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -4137,6 +4181,7 @@ async fn background_engine_polls_and_pushes_over_http_while_ws_is_disconnected()
                     sync_on_connect: true,
                 },
                 poll_interval: Some(Duration::from_millis(45)),
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -4322,6 +4367,7 @@ async fn background_engine_handles_notify_pull_while_ws_is_disconnected_without_
                     sync_on_connect: true,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -5187,6 +5233,7 @@ async fn watch_mode_syncs_live_ws_events_reconnects_with_backoff_and_respects_bo
                     sync_on_connect: true,
                 },
                 poll_interval: None,
+                ..SyncEngineConfig::default()
             },
         )
         .unwrap(),
@@ -5354,6 +5401,193 @@ async fn watch_mode_syncs_live_ws_events_reconnects_with_backoff_and_respects_bo
     let _ = shutdown_tx3.send(true);
     let shutdown_report = shutdown_task.await.unwrap().unwrap();
     assert_eq!(shutdown_report.stop_reason, WatchStopReason::Shutdown);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn watch_uploads_externally_queued_blob_before_pushing_item() {
+    let server = MockServer::start("test-token").await;
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("watch-profile.db");
+    let blobs_dir = dir.path().join("blobs");
+    let storage = Arc::new(Storage::open(&db_path).unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let engine = Arc::new(
+        SyncEngine::new(
+            client,
+            Arc::clone(&storage),
+            SyncEngineConfig {
+                blobs_dir: Some(blobs_dir.clone()),
+                blob_max_bytes: 64 * 1024 * 1024,
+                ws: WsListenerConfig {
+                    ping_interval: None,
+                    pong_timeout: None,
+                    reconnect_base_delay_ms: 25,
+                    reconnect_max_delay_ms: 100,
+                    sync_on_connect: true,
+                },
+                ..SyncEngineConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (connected_tx, mut connected_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (pushed_tx, mut pushed_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let engine_task = Arc::clone(&engine);
+    let watch_handle = tokio::spawn(async move {
+        engine_task
+            .watch_with_callback(
+                WatchOptions {
+                    pull_only: false,
+                    max_events: None,
+                    timeout: Some(Duration::from_secs(5)),
+                },
+                shutdown_rx,
+                move |note| match note {
+                    SyncNotification::Connected { reconnect_attempt } => {
+                        let _ = connected_tx.send(*reconnect_attempt);
+                    }
+                    SyncNotification::OutboxPushed(report) => {
+                        let _ = pushed_tx.send(report.clone());
+                    }
+                    _ => {}
+                },
+            )
+            .await
+    });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), connected_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+
+    let payload = b"external-process-blob-payload-after-watch-started".to_vec();
+    let sha = sha256_hex(&payload);
+    {
+        let external_storage = Storage::open(&db_path).unwrap();
+        let external_cache = BlobCache::new(&blobs_dir, 64 * 1024 * 1024).unwrap();
+        let r2_key = BlobMeta::r2_key_for_sha256(&sha).unwrap();
+        external_storage
+            .upsert_blob_meta(&BlobMeta {
+                sha256: sha.clone(),
+                r2_key,
+                mime_type: "application/octet-stream".to_owned(),
+                byte_size: payload.len() as u64,
+                is_encrypted: false,
+                thumb_r2_key: None,
+                created_at: 2_000,
+            })
+            .unwrap();
+        external_cache
+            .put(&external_storage, Some(&sha), &payload, false, 2_000)
+            .unwrap();
+        let created = external_storage
+            .create_item(
+                ItemCreate {
+                    id: Some("ext-blob-item".to_owned()),
+                    kind: ItemKind::File,
+                    title: Some("External Blob".to_owned()),
+                    content_inline: None,
+                    blob_sha256: Some(sha.clone()),
+                    mime_type: Some("application/octet-stream".to_owned()),
+                    metadata: None,
+                    extracted_text: None,
+                    folder_id: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                },
+                "cli",
+                2_000,
+            )
+            .unwrap();
+        external_storage
+            .enqueue_outbox(
+                &PushMutation {
+                    client_mutation_id: "mut-ext-blob".to_owned(),
+                    entity_type: SyncEntityType::Item,
+                    entity_id: Some(created.item.id.clone()),
+                    op: SyncOp::Upsert,
+                    base_revision: None,
+                    permanent: None,
+                    data: Some(json!({
+                        "id": created.item.id,
+                        "kind": "file",
+                        "title": created.item.title,
+                        "content_inline": null,
+                        "blob_sha256": sha,
+                        "mime_type": "application/octet-stream",
+                    })),
+                    payload: None,
+                },
+                2_000,
+            )
+            .unwrap();
+    }
+
+    let pushed_report = tokio::time::timeout(Duration::from_secs(3), pushed_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pushed_report.applied_count, 1);
+    assert_eq!(pushed_report.failed_count, 0);
+
+    let outbox_entry = storage.get_outbox_entry("mut-ext-blob").unwrap().unwrap();
+    assert_eq!(outbox_entry.status, OutboxStatus::Acked);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    {
+        let s = server.state.lock().unwrap();
+        assert_eq!(
+            s.blobs.get(&sha),
+            Some(&(payload.clone(), "application/octet-stream".to_owned()))
+        );
+        let remote_item = s.items.get("ext-blob-item").unwrap();
+        assert_eq!(remote_item.item.blob_sha256.as_deref(), Some(sha.as_str()));
+
+        let presign_idx = s
+            .requests
+            .iter()
+            .position(|r| r.path == "/v1/blobs/presign")
+            .unwrap();
+        let upload_idx = s
+            .requests
+            .iter()
+            .position(|r| r.path == format!("/v1/blobs/upload/{sha}"))
+            .unwrap();
+        let commit_idx = s
+            .requests
+            .iter()
+            .position(|r| r.path == "/v1/blobs/commit")
+            .unwrap();
+        let push_idx = s
+            .requests
+            .iter()
+            .position(|r| r.path == "/v1/sync/push")
+            .unwrap();
+        assert!(presign_idx < upload_idx);
+        assert!(upload_idx < commit_idx);
+        assert!(commit_idx < push_idx);
+    }
+
+    let _ = shutdown_tx.send(true);
+    let watch_report = watch_handle.await.unwrap().unwrap();
+    assert_eq!(watch_report.stop_reason, WatchStopReason::Shutdown);
+    assert_eq!(watch_report.pushed_acked, 1);
 
     server.shutdown();
 }
