@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Typica.App.Share.PublicShareControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid MinWidth="540" MaxHeight="600" RowSpacing="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <Border
+            Grid.Row="0"
+            Padding="12"
+            CornerRadius="8"
+            BorderThickness="1"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}">
+            <StackPanel Spacing="2">
+                <TextBlock
+                    x:Name="ItemTitleText"
+                    FontSize="16"
+                    FontWeight="SemiBold"
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    x:Name="ItemMetaText"
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+        </Border>
+
+        <InfoBar
+            x:Name="ErrorInfoBar"
+            Grid.Row="1"
+            IsOpen="False"
+            IsClosable="False"
+            Severity="Error"
+            Title="Share error">
+            <InfoBar.ActionButton>
+                <Button
+                    x:Name="RetryLoadButton"
+                    Content="Retry"
+                    Click="OnRefreshSharesClick" />
+            </InfoBar.ActionButton>
+        </InfoBar>
+
+        <InfoBar
+            x:Name="StatusInfoBar"
+            Grid.Row="2"
+            IsOpen="False"
+            IsClosable="False"
+            Severity="Success"
+            Title="Share status" />
+
+        <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="12" Padding="0,0,8,0">
+                <Border
+                    x:Name="VaultBlockedCard"
+                    Visibility="Collapsed"
+                    Padding="14"
+                    CornerRadius="8"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}">
+                    <StackPanel Spacing="6">
+                        <TextBlock
+                            Text="Sharing Unavailable for Privacy Vault Items"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            Text="Encrypted Privacy Vault items (e2ee_v1) cannot be publicly shared."
+                            TextWrapping="Wrap" />
+                        <TextBlock
+                            Text="Move or duplicate content outside the Privacy Vault to publish a read-only link."
+                            FontSize="12"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Border>
+
+                <Border
+                    x:Name="SignInRequiredCard"
+                    Visibility="Collapsed"
+                    Padding="14"
+                    CornerRadius="8"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}">
+                    <StackPanel Spacing="10">
+                        <TextBlock
+                            Text="Sign-In Required"
+                            FontWeight="SemiBold" />
+                        <TextBlock
+                            Text="Sign in or configure a bearer token and HTTPS endpoint before managing public share links."
+                            TextWrapping="Wrap" />
+                        <Button
+                            Style="{ThemeResource AccentButtonStyle}"
+                            Content="Open Security Center"
+                            HorizontalAlignment="Left"
+                            Click="OnOpenSecurityClick" />
+                    </StackPanel>
+                </Border>
+
+                <StackPanel x:Name="ShareManagementPanel" Spacing="12" Visibility="Collapsed">
+                    <Border
+                        Padding="14"
+                        CornerRadius="8"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        Background="{ThemeResource LayerFillColorDefaultBrush}">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="Create Share Link" FontWeight="SemiBold" />
+
+                            <TextBox
+                                x:Name="CustomSlugTextBox"
+                                Header="Custom Slug (optional)"
+                                PlaceholderText="4-64 chars: A-Z, 0-9, -, _"
+                                TextChanged="OnCustomSlugChanged" />
+
+                            <PasswordBox
+                                x:Name="SharePasswordBox"
+                                Header="Share Password (optional)"
+                                PlaceholderText="Leave blank for open read-only link"
+                                PasswordChanged="OnPasswordChanged" />
+
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <ComboBox
+                                    x:Name="ExpiryPresetComboBox"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    Header="Expiration"
+                                    SelectionChanged="OnExpirySelectionChanged" />
+
+                                <ToggleSwitch
+                                    x:Name="AllowDownloadToggle"
+                                    Grid.Column="1"
+                                    Header="Allow Download"
+                                    IsOn="True"
+                                    Toggled="OnAllowDownloadToggled" />
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button
+                                    x:Name="CreateShareButton"
+                                    Style="{ThemeResource AccentButtonStyle}"
+                                    Content="Create Share Link"
+                                    Click="OnCreateShareClick" />
+                                <ProgressRing
+                                    x:Name="CreateProgressRing"
+                                    Width="18"
+                                    Height="18"
+                                    IsActive="False"
+                                    Visibility="Collapsed"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <Border
+                        Padding="14"
+                        CornerRadius="8"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        Background="{ThemeResource LayerFillColorDefaultBrush}">
+                        <StackPanel Spacing="10">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <TextBlock
+                                    x:Name="ActiveSharesHeaderText"
+                                    Grid.Column="0"
+                                    Text="Active Share Links (0)"
+                                    FontWeight="SemiBold"
+                                    VerticalAlignment="Center" />
+
+                                <Button
+                                    x:Name="RefreshSharesButton"
+                                    Grid.Column="1"
+                                    Content="Refresh"
+                                    Click="OnRefreshSharesClick" />
+                            </Grid>
+
+                            <StackPanel
+                                x:Name="LoadingSharesPanel"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                Visibility="Collapsed">
+                                <ProgressRing Width="16" Height="16" IsActive="True" />
+                                <TextBlock
+                                    Text="Loading share links..."
+                                    FontSize="12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    VerticalAlignment="Center" />
+                            </StackPanel>
+
+                            <TextBlock
+                                x:Name="EmptySharesText"
+                                Text="No active share links for this item."
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Visibility="Collapsed" />
+
+                            <StackPanel x:Name="ActiveSharesListPanel" Spacing="8" />
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

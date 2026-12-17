@@ -22,6 +22,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private string _commandPaletteQuery = string.Empty;
     private bool _isQuickCaptureOpen;
     private bool _isNewFolderDialogOpen;
+    private bool _isShareDialogOpen;
     private string? _selectedFolderId;
 
     public WorkspaceLayoutState(double initialWidth = 1280.0)
@@ -72,6 +73,12 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     {
         get => _isNewFolderDialogOpen;
         set => SetField(ref _isNewFolderDialogOpen, value);
+    }
+
+    public bool IsShareDialogOpen
+    {
+        get => _isShareDialogOpen;
+        set => SetField(ref _isShareDialogOpen, value);
     }
 
     public string? SelectedFolderId
@@ -152,6 +159,16 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     public void CloseNewFolderDialog()
     {
         IsNewFolderDialogOpen = false;
+    }
+
+    public void OpenShareDialog()
+    {
+        IsShareDialogOpen = true;
+    }
+
+    public void CloseShareDialog()
+    {
+        IsShareDialogOpen = false;
     }
 
     public void SelectFolder(string? folderId)

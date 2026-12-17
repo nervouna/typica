@@ -38,6 +38,7 @@ public static class CommandPaletteEngine
         new PaletteCommandEntry("item.quick_capture", "Quick Capture", "Items", "Ctrl+Shift+N"),
         new PaletteCommandEntry("item.save", "Save Current Item", "Items", "Ctrl+S"),
         new PaletteCommandEntry("item.pin_toggle", "Toggle Pin on Selected Item", "Items", "Ctrl+Shift+P"),
+        new PaletteCommandEntry("item.share", "Share Item", "Items", string.Empty),
         new PaletteCommandEntry("item.delete", "Move Selected Item to Trash", "Items", "Del"),
         new PaletteCommandEntry("folder.new", "New Folder", "Folders", "Ctrl+Shift+M"),
         new PaletteCommandEntry("sync.trigger", "Sync Now", "Sync", "Ctrl+Shift+S"),
