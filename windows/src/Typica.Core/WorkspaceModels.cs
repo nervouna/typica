@@ -63,6 +63,11 @@ public sealed record CaptureKindOption(
     string Label
 );
 
+public sealed record BlobThumbnailLoadResult(
+    byte[] Bytes,
+    bool FromCache
+);
+
 public static class ItemDisplayHelpers
 {
     public static string GetDisplayTitle(FfiItem item)

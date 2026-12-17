@@ -47,8 +47,10 @@
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <Button x:Name="NewNoteButton" Content="New Note" Click="OnNewNoteClick" />
                 <Button x:Name="QuickCaptureButton" Content="Quick Capture" Click="OnQuickCaptureClick" />
+                <Button x:Name="ImportFileButton" Content="Import" Click="OnImportFileClick" />
                 <Button x:Name="NewFolderButton" Content="New Folder" Click="OnNewFolderClick" />
                 <Button x:Name="CommandPaletteButton" Content="Commands" Click="OnCommandPaletteClick" />
+                <Button x:Name="WatchButton" Content="Watch" Click="OnWatchClick" />
                 <Button x:Name="SyncButton" Content="Sync" Click="OnSyncClick" />
                 <Button x:Name="ThemeStudioButton" Content="Theme" Click="OnThemeStudioClick" />
                 <Button x:Name="SecurityCenterButton" Content="Security" Click="OnSecurityCenterClick" />

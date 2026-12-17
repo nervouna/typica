@@ -310,6 +310,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _lastCreatedRawToken = null;
         _tokens = [];
         _secretStore.DeleteSecret(SecretAccountKeys.BearerToken);
+        _workspaceStore?.ClearSyncConfiguration();
         RaiseSessionChanged();
     }
 

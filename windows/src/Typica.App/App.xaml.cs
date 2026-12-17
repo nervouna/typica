@@ -150,7 +150,7 @@ public sealed partial class App : Application
         var deviceId = TryReadStringConfig(_bridge, "sync.device_id");
         _store.ConfigureSync(new WorkspaceSyncConfiguration(normalized, token, deviceId));
         _ = _store.TriggerBackgroundSyncAsync();
-        _ = _syncCoordinator.StartLiveUpdatesAsync();
+        _ = _store.StartBackgroundWatchLoopAsync();
     }
 
     private static string? TryReadStringConfig(TypicaWorkspaceBridge bridge, string key)
@@ -172,6 +172,10 @@ public sealed partial class App : Application
 
     private async void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        if (_store is not null)
+        {
+            await _store.DisposeAsync().ConfigureAwait(false);
+        }
         if (_syncCoordinator is not null)
         {
             await _syncCoordinator.DisposeAsync().ConfigureAwait(false);

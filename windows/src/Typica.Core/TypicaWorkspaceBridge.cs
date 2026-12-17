@@ -1,7 +1,15 @@
 using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Typica.Core.Ffi;
 
 namespace Typica.Core;
+
+public sealed record PendingThumbnailUploadRecord(
+    [property: JsonPropertyName("sha256")] string Sha256,
+    [property: JsonPropertyName("mime_type")] string MimeType,
+    [property: JsonPropertyName("created_at_ms")] long CreatedAtMs
+);
 
 public sealed class TypicaWorkspaceBridge : IDisposable
 {
@@ -9,15 +17,23 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public const string DefaultActor = "windows-desktop";
 
     private readonly TypicaWorkspace _workspace;
+    private readonly object _pendingThumbGate = new();
     private bool _disposed;
 
-    private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier)
+    private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier, string blobsDirectory)
     {
         _workspace = workspace;
         WorkspaceIdentifier = workspaceIdentifier;
+        BlobsDirectory = blobsDirectory;
     }
 
     public string WorkspaceIdentifier { get; }
+
+    public string BlobsDirectory { get; }
+
+    public string ThumbnailsDirectory => Path.Combine(BlobsDirectory, "thumbs");
+
+    public string PendingThumbnailsDirectory => Path.Combine(BlobsDirectory, "pending-thumbs");
 
     public static StorageLocations DefaultStorageLocations(string? rootDirectory = null)
     {
@@ -50,7 +66,10 @@ public sealed class TypicaWorkspaceBridge : IDisposable
             locations.DatabasePath,
             locations.BlobsDirectory,
             locations.BlobMaxBytes);
-        return new TypicaWorkspaceBridge(workspace, Path.GetFullPath(locations.DatabasePath));
+        return new TypicaWorkspaceBridge(
+            workspace,
+            Path.GetFullPath(locations.DatabasePath),
+            Path.GetFullPath(locations.BlobsDirectory));
     }
 
     public static TypicaWorkspaceBridge Open(
@@ -69,8 +88,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public static TypicaWorkspaceBridge OpenInMemory(string blobsDirectory)
     {
         Directory.CreateDirectory(blobsDirectory);
-        var workspace = TypicaWorkspace.OpenInMemory(blobsDirectory);
-        return new TypicaWorkspaceBridge(workspace, $"memory:{Path.GetFullPath(blobsDirectory)}");
+        var fullBlobs = Path.GetFullPath(blobsDirectory);
+        var workspace = TypicaWorkspace.OpenInMemory(fullBlobs);
+        return new TypicaWorkspaceBridge(workspace, $"memory:{fullBlobs}", fullBlobs);
     }
 
     public static (TypicaWorkspaceBridge Bridge, FfiColdStartSnapshot Snapshot, double ElapsedMs) OpenAndColdStart(
@@ -296,7 +316,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiSyncReport SyncNow()
     {
         ThrowIfDisposed();
-        return _workspace.SyncNow();
+        var report = _workspace.SyncNow();
+        DrainPendingBlobThumbnailUploads();
+        return report;
     }
 
     public FfiSyncReport PullNow()
@@ -309,6 +331,260 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     {
         ThrowIfDisposed();
         return _workspace.PushNow();
+    }
+
+    public void UploadBlob(string sha256)
+    {
+        ThrowIfDisposed();
+        _workspace.UploadBlob(sha256);
+    }
+
+    public Task UploadBlobAsync(string sha256, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => UploadBlob(sha256), cancellationToken);
+    }
+
+    public byte[] FetchBlob(string sha256, bool pinned = false)
+    {
+        ThrowIfDisposed();
+        return _workspace.FetchBlob(sha256, pinned);
+    }
+
+    public Task<byte[]> FetchBlobAsync(string sha256, bool pinned = false, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => FetchBlob(sha256, pinned), cancellationToken);
+    }
+
+    public void UploadBlobThumbnail(string sha256, byte[] bytes, string mimeType = "image/webp")
+    {
+        ThrowIfDisposed();
+        _workspace.UploadBlobThumbnail(sha256, bytes, mimeType);
+        try
+        {
+            PutCachedBlobThumbnail(sha256, bytes);
+        }
+        catch
+        {
+        }
+    }
+
+    public Task UploadBlobThumbnailAsync(
+        string sha256,
+        byte[] bytes,
+        string mimeType = "image/webp",
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => UploadBlobThumbnail(sha256, bytes, mimeType), cancellationToken);
+    }
+
+    public byte[]? FetchBlobThumbnail(string sha256)
+    {
+        ThrowIfDisposed();
+        var fetched = _workspace.FetchBlobThumbnail(sha256);
+        if (fetched is { Length: > 0 })
+        {
+            try
+            {
+                PutCachedBlobThumbnail(sha256, fetched);
+            }
+            catch
+            {
+            }
+        }
+        return fetched;
+    }
+
+    public Task<byte[]?> FetchBlobThumbnailAsync(string sha256, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => FetchBlobThumbnail(sha256), cancellationToken);
+    }
+
+    public byte[]? GetCachedBlobThumbnail(string sha256)
+    {
+        ThrowIfDisposed();
+        var path = CachedThumbnailPath(sha256);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        var bytes = File.ReadAllBytes(path);
+        return bytes.Length > 0 ? bytes : null;
+    }
+
+    public void PutCachedBlobThumbnail(string sha256, byte[] bytes)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(bytes);
+        if (bytes.Length == 0)
+        {
+            throw new ArgumentException("Thumbnail payload must not be empty.", nameof(bytes));
+        }
+        var path = CachedThumbnailPath(sha256);
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllBytes(tempPath, bytes);
+        File.Move(tempPath, path, overwrite: true);
+    }
+
+    public void QueuePendingBlobThumbnailUpload(string sha256, string mimeType = "image/webp")
+    {
+        ThrowIfDisposed();
+        if (!IsValidSha256(sha256))
+        {
+            throw new ArgumentException($"Invalid sha256: {sha256}", nameof(sha256));
+        }
+        var effectiveMime = string.IsNullOrWhiteSpace(mimeType) ? "image/webp" : mimeType.Trim();
+        var record = new PendingThumbnailUploadRecord(
+            sha256,
+            effectiveMime,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var path = PendingThumbnailRecordPath(sha256);
+        lock (_pendingThumbGate)
+        {
+            Directory.CreateDirectory(PendingThumbnailsDirectory);
+            var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllText(tempPath, JsonSerializer.Serialize(record));
+            File.Move(tempPath, path, overwrite: true);
+        }
+    }
+
+    public void ClearPendingBlobThumbnailUpload(string sha256)
+    {
+        ThrowIfDisposed();
+        if (!IsValidSha256(sha256))
+        {
+            return;
+        }
+        var path = PendingThumbnailRecordPath(sha256);
+        lock (_pendingThumbGate)
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+    }
+
+    public IReadOnlyList<PendingThumbnailUploadRecord> ListPendingBlobThumbnailUploads()
+    {
+        ThrowIfDisposed();
+        lock (_pendingThumbGate)
+        {
+            if (!Directory.Exists(PendingThumbnailsDirectory))
+            {
+                return Array.Empty<PendingThumbnailUploadRecord>();
+            }
+            var list = new List<PendingThumbnailUploadRecord>();
+            foreach (var file in Directory.EnumerateFiles(PendingThumbnailsDirectory, "*.json"))
+            {
+                try
+                {
+                    var rec = JsonSerializer.Deserialize<PendingThumbnailUploadRecord>(File.ReadAllText(file));
+                    if (rec is not null && IsValidSha256(rec.Sha256))
+                    {
+                        list.Add(rec);
+                    }
+                }
+                catch (JsonException)
+                {
+                }
+            }
+            return list.OrderBy(r => r.CreatedAtMs).ToList();
+        }
+    }
+
+    public int DrainPendingBlobThumbnailUploads()
+    {
+        ThrowIfDisposed();
+        var pending = ListPendingBlobThumbnailUploads();
+        if (pending.Count == 0)
+        {
+            return 0;
+        }
+
+        var uploadedCount = 0;
+        foreach (var record in pending)
+        {
+            if (IsSha256VaultProtected(record.Sha256))
+            {
+                ClearPendingBlobThumbnailUpload(record.Sha256);
+                continue;
+            }
+
+            var thumbBytes = GetCachedBlobThumbnail(record.Sha256);
+            if (thumbBytes is null || thumbBytes.Length == 0)
+            {
+                ClearPendingBlobThumbnailUpload(record.Sha256);
+                continue;
+            }
+
+            try
+            {
+                if (GetCachedBlob(record.Sha256) is not null)
+                {
+                    UploadBlob(record.Sha256);
+                }
+                UploadBlobThumbnail(record.Sha256, thumbBytes, record.MimeType);
+                ClearPendingBlobThumbnailUpload(record.Sha256);
+                uploadedCount++;
+            }
+            catch
+            {
+            }
+        }
+        return uploadedCount;
+    }
+
+    public Task<int> DrainPendingBlobThumbnailUploadsAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(DrainPendingBlobThumbnailUploads, cancellationToken);
+    }
+
+    public BlobThumbnailLoadResult? LoadBlobThumbnail(string sha256)
+    {
+        ThrowIfDisposed();
+        var cached = GetCachedBlobThumbnail(sha256);
+        if (cached is { Length: > 0 })
+        {
+            return new BlobThumbnailLoadResult(cached, FromCache: true);
+        }
+        var fetched = FetchBlobThumbnail(sha256);
+        if (fetched is { Length: > 0 })
+        {
+            return new BlobThumbnailLoadResult(fetched, FromCache: false);
+        }
+        return null;
+    }
+
+    public Task<BlobThumbnailLoadResult?> LoadBlobThumbnailAsync(string sha256, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => LoadBlobThumbnail(sha256), cancellationToken);
+    }
+
+    public FfiWatchReport WatchSyncOnce(ulong? maxEvents = null, ulong? timeoutSecs = null, bool pullOnly = false)
+    {
+        ThrowIfDisposed();
+        return _workspace.WatchSyncOnce(maxEvents, timeoutSecs, pullOnly);
+    }
+
+    public Task<FfiWatchReport> WatchSyncOnceAsync(
+        ulong? maxEvents = null,
+        ulong? timeoutSecs = null,
+        bool pullOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => WatchSyncOnce(maxEvents, timeoutSecs, pullOnly), cancellationToken);
     }
 
     public FfiVaultSetupResult SetupVault(string passphrase)
@@ -430,5 +706,94 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+
+    private string CachedThumbnailPath(string sha256)
+    {
+        if (!IsValidSha256(sha256))
+        {
+            throw new ArgumentException($"Invalid sha256: {sha256}", nameof(sha256));
+        }
+        return Path.Combine(ThumbnailsDirectory, sha256[..2], sha256[2..4], sha256);
+    }
+
+    private string PendingThumbnailRecordPath(string sha256)
+    {
+        if (!IsValidSha256(sha256))
+        {
+            throw new ArgumentException($"Invalid sha256: {sha256}", nameof(sha256));
+        }
+        return Path.Combine(PendingThumbnailsDirectory, $"{sha256}.json");
+    }
+
+    private bool IsSha256VaultProtected(string sha256)
+    {
+        var folders = _workspace.ListFolders(parentId: null, includeDeleted: true);
+        var folderById = folders.ToDictionary(f => f.Id, StringComparer.Ordinal);
+        var vaultFolderIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var folder in folders)
+        {
+            var current = folder.Id;
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            while (!string.IsNullOrWhiteSpace(current) && visited.Add(current))
+            {
+                if (!folderById.TryGetValue(current, out var f))
+                {
+                    break;
+                }
+                if (f.IsVault)
+                {
+                    vaultFolderIds.Add(folder.Id);
+                    break;
+                }
+                current = f.ParentId;
+            }
+        }
+
+        const uint pageSize = 200;
+        uint offset = 0;
+        while (true)
+        {
+            var items = _workspace.ListItems(new FfiItemFilter(
+                FolderId: null,
+                Kind: null,
+                PinnedOnly: false,
+                Archived: null,
+                IncludeDeleted: true,
+                Limit: pageSize,
+                Offset: offset));
+            foreach (var item in items)
+            {
+                if (string.Equals(item.BlobSha256, sha256, StringComparison.OrdinalIgnoreCase)
+                    && (item.EncryptionMode == FfiEncryptionMode.E2eeV1
+                        || item.DecryptionLocked
+                        || (!string.IsNullOrWhiteSpace(item.FolderId) && vaultFolderIds.Contains(item.FolderId))))
+                {
+                    return true;
+                }
+            }
+            if (items.Count < pageSize)
+            {
+                break;
+            }
+            offset += pageSize;
+        }
+        return false;
+    }
+
+    public static bool IsValidSha256(string? sha256)
+    {
+        if (string.IsNullOrEmpty(sha256) || sha256.Length != 64)
+        {
+            return false;
+        }
+        foreach (var ch in sha256)
+        {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }

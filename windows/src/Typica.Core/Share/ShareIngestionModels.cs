@@ -44,6 +44,17 @@ public abstract record ShareIngestionPayload
     }
 }
 
+public sealed record GeneratedThumbnail(
+    byte[] Bytes,
+    string MimeType
+);
+
+public interface IShareThumbnailGenerator
+{
+    GeneratedThumbnail? GenerateImageThumbnail(byte[] imageBytes, string mimeType, int maxDimensionPx = 512);
+    GeneratedThumbnail? GenerateVideoPoster(string videoFilePath, string mimeType, int maxDimensionPx = 512);
+}
+
 public sealed record StagedShareBlobDescriptor(
     string Sha256,
     string MimeType,
@@ -51,7 +62,10 @@ public sealed record StagedShareBlobDescriptor(
     string RelativePath,
     string Filename,
     string ItemId,
-    long CreatedAtMs
+    long CreatedAtMs,
+    string? ThumbRelativePath = null,
+    string? ThumbMimeType = null,
+    bool IsEncrypted = false
 );
 
 public sealed record ShareIngestionResult(
@@ -113,6 +127,34 @@ public static class SharePayloadClassifier
         if (lowerMime.StartsWith("text/plain", StringComparison.Ordinal)) return FfiItemKind.Plaintext;
 
         return FfiItemKind.File;
+    }
+
+    public static bool IsInlineTextKind(FfiItemKind kind) => kind is
+        FfiItemKind.Json or
+        FfiItemKind.Jsonl or
+        FfiItemKind.Xml or
+        FfiItemKind.Html or
+        FfiItemKind.Markdown or
+        FfiItemKind.Plaintext;
+
+    public static bool TryDecodeInlineText(byte[]? data, FfiItemKind kind, int maxBytes, out string text)
+    {
+        if (!IsInlineTextKind(kind) || data is null || data.Length > maxBytes)
+        {
+            text = string.Empty;
+            return false;
+        }
+        try
+        {
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            text = utf8.GetString(data);
+            return !text.Contains('\0');
+        }
+        catch (DecoderFallbackException)
+        {
+            text = string.Empty;
+            return false;
+        }
     }
 
     public static string DefaultMimeType(FfiItemKind kind) => kind switch

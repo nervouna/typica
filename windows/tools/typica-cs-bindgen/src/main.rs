@@ -1655,3 +1655,113 @@ fn main() {
         process::exit(1);
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn generates_m11_blob_thumbnail_and_watch_bindings_from_udl() {
+        let udl = r#"
+namespace typica_ffi {};
+
+[Error]
+enum FfiError {
+    "Sync",
+};
+
+dictionary FfiWatchReport {
+    u64 events_received;
+    u64 pulls_run;
+    u64 pushes_run;
+    u64 reconnects;
+    u64 last_synced_seq;
+    string stop_reason;
+};
+
+interface TypicaWorkspace {
+    [Throws=FfiError]
+    void upload_blob(string sha256);
+    [Throws=FfiError]
+    bytes fetch_blob(string sha256, boolean pinned);
+    [Throws=FfiError]
+    void upload_blob_thumbnail(string sha256, bytes bytes, string mime_type);
+    [Throws=FfiError]
+    bytes? fetch_blob_thumbnail(string sha256);
+    [Throws=FfiError]
+    FfiWatchReport watch_sync_once(u64? max_events, u64? timeout_secs, boolean pull_only);
+};
+"#;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let crate_dir = std::env::temp_dir().join(format!("typica_cs_bindgen_m11_{nanos}"));
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"typica_ffi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let udl_path = src_dir.join("typica_ffi.udl");
+        fs::write(&udl_path, udl).unwrap();
+        let utf8_path = Utf8PathBuf::from_path_buf(udl_path).unwrap();
+
+        let loader = BindgenLoader::new(BindgenPaths::default(), GlobalConfig::default());
+        let metadata = loader.load_metadata(&utf8_path).unwrap();
+        let initial_root = loader
+            .load_pipeline_initial_root(&utf8_path, metadata)
+            .unwrap();
+        let root = general::pipeline("cs").execute(initial_root).unwrap();
+        let _ = fs::remove_dir_all(&crate_dir);
+
+        let cs = generate_cs(&root, Some("typica_ffi"));
+        assert!(cs.contains(
+            "public sealed record FfiWatchReport(ulong EventsReceived, ulong PullsRun, ulong PushesRun, ulong Reconnects, ulong LastSyncedSeq, string StopReason);"
+        ));
+        assert!(cs.contains("public void UploadBlob(string sha256)"));
+        assert!(cs.contains("public byte[] FetchBlob(string sha256, bool pinned)"));
+        assert!(cs.contains(
+            "public void UploadBlobThumbnail(string sha256, byte[] bytes, string mimeType)"
+        ));
+        assert!(cs.contains("public byte[]? FetchBlobThumbnail(string sha256)"));
+        assert!(cs.contains(
+            "public FfiWatchReport WatchSyncOnce(ulong? maxEvents, ulong? timeoutSecs, bool pullOnly)"
+        ));
+        assert!(cs.contains("internal static class FfiConverterOptionalUInt64"));
+        assert!(cs.contains("internal static class FfiConverterOptionalBytes"));
+        assert!(cs.contains("internal static class FfiConverterBytes"));
+        assert!(cs.contains("internal static class FfiConverterTypeFfiWatchReport"));
+        assert!(
+            cs.contains("EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_upload_blob\"")
+        );
+        assert!(
+            cs.contains("EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_fetch_blob\"")
+        );
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_upload_blob_thumbnail\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_fetch_blob_thumbnail\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_watch_sync_once\""
+        ));
+    }
+
+    #[test]
+    fn converts_identifiers_and_escapes_csharp_keywords() {
+        assert_eq!(to_pascal_case("watch_sync_once"), "WatchSyncOnce");
+        assert_eq!(to_camel_case("pull_only"), "pullOnly");
+        assert_eq!(to_camel_case("object"), "@object");
+        assert_eq!(cs_type(&Type::Bytes), "byte[]");
+        assert_eq!(
+            cs_type(&Type::Optional {
+                inner_type: Box::new(Type::UInt64)
+            }),
+            "ulong?"
+        );
+    }
+}

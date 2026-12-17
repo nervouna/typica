@@ -1,11 +1,16 @@
 using System.ComponentModel;
+using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Typica.App.Share;
 using Typica.Core;
 using Typica.Core.Editor;
 using Typica.Core.Ffi;
+using Typica.Core.Share;
 using Windows.Graphics;
+using Windows.Storage;
+using Windows.Storage.Pickers;
 using Windows.System;
 using WinRT.Interop;
 
@@ -223,6 +228,7 @@ public sealed partial class MainWindow : Window
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _isClosed = true;
+        _syncCoordinator.CancelWatchLoop();
         _store.SetUiDispatcher(null);
         ContentViewerHost.Clear();
     }
@@ -347,8 +353,13 @@ public sealed partial class MainWindow : Window
             SearchBox.IsEnabled = !isLocked;
             NewNoteButton.IsEnabled = !isLocked;
             QuickCaptureButton.IsEnabled = !isLocked;
+            ImportFileButton.IsEnabled = !isLocked;
             NewFolderButton.IsEnabled = !isLocked;
             CommandPaletteButton.IsEnabled = !isAppLocked;
+            WatchButton.IsEnabled = !isAppLocked
+                && !_store.IsWatching
+                && _store.SyncStatus != SyncStatusState.Syncing
+                && _syncCoordinator.CurrentConfiguration is not null;
             SyncButton.IsEnabled = !isAppLocked;
             ThemeStudioButton.IsEnabled = !isAppLocked;
             SecurityCenterButton.IsEnabled = !isAppLocked;
@@ -559,7 +570,9 @@ public sealed partial class MainWindow : Window
             };
         }
 
-        SyncStatusText.Text = _store.SyncStatusMessage ?? "Local ready";
+        SyncStatusText.Text = _store.IsWatching
+            ? "Watching live sync..."
+            : _store.SyncStatusMessage ?? "Local ready";
         ColdStartText.Text = _store.LastColdStartMetrics is { } m
             ? $"Cold start: {m.ElapsedMs:F1} ms ({m.RecentItemCount} items)"
             : "Cold start: -- ms";
@@ -585,6 +598,74 @@ public sealed partial class MainWindow : Window
 
     private void OnSyncClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("sync.trigger");
+
+    private void OnWatchClick(object sender, RoutedEventArgs e)
+    {
+        if (!IsAppLocked)
+        {
+            _ = _store.WatchSyncOnceAsync(maxEvents: 10, timeoutSecs: 15, pullOnly: false);
+        }
+    }
+
+    private async void OnImportFileClick(object sender, RoutedEventArgs e)
+    {
+        if (_isClosed || IsContentProtected)
+        {
+            return;
+        }
+        try
+        {
+            var hwnd = WindowNative.GetWindowHandle(this);
+            if (hwnd == IntPtr.Zero)
+            {
+                return;
+            }
+            var picker = new FileOpenPicker();
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, hwnd);
+            var file = await picker.PickSingleFileAsync();
+            if (file is null || _isClosed || IsContentProtected)
+            {
+                return;
+            }
+
+            var buffer = await FileIO.ReadBufferAsync(file);
+            var bytes = buffer.ToArray();
+            var kind = SharePayloadClassifier.ClassifyKind(file.ContentType, file.Name);
+            var mime = string.IsNullOrWhiteSpace(file.ContentType)
+                ? SharePayloadClassifier.DefaultMimeType(kind)
+                : file.ContentType;
+            GeneratedThumbnail? thumb = null;
+            if (kind is FfiItemKind.Image or FfiItemKind.Video)
+            {
+                var thumbGen = new WinRtShareThumbnailGenerator();
+                thumb = kind == FfiItemKind.Image
+                    ? thumbGen.GenerateImageThumbnail(bytes, mime)
+                    : thumbGen.GenerateVideoPoster(file.Path, mime);
+            }
+            IReadOnlyList<string> tags = string.IsNullOrWhiteSpace(_store.SelectedTagName)
+                ? []
+                : [_store.SelectedTagName];
+            var imported = await _store.ImportFileAsync(
+                filename: file.Name,
+                mimeType: mime,
+                bytes: bytes,
+                title: file.Name,
+                folderId: _store.SelectedFolderId,
+                tagNames: tags,
+                pinned: false,
+                thumbnailBytes: thumb?.Bytes,
+                thumbnailMimeType: thumb?.MimeType ?? "image/png");
+            if (imported is null && !string.IsNullOrWhiteSpace(_store.LastError))
+            {
+                SyncStatusText.Text = _store.LastError;
+            }
+        }
+        catch (Exception ex)
+        {
+            SyncStatusText.Text = ex.Message;
+        }
+    }
 
     private void OnThemeStudioClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("app.theme_studio");
