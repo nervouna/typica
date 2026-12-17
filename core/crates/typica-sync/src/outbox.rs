@@ -11,10 +11,10 @@ use crate::reconcile::{
 use crate::types::{
     OutboxPushReport, PushMutationOutcome, PushMutationResult, PushMutationStatus, PushOutcomeKind,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use typica_crypto::VaultMasterKey;
 use typica_model::{PushMutation, SyncEntityType, SyncOp, SyncPushResponse};
-use typica_storage::{OutboxEntry, Storage, exponential_backoff_ms};
+use typica_storage::{BlobCache, OutboxEntry, Storage, exponential_backoff_ms};
 
 pub async fn push_outbox_once(
     client: &SyncHttpClient,
@@ -32,6 +32,28 @@ pub async fn push_outbox_once_with_vmk(
     vmk: Option<&VaultMasterKey>,
     now_ms: i64,
 ) -> Result<OutboxPushReport, SyncError> {
+    let mut uploaded_blobs = HashSet::new();
+    push_outbox_once_internal(
+        client,
+        storage,
+        config,
+        vmk,
+        None,
+        &mut uploaded_blobs,
+        now_ms,
+    )
+    .await
+}
+
+async fn push_outbox_once_internal(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &OutboxPushConfig,
+    vmk: Option<&VaultMasterKey>,
+    blob_cache: Option<&BlobCache>,
+    uploaded_blobs: &mut HashSet<String>,
+    now_ms: i64,
+) -> Result<OutboxPushReport, SyncError> {
     let limit = config.batch_size.clamp(1, 100);
     let pending = storage.peek_outbox(limit, i64::MAX)?;
     let due_len = pending
@@ -42,6 +64,11 @@ pub async fn push_outbox_once_with_vmk(
         return Ok(OutboxPushReport::default());
     }
     let entries = &pending[..due_len];
+
+    if let Some(cache) = blob_cache {
+        upload_pending_blobs_for_entries(client, storage, cache, entries, now_ms, uploaded_blobs)
+            .await?;
+    }
 
     let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
     storage.mark_outbox_in_flight(&ids, now_ms)?;
@@ -96,10 +123,30 @@ pub async fn push_outbox_all_with_vmk(
     config: &OutboxPushConfig,
     vmk: Option<&VaultMasterKey>,
 ) -> Result<OutboxPushReport, SyncError> {
+    push_outbox_all_with_vmk_and_blobs(client, storage, config, vmk, None).await
+}
+
+pub(crate) async fn push_outbox_all_with_vmk_and_blobs(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    config: &OutboxPushConfig,
+    vmk: Option<&VaultMasterKey>,
+    blob_cache: Option<&BlobCache>,
+) -> Result<OutboxPushReport, SyncError> {
     let mut aggregate = OutboxPushReport::default();
+    let mut uploaded_blobs = HashSet::new();
     loop {
         let now_ms = current_epoch_ms();
-        let batch = push_outbox_once_with_vmk(client, storage, config, vmk, now_ms).await?;
+        let batch = push_outbox_once_internal(
+            client,
+            storage,
+            config,
+            vmk,
+            blob_cache,
+            &mut uploaded_blobs,
+            now_ms,
+        )
+        .await?;
         if batch.mutations_processed == 0 {
             break;
         }
@@ -119,6 +166,53 @@ pub async fn push_outbox_all_with_vmk(
         }
     }
     Ok(aggregate)
+}
+
+async fn upload_pending_blobs_for_entries(
+    client: &SyncHttpClient,
+    storage: &Storage,
+    cache: &BlobCache,
+    entries: &[OutboxEntry],
+    now_ms: i64,
+    uploaded: &mut HashSet<String>,
+) -> Result<(), SyncError> {
+    for entry in entries {
+        if entry.entity_type != SyncEntityType::Item || entry.op == SyncOp::Delete {
+            continue;
+        }
+        let sha_opt = entry
+            .data
+            .as_ref()
+            .and_then(|d| d.get("blob_sha256"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                entry
+                    .entity_id
+                    .as_deref()
+                    .and_then(|id| storage.get_item(id).ok().flatten())
+                    .and_then(|item| item.blob_sha256)
+            });
+        let Some(sha) = sha_opt else {
+            continue;
+        };
+        if !uploaded.insert(sha.clone()) {
+            continue;
+        }
+        if let Some(bytes) = cache.get(storage, &sha, now_ms)? {
+            let meta = storage.get_blob_meta(&sha)?;
+            let mime = meta
+                .as_ref()
+                .map_or("application/octet-stream", |m| m.mime_type.as_str());
+            let is_encrypted = meta.as_ref().is_some_and(|m| m.is_encrypted);
+            let thumb_r2_key = meta.as_ref().and_then(|m| m.thumb_r2_key.as_deref());
+            let result = client
+                .upload_blob(&bytes, mime, is_encrypted, thumb_r2_key)
+                .await?;
+            storage.upsert_blob_meta(&result.blob)?;
+        }
+    }
+    Ok(())
 }
 
 async fn push_single_batch(
