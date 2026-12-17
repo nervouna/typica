@@ -348,6 +348,7 @@ struct ImagePaneWidgets {
     model: Rc<RefCell<ImageViewerModel>>,
     active_sha256: Rc<RefCell<Option<String>>>,
     cached_bytes: Rc<RefCell<Option<Vec<u8>>>>,
+    has_full_blob: Rc<Cell<bool>>,
     picture: gtk4::Picture,
     zoom_label: gtk4::Label,
     blob_status_label: gtk4::Label,
@@ -447,7 +448,7 @@ impl MultiFormatViewerPane {
         if self.image_pane.active_sha256.borrow().as_deref() == Some(sha256) {
             match bytes {
                 Some(raw) => {
-                    if self.image_pane.cached_bytes.borrow().is_none()
+                    if !self.image_pane.has_full_blob.get()
                         && let Some(tex) = load_texture_from_bytes(raw)
                     {
                         let w = tex.width();
@@ -525,6 +526,40 @@ impl MultiFormatViewerPane {
         if self.file_pane.active_sha256.borrow().as_deref() == Some(sha256) {
             self.file_pane.blob_status_label.set_text(message);
         }
+    }
+
+    pub fn apply_fetched_blob(
+        &self,
+        detail: &ItemViewDetail,
+        content_override: &str,
+        sha256: &str,
+        bytes: &[u8],
+        is_cached: bool,
+    ) {
+        if detail.decryption_locked || detail.item.blob_sha256.as_deref() != Some(sha256) {
+            return;
+        }
+        self.sync_guard.set(true);
+        match detail.item.kind {
+            ItemKind::Image => {
+                if self.image_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+                    self.apply_image_blob(Some(sha256), Some(bytes), is_cached);
+                }
+            }
+            ItemKind::Audio | ItemKind::Video => {
+                if self.media_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+                    let model = self.media_pane.model.borrow();
+                    self.apply_media_blob(detail, &model, Some(bytes), is_cached);
+                }
+            }
+            ItemKind::File => {
+                if self.file_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+                    self.apply_file_blob(detail, content_override, Some(bytes), is_cached, false);
+                }
+            }
+            _ => {}
+        }
+        self.sync_guard.set(false);
     }
 
     pub fn widget(&self) -> &gtk4::Stack {
@@ -788,40 +823,45 @@ impl MultiFormatViewerPane {
             .set_text(&model.serialized_content_inline());
     }
 
-    fn load_image(
-        &self,
-        mime_type: &str,
-        sha256: Option<&str>,
-        content_inline: &str,
-        cached_blob: Option<&[u8]>,
-    ) {
-        *self.image_pane.active_sha256.borrow_mut() = sha256.map(str::to_string);
-        *self.image_pane.cached_bytes.borrow_mut() = cached_blob.map(ToOwned::to_owned);
-        let has_sha = sha256.is_some();
-        self.image_pane.fetch_blob_btn.set_sensitive(has_sha);
-        self.image_pane.fetch_thumb_btn.set_sensitive(has_sha);
-        self.image_pane.upload_thumb_btn.set_sensitive(has_sha);
-
-        let mut model = self.image_pane.model.borrow_mut();
-        model.load(mime_type, sha256, content_inline);
-        model.reset_zoom();
-        self.image_pane.caption_entry.set_text(&model.caption);
-        self.image_pane.alt_entry.set_text(&model.alt_text);
-        self.image_pane.ocr_buffer.set_text(&model.ocr_text);
-        self.image_pane.zoom_label.set_text("100%");
-        if let Some(bytes) = cached_blob
-            && let Some(tex) = load_texture_from_bytes(bytes)
-        {
-            let w = tex.width();
-            let h = tex.height();
-            self.image_pane.base_size.set((w, h));
-            self.image_pane.picture.set_paintable(Some(&tex));
-            self.image_pane
-                .picture
-                .set_size_request(w.min(720), h.min(480));
-            self.image_pane
-                .blob_status_label
-                .set_text(&format!("Cached locally ({} bytes)", bytes.len()));
+    fn apply_image_blob(&self, sha256: Option<&str>, blob_bytes: Option<&[u8]>, is_cached: bool) {
+        self.image_pane.has_full_blob.set(blob_bytes.is_some());
+        *self.image_pane.cached_bytes.borrow_mut() = blob_bytes
+            .filter(|b| is_cached || b.len() <= 32 * 1024 * 1024)
+            .map(ToOwned::to_owned);
+        if let Some(bytes) = blob_bytes {
+            if let Some(tex) = load_texture_from_bytes(bytes) {
+                let w = tex.width();
+                let h = tex.height();
+                self.image_pane.base_size.set((w, h));
+                self.image_pane.picture.set_paintable(Some(&tex));
+                self.image_pane
+                    .picture
+                    .set_size_request(w.min(720), h.min(480));
+                let msg = if is_cached {
+                    format!("Cached locally ({} bytes)", bytes.len())
+                } else {
+                    format!("Fetched ({} bytes, exceeds cache limit)", bytes.len())
+                };
+                self.image_pane.blob_status_label.set_text(&msg);
+            } else {
+                self.image_pane.base_size.set((0, 0));
+                self.image_pane
+                    .picture
+                    .set_paintable(None::<&gdk::Paintable>);
+                self.image_pane.picture.set_size_request(-1, 160);
+                let msg = if is_cached {
+                    format!(
+                        "Cached locally ({} bytes; preview unavailable)",
+                        bytes.len()
+                    )
+                } else {
+                    format!(
+                        "Fetched ({} bytes, exceeds cache limit; preview unavailable)",
+                        bytes.len()
+                    )
+                };
+                self.image_pane.blob_status_label.set_text(&msg);
+            }
         } else {
             self.image_pane.base_size.set((0, 0));
             self.image_pane
@@ -838,6 +878,80 @@ impl MultiFormatViewerPane {
                     .blob_status_label
                     .set_text("No binary blob attached");
             }
+        }
+    }
+
+    fn load_image(
+        &self,
+        mime_type: &str,
+        sha256: Option<&str>,
+        content_inline: &str,
+        cached_blob: Option<&[u8]>,
+    ) {
+        *self.image_pane.active_sha256.borrow_mut() = sha256.map(str::to_string);
+        let has_sha = sha256.is_some();
+        self.image_pane.fetch_blob_btn.set_sensitive(has_sha);
+        self.image_pane.fetch_thumb_btn.set_sensitive(has_sha);
+        self.image_pane.upload_thumb_btn.set_sensitive(has_sha);
+
+        let mut model = self.image_pane.model.borrow_mut();
+        model.load(mime_type, sha256, content_inline);
+        model.reset_zoom();
+        self.image_pane.caption_entry.set_text(&model.caption);
+        self.image_pane.alt_entry.set_text(&model.alt_text);
+        self.image_pane.ocr_buffer.set_text(&model.ocr_text);
+        self.image_pane.zoom_label.set_text("100%");
+        self.apply_image_blob(sha256, cached_blob, true);
+    }
+
+    fn apply_media_blob(
+        &self,
+        detail: &ItemViewDetail,
+        model: &MediaViewerModel,
+        blob_bytes: Option<&[u8]>,
+        is_cached: bool,
+    ) {
+        let kind_name = if detail.item.kind == ItemKind::Audio {
+            "Audio"
+        } else {
+            "Video"
+        };
+        let source_desc = if let Some(bytes) = blob_bytes {
+            if is_cached {
+                format!("Local cached blob ({} bytes)", bytes.len())
+            } else {
+                format!("Fetched uncached blob ({} bytes)", bytes.len())
+            }
+        } else if let Some(url) = &model.source_url {
+            url.clone()
+        } else {
+            "No remote stream URL".to_string()
+        };
+        self.media_pane.info_label.set_text(&format!(
+            "{kind_name} | Source: {source_desc} | Duration: {}",
+            MediaViewerModel::format_timestamp(model.duration_seconds)
+        ));
+        if let Some(sha) = detail.item.blob_sha256.as_deref() {
+            let short = &sha[..sha.len().min(12)];
+            if let Some(bytes) = blob_bytes {
+                let msg = if is_cached {
+                    format!("Blob {short} cached ({} bytes)", bytes.len())
+                } else {
+                    format!(
+                        "Blob {short} fetched ({} bytes, exceeds cache limit)",
+                        bytes.len()
+                    )
+                };
+                self.media_pane.blob_status_label.set_text(&msg);
+            } else {
+                self.media_pane
+                    .blob_status_label
+                    .set_text(&format!("Remote media blob {short} (not cached)"));
+            }
+        } else {
+            self.media_pane
+                .blob_status_label
+                .set_text("No media blob attached");
         }
     }
 
@@ -860,38 +974,7 @@ impl MultiFormatViewerPane {
 
         let mut model = self.media_pane.model.borrow_mut();
         model.load(content_inline);
-        let kind_name = if detail.item.kind == ItemKind::Audio {
-            "Audio"
-        } else {
-            "Video"
-        };
-        let source_desc = if let Some(bytes) = cached_blob {
-            format!("Local cached blob ({} bytes)", bytes.len())
-        } else if let Some(url) = &model.source_url {
-            url.clone()
-        } else {
-            "No remote stream URL".to_string()
-        };
-        self.media_pane.info_label.set_text(&format!(
-            "{kind_name} | Source: {source_desc} | Duration: {}",
-            MediaViewerModel::format_timestamp(model.duration_seconds)
-        ));
-        if let Some(sha) = sha_opt {
-            let short = &sha[..sha.len().min(12)];
-            if let Some(bytes) = cached_blob {
-                self.media_pane
-                    .blob_status_label
-                    .set_text(&format!("Blob {short} cached ({} bytes)", bytes.len()));
-            } else {
-                self.media_pane
-                    .blob_status_label
-                    .set_text(&format!("Remote media blob {short} (not cached)"));
-            }
-        } else {
-            self.media_pane
-                .blob_status_label
-                .set_text("No media blob attached");
-        }
+        self.apply_media_blob(detail, &model, cached_blob, true);
         self.media_pane
             .transcript_buffer
             .set_text(&model.transcript_text);
@@ -914,36 +997,38 @@ impl MultiFormatViewerPane {
         }
     }
 
-    fn load_file(&self, detail: &ItemViewDetail, content_inline: &str, cached_blob: Option<&[u8]>) {
-        let sha_opt = detail.item.blob_sha256.as_deref();
-        *self.file_pane.active_sha256.borrow_mut() = sha_opt.map(str::to_string);
-        let has_sha = sha_opt.is_some();
-        self.file_pane.fetch_blob_btn.set_sensitive(has_sha);
-        self.file_pane.fetch_thumb_btn.set_sensitive(has_sha);
-        self.file_pane.upload_thumb_btn.set_sensitive(has_sha);
-        self.file_pane
-            .thumb_picture
-            .set_paintable(None::<&gdk::Paintable>);
-        self.file_pane.thumb_picture.set_visible(false);
-
+    fn apply_file_blob(
+        &self,
+        detail: &ItemViewDetail,
+        content_inline: &str,
+        blob_bytes: Option<&[u8]>,
+        is_cached: bool,
+        set_notes: bool,
+    ) {
         let mut model = self.file_pane.model.borrow_mut();
         model.load(
             &detail.item.title,
             &detail.item.mime_type,
             detail.item.byte_size,
             content_inline,
-            cached_blob,
+            blob_bytes,
         );
         self.file_pane.header_label.set_text(&format!(
             "{} | {} | {} bytes",
             model.filename, model.mime_type, model.byte_size
         ));
-        if let Some(sha) = sha_opt {
+        if let Some(sha) = detail.item.blob_sha256.as_deref() {
             let short = &sha[..sha.len().min(12)];
-            if let Some(bytes) = cached_blob {
-                self.file_pane
-                    .blob_status_label
-                    .set_text(&format!("Blob {short} cached ({} bytes)", bytes.len()));
+            if let Some(bytes) = blob_bytes {
+                let msg = if is_cached {
+                    format!("Blob {short} cached ({} bytes)", bytes.len())
+                } else {
+                    format!(
+                        "Blob {short} fetched ({} bytes, exceeds cache limit)",
+                        bytes.len()
+                    )
+                };
+                self.file_pane.blob_status_label.set_text(&msg);
             } else {
                 self.file_pane
                     .blob_status_label
@@ -954,7 +1039,9 @@ impl MultiFormatViewerPane {
                 .blob_status_label
                 .set_text("No file blob attached");
         }
-        self.file_pane.notes_buffer.set_text(&model.notes_text);
+        if set_notes {
+            self.file_pane.notes_buffer.set_text(&model.notes_text);
+        }
         match model.preview_kind {
             FilePreviewKind::Csv => {
                 if let Some(csv) = &model.csv_data {
@@ -988,6 +1075,20 @@ impl MultiFormatViewerPane {
                 self.file_pane.preview_stack.set_visible_child_name("text");
             }
         }
+    }
+
+    fn load_file(&self, detail: &ItemViewDetail, content_inline: &str, cached_blob: Option<&[u8]>) {
+        let sha_opt = detail.item.blob_sha256.as_deref();
+        *self.file_pane.active_sha256.borrow_mut() = sha_opt.map(str::to_string);
+        let has_sha = sha_opt.is_some();
+        self.file_pane.fetch_blob_btn.set_sensitive(has_sha);
+        self.file_pane.fetch_thumb_btn.set_sensitive(has_sha);
+        self.file_pane.upload_thumb_btn.set_sensitive(has_sha);
+        self.file_pane
+            .thumb_picture
+            .set_paintable(None::<&gdk::Paintable>);
+        self.file_pane.thumb_picture.set_visible(false);
+        self.apply_file_blob(detail, content_inline, cached_blob, true, true);
     }
 
     fn build_json_pane(
@@ -1838,6 +1939,7 @@ impl MultiFormatViewerPane {
         let model = Rc::new(RefCell::new(ImageViewerModel::default()));
         let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let cached_bytes: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+        let has_full_blob = Rc::new(Cell::new(false));
         let base_size = Rc::new(Cell::new((0i32, 0i32)));
 
         {
@@ -2002,6 +2104,7 @@ impl MultiFormatViewerPane {
             model,
             active_sha256,
             cached_bytes,
+            has_full_blob,
             picture,
             zoom_label,
             blob_status_label,

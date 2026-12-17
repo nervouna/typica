@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -95,6 +95,19 @@ pub fn format_share_row_subtitle(row: &ShareRowSnapshot) -> String {
 fn clear_list_box(list: &gtk4::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
+    }
+}
+
+type RefreshUiCallback = Rc<dyn Fn()>;
+type RefreshUiSlot = RefCell<Option<RefreshUiCallback>>;
+
+fn invoke_refresh_ui(weak: &Weak<RefreshUiSlot>) {
+    let Some(cell) = weak.upgrade() else {
+        return;
+    };
+    let func = cell.borrow().as_ref().map(Rc::clone);
+    if let Some(f) = func {
+        f();
     }
 }
 
@@ -195,16 +208,14 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
 
     let sync_flag = Rc::new(Cell::new(false));
 
-    let refresh_ui_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
     let trigger_revoke: Rc<dyn Fn(String)> = {
         let ctx_ref = ctx.clone();
         let on_changed = on_state_changed.clone();
-        let refresh_cell = refresh_ui_cell.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         Rc::new(move |slug: String| {
             let ticket_res = ctx_ref.borrow_mut().begin_revoke_share(&slug);
-            if let Some(ref f) = *refresh_cell.borrow() {
-                f();
-            }
+            invoke_refresh_ui(&refresh_weak);
             let Ok(ticket) = ticket_res else {
                 return;
             };
@@ -215,23 +226,21 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
                 let _ = tx.send((ticket, res));
             });
             let ctx_done = ctx_ref.clone();
-            let refresh_done = refresh_cell.clone();
+            let refresh_done = refresh_weak.clone();
             let on_changed_done = on_changed.clone();
             glib::MainContext::default().spawn_local(async move {
                 if let Ok((ticket, res)) = rx.await {
                     if let Ok(mut guard) = ctx_done.try_borrow_mut() {
                         guard.finish_revoke_share(ticket, res);
                     }
-                    if let Some(ref f) = *refresh_done.borrow() {
-                        f();
-                    }
+                    invoke_refresh_ui(&refresh_done);
                     on_changed_done();
                 }
             });
         })
     };
 
-    let refresh_ui: Rc<dyn Fn()> = {
+    let refresh_ui: RefreshUiCallback = {
         let ctx_ref = ctx.clone();
         let sync_flag = sync_flag.clone();
         let item_label = item_label.clone();
@@ -245,7 +254,7 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
         let create_btn = create_btn.clone();
         let refresh_btn = refresh_btn.clone();
         let shares_list = shares_list.clone();
-        let trigger_revoke = trigger_revoke.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
 
         Rc::new(move || {
             let snap = ctx_ref.borrow().snapshot_shares();
@@ -365,14 +374,12 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
                 {
                     let ctx_copy = ctx_ref.clone();
                     let record = entry.record.clone();
-                    let refresh_cell = refresh_ui_cell.clone();
+                    let refresh_weak_btn = refresh_weak.clone();
                     copy_btn.connect_clicked(move |btn| {
                         if let Ok(url) = ctx_copy.borrow_mut().copy_share_link(&record) {
                             btn.clipboard().set_text(&url);
                         }
-                        if let Some(ref f) = *refresh_cell.borrow() {
-                            f();
-                        }
+                        invoke_refresh_ui(&refresh_weak_btn);
                     });
                 }
                 row_box.append(&copy_btn);
@@ -384,9 +391,11 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
                 revoke_btn.set_sensitive(entry.is_active && !is_revoking);
                 {
                     let slug = entry.record.slug.clone();
-                    let trig = trigger_revoke.clone();
+                    let trig_weak = Rc::downgrade(&trigger_revoke);
                     revoke_btn.connect_clicked(move |_| {
-                        trig(slug.clone());
+                        if let Some(trig) = trig_weak.upgrade() {
+                            trig(slug.clone());
+                        }
                     });
                 }
                 row_box.append(&revoke_btn);
@@ -397,23 +406,23 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
             }
         })
     };
-    *refresh_ui_cell.borrow_mut() = Some(refresh_ui.clone());
+    *refresh_ui_cell.borrow_mut() = Some(refresh_ui);
 
     let trigger_load: Rc<dyn Fn()> = {
         let ctx_ref = ctx.clone();
-        let refresh_ui = refresh_ui.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         Rc::new(move || {
             let snap = ctx_ref.borrow().snapshot_shares();
             let Some(item_id) = snap.item_id else {
-                refresh_ui();
+                invoke_refresh_ui(&refresh_weak);
                 return;
             };
             if snap.is_vault_blocked {
-                refresh_ui();
+                invoke_refresh_ui(&refresh_weak);
                 return;
             }
             let ticket_res = ctx_ref.borrow_mut().begin_load_shares(&item_id);
-            refresh_ui();
+            invoke_refresh_ui(&refresh_weak);
             let Ok(ticket) = ticket_res else {
                 return;
             };
@@ -424,13 +433,13 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
                 let _ = tx.send((ticket, res));
             });
             let ctx_done = ctx_ref.clone();
-            let refresh_done = refresh_ui.clone();
+            let refresh_done = refresh_weak.clone();
             glib::MainContext::default().spawn_local(async move {
                 if let Ok((ticket, res)) = rx.await {
                     if let Ok(mut guard) = ctx_done.try_borrow_mut() {
                         guard.finish_load_shares(ticket, res);
                     }
-                    refresh_done();
+                    invoke_refresh_ui(&refresh_done);
                 }
             });
         })
@@ -439,14 +448,28 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
     let sync_inputs_to_state = {
         let sync_flag = sync_flag.clone();
         let ctx_ref = ctx.clone();
-        let slug_row = slug_row.clone();
-        let password_row = password_row.clone();
-        let expiry_dropdown = expiry_dropdown.clone();
-        let allow_download_row = allow_download_row.clone();
+        let slug_weak = glib::object::ObjectExt::downgrade(&slug_row);
+        let password_weak = glib::object::ObjectExt::downgrade(&password_row);
+        let expiry_weak = glib::object::ObjectExt::downgrade(&expiry_dropdown);
+        let allow_download_weak = glib::object::ObjectExt::downgrade(&allow_download_row);
         Rc::new(move || {
             if sync_flag.get() {
                 return;
             }
+            let (
+                Some(slug_row),
+                Some(password_row),
+                Some(expiry_dropdown),
+                Some(allow_download_row),
+            ) = (
+                slug_weak.upgrade(),
+                password_weak.upgrade(),
+                expiry_weak.upgrade(),
+                allow_download_weak.upgrade(),
+            )
+            else {
+                return;
+            };
             let presets = ShareExpiryPreset::all();
             let expiry = presets
                 .get(expiry_dropdown.selected() as usize)
@@ -486,13 +509,13 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
     {
         let ctx_ref = ctx.clone();
         let sync_inputs = sync_inputs_to_state;
-        let refresh_ui = refresh_ui.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         let on_changed = on_state_changed.clone();
         create_btn.connect_clicked(move |_| {
             sync_inputs();
             let snap = ctx_ref.borrow().snapshot_shares();
             let Some(item_id) = snap.item_id else {
-                refresh_ui();
+                invoke_refresh_ui(&refresh_weak);
                 return;
             };
             let trimmed_slug = snap.custom_slug.trim();
@@ -505,7 +528,7 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
                 allow_download: snap.allow_download,
             };
             let ticket_res = ctx_ref.borrow_mut().begin_create_share(&item_id, request);
-            refresh_ui();
+            invoke_refresh_ui(&refresh_weak);
             let Ok(ticket) = ticket_res else {
                 return;
             };
@@ -516,14 +539,14 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
                 let _ = tx.send((ticket, res));
             });
             let ctx_done = ctx_ref.clone();
-            let refresh_done = refresh_ui.clone();
+            let refresh_done = refresh_weak.clone();
             let on_changed_done = on_changed.clone();
             glib::MainContext::default().spawn_local(async move {
                 if let Ok((ticket, res)) = rx.await {
                     if let Ok(mut guard) = ctx_done.try_borrow_mut() {
                         guard.finish_create_share(ticket, res);
                     }
-                    refresh_done();
+                    invoke_refresh_ui(&refresh_done);
                     on_changed_done();
                 }
             });
@@ -531,26 +554,34 @@ pub fn present_share_dialog<C: ShareUiContext + 'static>(
     }
 
     {
-        let dlg = dialog.clone();
+        let dlg_weak = glib::object::ObjectExt::downgrade(&dialog);
         let ctx_ref = ctx.clone();
         close_btn.connect_clicked(move |_| {
             if let Ok(mut guard) = ctx_ref.try_borrow_mut() {
                 guard.close_share_sheet();
             }
-            dlg.close();
+            if let Some(dlg) = dlg_weak.upgrade() {
+                dlg.close();
+            }
         });
     }
 
     {
         let ctx_ref = ctx.clone();
+        let refresh_cell = refresh_ui_cell.clone();
+        let shares_list_weak = glib::object::ObjectExt::downgrade(&shares_list);
         dialog.connect_closed(move |_| {
             if let Ok(mut guard) = ctx_ref.try_borrow_mut() {
                 guard.close_share_sheet();
             }
+            if let Some(list) = shares_list_weak.upgrade() {
+                clear_list_box(&list);
+            }
+            *refresh_cell.borrow_mut() = None;
         });
     }
 
-    refresh_ui();
+    invoke_refresh_ui(&Rc::downgrade(&refresh_ui_cell));
     dialog.present(Some(parent));
     trigger_load();
 }

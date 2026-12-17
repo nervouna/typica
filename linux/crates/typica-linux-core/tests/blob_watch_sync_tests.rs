@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -214,6 +214,7 @@ struct MockSyncState {
     seq: u64,
     sync_log: Vec<Value>,
     items: HashMap<String, Value>,
+    folders: HashMap<String, Value>,
     tags: HashMap<String, Value>,
     blobs: HashMap<String, (Vec<u8>, String)>,
     staged_r2: HashMap<String, (Vec<u8>, String)>,
@@ -223,6 +224,11 @@ struct MockSyncState {
     requests: Vec<(String, String)>,
     ws_connections: usize,
     drop_next_ws: bool,
+    in_flight_sync: usize,
+    max_concurrent_sync: usize,
+    delta_calls_started: usize,
+    delta_delay_queue: VecDeque<Duration>,
+    shares_created: Vec<Value>,
 }
 
 impl MockSyncState {
@@ -232,6 +238,7 @@ impl MockSyncState {
             seq: 0,
             sync_log: Vec::new(),
             items: HashMap::new(),
+            folders: HashMap::new(),
             tags: HashMap::new(),
             blobs: HashMap::new(),
             staged_r2: HashMap::new(),
@@ -241,6 +248,11 @@ impl MockSyncState {
             requests: Vec::new(),
             ws_connections: 0,
             drop_next_ws: false,
+            in_flight_sync: 0,
+            max_concurrent_sync: 0,
+            delta_calls_started: 0,
+            delta_delay_queue: VecDeque::new(),
+            shares_created: Vec::new(),
         }
     }
 
@@ -454,7 +466,31 @@ async fn handle_conn(
     }
     body.truncate(content_length);
 
+    let (is_sync_op, delay_opt) = if (method == "GET" && path == "/v1/sync/delta")
+        || (method == "POST" && path == "/v1/sync/push")
+    {
+        let mut g = state.lock().unwrap();
+        g.in_flight_sync += 1;
+        g.max_concurrent_sync = g.max_concurrent_sync.max(g.in_flight_sync);
+        let delay = if method == "GET" && path == "/v1/sync/delta" {
+            g.delta_calls_started += 1;
+            g.delta_delay_queue.pop_front()
+        } else {
+            None
+        };
+        (true, delay)
+    } else {
+        (false, None)
+    };
+
     let resp = dispatch(&state, &method, &path, &query, &headers, &body);
+    if let Some(delay) = delay_opt {
+        tokio::time::sleep(delay).await;
+    }
+    if is_sync_op {
+        let mut g = state.lock().unwrap();
+        g.in_flight_sync = g.in_flight_sync.saturating_sub(1);
+    }
     let reason = match resp.status {
         200 => "OK",
         201 => "Created",
@@ -504,8 +540,10 @@ fn dispatch(
                 .unwrap_or(0);
             let mut entries = Vec::new();
             let mut items = Vec::new();
+            let mut folders = Vec::new();
             let mut tags = Vec::new();
             let mut seen_items = HashSet::new();
+            let mut seen_folders = HashSet::new();
             let mut seen_tags = HashSet::new();
             for entry in &g.sync_log {
                 let seq = entry["seq"].as_u64().unwrap_or(0);
@@ -520,6 +558,11 @@ fn dispatch(
                     && let Some(item) = g.items.get(&eid)
                 {
                     items.push(item.clone());
+                } else if etype == "folder"
+                    && seen_folders.insert(eid.clone())
+                    && let Some(folder) = g.folders.get(&eid)
+                {
+                    folders.push(folder.clone());
                 } else if etype == "tag"
                     && seen_tags.insert(eid.clone())
                     && let Some(tag) = g.tags.get(&eid)
@@ -536,7 +579,7 @@ fn dispatch(
                     "entries": entries,
                     "entities": {
                         "items": items,
-                        "folders": [],
+                        "folders": folders,
                         "tags": tags,
                         "config": []
                     }
@@ -864,6 +907,30 @@ fn dispatch(
                 return MockResponse::json(404, &json!({ "error": "Blob not found" }));
             };
             MockResponse::bytes(200, mime, bytes.clone())
+        }
+        ("POST", "/v1/shares") => {
+            let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+            let item_id = parsed["item_id"].as_str().unwrap_or("").to_owned();
+            if !g.items.contains_key(&item_id) {
+                return MockResponse::json(404, &json!({ "error": "Item not found" }));
+            }
+            let slug = parsed
+                .get("slug")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("share-{}", g.shares_created.len() + 1));
+            let record = json!({
+                "slug": slug,
+                "item_id": item_id,
+                "has_password": parsed.get("password").and_then(Value::as_str).is_some(),
+                "expires_at": Value::Null,
+                "allow_download": parsed.get("allow_download").and_then(Value::as_bool).unwrap_or(true),
+                "created_at": 1_735_603_200_000i64,
+                "revoked_at": Value::Null,
+                "share_url": format!("/s/{slug}")
+            });
+            g.shares_created.push(record.clone());
+            MockResponse::json(201, &record)
         }
         _ => MockResponse::json(404, &json!({ "error": "Not found" })),
     }
@@ -1519,6 +1586,288 @@ fn linux_e2ee_v1_vault_isolation_for_blobs_watch_and_shares() {
         ),
         Err(LinuxCoreError::VaultItemNotShareable)
     ));
+
+    server.shutdown();
+}
+
+#[test]
+fn linux_watch_serializes_with_sync_pull_push_and_share_create() {
+    let (_dir, mut ws) = make_workspace();
+    let server = MockSyncServer::start("pat_linux_serial");
+    ws.configure_pat(&server.base_url, "pat_linux_serial")
+        .expect("configure pat");
+
+    {
+        let mut g = server.state.lock().unwrap();
+        let seq1 = g.next_seq();
+        g.folders.insert(
+            "folder-serial-1".to_owned(),
+            json!({
+                "id": "folder-serial-1",
+                "parent_id": null,
+                "name": "Folder V1",
+                "icon": null,
+                "sort_order": 0,
+                "is_vault": false,
+                "ai_index_policy": "inherit",
+                "created_at": 1_000,
+                "updated_at": 1_000,
+                "deleted_at": null
+            }),
+        );
+        g.sync_log.push(json!({
+            "seq": seq1,
+            "entity_type": "folder",
+            "entity_id": "folder-serial-1",
+            "op": "upsert",
+            "payload": null,
+            "created_at": 1_000
+        }));
+        g.delta_delay_queue.push_back(Duration::from_millis(250));
+    }
+
+    let watch_runner = ws.begin_watch_sync().expect("begin watch 1");
+    let handle1 = ws.tokio_handle();
+    let watch_thread =
+        std::thread::spawn(move || handle1.block_on(watch_runner.run(Some(5), Some(1), true)));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while server.state.lock().unwrap().delta_calls_started < 1 {
+        assert!(Instant::now() < deadline, "watch never started delta pull");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let mut g = server.state.lock().unwrap();
+        let seq2 = g.next_seq();
+        g.folders.insert(
+            "folder-serial-1".to_owned(),
+            json!({
+                "id": "folder-serial-1",
+                "parent_id": null,
+                "name": "Folder V2",
+                "icon": null,
+                "sort_order": 0,
+                "is_vault": false,
+                "ai_index_policy": "inherit",
+                "created_at": 1_000,
+                "updated_at": 2_000,
+                "deleted_at": null
+            }),
+        );
+        g.sync_log.push(json!({
+            "seq": seq2,
+            "entity_type": "folder",
+            "entity_id": "folder-serial-1",
+            "op": "upsert",
+            "payload": null,
+            "created_at": 2_000
+        }));
+    }
+
+    let sync_runner = ws.begin_sync_now().expect("begin async sync");
+    let sync_outcome = ws.tokio_handle().block_on(sync_runner.run());
+    let sync_rep = ws.finish_sync_now(sync_outcome).expect("finish async sync");
+    assert_eq!(sync_rep.last_synced_seq, 2);
+
+    let watch_outcome = watch_thread.join().expect("join watch thread 1");
+    let watch_rep = ws.finish_watch_sync(watch_outcome).expect("finish watch 1");
+    assert_eq!(watch_rep.stop_reason, "timeout");
+    assert_eq!(ws.last_synced_seq(), 2);
+    assert_eq!(
+        ws.folders()
+            .iter()
+            .find(|f| f.id == "folder-serial-1")
+            .map(|f| f.name.as_str()),
+        Some("Folder V2")
+    );
+    assert_eq!(server.state.lock().unwrap().max_concurrent_sync, 1);
+
+    {
+        let mut g = server.state.lock().unwrap();
+        let seq3 = g.next_seq();
+        g.folders.insert(
+            "folder-serial-1".to_owned(),
+            json!({
+                "id": "folder-serial-1",
+                "parent_id": null,
+                "name": "Folder V3",
+                "icon": null,
+                "sort_order": 0,
+                "is_vault": false,
+                "ai_index_policy": "inherit",
+                "created_at": 1_000,
+                "updated_at": 3_000,
+                "deleted_at": null
+            }),
+        );
+        g.sync_log.push(json!({
+            "seq": seq3,
+            "entity_type": "folder",
+            "entity_id": "folder-serial-1",
+            "op": "upsert",
+            "payload": null,
+            "created_at": 3_000
+        }));
+        g.delta_delay_queue.push_back(Duration::from_millis(250));
+    }
+
+    let watch_runner2 = ws.begin_watch_sync().expect("begin watch 2");
+    let handle2 = ws.tokio_handle();
+    let watch_thread2 =
+        std::thread::spawn(move || handle2.block_on(watch_runner2.run(Some(5), Some(1), true)));
+
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while server.state.lock().unwrap().delta_calls_started < 3 {
+        assert!(Instant::now() < deadline2, "watch 2 never started delta");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let mut g = server.state.lock().unwrap();
+        let seq4 = g.next_seq();
+        g.folders.insert(
+            "folder-serial-1".to_owned(),
+            json!({
+                "id": "folder-serial-1",
+                "parent_id": null,
+                "name": "Folder V4",
+                "icon": null,
+                "sort_order": 0,
+                "is_vault": false,
+                "ai_index_policy": "inherit",
+                "created_at": 1_000,
+                "updated_at": 4_000,
+                "deleted_at": null
+            }),
+        );
+        g.sync_log.push(json!({
+            "seq": seq4,
+            "entity_type": "folder",
+            "entity_id": "folder-serial-1",
+            "op": "upsert",
+            "payload": null,
+            "created_at": 4_000
+        }));
+    }
+
+    let pull_rep = ws.pull_now().expect("pull_now after watch 2");
+    assert_eq!(pull_rep.last_synced_seq, 4);
+    let watch_outcome2 = watch_thread2.join().expect("join watch thread 2");
+    ws.finish_watch_sync(watch_outcome2)
+        .expect("finish watch 2");
+    assert_eq!(
+        ws.folders()
+            .iter()
+            .find(|f| f.id == "folder-serial-1")
+            .map(|f| f.name.as_str()),
+        Some("Folder V4")
+    );
+    assert_eq!(server.state.lock().unwrap().max_concurrent_sync, 1);
+
+    let note_a = ws
+        .create_item(LinuxItemCreate {
+            title: "Watch Push Concurrent".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body A".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note A");
+    let note_b = ws
+        .create_item(LinuxItemCreate {
+            title: "Watch Share Concurrent".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body B".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note B");
+
+    let watch_runner3 = ws.begin_watch_sync().expect("begin watch 3");
+    let handle3 = ws.tokio_handle();
+    let watch_thread3 =
+        std::thread::spawn(move || handle3.block_on(watch_runner3.run(Some(5), Some(1), false)));
+
+    let deadline3 = Instant::now() + Duration::from_secs(3);
+    while server.state.lock().unwrap().ws_connections < 3 {
+        assert!(Instant::now() < deadline3, "watch 3 never connected");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = ws.push_now().expect("push_now during/after watch 3");
+    let share = ws
+        .create_share_for_item(
+            &note_b.item.id,
+            CreatePublicShareRequest::new(note_b.item.id.clone()),
+        )
+        .expect("create share after watch 3");
+    assert_eq!(share.item_id, note_b.item.id);
+    let watch_outcome3 = watch_thread3.join().expect("join watch thread 3");
+    ws.finish_watch_sync(watch_outcome3)
+        .expect("finish watch 3");
+
+    assert_eq!(ws.outbox_pending(), 0);
+    assert_eq!(server.state.lock().unwrap().max_concurrent_sync, 1);
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key(&note_a.item.id)
+    );
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key(&note_b.item.id)
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn linux_oversized_blob_fetch_returns_bytes_while_skipping_disk_cache() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let ws = LinuxWorkspaceState::open(db_path, blobs_dir, 32, keyring).expect("open workspace");
+
+    let server = MockSyncServer::start("pat_linux_oversize");
+    ws.configure_sync(&server.base_url, Some("pat_linux_oversize".to_string()))
+        .expect("configure sync");
+
+    let payload = vec![0x42u8; 128];
+    let sha = mock_sha256_hex(&payload);
+    {
+        let mut g = server.state.lock().unwrap();
+        g.blobs
+            .insert(sha.clone(), (payload.clone(), "image/png".to_owned()));
+    }
+
+    assert!(!ws.is_blob_cached(&sha).expect("uncached before fetch"));
+    let fetched = ws.fetch_blob(&sha, true).expect("fetch oversized blob");
+    assert_eq!(fetched, payload);
+    assert!(
+        !ws.is_blob_cached(&sha)
+            .expect("still uncached after oversized fetch")
+    );
+    assert!(ws.get_cached_blob(&sha).expect("get cached").is_none());
+
+    let meta = ws
+        .get_blob_meta(&sha)
+        .expect("meta lookup")
+        .expect("meta stored");
+    assert_eq!(meta.byte_size, 128);
+    assert_eq!(meta.mime_type, "image/png");
 
     server.shutdown();
 }

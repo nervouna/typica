@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use typica_crypto::VaultMasterKey;
 use typica_model::SyncEntityType;
 use typica_storage::Storage;
 use typica_sync::{
@@ -308,6 +309,8 @@ pub(crate) struct ShareSyncContext {
     pub(crate) storage: Arc<Storage>,
     pub(crate) blobs_dir: Option<PathBuf>,
     pub(crate) blob_max_bytes: u64,
+    pub(crate) sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
 }
 
 pub struct ShareCreateTicket {
@@ -466,6 +469,7 @@ impl ShareHttpClient {
         let Some(ref ctx) = ticket.sync_context else {
             return Ok(());
         };
+        let _sync_guard = ctx.sync_lock.lock().await;
         let storage = &ctx.storage;
         let pending = storage.peek_outbox(10_000, i64::MAX)?;
         let has_relevant_pending = pending.iter().any(|entry| {
@@ -485,6 +489,8 @@ impl ShareHttpClient {
             ..SyncEngineConfig::default()
         };
         let engine = SyncEngine::new(sync_client, storage.clone(), engine_cfg)?;
+        let vmk = ctx.vault_vmk.lock().expect("vmk lock").clone();
+        engine.set_vault_master_key(vmk);
         let report = engine.push_now().await.map_err(|err| match err {
             SyncError::Unauthorized { status, message }
             | SyncError::HttpStatus {

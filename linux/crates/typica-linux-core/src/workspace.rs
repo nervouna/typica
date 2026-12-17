@@ -200,6 +200,13 @@ pub struct WatchRunOutcome {
     pub report: WatchReport,
 }
 
+#[derive(Debug, Clone)]
+pub struct SyncRunOutcome {
+    pub pulled_changes: u64,
+    pub pushed_acked: u64,
+    pub pushed_rejected: u64,
+}
+
 #[derive(Clone)]
 pub struct LinuxBlobService {
     storage: Arc<Storage>,
@@ -340,11 +347,11 @@ impl LinuxBlobService {
 
 pub struct LinuxWatchRunner {
     engine: Arc<SyncEngine>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
     storage: Arc<Storage>,
     vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
     vault_index: Arc<Mutex<Option<VaultSearchIndex>>>,
     vault_index_generation: Arc<AtomicU64>,
-    initial_seq: u64,
 }
 
 impl LinuxWatchRunner {
@@ -354,6 +361,9 @@ impl LinuxWatchRunner {
         timeout_secs: Option<u64>,
         pull_only: bool,
     ) -> Result<WatchRunOutcome, LinuxCoreError> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        self.engine.set_vault_master_key(vmk);
         let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let timeout = match (max_events, timeout_secs) {
             (_, Some(secs)) => Some(Duration::from_secs(secs)),
@@ -366,7 +376,7 @@ impl LinuxWatchRunner {
             timeout,
         };
         let mut pushes_run: u64 = 0;
-        let mut last_refreshed_seq = self.initial_seq;
+        let mut last_refreshed_seq = self.storage.last_synced_seq()?;
         let mut needs_refresh = false;
         let mut refresh_err: Option<LinuxCoreError> = None;
 
@@ -459,6 +469,64 @@ impl LinuxWatchRunner {
     }
 }
 
+pub struct LinuxSyncRunner {
+    engine: SyncEngine,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    storage: Arc<Storage>,
+    vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
+    vault_index: Arc<Mutex<Option<VaultSearchIndex>>>,
+    vault_index_generation: Arc<AtomicU64>,
+}
+
+impl LinuxSyncRunner {
+    pub async fn run(self) -> Result<SyncRunOutcome, LinuxCoreError> {
+        let _sync_guard = self.sync_lock.lock().await;
+        let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        self.engine.set_vault_master_key(vmk);
+        let rep = match self.engine.sync_now().await {
+            Ok(rep) => {
+                let mutated = LinuxWorkspaceState::pull_mutated_items_or_tags(&rep.initial_pull)
+                    || rep.push.applied_count > 0
+                    || rep.push.conflict_count > 0
+                    || rep
+                        .follow_up_pull
+                        .as_ref()
+                        .is_some_and(LinuxWorkspaceState::pull_mutated_items_or_tags);
+                if mutated {
+                    install_vault_index_parts(
+                        &self.storage,
+                        &self.vault_vmk,
+                        &self.vault_index,
+                        &self.vault_index_generation,
+                        None,
+                    )?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = install_vault_index_parts(
+                    &self.storage,
+                    &self.vault_vmk,
+                    &self.vault_index,
+                    &self.vault_index_generation,
+                    None,
+                );
+                return Err(err.into());
+            }
+        };
+        let pulled = rep.initial_pull.entries_applied
+            + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
+        Ok(SyncRunOutcome {
+            pulled_changes: pulled as u64,
+            pushed_acked: rep.push.applied_count as u64,
+            pushed_rejected: rep
+                .push
+                .mutations_processed
+                .saturating_sub(rep.push.applied_count) as u64,
+        })
+    }
+}
+
 fn install_vault_index_parts(
     storage: &Arc<Storage>,
     vault_vmk: &Arc<Mutex<Option<VaultMasterKey>>>,
@@ -526,6 +594,7 @@ pub struct LinuxWorkspaceState {
     vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
     vault_index: Arc<Mutex<Option<VaultSearchIndex>>>,
     vault_index_generation: Arc<AtomicU64>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
     sync_config: Mutex<Option<SyncConfiguration>>,
     keyring: Arc<dyn SecretKeyring>,
     runtime: tokio::runtime::Runtime,
@@ -606,6 +675,7 @@ impl LinuxWorkspaceState {
             vault_vmk: Arc::new(Mutex::new(None)),
             vault_index: Arc::new(Mutex::new(None)),
             vault_index_generation: Arc::new(AtomicU64::new(0)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             sync_config: Mutex::new(None),
             keyring,
             runtime,
@@ -2148,6 +2218,11 @@ impl LinuxWorkspaceState {
         Ok(guard.get(&self.storage, sha256, now_ms())?)
     }
 
+    pub fn is_blob_cached(&self, sha256: &str) -> Result<bool, LinuxCoreError> {
+        let guard = self.blob_cache.lock().expect("blob cache lock");
+        Ok(guard.get_path(&self.storage, sha256, now_ms())?.is_some())
+    }
+
     fn apply_authenticated_session(
         &mut self,
         normalized_endpoint: &str,
@@ -2301,7 +2376,11 @@ impl LinuxWorkspaceState {
 
     pub fn pull_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
         let engine = self.build_sync_engine()?;
-        let rep = match self.runtime.block_on(engine.pull_now()) {
+        let sync_lock = Arc::clone(&self.sync_lock);
+        let rep = match self.runtime.block_on(async move {
+            let _sync_guard = sync_lock.lock().await;
+            engine.pull_now().await
+        }) {
             Ok(rep) => {
                 if Self::pull_mutated_items_or_tags(&rep) {
                     self.refresh_vault_index_if_unlocked()?;
@@ -2329,7 +2408,11 @@ impl LinuxWorkspaceState {
 
     pub fn push_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
         let engine = self.build_sync_engine()?;
-        let rep = match self.runtime.block_on(engine.push_now()) {
+        let sync_lock = Arc::clone(&self.sync_lock);
+        let rep = match self.runtime.block_on(async move {
+            let _sync_guard = sync_lock.lock().await;
+            engine.push_now().await
+        }) {
             Ok(rep) => {
                 if rep.applied_count > 0 || rep.conflict_count > 0 {
                     self.refresh_vault_index_if_unlocked()?;
@@ -2357,14 +2440,13 @@ impl LinuxWorkspaceState {
 
     pub fn begin_watch_sync(&self) -> Result<LinuxWatchRunner, LinuxCoreError> {
         let engine = Arc::new(self.build_sync_engine()?);
-        let initial_seq = self.storage.last_synced_seq()?;
         Ok(LinuxWatchRunner {
             engine,
+            sync_lock: Arc::clone(&self.sync_lock),
             storage: self.storage.clone(),
             vault_vmk: self.vault_vmk.clone(),
             vault_index: self.vault_index.clone(),
             vault_index_generation: self.vault_index_generation.clone(),
-            initial_seq,
         })
     }
 
@@ -2394,44 +2476,41 @@ impl LinuxWorkspaceState {
         self.finish_watch_sync(outcome)
     }
 
-    pub fn sync_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+    pub fn begin_sync_now(&self) -> Result<LinuxSyncRunner, LinuxCoreError> {
         let engine = self.build_sync_engine()?;
-        let rep = match self.runtime.block_on(engine.sync_now()) {
-            Ok(rep) => {
-                let mutated = Self::pull_mutated_items_or_tags(&rep.initial_pull)
-                    || rep.push.applied_count > 0
-                    || rep.push.conflict_count > 0
-                    || rep
-                        .follow_up_pull
-                        .as_ref()
-                        .is_some_and(Self::pull_mutated_items_or_tags);
-                if mutated {
-                    self.refresh_vault_index_if_unlocked()?;
-                }
-                rep
-            }
-            Err(err) => {
-                let _ = self.refresh_vault_index_if_unlocked();
-                return Err(err.into());
-            }
-        };
+        Ok(LinuxSyncRunner {
+            engine,
+            sync_lock: Arc::clone(&self.sync_lock),
+            storage: self.storage.clone(),
+            vault_vmk: self.vault_vmk.clone(),
+            vault_index: self.vault_index.clone(),
+            vault_index_generation: self.vault_index_generation.clone(),
+        })
+    }
+
+    pub fn finish_sync_now(
+        &mut self,
+        outcome: Result<SyncRunOutcome, LinuxCoreError>,
+    ) -> Result<SyncReport, LinuxCoreError> {
+        let res = outcome?;
         self.reload_filtered_items()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
-        let pulled = rep.initial_pull.entries_applied
-            + rep.follow_up_pull.as_ref().map_or(0, |p| p.entries_applied);
         Ok(SyncReport {
-            pulled_changes: pulled as u64,
-            pushed_acked: rep.push.applied_count as u64,
-            pushed_rejected: rep
-                .push
-                .mutations_processed
-                .saturating_sub(rep.push.applied_count) as u64,
+            pulled_changes: res.pulled_changes,
+            pushed_acked: res.pushed_acked,
+            pushed_rejected: res.pushed_rejected,
             last_synced_seq: self.last_synced_seq,
             outbox_pending: self.outbox_pending,
         })
+    }
+
+    pub fn sync_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        let runner = self.begin_sync_now()?;
+        let outcome = self.runtime.block_on(runner.run());
+        self.finish_sync_now(outcome)
     }
 
     fn resolve_active_theme(&self) -> Result<ResolvedTheme, LinuxCoreError> {
@@ -3150,6 +3229,8 @@ impl LinuxWorkspaceState {
                 storage: self.storage.clone(),
                 blobs_dir: Some(blobs_dir),
                 blob_max_bytes,
+                sync_lock: Arc::clone(&self.sync_lock),
+                vault_vmk: self.vault_vmk.clone(),
             }),
         ))
     }

@@ -110,6 +110,7 @@ struct AppContext {
     share_btn: gtk4::Button,
     watch_btn: gtk4::Button,
     watch_in_flight: bool,
+    sync_in_flight: bool,
     sync_programmatic_edit: Rc<Cell<bool>>,
 }
 
@@ -806,22 +807,72 @@ impl AppContext {
                     let mut guard = ctx_done.borrow_mut();
                     guard.watch_in_flight = false;
                     watch_btn.set_sensitive(!guard.workspace.is_app_locked());
-                    match guard.workspace.finish_watch_sync(outcome) {
-                        Ok(report) => {
-                            guard.set_info_status(&format!(
-                                "Watch sync: {} events, {} pulls, {} pushes ({})",
-                                report.events_received,
-                                report.pulls_run,
-                                report.pushes_run,
-                                report.stop_reason
-                            ));
+                    let report_res = guard.workspace.finish_watch_sync(outcome);
+                    if !guard.workspace.is_app_locked() {
+                        match report_res {
+                            Ok(report) => {
+                                guard.set_info_status(&format!(
+                                    "Watch sync: {} events, {} pulls, {} pushes ({})",
+                                    report.events_received,
+                                    report.pulls_run,
+                                    report.pushes_run,
+                                    report.stop_reason
+                                ));
+                            }
+                            Err(err) => {
+                                guard.set_error_status(&format!("Watch sync failed: {err}"));
+                            }
                         }
-                        Err(err) => {
-                            guard.set_error_status(&format!("Watch sync failed: {err}"));
-                        }
+                        guard.refresh_sidebar();
+                        guard.refresh_item_list(None);
                     }
-                    guard.refresh_sidebar();
-                    guard.refresh_item_list(None);
+                }
+                Self::sync_editor_from_draft(&ctx_done);
+            }
+        });
+    }
+
+    fn trigger_manual_sync(ctx: &Rc<RefCell<Self>>) {
+        let (runner, handle) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() || guard.sync_in_flight {
+                return;
+            }
+            let runner = match guard.workspace.begin_sync_now() {
+                Ok(r) => r,
+                Err(err) => {
+                    guard.set_error_status(&format!("Sync failed: {err}"));
+                    return;
+                }
+            };
+            guard.sync_in_flight = true;
+            if guard.watch_in_flight {
+                guard.set_info_status("Sync queued behind active watch...");
+            } else {
+                guard.set_info_status("Syncing workspace...");
+            }
+            (runner, guard.workspace.tokio_handle())
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = runner.run().await;
+            let _ = tx.send(res);
+        });
+        let ctx_done = ctx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(outcome) = rx.await {
+                {
+                    let mut guard = ctx_done.borrow_mut();
+                    guard.sync_in_flight = false;
+                    let sync_res = guard.workspace.finish_sync_now(outcome);
+                    if !guard.workspace.is_app_locked() {
+                        match sync_res {
+                            Ok(_) => guard.clear_status(),
+                            Err(err) => guard.set_error_status(&format!("Sync failed: {err}")),
+                        }
+                        guard.refresh_sidebar();
+                        guard.refresh_item_list(None);
+                    }
                 }
                 Self::sync_editor_from_draft(&ctx_done);
             }
@@ -956,16 +1007,7 @@ impl AppContext {
                 true
             }
             CommandId::SyncTrigger => {
-                {
-                    let mut guard = ctx.borrow_mut();
-                    match guard.workspace.sync_now() {
-                        Ok(_) => guard.clear_status(),
-                        Err(err) => guard.set_error_status(&format!("Sync failed: {err}")),
-                    }
-                    guard.refresh_sidebar();
-                    guard.refresh_item_list(None);
-                }
-                Self::sync_editor_from_draft(ctx);
+                Self::trigger_manual_sync(ctx);
                 true
             }
             CommandId::AppLockVault => {
@@ -1617,6 +1659,7 @@ pub fn build_application() -> adw::Application {
             share_btn: share_btn.clone(),
             watch_btn: watch_btn.clone(),
             watch_in_flight: false,
+            sync_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
         }));
         *draft_content_sink.borrow_mut() = Some(ctx.clone());
@@ -1656,9 +1699,46 @@ pub fn build_application() -> adw::Application {
                     glib::MainContext::default().spawn_local(async move {
                         if let Ok(res) = rx.await {
                             match res {
-                                Ok(_) => {
-                                    ctx_rc.borrow().clear_status();
-                                    AppContext::sync_editor_from_draft(&ctx_rc);
+                                Ok(bytes) => {
+                                    let (app_locked, is_cached, detail, content) = {
+                                        let guard = ctx_rc.borrow();
+                                        let app_locked = guard.workspace.is_app_locked();
+                                        if !app_locked {
+                                            guard.clear_status();
+                                            guard.refresh_inspector();
+                                            guard.update_security_badge();
+                                        }
+                                        let is_cached =
+                                            guard.workspace.is_blob_cached(&sha).unwrap_or(false);
+                                        let detail = if app_locked {
+                                            None
+                                        } else {
+                                            guard
+                                                .workspace
+                                                .layout()
+                                                .draft
+                                                .selected_item_id
+                                                .as_deref()
+                                                .and_then(|id| {
+                                                    guard
+                                                        .workspace
+                                                        .get_item_snapshot(id)
+                                                        .ok()
+                                                        .flatten()
+                                                })
+                                        };
+                                        let content =
+                                            guard.workspace.layout().draft.content_draft.clone();
+                                        (app_locked, is_cached, detail, content)
+                                    };
+                                    if !app_locked
+                                        && let Some(ref d) = detail
+                                        && d.item.blob_sha256.as_deref() == Some(sha.as_str())
+                                    {
+                                        pane.apply_fetched_blob(
+                                            d, &content, &sha, &bytes, is_cached,
+                                        );
+                                    }
                                 }
                                 Err(err) => {
                                     pane.set_blob_action_status(
