@@ -70,7 +70,13 @@ public sealed partial class MainWindow
             {
                 if (_securityCoordinator.IsAppLocked)
                 {
+                    _syncCoordinator.CancelWatchLoop();
                     DismissDialogsOnLock();
+                }
+                else if (e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn)
+                         && !_securityCoordinator.IsSignedIn)
+                {
+                    _syncCoordinator.ClearConfiguration();
                 }
                 RefreshLockOverlayVisuals();
                 if (e.PropertyName is nameof(WorkspaceSecurityCoordinator.IsAppLocked)

@@ -44,6 +44,17 @@ public abstract record ShareIngestionPayload
     }
 }
 
+public sealed record GeneratedThumbnail(
+    byte[] Bytes,
+    string MimeType
+);
+
+public interface IShareThumbnailGenerator
+{
+    GeneratedThumbnail? GenerateImageThumbnail(byte[] imageBytes, string mimeType, int maxDimensionPx = 512);
+    GeneratedThumbnail? GenerateVideoPoster(string videoFilePath, string mimeType, int maxDimensionPx = 512);
+}
+
 public sealed record StagedShareBlobDescriptor(
     string Sha256,
     string MimeType,
@@ -51,7 +62,10 @@ public sealed record StagedShareBlobDescriptor(
     string RelativePath,
     string Filename,
     string ItemId,
-    long CreatedAtMs
+    long CreatedAtMs,
+    string? ThumbRelativePath = null,
+    string? ThumbMimeType = null,
+    bool IsEncrypted = false
 );
 
 public sealed record ShareIngestionResult(

@@ -114,6 +114,8 @@ public sealed class ImageViewerModel
     };
 
     private readonly Dictionary<string, JsonNode?> _extraFields = new(StringComparer.Ordinal);
+    private string? _activeItemId;
+    private string? _activeBlobSha256;
 
     public double ZoomScale { get; private set; } = 1.0;
     public string Caption { get; set; } = string.Empty;
@@ -123,12 +125,31 @@ public sealed class ImageViewerModel
     public string MimeType { get; private set; } = "image/png";
     public string? BlobSha256 { get; private set; }
     public byte[]? ImageBytes { get; private set; }
+    public byte[]? ThumbnailBytes { get; private set; }
+    public bool IsThumbnailFromLocalCache { get; private set; }
+    public bool IsLoadingThumbnail { get; private set; }
+    public bool IsFetchingFullImage { get; private set; }
+    public string? FetchError { get; private set; }
 
     public void Load(FfiItem item, byte[]? cachedBlobBytes, string? contentOverride = null)
     {
+        var isProtected = item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked;
+        var sameTarget = !isProtected
+            && string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+            && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
         MimeType = item.MimeType;
         BlobSha256 = item.BlobSha256;
         ImageBytes = cachedBlobBytes;
+        if (!sameTarget)
+        {
+            ThumbnailBytes = null;
+            IsThumbnailFromLocalCache = false;
+            IsLoadingThumbnail = false;
+            IsFetchingFullImage = false;
+            FetchError = null;
+        }
         _extraFields.Clear();
 
         var raw = contentOverride ?? item.ContentInline ?? string.Empty;
@@ -208,6 +229,110 @@ public sealed class ImageViewerModel
         }
         return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
     }
+
+    public async Task LoadThumbnailAsync(
+        FfiItem item,
+        TypicaWorkspaceBridge? bridge,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
+        if (item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked)
+        {
+            ThumbnailBytes = null;
+            IsThumbnailFromLocalCache = false;
+            return;
+        }
+        if (bridge is null || string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            return;
+        }
+        IsLoadingThumbnail = true;
+        try
+        {
+            var result = await bridge.LoadBlobThumbnailAsync(item.BlobSha256, cancellationToken)
+                .ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested
+                || !string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                || !string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (result is not null)
+            {
+                ThumbnailBytes = result.Bytes;
+                IsThumbnailFromLocalCache = result.FromCache;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                IsLoadingThumbnail = false;
+            }
+        }
+    }
+
+    public async Task FetchFullImageAsync(
+        FfiItem item,
+        TypicaWorkspaceBridge? bridge,
+        bool pinned = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
+        if (item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked)
+        {
+            FetchError = "Privacy Vault items cannot fetch unencrypted blobs from remote routes.";
+            return;
+        }
+        if (bridge is null || string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            return;
+        }
+        IsFetchingFullImage = true;
+        FetchError = null;
+        try
+        {
+            var data = await bridge.FetchBlobAsync(item.BlobSha256, pinned, cancellationToken)
+                .ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested
+                || !string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                || !string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                return;
+            }
+            ImageBytes = data;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                FetchError = ex.Message;
+            }
+        }
+        finally
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                IsFetchingFullImage = false;
+            }
+        }
+    }
 }
 
 public sealed record MediaTranscriptSegment(
@@ -221,7 +346,10 @@ public sealed class MediaViewerModel
 {
     private readonly Dictionary<string, JsonNode?> _extraFields = new(StringComparer.Ordinal);
     private string _urlFieldKey = "url";
+    private string? _posterFieldKey;
     private string _transcriptText = string.Empty;
+    private string? _activeItemId;
+    private string? _activeBlobSha256;
 
     public MediaViewerModel(FfiItemKind kind)
     {
@@ -231,7 +359,13 @@ public sealed class MediaViewerModel
     public FfiItemKind Kind { get; }
     public Uri? SourceUrl { get; private set; }
     public Uri? PlaybackUri { get; private set; }
+    public Uri? PosterUrl { get; private set; }
     public bool IsUsingLocalCache { get; private set; }
+    public byte[]? PosterImageBytes { get; private set; }
+    public bool IsPosterFromLocalCache { get; private set; }
+    public bool IsLoadingPoster { get; private set; }
+    public bool IsFetchingMediaBlob { get; private set; }
+    public string? PlaybackError { get; private set; }
     public double CurrentTimeSeconds { get; private set; }
     public double DurationSeconds { get; private set; }
     public double PlaybackRate { get; set; } = 1.0;
@@ -250,12 +384,28 @@ public sealed class MediaViewerModel
 
     public void Load(FfiItem item, TypicaWorkspaceBridge? bridge, string? contentOverride = null)
     {
+        var isProtected = item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked;
+        var sameTarget = !isProtected
+            && string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+            && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
         _extraFields.Clear();
         SourceUrl = null;
         PlaybackUri = null;
+        PosterUrl = null;
         _urlFieldKey = "url";
+        _posterFieldKey = null;
         DurationSeconds = 0;
         IsUsingLocalCache = false;
+        PlaybackError = null;
+        if (!sameTarget)
+        {
+            PosterImageBytes = null;
+            IsPosterFromLocalCache = false;
+            IsLoadingPoster = false;
+            IsFetchingMediaBlob = false;
+        }
 
         var raw = contentOverride ?? item.ContentInline ?? string.Empty;
         var trimmed = raw.Trim();
@@ -283,11 +433,23 @@ public sealed class MediaViewerModel
                         SourceUrl = u2;
                         _urlFieldKey = "stream_url";
                     }
+                    if (obj["poster_url"]?.GetValue<string>() is { } posterStr && Uri.TryCreate(posterStr, UriKind.Absolute, out var p1))
+                    {
+                        PosterUrl = p1;
+                        _posterFieldKey = "poster_url";
+                    }
+                    else if (obj["thumb_url"]?.GetValue<string>() is { } thumbStr && Uri.TryCreate(thumbStr, UriKind.Absolute, out var p2))
+                    {
+                        PosterUrl = p2;
+                        _posterFieldKey = "thumb_url";
+                    }
                     PlaybackUri = SourceUrl;
 
                     foreach (var kv in obj)
                     {
-                        if (kv.Key is not ("transcript" or "notes" or "duration") && kv.Key != _urlFieldKey)
+                        if (kv.Key is not ("transcript" or "notes" or "duration")
+                            && kv.Key != _urlFieldKey
+                            && kv.Key != _posterFieldKey)
                         {
                             _extraFields[kv.Key] = kv.Value?.DeepClone();
                         }
@@ -366,6 +528,10 @@ public sealed class MediaViewerModel
         {
             obj[_urlFieldKey] = SourceUrl.AbsoluteUri;
         }
+        if (PosterUrl is not null && _posterFieldKey is not null)
+        {
+            obj[_posterFieldKey] = PosterUrl.AbsoluteUri;
+        }
         if (!string.IsNullOrEmpty(_transcriptText))
         {
             obj["transcript"] = _transcriptText;
@@ -379,6 +545,115 @@ public sealed class MediaViewerModel
             obj["duration"] = DurationSeconds;
         }
         return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    public async Task LoadPosterThumbnailAsync(
+        FfiItem item,
+        TypicaWorkspaceBridge? bridge,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
+        if (item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked)
+        {
+            PosterImageBytes = null;
+            IsPosterFromLocalCache = false;
+            return;
+        }
+        if (bridge is null || string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            return;
+        }
+        IsLoadingPoster = true;
+        try
+        {
+            var result = await bridge.LoadBlobThumbnailAsync(item.BlobSha256, cancellationToken)
+                .ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested
+                || !string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                || !string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                return;
+            }
+            if (result is not null)
+            {
+                PosterImageBytes = result.Bytes;
+                IsPosterFromLocalCache = result.FromCache;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                IsLoadingPoster = false;
+            }
+        }
+    }
+
+    public async Task FetchMediaBlobAsync(
+        FfiItem item,
+        TypicaWorkspaceBridge? bridge,
+        bool pinned = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
+        if (item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked)
+        {
+            PlaybackError = "Privacy Vault items cannot fetch unencrypted blobs from remote routes.";
+            return;
+        }
+        if (bridge is null || string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            return;
+        }
+        IsFetchingMediaBlob = true;
+        PlaybackError = null;
+        try
+        {
+            var data = await bridge.FetchBlobAsync(item.BlobSha256, pinned, cancellationToken)
+                .ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested
+                || !string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                || !string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                return;
+            }
+            var ext = BlobPreviewTempStore.FileExtensionForMime(item.MimeType);
+            if (BlobPreviewTempStore.WriteCachedFile(data, item.Id, ext) is { } localPath)
+            {
+                PlaybackUri = new Uri(localPath);
+                IsUsingLocalCache = true;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                PlaybackError = ex.Message;
+            }
+        }
+        finally
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                IsFetchingMediaBlob = false;
+            }
+        }
     }
 
     public static string FormatTimestamp(double seconds)
@@ -540,6 +815,9 @@ public enum FilePreviewKind
 public sealed class FileViewerModel
 {
     private readonly Dictionary<string, JsonNode?> _extraFields = new(StringComparer.Ordinal);
+    private string? _activeItemId;
+    private string? _activeBlobSha256;
+    private string? _lastContentOverride;
 
     public FilePreviewKind PreviewKind { get; private set; } = FilePreviewKind.Binary;
     public string Filename { get; set; } = string.Empty;
@@ -549,6 +827,8 @@ public sealed class FileViewerModel
     public CsvTableData? CsvData { get; private set; }
     public string? TextPreview { get; private set; }
     public string? LocalFilePath { get; private set; }
+    public bool IsFetchingFileBlob { get; private set; }
+    public string? FetchError { get; private set; }
 
     public void Load(
         FfiItem item,
@@ -556,6 +836,18 @@ public sealed class FileViewerModel
         string? mimeTypeOverride = null,
         string? contentOverride = null)
     {
+        var isProtected = item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked;
+        var sameTarget = !isProtected
+            && string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+            && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
+        _lastContentOverride = contentOverride;
+        if (!sameTarget)
+        {
+            IsFetchingFileBlob = false;
+            FetchError = null;
+        }
         var effectiveMime = (mimeTypeOverride ?? item.MimeType ?? "application/octet-stream").ToLowerInvariant();
         MimeType = effectiveMime;
         _extraFields.Clear();
@@ -656,6 +948,59 @@ public sealed class FileViewerModel
             obj["notes"] = NotesText;
         }
         return obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    public async Task FetchFileBlobAsync(
+        FfiItem item,
+        TypicaWorkspaceBridge? bridge,
+        bool pinned = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        _activeItemId = item.Id;
+        _activeBlobSha256 = item.BlobSha256;
+        if (item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked)
+        {
+            FetchError = "Privacy Vault items cannot fetch unencrypted blobs from remote routes.";
+            return;
+        }
+        if (bridge is null || string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            return;
+        }
+        IsFetchingFileBlob = true;
+        FetchError = null;
+        try
+        {
+            var data = await bridge.FetchBlobAsync(item.BlobSha256, pinned, cancellationToken)
+                .ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested
+                || !string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                || !string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                return;
+            }
+            Load(item, data, contentOverride: _lastContentOverride);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                FetchError = ex.Message;
+            }
+        }
+        finally
+        {
+            if (string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)
+                && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal))
+            {
+                IsFetchingFileBlob = false;
+            }
+        }
     }
 
     private static bool TryDecodeUtf8Text(byte[] bytes, out string text)

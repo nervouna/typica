@@ -11,13 +11,18 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     private readonly TypicaWorkspace _workspace;
     private bool _disposed;
 
-    private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier)
+    private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier, string blobsDirectory)
     {
         _workspace = workspace;
         WorkspaceIdentifier = workspaceIdentifier;
+        BlobsDirectory = blobsDirectory;
     }
 
     public string WorkspaceIdentifier { get; }
+
+    public string BlobsDirectory { get; }
+
+    public string ThumbnailsDirectory => Path.Combine(BlobsDirectory, "thumbs");
 
     public static StorageLocations DefaultStorageLocations(string? rootDirectory = null)
     {
@@ -50,7 +55,10 @@ public sealed class TypicaWorkspaceBridge : IDisposable
             locations.DatabasePath,
             locations.BlobsDirectory,
             locations.BlobMaxBytes);
-        return new TypicaWorkspaceBridge(workspace, Path.GetFullPath(locations.DatabasePath));
+        return new TypicaWorkspaceBridge(
+            workspace,
+            Path.GetFullPath(locations.DatabasePath),
+            Path.GetFullPath(locations.BlobsDirectory));
     }
 
     public static TypicaWorkspaceBridge Open(
@@ -69,8 +77,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public static TypicaWorkspaceBridge OpenInMemory(string blobsDirectory)
     {
         Directory.CreateDirectory(blobsDirectory);
-        var workspace = TypicaWorkspace.OpenInMemory(blobsDirectory);
-        return new TypicaWorkspaceBridge(workspace, $"memory:{Path.GetFullPath(blobsDirectory)}");
+        var fullBlobs = Path.GetFullPath(blobsDirectory);
+        var workspace = TypicaWorkspace.OpenInMemory(fullBlobs);
+        return new TypicaWorkspaceBridge(workspace, $"memory:{fullBlobs}", fullBlobs);
     }
 
     public static (TypicaWorkspaceBridge Bridge, FfiColdStartSnapshot Snapshot, double ElapsedMs) OpenAndColdStart(
@@ -311,6 +320,145 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return _workspace.PushNow();
     }
 
+    public void UploadBlob(string sha256)
+    {
+        ThrowIfDisposed();
+        _workspace.UploadBlob(sha256);
+    }
+
+    public Task UploadBlobAsync(string sha256, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => UploadBlob(sha256), cancellationToken);
+    }
+
+    public byte[] FetchBlob(string sha256, bool pinned = false)
+    {
+        ThrowIfDisposed();
+        return _workspace.FetchBlob(sha256, pinned);
+    }
+
+    public Task<byte[]> FetchBlobAsync(string sha256, bool pinned = false, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => FetchBlob(sha256, pinned), cancellationToken);
+    }
+
+    public void UploadBlobThumbnail(string sha256, byte[] bytes, string mimeType = "image/webp")
+    {
+        ThrowIfDisposed();
+        _workspace.UploadBlobThumbnail(sha256, bytes, mimeType);
+        try
+        {
+            PutCachedBlobThumbnail(sha256, bytes);
+        }
+        catch
+        {
+        }
+    }
+
+    public Task UploadBlobThumbnailAsync(
+        string sha256,
+        byte[] bytes,
+        string mimeType = "image/webp",
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => UploadBlobThumbnail(sha256, bytes, mimeType), cancellationToken);
+    }
+
+    public byte[]? FetchBlobThumbnail(string sha256)
+    {
+        ThrowIfDisposed();
+        var fetched = _workspace.FetchBlobThumbnail(sha256);
+        if (fetched is { Length: > 0 })
+        {
+            try
+            {
+                PutCachedBlobThumbnail(sha256, fetched);
+            }
+            catch
+            {
+            }
+        }
+        return fetched;
+    }
+
+    public Task<byte[]?> FetchBlobThumbnailAsync(string sha256, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => FetchBlobThumbnail(sha256), cancellationToken);
+    }
+
+    public byte[]? GetCachedBlobThumbnail(string sha256)
+    {
+        ThrowIfDisposed();
+        var path = CachedThumbnailPath(sha256);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        var bytes = File.ReadAllBytes(path);
+        return bytes.Length > 0 ? bytes : null;
+    }
+
+    public void PutCachedBlobThumbnail(string sha256, byte[] bytes)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(bytes);
+        if (bytes.Length == 0)
+        {
+            throw new ArgumentException("Thumbnail payload must not be empty.", nameof(bytes));
+        }
+        var path = CachedThumbnailPath(sha256);
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllBytes(tempPath, bytes);
+        File.Move(tempPath, path, overwrite: true);
+    }
+
+    public BlobThumbnailLoadResult? LoadBlobThumbnail(string sha256)
+    {
+        ThrowIfDisposed();
+        var cached = GetCachedBlobThumbnail(sha256);
+        if (cached is { Length: > 0 })
+        {
+            return new BlobThumbnailLoadResult(cached, FromCache: true);
+        }
+        var fetched = FetchBlobThumbnail(sha256);
+        if (fetched is { Length: > 0 })
+        {
+            return new BlobThumbnailLoadResult(fetched, FromCache: false);
+        }
+        return null;
+    }
+
+    public Task<BlobThumbnailLoadResult?> LoadBlobThumbnailAsync(string sha256, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => LoadBlobThumbnail(sha256), cancellationToken);
+    }
+
+    public FfiWatchReport WatchSyncOnce(ulong? maxEvents = null, ulong? timeoutSecs = null, bool pullOnly = false)
+    {
+        ThrowIfDisposed();
+        return _workspace.WatchSyncOnce(maxEvents, timeoutSecs, pullOnly);
+    }
+
+    public Task<FfiWatchReport> WatchSyncOnceAsync(
+        ulong? maxEvents = null,
+        ulong? timeoutSecs = null,
+        bool pullOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => WatchSyncOnce(maxEvents, timeoutSecs, pullOnly), cancellationToken);
+    }
+
     public FfiVaultSetupResult SetupVault(string passphrase)
     {
         ThrowIfDisposed();
@@ -430,5 +578,30 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+    }
+
+    private string CachedThumbnailPath(string sha256)
+    {
+        if (!IsValidSha256(sha256))
+        {
+            throw new ArgumentException($"Invalid sha256: {sha256}", nameof(sha256));
+        }
+        return Path.Combine(ThumbnailsDirectory, sha256[..2], sha256[2..4], sha256);
+    }
+
+    public static bool IsValidSha256(string? sha256)
+    {
+        if (string.IsNullOrEmpty(sha256) || sha256.Length != 64)
+        {
+            return false;
+        }
+        foreach (var ch in sha256)
+        {
+            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 }

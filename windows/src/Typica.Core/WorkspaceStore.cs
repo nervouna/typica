@@ -2,11 +2,13 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Typica.Core.Ffi;
+using Typica.Core.Security;
 
 namespace Typica.Core;
 
-public sealed class WorkspaceStore : INotifyPropertyChanged
+public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsyncDisposable
 {
     public const int DefaultDisplayLimit = 200;
 
@@ -38,6 +40,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     private SyncStatusState _syncStatus = SyncStatusState.Idle;
     private string? _syncStatusMessage;
     private IReadOnlyList<FfiItemRevision> _selectedRevisions = [];
+    private bool _isSyncConfigured;
+    private bool _isWatching;
+    private FfiWatchReport? _lastWatchReport;
+    private bool _disposed;
 
     public WorkspaceStore(
         TypicaWorkspaceBridge bridge,
@@ -58,6 +64,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         {
             _syncCoordinator.SyncCompleted -= OnCoordinatorSyncCompleted;
             _syncCoordinator.SyncFailed -= OnCoordinatorSyncFailed;
+            _syncCoordinator.WatchCompleted -= OnCoordinatorWatchCompleted;
+            _syncCoordinator.WatchFailed -= OnCoordinatorWatchFailed;
         }
 
         _syncCoordinator = syncCoordinator;
@@ -70,6 +78,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         {
             _syncCoordinator.SyncCompleted += OnCoordinatorSyncCompleted;
             _syncCoordinator.SyncFailed += OnCoordinatorSyncFailed;
+            _syncCoordinator.WatchCompleted += OnCoordinatorWatchCompleted;
+            _syncCoordinator.WatchFailed += OnCoordinatorWatchFailed;
         }
     }
 
@@ -270,6 +280,24 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     {
         get => _syncStatusMessage;
         private set => SetField(ref _syncStatusMessage, value);
+    }
+
+    public bool IsSyncConfigured
+    {
+        get => _isSyncConfigured;
+        private set => SetField(ref _isSyncConfigured, value);
+    }
+
+    public bool IsWatching
+    {
+        get => _isWatching;
+        private set => SetField(ref _isWatching, value);
+    }
+
+    public FfiWatchReport? LastWatchReport
+    {
+        get => _lastWatchReport;
+        private set => SetField(ref _lastWatchReport, value);
     }
 
     public ColdStartMetrics BootstrapColdStart(uint recentLimit = 100)
@@ -611,6 +639,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     public void ConfigureSync(WorkspaceSyncConfiguration config)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(config);
         if (_syncCoordinator is not null)
         {
@@ -620,6 +649,284 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         {
             _bridge.ConfigureSync(config);
         }
+        IsSyncConfigured = true;
+    }
+
+    public void ClearSyncConfiguration()
+    {
+        _syncCoordinator?.ClearConfiguration();
+        IsSyncConfigured = false;
+        IsWatching = false;
+        LastWatchReport = null;
+        if (SyncStatus == SyncStatusState.Syncing)
+        {
+            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
+        }
+        else
+        {
+            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
+        }
+        SyncStatusMessage = OutboxPendingCount > 0
+            ? $"{OutboxPendingCount} local change(s)"
+            : "Local ready";
+    }
+
+    public async Task<FfiWatchReport?> WatchSyncOnceAsync(
+        ulong? maxEvents = null,
+        ulong? timeoutSecs = 15,
+        bool pullOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || _syncCoordinator is null || _syncCoordinator.CurrentConfiguration is null)
+        {
+            return null;
+        }
+
+        IsWatching = true;
+        SyncStatus = SyncStatusState.Syncing;
+        SyncStatusMessage = "Watching live sync...";
+        try
+        {
+            return await _syncCoordinator.WatchOnceAsync(maxEvents, timeoutSecs, pullOnly, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+        catch (ObjectDisposedException)
+        {
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            DispatchToUi(() =>
+            {
+                IsWatching = _syncCoordinator?.IsWatching == true;
+                if (!IsWatching && SyncStatus == SyncStatusState.Syncing)
+                {
+                    SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
+                    SyncStatusMessage = OutboxPendingCount > 0
+                        ? $"{OutboxPendingCount} local change(s)"
+                        : "Local ready";
+                }
+            });
+        }
+    }
+
+    public async Task StartBackgroundWatchLoopAsync(
+        ulong? maxEvents = 10,
+        ulong? timeoutSecs = 15,
+        bool pullOnly = false,
+        TimeSpan? reconnectBaseDelay = null,
+        TimeSpan? reconnectMaxDelay = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || _syncCoordinator is null || _syncCoordinator.CurrentConfiguration is null)
+        {
+            return;
+        }
+
+        IsWatching = true;
+        await _syncCoordinator.StartWatchLoopAsync(
+            maxEvents,
+            timeoutSecs,
+            pullOnly,
+            reconnectBaseDelay,
+            reconnectMaxDelay,
+            cancellationToken).ConfigureAwait(false);
+        IsWatching = _syncCoordinator.IsWatching;
+    }
+
+    public async Task StopBackgroundWatchLoopAsync()
+    {
+        if (_syncCoordinator is not null)
+        {
+            await _syncCoordinator.StopWatchLoopAsync().ConfigureAwait(false);
+        }
+        IsWatching = false;
+    }
+
+    public bool IsVaultFolder(string? folderId)
+    {
+        if (string.IsNullOrWhiteSpace(folderId))
+        {
+            return false;
+        }
+
+        var folders = _bridge.ListFolders(includeDeleted: true);
+        var byId = folders.ToDictionary(f => f.Id, StringComparer.Ordinal);
+        var current = folderId;
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        while (!string.IsNullOrWhiteSpace(current) && visited.Add(current))
+        {
+            if (!byId.TryGetValue(current, out var folder))
+            {
+                break;
+            }
+            if (folder.IsVault)
+            {
+                return true;
+            }
+            current = folder.ParentId;
+        }
+        return false;
+    }
+
+    public bool IsVaultProtectedItem(FfiItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        return item.EncryptionMode == FfiEncryptionMode.E2eeV1
+            || item.DecryptionLocked
+            || IsVaultFolder(item.FolderId);
+    }
+
+    public async Task<BlobThumbnailLoadResult?> LoadBlobThumbnailAsync(
+        FfiItem item,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        if (_disposed || IsVaultLockedScreenActive || IsVaultProtectedItem(item) || string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            return null;
+        }
+        return await _bridge.LoadBlobThumbnailAsync(item.BlobSha256, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<byte[]> FetchBlobAsync(
+        FfiItem item,
+        bool pinned = true,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (IsVaultProtectedItem(item))
+        {
+            throw new VaultIsolationException("Privacy Vault items cannot fetch unencrypted blobs from remote routes.");
+        }
+        if (string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            throw new InvalidOperationException("Item does not reference a remote blob.");
+        }
+        return await _bridge.FetchBlobAsync(item.BlobSha256, pinned, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task UploadBlobAsync(
+        FfiItem item,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (IsVaultProtectedItem(item))
+        {
+            throw new VaultIsolationException("Privacy Vault items cannot upload unencrypted blobs.");
+        }
+        if (string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            throw new InvalidOperationException("Item does not reference a blob.");
+        }
+        await _bridge.UploadBlobAsync(item.BlobSha256, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task UploadBlobThumbnailAsync(
+        FfiItem item,
+        byte[] bytes,
+        string mimeType = "image/webp",
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (IsVaultProtectedItem(item))
+        {
+            throw new VaultIsolationException("Privacy Vault items cannot upload unencrypted thumbnails.");
+        }
+        if (string.IsNullOrWhiteSpace(item.BlobSha256))
+        {
+            throw new InvalidOperationException("Item does not reference a blob.");
+        }
+        await _bridge.UploadBlobThumbnailAsync(item.BlobSha256, bytes, mimeType, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<FfiItemDetail?> CreateBlobItemAndUploadAsync(
+        string title,
+        string filename,
+        string mimeType,
+        byte[] bytes,
+        FfiItemKind kind,
+        string? folderId = null,
+        IReadOnlyList<string>? tagNames = null,
+        bool pinned = false,
+        byte[]? thumbnailBytes = null,
+        string thumbnailMimeType = "image/webp",
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(bytes);
+        if (IsVaultFolder(folderId))
+        {
+            throw new VaultIsolationException("Privacy Vault folders cannot store unencrypted blob-backed items or thumbnails.");
+        }
+
+        var effectiveMime = string.IsNullOrWhiteSpace(mimeType) ? "application/octet-stream" : mimeType.Trim();
+        var sha256 = _bridge.RegisterLocalBlob(effectiveMime, bytes, pinned: true);
+        if (thumbnailBytes is { Length: > 0 })
+        {
+            _bridge.PutCachedBlobThumbnail(sha256, thumbnailBytes);
+        }
+
+        var contentInline = JsonSerializer.Serialize(new Dictionary<string, object?>
+        {
+            ["filename"] = filename,
+            ["mime_type"] = effectiveMime,
+            ["byte_size"] = bytes.Length,
+            ["blob_sha256"] = sha256
+        });
+
+        var created = _bridge.CreateItemWithBlob(
+            new FfiItemCreate(
+                Id: null,
+                Kind: kind,
+                Title: string.IsNullOrWhiteSpace(title) ? filename : title.Trim(),
+                ContentInline: contentInline,
+                FolderId: folderId,
+                TagNames: tagNames ?? [],
+                Pinned: pinned,
+                Encrypt: false),
+            sha256,
+            effectiveMime);
+
+        _bridge.SetLastOpenItemId(created.Item.Id);
+        ReloadMetadataAndItems();
+        ApplySelectedDetail(created, forceResetDraft: true);
+        LastError = null;
+
+        if (_syncCoordinator?.CurrentConfiguration is not null)
+        {
+            try
+            {
+                await _bridge.UploadBlobAsync(sha256, cancellationToken).ConfigureAwait(false);
+                if (thumbnailBytes is { Length: > 0 })
+                {
+                    await _bridge.UploadBlobThumbnailAsync(
+                        sha256,
+                        thumbnailBytes,
+                        thumbnailMimeType,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                await TriggerBackgroundSyncAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                LastError = ex.Message;
+            }
+        }
+
+        return created;
     }
 
     public async Task<FfiSyncReport?> TriggerBackgroundSyncAsync(CancellationToken cancellationToken = default)
@@ -698,6 +1005,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     public void LockVault()
     {
+        _syncCoordinator?.CancelWatchLoop();
+        IsWatching = false;
         _bridge.LockVault();
         if (!VaultConfigured || !PinConfigured)
         {
@@ -761,6 +1070,16 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
         DispatchToUi(() => ApplySyncFailed(ex));
     }
 
+    private void OnCoordinatorWatchCompleted(FfiWatchReport report)
+    {
+        DispatchToUi(() => ApplyWatchCompleted(report));
+    }
+
+    private void OnCoordinatorWatchFailed(Exception ex)
+    {
+        DispatchToUi(() => ApplyWatchFailed(ex));
+    }
+
     private void DispatchToUi(Action action)
     {
         var dispatcher = _uiDispatcher;
@@ -774,6 +1093,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     private void ApplySyncCompleted(FfiSyncReport report)
     {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
         OutboxPendingCount = report.OutboxPending;
         LastSyncedSeq = report.LastSyncedSeq;
         SyncStatus = SyncStatusState.Synced;
@@ -787,6 +1110,44 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
 
     private void ApplySyncFailed(Exception ex)
     {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        SyncStatus = SyncStatusState.Error;
+        SyncStatusMessage = ex.Message;
+        LastError = ex.Message;
+    }
+
+    private void ApplyWatchCompleted(FfiWatchReport report)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        LastWatchReport = report;
+        LastSyncedSeq = report.LastSyncedSeq;
+        OutboxPendingCount = _bridge.OutboxPendingCount();
+        IsWatching = _syncCoordinator?.IsWatching == true;
+        SyncStatus = SyncStatusState.Synced;
+        SyncStatusMessage = OutboxPendingCount > 0
+            ? $"Watched #{report.LastSyncedSeq} ({OutboxPendingCount} pending)"
+            : $"Synced #{report.LastSyncedSeq}";
+        if (report.PullsRun > 0 || report.PushesRun > 0 || report.EventsReceived > 0)
+        {
+            RefreshFromStorage();
+        }
+        LastError = null;
+    }
+
+    private void ApplyWatchFailed(Exception ex)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        OutboxPendingCount = _bridge.OutboxPendingCount();
+        IsWatching = _syncCoordinator?.IsWatching == true;
         SyncStatus = SyncStatusState.Error;
         SyncStatusMessage = ex.Message;
         LastError = ex.Message;
@@ -964,5 +1325,32 @@ public sealed class WorkspaceStore : INotifyPropertyChanged
     private void OnPropertyChanged([CallerMemberName] string? propertyName = null)
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        _syncCoordinator?.CancelWatchLoop();
+        AttachSyncCoordinator(null);
+        IsWatching = false;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        if (_syncCoordinator is not null)
+        {
+            await _syncCoordinator.StopWatchLoopAsync().ConfigureAwait(false);
+            AttachSyncCoordinator(null);
+        }
+        IsWatching = false;
     }
 }

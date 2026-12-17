@@ -1,0 +1,814 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Typica.Core.Tests;
+
+internal sealed class MockSyncHttpAndWsServer : IDisposable
+{
+    public sealed record SeededItem(
+        string Id,
+        string Kind,
+        string MimeType,
+        string Title,
+        string? ContentInline,
+        string? BlobSha256,
+        string? FolderId,
+        long Revision,
+        long Seq);
+
+    private sealed class MultipartSession
+    {
+        public required string UploadId { get; init; }
+        public required string Sha256 { get; init; }
+        public required string MimeType { get; init; }
+        public required long ExpectedByteSize { get; init; }
+        public ConcurrentDictionary<int, (string Etag, byte[] Bytes)> Parts { get; } = new();
+    }
+
+    private readonly string _expectedToken;
+    private readonly long _multipartThresholdBytes;
+    private readonly int _multipartPartSizeBytes;
+    private readonly TcpListener _listener;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Task _acceptTask;
+    private readonly object _syncGate = new();
+    private readonly List<SeededItem> _items = [];
+    private readonly ConcurrentDictionary<string, (byte[] Bytes, string MimeType)> _blobs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (byte[] Bytes, string MimeType)> _thumbs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, MultipartSession> _multipartSessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _requestCounts = new(StringComparer.Ordinal);
+    private readonly ConcurrentBag<string> _abortedUploads = [];
+    private readonly List<TcpClient> _wsClients = [];
+    private readonly object _wsGate = new();
+    private long _latestSeq;
+
+    public MockSyncHttpAndWsServer(
+        string expectedToken = "pat_test",
+        long multipartThresholdBytes = 20L * 1024L * 1024L,
+        int multipartPartSizeBytes = 5 * 1024 * 1024)
+    {
+        _expectedToken = expectedToken;
+        _multipartThresholdBytes = multipartThresholdBytes;
+        _multipartPartSizeBytes = multipartPartSizeBytes;
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        var port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        BaseUrl = $"http://127.0.0.1:{port}";
+        _acceptTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+    }
+
+    public string BaseUrl { get; }
+
+    public int RequestCount(string method, string path)
+    {
+        var key = $"{method.ToUpperInvariant()} {path}";
+        return _requestCounts.TryGetValue(key, out var count) ? count : 0;
+    }
+
+    public byte[]? StoredBlob(string sha256) =>
+        _blobs.TryGetValue(sha256, out var entry) ? entry.Bytes : null;
+
+    public byte[]? StoredThumbnail(string sha256) =>
+        _thumbs.TryGetValue(sha256, out var entry) ? entry.Bytes : null;
+
+    public IReadOnlyCollection<string> AbortedUploadIds => _abortedUploads.ToArray();
+
+    public void PutBlob(string sha256, byte[] bytes, string mimeType)
+    {
+        _blobs[sha256] = (bytes, mimeType);
+    }
+
+    public void PutThumbnail(string sha256, byte[] bytes, string mimeType)
+    {
+        _thumbs[sha256] = (bytes, mimeType);
+    }
+
+    public SeededItem SeedItem(
+        string id,
+        string kind,
+        string mimeType,
+        string title,
+        string? contentInline,
+        string? blobSha256 = null,
+        string? folderId = null)
+    {
+        SeededItem item;
+        lock (_syncGate)
+        {
+            _latestSeq++;
+            item = new SeededItem(
+                id,
+                kind,
+                mimeType,
+                title,
+                contentInline,
+                blobSha256,
+                folderId,
+                Revision: 1,
+                Seq: _latestSeq);
+            _items.Add(item);
+        }
+        return item;
+    }
+
+    public void BroadcastItemEvent(SeededItem item)
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            seq = item.Seq,
+            entity_type = "item",
+            entity_id = item.Id,
+            op = "upsert"
+        });
+        BroadcastWebSocketText(json);
+    }
+
+    public void BroadcastWebSocketText(string text)
+    {
+        var frame = EncodeWebSocketTextFrame(text);
+        lock (_wsGate)
+        {
+            for (var i = _wsClients.Count - 1; i >= 0; i--)
+            {
+                var client = _wsClients[i];
+                try
+                {
+                    if (!client.Connected)
+                    {
+                        _wsClients.RemoveAt(i);
+                        continue;
+                    }
+                    var stream = client.GetStream();
+                    stream.Write(frame, 0, frame.Length);
+                    stream.Flush();
+                }
+                catch
+                {
+                    _wsClients.RemoveAt(i);
+                }
+            }
+        }
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                break;
+            }
+            _ = Task.Run(() => HandleConnectionAsync(client, ct), ct);
+        }
+    }
+
+    private async Task HandleConnectionAsync(TcpClient client, CancellationToken ct)
+    {
+        var keepOpenForWs = false;
+        try
+        {
+            var stream = client.GetStream();
+            while (!ct.IsCancellationRequested && client.Connected)
+            {
+                var req = await ReadHttpRequestAsync(stream, ct).ConfigureAwait(false);
+                if (req is null)
+                {
+                    break;
+                }
+
+                var (method, rawTarget, headers, body) = req.Value;
+                var qIdx = rawTarget.IndexOf('?');
+                var path = qIdx >= 0 ? rawTarget[..qIdx] : rawTarget;
+                var query = qIdx >= 0 ? rawTarget[(qIdx + 1)..] : string.Empty;
+                _requestCounts.AddOrUpdate($"{method.ToUpperInvariant()} {path}", 1, (_, c) => c + 1);
+
+                if (!IsAuthorized(headers))
+                {
+                    await WriteJsonResponseAsync(stream, 401, "{\"error\":\"Unauthorized\"}", ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(path, "/v1/sync/ws", StringComparison.Ordinal))
+                {
+                    if (headers.TryGetValue("sec-websocket-key", out var wsKey))
+                    {
+                        await CompleteWebSocketHandshakeAsync(stream, wsKey, ct).ConfigureAwait(false);
+                        lock (_wsGate)
+                        {
+                            _wsClients.Add(client);
+                        }
+                        keepOpenForWs = true;
+                        await KeepWebSocketOpenAsync(client, stream, ct).ConfigureAwait(false);
+                        return;
+                    }
+                    await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Missing Sec-WebSocket-Key\"}", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                await RouteHttpAsync(stream, method, path, query, headers, body, ct).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+        }
+        finally
+        {
+            if (keepOpenForWs)
+            {
+                lock (_wsGate)
+                {
+                    _wsClients.Remove(client);
+                }
+            }
+            try
+            {
+                client.Dispose();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private async Task RouteHttpAsync(
+        NetworkStream stream,
+        string method,
+        string path,
+        string query,
+        Dictionary<string, string> headers,
+        byte[] body,
+        CancellationToken ct)
+    {
+        if (method == "GET" && path == "/v1/sync/delta")
+        {
+            long sinceSeq = 0;
+            foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var eq = part.IndexOf('=');
+                if (eq > 0 && part[..eq] == "since_seq" && long.TryParse(part[(eq + 1)..], out var parsed))
+                {
+                    sinceSeq = parsed;
+                }
+            }
+            List<object> entries;
+            long latestSeq;
+            lock (_syncGate)
+            {
+                latestSeq = _latestSeq;
+                entries = _items
+                    .Where(i => i.Seq > sinceSeq)
+                    .OrderBy(i => i.Seq)
+                    .Select(i => (object)new
+                    {
+                        seq = i.Seq,
+                        entity_type = "item",
+                        entity_id = i.Id,
+                        op = "upsert",
+                        created_at = 1700000000000L + i.Seq,
+                        item = new
+                        {
+                            id = i.Id,
+                            folder_id = i.FolderId,
+                            kind = i.Kind,
+                            mime_type = i.MimeType,
+                            title = i.Title,
+                            content_inline = i.ContentInline,
+                            blob_sha256 = i.BlobSha256,
+                            byte_size = i.BlobSha256 is not null && _blobs.TryGetValue(i.BlobSha256, out var b) ? b.Bytes.Length : (i.ContentInline?.Length ?? 0),
+                            metadata = new { },
+                            extracted_text = (string?)null,
+                            encryption_mode = "none",
+                            encryption_meta = (object?)null,
+                            ai_index_status = "pending",
+                            revision = i.Revision,
+                            pinned = false,
+                            archived = false,
+                            created_at = 1700000000000L + i.Seq,
+                            updated_at = 1700000000000L + i.Seq,
+                            deleted_at = (long?)null,
+                            tags = Array.Empty<object>(),
+                            tag_ids = Array.Empty<string>()
+                        }
+                    })
+                    .ToList();
+            }
+            var json = JsonSerializer.Serialize(new
+            {
+                since_seq = sinceSeq,
+                latest_seq = latestSeq,
+                has_more = false,
+                entries
+            });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/sync/push")
+        {
+            using var doc = JsonDocument.Parse(body);
+            var results = new List<object>();
+            if (doc.RootElement.TryGetProperty("mutations", out var muts))
+            {
+                foreach (var mut in muts.EnumerateArray())
+                {
+                    var mutId = mut.GetProperty("client_mutation_id").GetString() ?? Guid.NewGuid().ToString("D");
+                    var entityId = mut.TryGetProperty("entity_id", out var eid) ? eid.GetString() : null;
+                    lock (_syncGate)
+                    {
+                        _latestSeq++;
+                        results.Add(new
+                        {
+                            client_mutation_id = mutId,
+                            status = "applied",
+                            seq = _latestSeq,
+                            entity_id = entityId,
+                            revision = 1
+                        });
+                    }
+                }
+            }
+            long seq;
+            lock (_syncGate)
+            {
+                seq = _latestSeq;
+            }
+            var json = JsonSerializer.Serialize(new { latest_seq = seq, results });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/blobs/presign")
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sha = doc.RootElement.GetProperty("sha256").GetString()!;
+            var mime = doc.RootElement.TryGetProperty("mime_type", out var mEl) ? mEl.GetString() ?? "application/octet-stream" : "application/octet-stream";
+            var byteSize = doc.RootElement.TryGetProperty("byte_size", out var sEl) ? sEl.GetInt64() : 0L;
+            if (_blobs.TryGetValue(sha, out var existing))
+            {
+                var existsJson = JsonSerializer.Serialize(new
+                {
+                    exists = true,
+                    deduplicated = true,
+                    sha256 = sha,
+                    r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                    upload_method = (string?)null,
+                    upload_url = (string?)null,
+                    commit_url = "/v1/blobs/commit",
+                    blob = new
+                    {
+                        sha256 = sha,
+                        r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                        mime_type = existing.MimeType,
+                        byte_size = existing.Bytes.Length,
+                        is_encrypted = false,
+                        thumb_r2_key = _thumbs.ContainsKey(sha) ? $"thumbs/{sha[..2]}/{sha[2..4]}/{sha}.webp" : null,
+                        created_at = 1700000000000L
+                    }
+                });
+                await WriteJsonResponseAsync(stream, 200, existsJson, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (byteSize > _multipartThresholdBytes)
+            {
+                var mpJson = JsonSerializer.Serialize(new
+                {
+                    exists = false,
+                    deduplicated = false,
+                    sha256 = sha,
+                    r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                    mime_type = mime,
+                    byte_size = byteSize,
+                    upload_method = "MULTIPART",
+                    upload_url = (string?)null,
+                    commit_url = "/v1/blobs/commit",
+                    multipart = new
+                    {
+                        create_url = "/v1/blobs/multipart/create",
+                        part_size_bytes = _multipartPartSizeBytes,
+                        threshold_bytes = _multipartThresholdBytes
+                    }
+                });
+                await WriteJsonResponseAsync(stream, 200, mpJson, ct).ConfigureAwait(false);
+                return;
+            }
+
+            var putJson = JsonSerializer.Serialize(new
+            {
+                exists = false,
+                deduplicated = false,
+                sha256 = sha,
+                r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                mime_type = mime,
+                byte_size = byteSize,
+                upload_method = "PUT",
+                upload_url = $"/v1/blobs/upload/{sha}",
+                commit_url = "/v1/blobs/commit"
+            });
+            await WriteJsonResponseAsync(stream, 200, putJson, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/blobs/multipart/create")
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sha = doc.RootElement.GetProperty("sha256").GetString()!;
+            var mime = doc.RootElement.TryGetProperty("mime_type", out var mEl) ? mEl.GetString() ?? "application/octet-stream" : "application/octet-stream";
+            var byteSize = doc.RootElement.TryGetProperty("byte_size", out var sEl) ? sEl.GetInt64() : 0L;
+            if (_blobs.ContainsKey(sha))
+            {
+                var dedup = JsonSerializer.Serialize(new
+                {
+                    deduplicated = true,
+                    exists = true,
+                    upload_id = (string?)null,
+                    key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                    r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                    sha256 = sha
+                });
+                await WriteJsonResponseAsync(stream, 200, dedup, ct).ConfigureAwait(false);
+                return;
+            }
+            var uploadId = $"mp-{Guid.NewGuid():N}";
+            _multipartSessions[uploadId] = new MultipartSession
+            {
+                UploadId = uploadId,
+                Sha256 = sha,
+                MimeType = mime,
+                ExpectedByteSize = byteSize
+            };
+            var createdJson = JsonSerializer.Serialize(new
+            {
+                deduplicated = false,
+                exists = false,
+                upload_id = uploadId,
+                key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                sha256 = sha
+            });
+            await WriteJsonResponseAsync(stream, 201, createdJson, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "PUT" && path.StartsWith("/v1/blobs/multipart/", StringComparison.Ordinal) && path.Contains("/part/", StringComparison.Ordinal))
+        {
+            var rest = path["/v1/blobs/multipart/".Length..];
+            var marker = "/part/";
+            var idx = rest.IndexOf(marker, StringComparison.Ordinal);
+            var uploadId = Uri.UnescapeDataString(rest[..idx]);
+            var partNum = int.Parse(rest[(idx + marker.Length)..]);
+            if (!_multipartSessions.TryGetValue(uploadId, out var session))
+            {
+                await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Multipart upload not found\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            var etag = $"\"etag-{partNum}\"";
+            session.Parts[partNum] = (etag, body);
+            var json = JsonSerializer.Serialize(new { part_number = partNum, etag });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST" && path.StartsWith("/v1/blobs/multipart/", StringComparison.Ordinal) && path.EndsWith("/complete", StringComparison.Ordinal))
+        {
+            var uploadId = Uri.UnescapeDataString(path["/v1/blobs/multipart/".Length..^"/complete".Length]);
+            if (!_multipartSessions.TryRemove(uploadId, out var session))
+            {
+                await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Multipart upload not found\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            using var ms = new MemoryStream();
+            foreach (var kv in session.Parts.OrderBy(p => p.Key))
+            {
+                ms.Write(kv.Value.Bytes, 0, kv.Value.Bytes.Length);
+            }
+            var combined = ms.ToArray();
+            var actualSha = Convert.ToHexString(SHA256.HashData(combined)).ToLowerInvariant();
+            if (!string.Equals(actualSha, session.Sha256, StringComparison.Ordinal))
+            {
+                await WriteJsonResponseAsync(stream, 422, "{\"error\":\"SHA-256 mismatch\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            _blobs[session.Sha256] = (combined, session.MimeType);
+            var json = JsonSerializer.Serialize(new
+            {
+                sha256 = session.Sha256,
+                r2_key = $"blobs/{session.Sha256[..2]}/{session.Sha256[2..4]}/{session.Sha256}",
+                byte_size = combined.Length,
+                mime_type = session.MimeType
+            });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "DELETE" && path.StartsWith("/v1/blobs/multipart/", StringComparison.Ordinal))
+        {
+            var uploadId = Uri.UnescapeDataString(path["/v1/blobs/multipart/".Length..]);
+            _multipartSessions.TryRemove(uploadId, out _);
+            _abortedUploads.Add(uploadId);
+            await WriteJsonResponseAsync(stream, 200, "{\"aborted\":true}", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "PUT" && path.StartsWith("/v1/blobs/upload/", StringComparison.Ordinal))
+        {
+            var sha = path["/v1/blobs/upload/".Length..];
+            var mime = headers.TryGetValue("content-type", out var ctHeader) ? ctHeader : "application/octet-stream";
+            _blobs[sha] = (body, mime);
+            var json = JsonSerializer.Serialize(new
+            {
+                sha256 = sha,
+                r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                byte_size = body.Length,
+                mime_type = mime,
+                deduplicated = false
+            });
+            await WriteJsonResponseAsync(stream, 201, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "POST" && path == "/v1/blobs/commit")
+        {
+            using var doc = JsonDocument.Parse(body);
+            var sha = doc.RootElement.GetProperty("sha256").GetString()!;
+            var mime = doc.RootElement.TryGetProperty("mime_type", out var mEl) ? mEl.GetString() ?? "application/octet-stream" : "application/octet-stream";
+            if (!_blobs.TryGetValue(sha, out var existing))
+            {
+                await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Blob not found\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            _blobs[sha] = (existing.Bytes, mime);
+            var json = JsonSerializer.Serialize(new
+            {
+                sha256 = sha,
+                r2_key = $"blobs/{sha[..2]}/{sha[2..4]}/{sha}",
+                mime_type = mime,
+                byte_size = existing.Bytes.Length,
+                is_encrypted = false,
+                thumb_r2_key = _thumbs.ContainsKey(sha) ? $"thumbs/{sha[..2]}/{sha[2..4]}/{sha}.webp" : null,
+                created_at = 1700000000000L,
+                deduplicated = false
+            });
+            await WriteJsonResponseAsync(stream, 201, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "PUT" && path.StartsWith("/v1/blobs/thumb/", StringComparison.Ordinal))
+        {
+            var sha = path["/v1/blobs/thumb/".Length..];
+            if (body.Length == 0)
+            {
+                await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Empty thumbnail\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            var mime = headers.TryGetValue("content-type", out var ctHeader) ? ctHeader : "image/webp";
+            _thumbs[sha] = (body, mime);
+            var json = JsonSerializer.Serialize(new
+            {
+                sha256 = sha,
+                thumb_r2_key = $"thumbs/{sha[..2]}/{sha[2..4]}/{sha}.webp",
+                byte_size = body.Length,
+                mime_type = mime,
+                etag = "\"thumb-etag\""
+            });
+            await WriteJsonResponseAsync(stream, 201, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "GET" && path.StartsWith("/v1/blobs/", StringComparison.Ordinal) && path.EndsWith("/thumb", StringComparison.Ordinal))
+        {
+            var sha = path["/v1/blobs/".Length..^"/thumb".Length];
+            if (!_thumbs.TryGetValue(sha, out var thumb))
+            {
+                await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Thumbnail not found\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            await WriteBytesResponseAsync(stream, 200, thumb.MimeType, thumb.Bytes, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "GET" && path.StartsWith("/v1/blobs/", StringComparison.Ordinal))
+        {
+            var sha = path["/v1/blobs/".Length..];
+            if (!_blobs.TryGetValue(sha, out var blob))
+            {
+                await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Blob not found\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            await WriteBytesResponseAsync(stream, 200, blob.MimeType, blob.Bytes, ct).ConfigureAwait(false);
+            return;
+        }
+
+        await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Not found\"}", ct).ConfigureAwait(false);
+    }
+
+    private bool IsAuthorized(Dictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue("authorization", out var auth))
+        {
+            return false;
+        }
+        return string.Equals(auth, $"Bearer {_expectedToken}", StringComparison.Ordinal);
+    }
+
+    private static async Task<(string Method, string Target, Dictionary<string, string> Headers, byte[] Body)?> ReadHttpRequestAsync(
+        NetworkStream stream,
+        CancellationToken ct)
+    {
+        var headerBytes = new MemoryStream();
+        var buf = new byte[1];
+        var matchCount = 0;
+        while (true)
+        {
+            var read = await stream.ReadAsync(buf.AsMemory(0, 1), ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                return null;
+            }
+            var b = buf[0];
+            headerBytes.WriteByte(b);
+            if ((matchCount == 0 && b == '\r')
+                || (matchCount == 1 && b == '\n')
+                || (matchCount == 2 && b == '\r')
+                || (matchCount == 3 && b == '\n'))
+            {
+                matchCount++;
+                if (matchCount == 4)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                matchCount = b == '\r' ? 1 : 0;
+            }
+        }
+
+        var headerText = Encoding.ASCII.GetString(headerBytes.ToArray());
+        var lines = headerText.Split(["\r\n"], StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0)
+        {
+            return null;
+        }
+        var requestLine = lines[0].Split(' ');
+        if (requestLine.Length < 2)
+        {
+            return null;
+        }
+        var method = requestLine[0];
+        var target = requestLine[1];
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 1; i < lines.Length; i++)
+        {
+            var colon = lines[i].IndexOf(':');
+            if (colon > 0)
+            {
+                headers[lines[i][..colon].Trim().ToLowerInvariant()] = lines[i][(colon + 1)..].Trim();
+            }
+        }
+
+        var contentLength = 0;
+        if (headers.TryGetValue("content-length", out var lenStr))
+        {
+            int.TryParse(lenStr, out contentLength);
+        }
+
+        var body = new byte[contentLength];
+        var offset = 0;
+        while (offset < contentLength)
+        {
+            var read = await stream.ReadAsync(body.AsMemory(offset, contentLength - offset), ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+            offset += read;
+        }
+
+        return (method, target, headers, body);
+    }
+
+    private static async Task CompleteWebSocketHandshakeAsync(NetworkStream stream, string secKey, CancellationToken ct)
+    {
+        var concat = secKey.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        var hash = SHA1.HashData(Encoding.ASCII.GetBytes(concat));
+        var accept = Convert.ToBase64String(hash);
+        var response = $"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n";
+        var bytes = Encoding.ASCII.GetBytes(response);
+        await stream.WriteAsync(bytes, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task KeepWebSocketOpenAsync(TcpClient client, NetworkStream stream, CancellationToken ct)
+    {
+        var buffer = new byte[1024];
+        while (!ct.IsCancellationRequested && client.Connected)
+        {
+            var read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (read == 0)
+            {
+                break;
+            }
+            var opcode = buffer[0] & 0x0F;
+            if (opcode == 0x8)
+            {
+                break;
+            }
+        }
+    }
+
+    private static byte[] EncodeWebSocketTextFrame(string text)
+    {
+        var payload = Encoding.UTF8.GetBytes(text);
+        using var ms = new MemoryStream();
+        ms.WriteByte(0x81);
+        if (payload.Length < 126)
+        {
+            ms.WriteByte((byte)payload.Length);
+        }
+        else if (payload.Length <= ushort.MaxValue)
+        {
+            ms.WriteByte(126);
+            ms.WriteByte((byte)(payload.Length >> 8));
+            ms.WriteByte((byte)(payload.Length & 0xFF));
+        }
+        else
+        {
+            ms.WriteByte(127);
+            var len = (ulong)payload.Length;
+            for (var shift = 56; shift >= 0; shift -= 8)
+            {
+                ms.WriteByte((byte)((len >> shift) & 0xFF));
+            }
+        }
+        ms.Write(payload, 0, payload.Length);
+        return ms.ToArray();
+    }
+
+    private static Task WriteJsonResponseAsync(NetworkStream stream, int statusCode, string json, CancellationToken ct) =>
+        WriteBytesResponseAsync(stream, statusCode, "application/json", Encoding.UTF8.GetBytes(json), ct);
+
+    private static async Task WriteBytesResponseAsync(
+        NetworkStream stream,
+        int statusCode,
+        string contentType,
+        byte[] payload,
+        CancellationToken ct)
+    {
+        var reason = statusCode switch
+        {
+            200 => "OK",
+            201 => "Created",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            404 => "Not Found",
+            422 => "Unprocessable Entity",
+            _ => "Error"
+        };
+        var header = $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {payload.Length}\r\nConnection: keep-alive\r\n\r\n";
+        var headerBytes = Encoding.ASCII.GetBytes(header);
+        await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        if (payload.Length > 0)
+        {
+            await stream.WriteAsync(payload, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        try
+        {
+            _listener.Stop();
+        }
+        catch
+        {
+        }
+        lock (_wsGate)
+        {
+            foreach (var ws in _wsClients)
+            {
+                try
+                {
+                    ws.Dispose();
+                }
+                catch
+                {
+                }
+            }
+            _wsClients.Clear();
+        }
+        _cts.Dispose();
+    }
+}

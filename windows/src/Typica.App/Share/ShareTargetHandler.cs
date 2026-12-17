@@ -22,7 +22,7 @@ public sealed class ShareTargetHandler
                 "Typica",
                 "staged-blobs")
             : stagedBlobsDirectory;
-        _coordinator = new ShareIngestionCoordinator(_bridge, stagedDir);
+        _coordinator = new ShareIngestionCoordinator(_bridge, stagedDir, new WinRtShareThumbnailGenerator());
     }
 
     public ShareIngestionCoordinator Coordinator => _coordinator;
