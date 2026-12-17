@@ -7,7 +7,6 @@ import io.damao.typica.auth.PasskeyAuthorizer
 import io.damao.typica.auth.TypicaAuthApiClient
 import io.damao.typica.auth.TypicaAuthStore
 import io.damao.typica.auth.TypicaBiometricEvaluating
-import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.share.CreatePublicShareRequest
@@ -577,6 +576,7 @@ class PublicShareManagementTest {
             val createGateA = ShareAsyncGate()
             val revokeGateB = ShareAsyncGate()
             val loadDuringCreateGate = ShareAsyncGate()
+            val refreshAfterCreateGate = ShareAsyncGate()
             val loadAttemptA = AtomicInteger(0)
             val loadAttemptB = AtomicInteger(0)
 
@@ -595,11 +595,18 @@ class PublicShareManagementTest {
                                 failLoadGateA.signalArrivalAndWaitForRelease()
                                 throw IOException("Delayed A failure")
                             }
-                            else -> {
+                            3 -> {
                                 loadDuringCreateGate.signalArrivalAndWaitForRelease()
                                 HttpTransportResponse(
                                     200,
                                     "{\"shares\":[{\"slug\":\"stale-from-load-1\",\"item_id\":\"${itemA.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603100000,\"revoked_at\":null,\"share_url\":\"/s/stale-from-load-1\"}]}".toByteArray(),
+                                )
+                            }
+                            else -> {
+                                refreshAfterCreateGate.signalArrivalAndWaitForRelease()
+                                HttpTransportResponse(
+                                    200,
+                                    "{\"shares\":[{\"slug\":\"existing-on-server\",\"item_id\":\"${itemA.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603150000,\"revoked_at\":null,\"share_url\":\"/s/existing-on-server\"},{\"slug\":\"created-during-load\",\"item_id\":\"${itemA.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603300000,\"revoked_at\":null,\"share_url\":\"/s/created-during-load\"}]}".toByteArray(),
                                 )
                             }
                         }
@@ -708,15 +715,150 @@ class PublicShareManagementTest {
             loadDuringCreateGate.waitForArrival()
             assertTrue(controller.state.value.isLoading)
 
-            val created = controller.createShare(itemA.item, endpoint, token)
-            assertEquals("created-during-load", created?.slug)
-            assertFalse(controller.state.value.isLoading)
+            val createDuringLoadJob = async(Dispatchers.Default) { controller.createShare(itemA.item, endpoint, token) }
+            refreshAfterCreateGate.waitForArrival()
+            assertTrue(controller.state.value.isLoading)
+            assertFalse(controller.state.value.isSubmitting)
             assertEquals(listOf("created-during-load"), controller.state.value.activeShares.map { it.slug })
+            assertEquals(
+                "Share link created: https://notes.example.com/s/created-during-load",
+                controller.state.value.statusMessage,
+            )
 
             loadDuringCreateGate.release()
             staleLoadJob.await()
-            assertFalse(controller.state.value.isLoading)
+            assertTrue(controller.state.value.isLoading)
             assertEquals(listOf("created-during-load"), controller.state.value.activeShares.map { it.slug })
+
+            refreshAfterCreateGate.release()
+            val created = createDuringLoadJob.await()
+            assertEquals("created-during-load", created?.slug)
+            assertFalse(controller.state.value.isLoading)
+            assertNull(controller.state.value.errorMessage)
+            assertEquals(
+                "Share link created: https://notes.example.com/s/created-during-load",
+                controller.state.value.statusMessage,
+            )
+            assertEquals(
+                listOf("existing-on-server", "created-during-load"),
+                controller.state.value.activeShares.map { it.slug },
+            )
+
+            workspaceState.close()
+        }
+    }
+
+    @Test
+    fun shareControllerReloadsSharesWhenRevokeCompletesDuringInFlightLoadAndFallsBackOnRefreshError() = runBlocking {
+        val blobsDir = tempFolder.newFolder("share-reload-during-mutation").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            val workspaceState = TypicaWorkspaceState(repo)
+            workspaceState.bootstrapColdStart()
+            val note = workspaceState.createNote(title = "Reload Note", content = "Content")!!
+
+            val loadDuringRevokeGate = ShareAsyncGate()
+            val refreshAfterRevokeGate = ShareAsyncGate()
+            val loadBeforeRefreshErrorGate = ShareAsyncGate()
+            val getAttempt = AtomicInteger(0)
+
+            val transport = MockShareHttpTransport { req ->
+                when {
+                    req.method == "GET" && req.url.endsWith("item_id=${note.item.id}") -> {
+                        when (getAttempt.incrementAndGet()) {
+                            1 -> {
+                                loadDuringRevokeGate.signalArrivalAndWaitForRelease()
+                                HttpTransportResponse(
+                                    200,
+                                    "{\"shares\":[{\"slug\":\"target-slug\",\"item_id\":\"${note.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603000000,\"revoked_at\":null,\"share_url\":\"/s/target-slug\"},{\"slug\":\"stale-only-slug\",\"item_id\":\"${note.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603050000,\"revoked_at\":null,\"share_url\":\"/s/stale-only-slug\"}]}".toByteArray(),
+                                )
+                            }
+                            2 -> {
+                                refreshAfterRevokeGate.signalArrivalAndWaitForRelease()
+                                HttpTransportResponse(
+                                    200,
+                                    "{\"shares\":[{\"slug\":\"server-kept-1\",\"item_id\":\"${note.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603100000,\"revoked_at\":null,\"share_url\":\"/s/server-kept-1\"},{\"slug\":\"server-added-2\",\"item_id\":\"${note.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603200000,\"revoked_at\":null,\"share_url\":\"/s/server-added-2\"}]}".toByteArray(),
+                                )
+                            }
+                            3 -> {
+                                loadBeforeRefreshErrorGate.signalArrivalAndWaitForRelease()
+                                HttpTransportResponse(
+                                    200,
+                                    "{\"shares\":[{\"slug\":\"stale-before-error\",\"item_id\":\"${note.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603250000,\"revoked_at\":null,\"share_url\":\"/s/stale-before-error\"}]}".toByteArray(),
+                                )
+                            }
+                            else -> throw IOException("Refresh network timeout")
+                        }
+                    }
+                    req.method == "DELETE" && req.url.endsWith("/v1/shares/target-slug") -> {
+                        HttpTransportResponse(
+                            200,
+                            "{\"ok\":true,\"slug\":\"target-slug\",\"revoked_at\":1735603300000}".toByteArray(),
+                        )
+                    }
+                    req.method == "POST" && req.url.endsWith("/v1/shares") -> {
+                        HttpTransportResponse(
+                            201,
+                            "{\"slug\":\"created-fallback\",\"item_id\":\"${note.item.id}\",\"has_password\":false,\"expires_at\":null,\"allow_download\":true,\"created_at\":1735603400000,\"revoked_at\":null,\"share_url\":\"/s/created-fallback\"}".toByteArray(),
+                        )
+                    }
+                    else -> HttpTransportResponse(404, "{}".toByteArray())
+                }
+            }
+
+            val endpoint = "https://notes.example.com"
+            val token = "pat_reload_test"
+            val controller = PublicShareController(apiClient = TypicaShareApiClient(transport))
+
+            val staleLoadDuringRevokeJob = async(Dispatchers.Default) {
+                controller.loadShares(note.item, endpoint, token)
+            }
+            loadDuringRevokeGate.waitForArrival()
+            assertTrue(controller.state.value.isLoading)
+
+            val revokeJob = async(Dispatchers.Default) {
+                controller.revokeShare("target-slug", endpoint, token)
+            }
+            refreshAfterRevokeGate.waitForArrival()
+            assertTrue(controller.state.value.isLoading)
+            assertEquals("Revoked share link target-slug.", controller.state.value.statusMessage)
+
+            loadDuringRevokeGate.release()
+            staleLoadDuringRevokeJob.await()
+            assertTrue(controller.state.value.isLoading)
+            assertTrue(controller.state.value.activeShares.isEmpty())
+
+            refreshAfterRevokeGate.release()
+            assertTrue(revokeJob.await())
+            assertFalse(controller.state.value.isLoading)
+            assertNull(controller.state.value.errorMessage)
+            assertEquals("Revoked share link target-slug.", controller.state.value.statusMessage)
+            assertEquals(
+                listOf("server-kept-1", "server-added-2"),
+                controller.state.value.activeShares.map { it.slug },
+            )
+
+            val staleLoadBeforeErrorJob = async(Dispatchers.Default) {
+                controller.loadShares(note.item, endpoint, token)
+            }
+            loadBeforeRefreshErrorGate.waitForArrival()
+            assertTrue(controller.state.value.isLoading)
+
+            val createdFallback = controller.createShare(note.item, endpoint, token)
+            assertEquals("created-fallback", createdFallback?.slug)
+
+            loadBeforeRefreshErrorGate.release()
+            staleLoadBeforeErrorJob.await()
+
+            assertFalse(controller.state.value.isLoading)
+            assertEquals(
+                listOf("created-fallback", "server-kept-1", "server-added-2"),
+                controller.state.value.activeShares.map { it.slug },
+            )
+            assertEquals(
+                "Share link created: https://notes.example.com/s/created-fallback",
+                controller.state.value.statusMessage,
+            )
+            assertTrue(controller.state.value.errorMessage!!.contains("Refresh network timeout"))
 
             workspaceState.close()
         }
@@ -731,7 +873,7 @@ class PublicShareManagementTest {
 
             val note = workspaceState.createNote(title = "Sync Note", content = "Body")!!
             val transport = MockShareHttpTransport {
-                fail("Transport should not be called when preShareSync fails")
+                throw AssertionError("Transport should not be called when preShareSync fails")
             }
 
             val controller = PublicShareController(

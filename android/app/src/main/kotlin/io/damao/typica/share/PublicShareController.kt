@@ -141,33 +141,63 @@ class PublicShareController(
             )
         }
 
+        executeLoadShares(
+            itemId = ticket.itemId,
+            epoch = ticket.epoch,
+            generation = ticket.generation,
+            endpoint = ticket.endpoint,
+            token = ticket.token,
+        )
+    }
+
+    private suspend fun executeLoadShares(
+        itemId: String,
+        epoch: Long,
+        generation: Long,
+        endpoint: URI,
+        token: String,
+        createdShare: PublicShareRecord? = null,
+        revokedSlug: String? = null,
+    ) {
         try {
             val allShares = apiClient.listShares(
-                endpoint = ticket.endpoint,
-                token = ticket.token,
-                itemId = ticket.itemId,
+                endpoint = endpoint,
+                token = token,
+                itemId = itemId,
             )
             val currentNow = nowMs()
             synchronized(stateLock) {
-                if (!isCurrentLoadLocked(ticket.itemId, ticket.epoch, ticket.generation)) {
+                if (!isCurrentLoadLocked(itemId, epoch, generation)) {
                     return
                 }
+                val serverActive = allShares.filter { it.isActive(currentNow) }
+                val hasCreatedRecord = createdShare != null && allShares.any { it.slug == createdShare.slug }
+                val withCreated = if (createdShare != null && !hasCreatedRecord && createdShare.isActive(currentNow)) {
+                    listOf(createdShare) + serverActive
+                } else {
+                    serverActive
+                }
+                val reconciled = if (revokedSlug != null) {
+                    withCreated.filterNot { it.slug == revokedSlug }
+                } else {
+                    withCreated
+                }
                 _state.value = _state.value.copy(
-                    activeShares = allShares.filter { it.isActive(currentNow) },
+                    activeShares = reconciled,
                     isLoading = false,
                     errorMessage = null,
                 )
             }
         } catch (err: CancellationException) {
             synchronized(stateLock) {
-                if (isCurrentLoadLocked(ticket.itemId, ticket.epoch, ticket.generation)) {
+                if (isCurrentLoadLocked(itemId, epoch, generation)) {
                     _state.value = _state.value.copy(isLoading = false)
                 }
             }
             throw err
         } catch (err: Throwable) {
             synchronized(stateLock) {
-                if (!isCurrentLoadLocked(ticket.itemId, ticket.epoch, ticket.generation)) {
+                if (!isCurrentLoadLocked(itemId, epoch, generation)) {
                     return
                 }
                 _state.value = _state.value.copy(
@@ -272,24 +302,46 @@ class PublicShareController(
                 request = ticket.request,
                 encryptionMode = item.encryptionMode,
             )
-            synchronized(stateLock) {
+            val refreshTicket = synchronized(stateLock) {
                 if (!isCurrentSubmitLocked(ticket.itemId, ticket.epoch, ticket.generation)) {
                     return null
                 }
+                val wasLoading = _state.value.isLoading
                 loadGeneration += 1L
                 val updatedShares = listOf(created) + _state.value.activeShares.filterNot { it.slug == created.slug }
                 val resolvedUrl = created.resolvedUrl(ticket.endpoint)
                 _state.value = _state.value.copy(
                     activeShares = updatedShares,
-                    isLoading = false,
+                    isLoading = wasLoading,
                     isSubmitting = false,
                     customSlug = "",
                     password = "",
                     statusMessage = "Share link created: $resolvedUrl",
                     errorMessage = null,
                 )
-                created
+                if (wasLoading) {
+                    LoadTicket(
+                        itemId = ticket.itemId,
+                        epoch = ticket.epoch,
+                        generation = loadGeneration,
+                        endpoint = ticket.endpoint,
+                        token = ticket.token,
+                    )
+                } else {
+                    null
+                }
             }
+            if (refreshTicket != null) {
+                executeLoadShares(
+                    itemId = refreshTicket.itemId,
+                    epoch = refreshTicket.epoch,
+                    generation = refreshTicket.generation,
+                    endpoint = refreshTicket.endpoint,
+                    token = refreshTicket.token,
+                    createdShare = created,
+                )
+            }
+            created
         } catch (err: CancellationException) {
             synchronized(stateLock) {
                 if (isCurrentSubmitLocked(ticket.itemId, ticket.epoch, ticket.generation)) {
@@ -368,7 +420,7 @@ class PublicShareController(
                 token = ticket.token,
                 slug = ticket.slug,
             )
-            synchronized(stateLock) {
+            val refreshTicket = synchronized(stateLock) {
                 val isLatestForSlug = itemEpoch == ticket.epoch &&
                     revokeGenerationsBySlug[ticket.slug] == ticket.generation
                 if (isLatestForSlug) {
@@ -379,15 +431,39 @@ class PublicShareController(
                 if (activeItemId != ticket.itemId || !isLatestForSlug) {
                     return false
                 }
+                val wasLoading = _state.value.isLoading
                 loadGeneration += 1L
+                val refreshItemId = ticket.itemId
+                val shouldRefresh = wasLoading && refreshItemId != null
                 _state.value = _state.value.copy(
                     activeShares = _state.value.activeShares.filterNot { it.slug == ticket.slug },
-                    isLoading = false,
+                    isLoading = shouldRefresh,
                     statusMessage = "Revoked share link ${ticket.slug}.",
                     errorMessage = null,
                 )
-                true
+                if (shouldRefresh && refreshItemId != null) {
+                    LoadTicket(
+                        itemId = refreshItemId,
+                        epoch = ticket.epoch,
+                        generation = loadGeneration,
+                        endpoint = ticket.endpoint,
+                        token = ticket.token,
+                    )
+                } else {
+                    null
+                }
             }
+            if (refreshTicket != null) {
+                executeLoadShares(
+                    itemId = refreshTicket.itemId,
+                    epoch = refreshTicket.epoch,
+                    generation = refreshTicket.generation,
+                    endpoint = refreshTicket.endpoint,
+                    token = refreshTicket.token,
+                    revokedSlug = ticket.slug,
+                )
+            }
+            true
         } catch (err: CancellationException) {
             synchronized(stateLock) {
                 val isLatestForSlug = itemEpoch == ticket.epoch &&
