@@ -77,6 +77,8 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
     public IReadOnlyCollection<string> AbortedUploadIds => _abortedUploads.ToArray();
 
+    public bool FailThumbnailUpload { get; set; }
+
     public void PutBlob(string sha256, byte[] bytes, string mimeType)
     {
         _blobs[sha256] = (bytes, mimeType);
@@ -380,6 +382,12 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             return;
         }
 
+        if (method == "POST" && path == "/v1/auth/logout")
+        {
+            await WriteJsonResponseAsync(stream, 200, "{}", ct).ConfigureAwait(false);
+            return;
+        }
+
         if (method == "POST" && path == "/v1/blobs/presign")
         {
             using var doc = JsonDocument.Parse(body);
@@ -598,6 +606,11 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
         if (method == "PUT" && path.StartsWith("/v1/blobs/thumb/", StringComparison.Ordinal))
         {
+            if (FailThumbnailUpload)
+            {
+                await WriteJsonResponseAsync(stream, 500, "{\"error\":\"Simulated thumbnail failure\"}", ct).ConfigureAwait(false);
+                return;
+            }
             var sha = path["/v1/blobs/thumb/".Length..];
             if (body.Length == 0)
             {

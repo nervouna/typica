@@ -681,4 +681,117 @@ public sealed class MultipartBlobThumbnailAndWatchTests : IDisposable
                 bytes: Encoding.UTF8.GetBytes("%PDF-1.7"),
                 encrypt: true));
     }
+
+    [Fact]
+    public async Task FileViewerWritesPdfTempExtensionRegardlessOfUntrustedSidecarFilename()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_pdf_ext");
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "pdf-ext.db"),
+            Path.Combine(_tempRoot, "pdf-ext-blobs"));
+        bridge.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_pdf_ext", "win-pdf"));
+
+        var payloadBytes = Encoding.UTF8.GetBytes("<html><script>alert(1)</script></html>");
+        var payloadSha = Convert.ToHexString(SHA256.HashData(payloadBytes)).ToLowerInvariant();
+        server.PutBlob(payloadSha, payloadBytes, "application/pdf");
+
+        var item = new FfiItem(
+            Id: "pdf-spoof-1",
+            Kind: FfiItemKind.File,
+            MimeType: "application/pdf",
+            Title: "payload.html",
+            ContentInline: "{\"filename\":\"payload.html\"}",
+            BlobSha256: payloadSha,
+            FolderId: null,
+            EncryptionMode: FfiEncryptionMode.None,
+            DecryptionLocked: false,
+            Pinned: false,
+            Revision: 1,
+            CreatedAt: 1,
+            UpdatedAt: 1,
+            DeletedAt: null);
+
+        var vm = new FileViewerModel();
+        vm.Load(item, payloadBytes);
+        Assert.Equal(FilePreviewKind.Pdf, vm.PreviewKind);
+        Assert.NotNull(vm.LocalFilePath);
+        Assert.EndsWith(".pdf", vm.LocalFilePath, StringComparison.OrdinalIgnoreCase);
+
+        var remoteVm = new FileViewerModel();
+        remoteVm.Load(item, null);
+        await remoteVm.FetchFileBlobAsync(item, bridge);
+        Assert.Equal(FilePreviewKind.Pdf, remoteVm.PreviewKind);
+        Assert.NotNull(remoteVm.LocalFilePath);
+        Assert.EndsWith(".pdf", remoteVm.LocalFilePath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task DeferredThumbnailQueuePersistsAcrossOfflineImportAndFailureThenDrainsOnSync()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_deferred_thumb");
+        var dbPath = Path.Combine(_tempRoot, "deferred.db");
+        var blobsDir = Path.Combine(_tempRoot, "deferred-blobs");
+
+        var imgBytes = Encoding.UTF8.GetBytes("offline-imported-image-bytes");
+        var imgSha = Convert.ToHexString(SHA256.HashData(imgBytes)).ToLowerInvariant();
+        var imgThumb = new byte[] { 0x52, 0x49, 0x46, 0x46, 0xAA, 0xBB, 0xCC };
+
+        using (var offlineBridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir))
+        using (var offlineStore = new WorkspaceStore(offlineBridge))
+        {
+            offlineStore.BootstrapColdStart();
+            var createdOffline = await offlineStore.CreateBlobItemAndUploadAsync(
+                title: "Offline Photo",
+                filename: "offline.png",
+                mimeType: "image/png",
+                bytes: imgBytes,
+                kind: FfiItemKind.Image,
+                thumbnailBytes: imgThumb,
+                thumbnailMimeType: "image/webp");
+            Assert.NotNull(createdOffline);
+            var pending = offlineBridge.ListPendingBlobThumbnailUploads();
+            Assert.Single(pending);
+            Assert.Equal(imgSha, pending[0].Sha256);
+            Assert.Equal("image/webp", pending[0].MimeType);
+            Assert.Null(server.StoredThumbnail(imgSha));
+        }
+
+        using var bridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir);
+        await using var coordinator = new SyncHubCoordinator(bridge);
+        using var store = new WorkspaceStore(bridge, coordinator);
+        store.BootstrapColdStart();
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_deferred_thumb", "win-thumb"));
+
+        await store.TriggerBackgroundSyncAsync();
+        Assert.Equal(imgBytes, server.StoredBlob(imgSha));
+        Assert.Equal(imgThumb, server.StoredThumbnail(imgSha));
+        Assert.Empty(bridge.ListPendingBlobThumbnailUploads());
+
+        server.FailThumbnailUpload = true;
+        var vidBytes = Encoding.UTF8.GetBytes("failed-thumb-video-bytes");
+        var vidSha = Convert.ToHexString(SHA256.HashData(vidBytes)).ToLowerInvariant();
+        var vidThumb = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x12, 0x34 };
+
+        var createdVid = await store.CreateBlobItemAndUploadAsync(
+            title: "Retry Video",
+            filename: "retry.mp4",
+            mimeType: "video/mp4",
+            bytes: vidBytes,
+            kind: FfiItemKind.Video,
+            thumbnailBytes: vidThumb,
+            thumbnailMimeType: "image/png");
+        Assert.NotNull(createdVid);
+        Assert.NotNull(store.LastError);
+        Assert.Null(server.StoredThumbnail(vidSha));
+        var retryPending = bridge.ListPendingBlobThumbnailUploads();
+        Assert.Single(retryPending);
+        Assert.Equal(vidSha, retryPending[0].Sha256);
+        Assert.Equal("image/png", retryPending[0].MimeType);
+
+        server.FailThumbnailUpload = false;
+        bridge.SyncNow();
+        Assert.Equal(vidBytes, server.StoredBlob(vidSha));
+        Assert.Equal(vidThumb, server.StoredThumbnail(vidSha));
+        Assert.Empty(bridge.ListPendingBlobThumbnailUploads());
+    }
 }

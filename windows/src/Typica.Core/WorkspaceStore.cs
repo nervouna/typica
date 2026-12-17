@@ -851,6 +851,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
         await _bridge.UploadBlobThumbnailAsync(item.BlobSha256, bytes, mimeType, cancellationToken)
             .ConfigureAwait(false);
+        _bridge.ClearPendingBlobThumbnailUpload(item.BlobSha256);
     }
 
     public async Task<FfiItemDetail?> CreateBlobItemAndUploadAsync(
@@ -874,6 +875,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
 
         var effectiveMime = string.IsNullOrWhiteSpace(mimeType) ? "application/octet-stream" : mimeType.Trim();
+        var effectiveThumbMime = string.IsNullOrWhiteSpace(thumbnailMimeType) ? "image/webp" : thumbnailMimeType.Trim();
         var sha256 = _bridge.RegisterLocalBlob(effectiveMime, bytes, pinned: true);
         if (thumbnailBytes is { Length: > 0 })
         {
@@ -901,6 +903,11 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             sha256,
             effectiveMime);
 
+        if (thumbnailBytes is { Length: > 0 })
+        {
+            _bridge.QueuePendingBlobThumbnailUpload(sha256, effectiveThumbMime);
+        }
+
         _bridge.SetLastOpenItemId(created.Item.Id);
         ReloadMetadataAndItems();
         ApplySelectedDetail(created, forceResetDraft: true);
@@ -916,8 +923,9 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     await _bridge.UploadBlobThumbnailAsync(
                         sha256,
                         thumbnailBytes,
-                        thumbnailMimeType,
+                        effectiveThumbMime,
                         cancellationToken).ConfigureAwait(false);
+                    _bridge.ClearPendingBlobThumbnailUpload(sha256);
                 }
                 await TriggerBackgroundSyncAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -1017,7 +1025,9 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SyncStatusMessage = "Syncing...";
         try
         {
-            return await _syncCoordinator.TriggerSyncAsync(cancellationToken);
+            var report = await _syncCoordinator.TriggerSyncAsync(cancellationToken).ConfigureAwait(false);
+            await _bridge.DrainPendingBlobThumbnailUploadsAsync(cancellationToken).ConfigureAwait(false);
+            return report;
         }
         catch (OperationCanceledException)
         {

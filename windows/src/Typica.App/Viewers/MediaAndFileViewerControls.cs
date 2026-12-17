@@ -54,6 +54,8 @@ public sealed class ImageViewerControl : UserControl, ITypicaItemViewerControl
     private TypicaWorkspaceBridge? _boundBridge;
     private CancellationTokenSource? _bindCts;
     private bool _syncing;
+    private bool _pdfWebViewReady;
+    private Uri? _expectedPdfUri;
 
     public ImageViewerControl()
     {
@@ -252,6 +254,8 @@ public sealed class MediaViewerControl : UserControl, ITypicaItemViewerControl
     private TypicaWorkspaceBridge? _boundBridge;
     private CancellationTokenSource? _bindCts;
     private bool _syncing;
+    private bool _pdfWebViewReady;
+    private Uri? _expectedPdfUri;
 
     public MediaViewerControl(FfiItemKind kind)
     {
@@ -443,6 +447,8 @@ public sealed class FileViewerControl : UserControl, ITypicaItemViewerControl
     private TypicaWorkspaceBridge? _boundBridge;
     private CancellationTokenSource? _bindCts;
     private bool _syncing;
+    private bool _pdfWebViewReady;
+    private Uri? _expectedPdfUri;
 
     public FileViewerControl()
     {
@@ -581,16 +587,57 @@ public sealed class FileViewerControl : UserControl, ITypicaItemViewerControl
 
     private async Task RefreshPdfIfNeededAsync()
     {
-        if (_model.PreviewKind == FilePreviewKind.Pdf && _model.LocalFilePath is { } pdfPath)
+        if (_model.PreviewKind != FilePreviewKind.Pdf || _model.LocalFilePath is not { } pdfPath)
         {
-            try
+            _expectedPdfUri = null;
+            return;
+        }
+
+        if (!Uri.TryCreate(pdfPath, UriKind.Absolute, out var pdfUri)
+            || !pdfUri.IsFile
+            || !pdfUri.LocalPath.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
+        {
+            _expectedPdfUri = null;
+            return;
+        }
+
+        try
+        {
+            if (!_pdfWebViewReady)
             {
                 await _pdfWebView.EnsureCoreWebView2Async();
-                _pdfWebView.Source = new Uri(pdfPath);
+                _pdfWebView.CoreWebView2.Settings.IsScriptEnabled = false;
+                _pdfWebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+                _pdfWebView.CoreWebView2.NavigationStarting += (_, args) =>
+                {
+                    if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var targetUri)
+                        || !targetUri.IsFile
+                        || _expectedPdfUri is null
+                        || Uri.Compare(
+                            targetUri,
+                            _expectedPdfUri,
+                            UriComponents.AbsoluteUri,
+                            UriFormat.SafeUnescaped,
+                            StringComparison.OrdinalIgnoreCase) != 0)
+                    {
+                        args.Cancel = true;
+                    }
+                };
+                _pdfWebViewReady = true;
             }
-            catch
+
+            if (!string.Equals(_model.LocalFilePath, pdfPath, StringComparison.Ordinal))
             {
+                return;
             }
+
+            _pdfWebView.CoreWebView2.Settings.IsScriptEnabled = false;
+            _pdfWebView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+            _expectedPdfUri = pdfUri;
+            _pdfWebView.Source = pdfUri;
+        }
+        catch
+        {
         }
     }
 }

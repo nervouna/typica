@@ -899,11 +899,6 @@ public sealed class FileViewerModel
         TextPreview = null;
         LocalFilePath = null;
         ByteSize = effectiveBytes is null ? 0UL : (ulong)effectiveBytes.Length;
-        if (effectiveBytes is not null)
-        {
-            var ext = BlobPreviewTempStore.FileExtensionForMime(effectiveMime, Filename);
-            LocalFilePath = BlobPreviewTempStore.WriteCachedFile(effectiveBytes, itemId, ext);
-        }
 
         var lowerName = Filename.ToLowerInvariant();
         if (effectiveMime == "application/pdf" || lowerName.EndsWith(".pdf", StringComparison.Ordinal))
@@ -934,6 +929,14 @@ public sealed class FileViewerModel
         else
         {
             PreviewKind = FilePreviewKind.Binary;
+        }
+
+        if (effectiveBytes is not null)
+        {
+            var ext = PreviewKind == FilePreviewKind.Pdf
+                ? "pdf"
+                : BlobPreviewTempStore.FileExtensionForMime(effectiveMime, Filename);
+            LocalFilePath = BlobPreviewTempStore.WriteCachedFile(effectiveBytes, itemId, ext);
         }
     }
 
