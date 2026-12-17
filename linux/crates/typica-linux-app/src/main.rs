@@ -1,5 +1,6 @@
 mod app;
 mod auth_dialog;
+mod config_dialog;
 mod editor;
 mod knowledge_graph;
 mod libsecret_keyring;
