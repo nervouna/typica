@@ -25,12 +25,13 @@ use typica_model::{
 };
 use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
-    AiIndexStatusResponse, AiReindexResponse, ByteRange, ContentRange, DeltaPullConfig,
-    GraphSnapshot, OutboxPushConfig, PushOutcomeKind, RemoteSearchMode, RemoteSearchRequest,
-    RemoteSearchResponse, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError,
-    SyncHttpClient, SyncNotification, SyncWsEvent, SyncWsMessage, UploadThumbnailResponse,
-    WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page, apply_delta_page_with_vmk,
-    pull_delta_all, pull_delta_once, push_outbox_all, push_outbox_once, sha256_hex,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse, ByteRange,
+    ContentRange, DeltaPullConfig, GraphSnapshot, OutboxPushConfig, PushOutcomeKind,
+    RemoteSearchMode, RemoteSearchRequest, RemoteSearchResponse, SyncClientConfig, SyncEngine,
+    SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent, SyncWsMessage,
+    UploadThumbnailResponse, WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page,
+    apply_delta_page_with_vmk, pull_delta_all, pull_delta_once, push_outbox_all, push_outbox_once,
+    sha256_hex,
 };
 
 struct PrefixedStream {
@@ -150,6 +151,8 @@ struct MockState {
     search_results_override: Option<Vec<Value>>,
     ai_status_overrides: HashMap<String, MockHttpResponse>,
     ai_reindex_overrides: HashMap<String, MockHttpResponse>,
+    folder_scoped_token: Option<String>,
+    config_conflict_etag_only: bool,
 }
 
 impl MockState {
@@ -189,6 +192,8 @@ impl MockState {
             search_results_override: None,
             ai_status_overrides: HashMap::new(),
             ai_reindex_overrides: HashMap::new(),
+            folder_scoped_token: None,
+            config_conflict_etag_only: false,
         }
     }
 
@@ -488,7 +493,13 @@ fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) ->
     guard.requests.push(req.clone());
 
     let expected_auth = format!("Bearer {}", guard.expected_token);
-    if req.headers.get("authorization") != Some(&expected_auth) {
+    let scoped_auth = guard
+        .folder_scoped_token
+        .as_ref()
+        .map(|tok| format!("Bearer {tok}"));
+    let auth_header = req.headers.get("authorization");
+    let is_folder_scoped = scoped_auth.as_ref().is_some_and(|s| auth_header == Some(s));
+    if auth_header != Some(&expected_auth) && !is_folder_scoped {
         return MockHttpResponse::json(401, &json!({ "error": "Unauthorized" }));
     }
 
@@ -536,6 +547,32 @@ fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) ->
         ("POST", path) if path.starts_with("/v1/ai/reindex/") => {
             let item_id = path.trim_start_matches("/v1/ai/reindex/");
             handle_ai_reindex(&guard, item_id)
+        }
+        ("GET", path) if path.starts_with("/v1/config/") => {
+            if is_folder_scoped {
+                return MockHttpResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Folder-scoped tokens cannot access global config"
+                    }),
+                );
+            }
+            let key = path.trim_start_matches("/v1/config/");
+            handle_config_get(&guard, key)
+        }
+        ("PUT", path) if path.starts_with("/v1/config/") => {
+            if is_folder_scoped {
+                return MockHttpResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Folder-scoped tokens cannot access global config"
+                    }),
+                );
+            }
+            let key = path.trim_start_matches("/v1/config/");
+            handle_config_put(&mut guard, key, &req.body)
         }
         _ => MockHttpResponse::json(404, &json!({ "error": "Not found" })),
     }
@@ -1948,6 +1985,86 @@ fn handle_ai_reindex(state: &MockState, item_id: &str) -> MockHttpResponse {
             "ai_index_status": "pending"
         }),
     )
+}
+
+fn handle_config_get(state: &MockState, key: &str) -> MockHttpResponse {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid config key" }));
+    }
+    let Some(entry) = state.configs.get(trimmed) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Config entry not found" }));
+    };
+    let mut resp = MockHttpResponse::json(200, &serde_json::to_value(entry).unwrap());
+    resp.headers
+        .push(("ETag".to_owned(), format!("\"{}\"", entry.revision)));
+    resp
+}
+
+fn handle_config_put(state: &mut MockState, key: &str, body: &[u8]) -> MockHttpResponse {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid config key" }));
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid JSON body" }));
+    };
+    let Some(value) = parsed.get("value").cloned() else {
+        return MockHttpResponse::json(400, &json!({ "error": "Config value is required" }));
+    };
+    let base_revision = parsed.get("base_revision").and_then(Value::as_u64);
+    if let Some(0) = base_revision {
+        return MockHttpResponse::json(400, &json!({ "error": "base_revision must be >= 1" }));
+    }
+    let updated_at = 5_000 + state.seq as i64;
+    if let Some(existing) = state.configs.get(trimmed).cloned() {
+        if let Some(base_rev) = base_revision
+            && base_rev != existing.revision
+        {
+            let body_json = if state.config_conflict_etag_only {
+                json!({ "error": "Config revision conflict" })
+            } else {
+                json!({
+                    "error": "Config revision conflict",
+                    "current_revision": existing.revision,
+                    "base_revision": base_rev
+                })
+            };
+            let mut resp = MockHttpResponse::json(409, &body_json);
+            resp.headers
+                .push(("ETag".to_owned(), format!("\"{}\"", existing.revision)));
+            return resp;
+        }
+        let next_rev = existing.revision + 1;
+        let next_entry = ConfigEntry {
+            key: trimmed.to_owned(),
+            value,
+            revision: next_rev,
+            updated_at,
+        };
+        state.configs.insert(trimmed.to_owned(), next_entry.clone());
+        let mut resp = MockHttpResponse::json(200, &serde_json::to_value(&next_entry).unwrap());
+        resp.headers
+            .push(("ETag".to_owned(), format!("\"{next_rev}\"")));
+        resp
+    } else {
+        if base_revision.is_some() {
+            return MockHttpResponse::json(
+                409,
+                &json!({ "error": "Config entry not found for base_revision" }),
+            );
+        }
+        let entry = ConfigEntry {
+            key: trimmed.to_owned(),
+            value,
+            revision: 1,
+            updated_at,
+        };
+        state.configs.insert(trimmed.to_owned(), entry.clone());
+        let mut resp = MockHttpResponse::json(200, &serde_json::to_value(&entry).unwrap());
+        resp.headers.push(("ETag".to_owned(), "\"1\"".to_owned()));
+        resp
+    }
 }
 
 #[tokio::test]
@@ -6605,6 +6722,373 @@ async fn fetch_remote_graph_excludes_from_vault_nodes_without_local_cache_and_al
     assert_eq!(graph.nodes[0].id, "remote-public-legacy");
     assert!(!graph.nodes[0].from_vault);
     assert!(graph.edges.is_empty());
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn remote_config_get_put_ai_global_policy_conflict_scope_and_cache_sync() {
+    let server = MockServer::start("test-token").await;
+    {
+        let mut g = server.state.lock().unwrap();
+        g.folder_scoped_token = Some("folder-scoped-token".to_owned());
+    }
+
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client.clone(),
+        Arc::clone(&storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+
+    assert!(
+        engine
+            .get_remote_config("theme.active")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let default_policy: AiGlobalPolicy = engine.get_ai_global_enabled().await.unwrap();
+    assert_eq!(default_policy.key, AI_GLOBAL_ENABLED_KEY);
+    assert!(default_policy.enabled);
+    assert!(!default_policy.configured);
+    assert_eq!(default_policy.revision, None);
+
+    assert!(matches!(
+        engine.get_remote_config("   ").await,
+        Err(SyncError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        engine
+            .put_remote_config("theme.active", "{not-json", None)
+            .await,
+        Err(SyncError::InvalidRequest(_))
+    ));
+
+    let created = engine
+        .put_remote_config("theme.active", r#"{"name":"nord","fontSize":16}"#, None)
+        .await
+        .unwrap();
+    assert_eq!(created.key, "theme.active");
+    assert_eq!(created.revision, 1);
+    assert_eq!(created.value, json!({ "name": "nord", "fontSize": 16 }));
+
+    let cached_theme = engine.get_cached_config("theme.active").unwrap().unwrap();
+    assert_eq!(cached_theme.revision, 1);
+    assert_eq!(
+        cached_theme.value,
+        json!({ "name": "nord", "fontSize": 16 })
+    );
+
+    let fetched = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.revision, 1);
+
+    let updated = engine
+        .put_remote_config("theme.active", r#"{"name":"dracula"}"#, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(
+        engine
+            .get_cached_config("theme.active")
+            .unwrap()
+            .unwrap()
+            .revision,
+        2
+    );
+
+    let conflict_err = engine
+        .put_remote_config("theme.active", r#"{"name":"solarized"}"#, Some(1))
+        .await
+        .unwrap_err();
+    assert!(conflict_err.is_conflict());
+    assert!(matches!(
+        conflict_err,
+        SyncError::ConfigConflict {
+            ref key,
+            base_revision: Some(1),
+            current_revision: Some(2),
+            ..
+        } if key == "theme.active"
+    ));
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.config_conflict_etag_only = true;
+    }
+    let etag_conflict_err = engine
+        .put_remote_config("theme.active", r#"{"name":"paper"}"#, Some(1))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        etag_conflict_err,
+        SyncError::ConfigConflict {
+            current_revision: Some(2),
+            etag: Some(ref etag),
+            ..
+        } if etag == "\"2\""
+    ));
+    {
+        let mut g = server.state.lock().unwrap();
+        g.config_conflict_etag_only = false;
+    }
+
+    let disabled_policy = engine.set_ai_global_enabled(false, None).await.unwrap();
+    assert!(!disabled_policy.enabled);
+    assert!(disabled_policy.configured);
+    assert_eq!(disabled_policy.revision, Some(1));
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .configs
+            .get("ai.global_enabled")
+            .unwrap()
+            .value,
+        json!(false)
+    );
+    let cached_policy = engine.get_cached_ai_global_enabled().unwrap();
+    assert!(!cached_policy.enabled);
+    assert_eq!(cached_policy.revision, Some(1));
+
+    let fetched_policy = engine.get_ai_global_enabled().await.unwrap();
+    assert!(!fetched_policy.enabled);
+    assert_eq!(fetched_policy.revision, Some(1));
+
+    let reenabled = engine.set_ai_global_enabled(true, Some(1)).await.unwrap();
+    assert!(reenabled.enabled);
+    assert_eq!(reenabled.revision, Some(2));
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .configs
+            .get("ai.global_enabled")
+            .unwrap()
+            .value,
+        json!(true)
+    );
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.configs.insert(
+            "ai.global_enabled".to_owned(),
+            ConfigEntry {
+                key: "ai.global_enabled".to_owned(),
+                value: json!({ "enabled": false }),
+                revision: 3,
+                updated_at: 9_000,
+            },
+        );
+    }
+    let obj_policy = client.get_ai_global_enabled().await.unwrap();
+    assert!(!obj_policy.enabled);
+    assert_eq!(obj_policy.revision, Some(3));
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.configs.remove("ai.global_enabled");
+    }
+    let cleared_policy = engine.get_ai_global_enabled().await.unwrap();
+    assert!(cleared_policy.enabled);
+    assert!(!cleared_policy.configured);
+    assert!(engine.get_cached_ai_global_enabled().unwrap().enabled);
+    assert!(!engine.get_cached_ai_global_enabled().unwrap().configured);
+
+    let scoped_client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("folder-scoped-token"),
+    )
+    .unwrap();
+    let get_scope_err = scoped_client
+        .get_remote_config("theme.active")
+        .await
+        .unwrap_err();
+    assert!(get_scope_err.is_scope_forbidden());
+    assert!(matches!(
+        get_scope_err,
+        SyncError::ScopeForbidden { status: 403, .. }
+    ));
+
+    let put_scope_err = scoped_client
+        .set_ai_global_enabled(false, None)
+        .await
+        .unwrap_err();
+    assert!(put_scope_err.is_scope_forbidden());
+
+    let unauth_client =
+        SyncHttpClient::new(SyncClientConfig::new(&server.base_url).with_bearer_token("bad-token"))
+            .unwrap();
+    assert!(matches!(
+        unauth_client.get_ai_global_enabled().await,
+        Err(SyncError::Unauthorized { status: 401, .. })
+    ));
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn remote_config_refresh_preserves_pending_local_edit() {
+    let server = MockServer::start("test-token").await;
+    {
+        let mut g = server.state.lock().unwrap();
+        g.configs.insert(
+            "theme.active".to_owned(),
+            ConfigEntry {
+                key: "theme.active".to_owned(),
+                value: json!("nord"),
+                revision: 1,
+                updated_at: 1_000,
+            },
+        );
+        g.configs.insert(
+            AI_GLOBAL_ENABLED_KEY.to_owned(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_owned(),
+                value: json!(true),
+                revision: 1,
+                updated_at: 1_000,
+            },
+        );
+    }
+
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let engine =
+        SyncEngine::new(client, Arc::clone(&storage), SyncEngineConfig::default()).unwrap();
+
+    let remote_theme = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote_theme.value, json!("nord"));
+    assert_eq!(remote_theme.revision, 1);
+    let remote_ai = engine.get_ai_global_enabled().await.unwrap();
+    assert!(remote_ai.enabled);
+    assert_eq!(remote_ai.revision, Some(1));
+
+    let local_theme = storage
+        .set_config("theme.active", json!("dracula"), Some(1), 2_000)
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "cfg-theme-local-1".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("theme.active".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(serde_json::to_value(&local_theme).unwrap()),
+                payload: None,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    let local_ai = storage
+        .set_config(AI_GLOBAL_ENABLED_KEY, json!(false), Some(1), 2_000)
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "cfg-ai-local-1".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some(AI_GLOBAL_ENABLED_KEY.to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(serde_json::to_value(&local_ai).unwrap()),
+                payload: None,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    assert!(storage.has_pending_config_outbox("theme.active").unwrap());
+    assert!(
+        storage
+            .has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)
+            .unwrap()
+    );
+
+    let refreshed_theme = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_theme.value, json!("nord"));
+    assert_eq!(refreshed_theme.revision, 1);
+
+    let cached_theme = engine.get_cached_config("theme.active").unwrap().unwrap();
+    assert_eq!(cached_theme.value, json!("dracula"));
+    assert_eq!(cached_theme.revision, 2);
+
+    let refreshed_ai = engine.get_ai_global_enabled().await.unwrap();
+    assert!(refreshed_ai.enabled);
+    assert_eq!(refreshed_ai.revision, Some(1));
+
+    let cached_ai = engine.get_cached_ai_global_enabled().unwrap();
+    assert!(!cached_ai.enabled);
+    assert!(cached_ai.configured);
+    assert_eq!(cached_ai.revision, Some(2));
+
+    let push_res = push_outbox_once(
+        engine.client(),
+        &storage,
+        &OutboxPushConfig::default(),
+        3_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(push_res.applied_count, 2);
+    assert!(!storage.has_pending_config_outbox("theme.active").unwrap());
+    assert!(
+        !storage
+            .has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)
+            .unwrap()
+    );
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.configs.insert(
+            "theme.active".to_owned(),
+            ConfigEntry {
+                key: "theme.active".to_owned(),
+                value: json!("solarized"),
+                revision: 3,
+                updated_at: 4_000,
+            },
+        );
+    }
+    let post_sync_theme = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_sync_theme.value, json!("solarized"));
+    assert_eq!(
+        engine
+            .get_cached_config("theme.active")
+            .unwrap()
+            .unwrap()
+            .value,
+        json!("solarized")
+    );
 
     server.shutdown();
 }

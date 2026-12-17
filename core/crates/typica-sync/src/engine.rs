@@ -1,12 +1,13 @@
-use crate::client::SyncHttpClient;
+use crate::client::{SyncHttpClient, validate_config_key};
 use crate::config::SyncEngineConfig;
 use crate::delta::{current_epoch_ms, pull_delta_all_with_vmk};
 use crate::error::SyncError;
 use crate::outbox::push_outbox_all_with_vmk_and_blobs;
 use crate::types::{
-    AiIndexStatusResponse, AiReindexResponse, DeltaPullReport, OutboxPushReport, PushOutcomeKind,
-    RemoteSearchRequest, RemoteSearchResponse, SyncCycleReport, SyncNotification, SyncWsMessage,
-    UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse,
+    DeltaPullReport, OutboxPushReport, PushOutcomeKind, RemoteSearchRequest, RemoteSearchResponse,
+    SyncCycleReport, SyncNotification, SyncWsMessage, UploadBlobResult, WatchOptions, WatchReport,
+    WatchStopReason,
 };
 use crate::ws::connect_sync_ws;
 use futures_util::{SinkExt, StreamExt};
@@ -20,6 +21,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use typica_crypto::VaultMasterKey;
+use typica_model::ConfigEntry;
 use typica_storage::{BlobCache, GraphSnapshot, Storage, exponential_backoff_ms};
 
 const MAX_RETRY_SLEEP_MS: u64 = 3_600_000;
@@ -287,6 +289,68 @@ impl SyncEngine {
     pub async fn trigger_ai_reindex(&self, item_id: &str) -> Result<AiReindexResponse, SyncError> {
         self.ensure_item_not_vault_local(item_id)?;
         self.client.trigger_ai_reindex(item_id).await
+    }
+
+    pub async fn get_remote_config(&self, key: &str) -> Result<Option<ConfigEntry>, SyncError> {
+        let trimmed = validate_config_key(key)?;
+        let res = self.client.get_remote_config(trimmed).await?;
+        if !self.storage.has_pending_config_outbox(trimmed)? {
+            match &res {
+                Some(entry) => self.storage.upsert_config_from_sync(entry)?,
+                None => {
+                    let _ = self.storage.delete_config(trimmed)?;
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    pub async fn put_remote_config(
+        &self,
+        key: &str,
+        value_json: &str,
+        base_revision: Option<u64>,
+    ) -> Result<ConfigEntry, SyncError> {
+        let entry = self
+            .client
+            .put_remote_config(key, value_json, base_revision)
+            .await?;
+        self.storage.upsert_config_from_sync(&entry)?;
+        Ok(entry)
+    }
+
+    pub async fn get_ai_global_enabled(&self) -> Result<AiGlobalPolicy, SyncError> {
+        let entry = self.get_remote_config(AI_GLOBAL_ENABLED_KEY).await?;
+        Ok(AiGlobalPolicy::from_config_entry(entry.as_ref()))
+    }
+
+    pub async fn set_ai_global_enabled(
+        &self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<AiGlobalPolicy, SyncError> {
+        let entry = self
+            .put_remote_config(
+                AI_GLOBAL_ENABLED_KEY,
+                if enabled { "true" } else { "false" },
+                base_revision,
+            )
+            .await?;
+        Ok(AiGlobalPolicy::from_config_entry(Some(&entry)))
+    }
+
+    pub fn get_cached_config(&self, key: &str) -> Result<Option<ConfigEntry>, SyncError> {
+        let trimmed = validate_config_key(key)?;
+        Ok(self.storage.get_config(trimmed)?)
+    }
+
+    pub fn list_cached_configs(&self, prefix: Option<&str>) -> Result<Vec<ConfigEntry>, SyncError> {
+        Ok(self.storage.list_configs(prefix)?)
+    }
+
+    pub fn get_cached_ai_global_enabled(&self) -> Result<AiGlobalPolicy, SyncError> {
+        let entry = self.storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
+        Ok(AiGlobalPolicy::from_config_entry(entry.as_ref()))
     }
 
     fn is_vault_scoped_local(

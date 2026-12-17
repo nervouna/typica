@@ -152,6 +152,22 @@ impl Storage {
         Ok(out)
     }
 
+    pub fn has_pending_config_outbox(&self, key: &str) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let hit: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM mutation_outbox
+                 WHERE entity_type = 'config'
+                   AND entity_id = ?1
+                   AND status IN ('pending', 'in_flight')
+                 LIMIT 1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
     pub fn mark_outbox_in_flight(&self, ids: &[i64], now_ms: i64) -> Result<usize, StorageError> {
         if ids.is_empty() {
             return Ok(0);

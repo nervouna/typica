@@ -20,18 +20,19 @@ use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
 use typica_sync::{
-    DeltaPullReport, RemoteSearchRequest, SyncClientConfig, SyncEngine, SyncEngineConfig,
-    SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, DeltaPullReport, RemoteSearchRequest, SyncClientConfig,
+    SyncEngine, SyncEngineConfig, SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
 };
 
 use crate::error::FfiError;
 use crate::keymap::FfiKeymapMode;
 use crate::theme::{FfiResolvedTheme, builtin_theme_presets, resolve_theme};
 use crate::types::{
-    FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot, FfiFolder, FfiGraphSnapshot,
-    FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor,
-    FfiItemPatch, FfiItemRevision, FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit,
-    FfiSyncConfig, FfiSyncReport, FfiTag, FfiVaultSetupResult, FfiWatchReport,
+    FfiAiGlobalPolicy, FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot,
+    FfiConfigEntry, FfiFolder, FfiGraphSnapshot, FfiItem, FfiItemCreate, FfiItemDetail,
+    FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
+    FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag,
+    FfiVaultSetupResult, FfiWatchReport,
 };
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
@@ -445,6 +446,38 @@ impl TypicaWorkspace {
             });
         }
         Ok(())
+    }
+
+    fn set_local_config_value(
+        &self,
+        key: &str,
+        value: Value,
+        base_revision: Option<u64>,
+    ) -> Result<typica_model::ConfigEntry, FfiError> {
+        let trimmed = key.trim();
+        let ts = now_ms();
+        let effective_base_revision = match base_revision {
+            Some(rev) => Some(rev),
+            None => self
+                .storage
+                .get_config(trimmed)?
+                .map(|entry| entry.revision),
+        };
+        let entry = self
+            .storage
+            .set_config(trimmed, value, effective_base_revision, ts)?;
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type: SyncEntityType::Config,
+            entity_id: Some(entry.key.clone()),
+            op: SyncOp::Upsert,
+            base_revision: effective_base_revision,
+            permanent: None,
+            data: Some(serde_json::to_value(&entry)?),
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        Ok(entry)
     }
 
     fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
@@ -1898,19 +1931,88 @@ impl TypicaWorkspace {
         base_revision: Option<u64>,
     ) -> Result<u64, FfiError> {
         let parsed: Value = serde_json::from_str(&value_json)?;
-        let ts = now_ms();
-        let entry = self.storage.set_config(&key, parsed, base_revision, ts)?;
-        let mutation = PushMutation {
-            client_mutation_id: new_uuid()?,
-            entity_type: SyncEntityType::Config,
-            entity_id: Some(key),
-            op: SyncOp::Upsert,
-            base_revision,
-            permanent: None,
-            data: Some(serde_json::to_value(&entry)?),
-            payload: None,
-        };
-        self.storage.enqueue_outbox(&mutation, ts)?;
+        let entry = self.set_local_config_value(&key, parsed, base_revision)?;
         Ok(entry.revision)
+    }
+
+    pub fn get_cached_config(&self, key: String) -> Result<Option<FfiConfigEntry>, FfiError> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return Err(FfiError::InvalidInput {
+                message: "config key must be between 1 and 128 characters".to_string(),
+            });
+        }
+        self.storage
+            .get_config(trimmed)?
+            .map(TryInto::try_into)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub fn list_cached_configs(
+        &self,
+        prefix: Option<String>,
+    ) -> Result<Vec<FfiConfigEntry>, FfiError> {
+        self.storage
+            .list_configs(prefix.as_deref())?
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    pub fn get_cached_ai_global_enabled(&self) -> Result<FfiAiGlobalPolicy, FfiError> {
+        let entry = self.storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
+        Ok(AiGlobalPolicy::from_config_entry(entry.as_ref()).into())
+    }
+
+    pub fn set_local_ai_global_enabled(
+        &self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<FfiAiGlobalPolicy, FfiError> {
+        let entry = self.set_local_config_value(
+            AI_GLOBAL_ENABLED_KEY,
+            Value::Bool(enabled),
+            base_revision,
+        )?;
+        Ok(AiGlobalPolicy::from_config_entry(Some(&entry)).into())
+    }
+
+    pub fn get_remote_config(&self, key: String) -> Result<Option<FfiConfigEntry>, FfiError> {
+        let engine = self.build_sync_engine()?;
+        let entry = self.runtime.block_on(engine.get_remote_config(&key))?;
+        entry.map(TryInto::try_into).transpose().map_err(Into::into)
+    }
+
+    pub fn put_remote_config(
+        &self,
+        key: String,
+        value_json: String,
+        base_revision: Option<u64>,
+    ) -> Result<FfiConfigEntry, FfiError> {
+        let engine = self.build_sync_engine()?;
+        let entry =
+            self.runtime
+                .block_on(engine.put_remote_config(&key, &value_json, base_revision))?;
+        entry.try_into().map_err(Into::into)
+    }
+
+    pub fn get_ai_global_enabled(&self) -> Result<FfiAiGlobalPolicy, FfiError> {
+        let engine = self.build_sync_engine()?;
+        let policy = self.runtime.block_on(engine.get_ai_global_enabled())?;
+        Ok(policy.into())
+    }
+
+    pub fn set_ai_global_enabled(
+        &self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<FfiAiGlobalPolicy, FfiError> {
+        let engine = self.build_sync_engine()?;
+        let policy = self
+            .runtime
+            .block_on(engine.set_ai_global_enabled(enabled, base_revision))?;
+        Ok(policy.into())
     }
 }
