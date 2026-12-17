@@ -1465,6 +1465,84 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         Assert.Contains(nameof(WorkspaceStore.IsAiGlobalEnabled), changedProps);
     }
 
+    [Fact]
+    public async Task SupersededReadOnUnrelatedKeyDoesNotDropSyncedAiGlobalPolicy()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m15_stale_unrelated");
+        server.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "true", revision: 1);
+        server.SetConfigEntry("custom.key", "\"old\"", revision: 1);
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "stale-unrelated-sync.db"),
+            Path.Combine(_tempRoot, "stale-unrelated-sync-blobs"));
+        await using var coordinator = new SyncHubCoordinator(bridge);
+        using var store = new WorkspaceStore(bridge, coordinator);
+        store.BootstrapColdStart();
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m15_stale_unrelated", "win-stale-unrelated"));
+
+        var initialPolicy = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(initialPolicy);
+        Assert.True(initialPolicy.Enabled);
+        Assert.Equal(1UL, initialPolicy.Revision);
+
+        var initialCustom = await store.GetRemoteConfigAsync("custom.key");
+        Assert.NotNull(initialCustom);
+        Assert.Equal("\"old\"", initialCustom.ValueJson);
+        Assert.Equal(1UL, initialCustom.Revision);
+
+        var getArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var getRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetConfigGetGate(getArrival, getRelease);
+
+        var delayedCustomReadTask = bridge.GetRemoteConfigAsync("custom.key");
+        await getArrival.Task;
+
+        var updatedCustom = await store.PutRemoteConfigAsync("custom.key", "\"new\"", baseRevision: 1);
+        Assert.Equal("\"new\"", updatedCustom.ValueJson);
+        Assert.Equal(2UL, updatedCustom.Revision);
+
+        server.SeedConfigDelta(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 2, updatedAt: 1700000000200L);
+        var deltaArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deltaRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetSyncDeltaGate(deltaArrival, deltaRelease);
+
+        var syncTask = store.TriggerBackgroundSyncAsync();
+        await deltaArrival.Task;
+
+        getRelease.TrySetResult();
+        var staleCustom = await delayedCustomReadTask;
+        Assert.NotNull(staleCustom);
+        Assert.Equal("\"old\"", staleCustom.ValueJson);
+        Assert.Equal(1UL, staleCustom.Revision);
+
+        deltaRelease.TrySetResult();
+        var syncReport = await syncTask;
+        Assert.NotNull(syncReport);
+
+        var cachedCustom = bridge.GetCachedConfig("custom.key");
+        Assert.NotNull(cachedCustom);
+        Assert.Equal("\"new\"", cachedCustom.ValueJson);
+        Assert.Equal(2UL, cachedCustom.Revision);
+
+        var cachedPolicy = bridge.GetCachedAiGlobalEnabled();
+        Assert.False(cachedPolicy.Enabled);
+        Assert.True(cachedPolicy.Configured);
+        Assert.Equal(2UL, cachedPolicy.Revision);
+
+        Assert.False(store.IsAiGlobalEnabled);
+        Assert.True(store.AiGlobalPolicy.Configured);
+        Assert.Equal(2UL, store.AiGlobalPolicy.Revision);
+
+        server.Dispose();
+
+        var offlinePolicy = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(offlinePolicy);
+        Assert.False(offlinePolicy.Enabled);
+        Assert.True(offlinePolicy.Configured);
+        Assert.Equal(2UL, offlinePolicy.Revision);
+        Assert.Equal("\"new\"", bridge.GetCachedConfig("custom.key")?.ValueJson);
+        Assert.Equal(2UL, bridge.GetCachedConfig("custom.key")?.Revision);
+    }
+
     private static async Task RunAndWaitForHybridSearchRefreshAsync(WorkspaceStore store, Action action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

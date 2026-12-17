@@ -1068,6 +1068,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             }
 
             (TaskCompletionSource Arrival, TaskCompletionSource Release)? configGate;
+            string? preCapturedGetJson = null;
             lock (_syncGate)
             {
                 _recordedConfigCalls.Add(new RecordedConfigCall(method, key));
@@ -1075,6 +1076,17 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 {
                     configGate = _configGetGate;
                     _configGetGate = null;
+                    if (_configs.TryGetValue(key, out var entry))
+                    {
+                        using var valDoc = JsonDocument.Parse(entry.ValueJson);
+                        preCapturedGetJson = JsonSerializer.Serialize(new
+                        {
+                            key,
+                            value = valDoc.RootElement.Clone(),
+                            revision = entry.Revision,
+                            updated_at = entry.UpdatedAt
+                        });
+                    }
                 }
                 else if (method == "PUT")
                 {
@@ -1094,27 +1106,12 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
             if (method == "GET")
             {
-                string? foundJson = null;
-                lock (_syncGate)
-                {
-                    if (_configs.TryGetValue(key, out var entry))
-                    {
-                        using var valDoc = JsonDocument.Parse(entry.ValueJson);
-                        foundJson = JsonSerializer.Serialize(new
-                        {
-                            key,
-                            value = valDoc.RootElement.Clone(),
-                            revision = entry.Revision,
-                            updated_at = entry.UpdatedAt
-                        });
-                    }
-                }
-                if (foundJson is null)
+                if (preCapturedGetJson is null)
                 {
                     await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Config entry not found\"}", ct).ConfigureAwait(false);
                     return;
                 }
-                await WriteJsonResponseAsync(stream, 200, foundJson, ct).ConfigureAwait(false);
+                await WriteJsonResponseAsync(stream, 200, preCapturedGetJson, ct).ConfigureAwait(false);
                 return;
             }
 
