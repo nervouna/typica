@@ -50,16 +50,20 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-private class LoopbackTestServer : AutoCloseable {
+private class LoopbackTestServer(
+    private val requireBlobGrantForThumbnail: Boolean = false,
+) : AutoCloseable {
     private val serverSocket = ServerSocket(0, 16, InetAddress.getLoopbackAddress())
     private val running = AtomicBoolean(true)
     private val blobs = ConcurrentHashMap<String, ByteArray>()
     private val blobMimes = ConcurrentHashMap<String, String>()
+    private val grantedBlobs = ConcurrentHashMap.newKeySet<String>()
     private val thumbnails = ConcurrentHashMap<String, ByteArray>()
     private val thumbnailMimes = ConcurrentHashMap<String, String>()
     private val multipartSessions = ConcurrentHashMap<String, MultipartSession>()
     private val multipartSeq = AtomicInteger(0)
     private val syncSeq = AtomicInteger(0)
+    private val failNextThumbPuts = AtomicInteger(0)
     private val seededItems = CopyOnWriteArrayList<Map<String, Any?>>()
     private val wsClients = CopyOnWriteArrayList<OutputStream>()
     val recordedRequests = CopyOnWriteArrayList<String>()
@@ -101,6 +105,10 @@ private class LoopbackTestServer : AutoCloseable {
     }
 
     fun storedThumbnail(sha256: String): ByteArray? = thumbnails[sha256]
+
+    fun failNextThumbnailPuts(count: Int) {
+        failNextThumbPuts.set(count)
+    }
 
     fun requestCount(method: String, path: String): Int {
         val target = "$method $path"
@@ -206,7 +214,8 @@ private class LoopbackTestServer : AutoCloseable {
                     val byteSize = TypicaJsonCodec.asLong(obj["byte_size"]) ?: 0L
                     val mime = TypicaJsonCodec.asString(obj["mime_type"]) ?: "application/octet-stream"
                     val existing = blobs[sha]
-                    val json = if (existing != null) {
+                    val hasAccess = !requireBlobGrantForThumbnail || grantedBlobs.contains(sha)
+                    val json = if (existing != null && hasAccess) {
                         TypicaJsonCodec.encodeObject(
                             mapOf(
                                 "exists" to true,
@@ -313,6 +322,7 @@ private class LoopbackTestServer : AutoCloseable {
                         val bytes = assembled.toByteArray()
                         blobs[session.sha256] = bytes
                         blobMimes[session.sha256] = session.mimeType
+                        grantedBlobs.add(session.sha256)
                         val json = TypicaJsonCodec.encodeObject(
                             mapOf(
                                 "sha256" to session.sha256,
@@ -337,6 +347,7 @@ private class LoopbackTestServer : AutoCloseable {
                     val mime = parsed.headers["content-type"] ?: "application/octet-stream"
                     blobs[sha] = parsed.body
                     blobMimes[sha] = mime
+                    grantedBlobs.add(sha)
                     val json = TypicaJsonCodec.encodeObject(
                         mapOf(
                             "sha256" to sha,
@@ -353,6 +364,10 @@ private class LoopbackTestServer : AutoCloseable {
                 parsed.method == "POST" && pathOnly == "/v1/blobs/commit" -> {
                     val obj = TypicaJsonCodec.parseObjectOrNull(parsed.body.toString(StandardCharsets.UTF_8)) ?: emptyMap()
                     val sha = TypicaJsonCodec.asString(obj["sha256"]).orEmpty()
+                    if (requireBlobGrantForThumbnail && !grantedBlobs.contains(sha)) {
+                        writeJsonResponse(output, 403, "{\"error\":\"Forbidden\",\"message\":\"Blob access denied\"}")
+                        return
+                    }
                     val mime = TypicaJsonCodec.asString(obj["mime_type"]) ?: blobMimes[sha] ?: "application/octet-stream"
                     val size = blobs[sha]?.size ?: 0
                     val json = TypicaJsonCodec.encodeObject(
@@ -373,6 +388,14 @@ private class LoopbackTestServer : AutoCloseable {
 
                 parsed.method == "PUT" && pathOnly.startsWith("/v1/blobs/thumb/") -> {
                     val sha = pathOnly.removePrefix("/v1/blobs/thumb/")
+                    if (requireBlobGrantForThumbnail && !grantedBlobs.contains(sha)) {
+                        writeJsonResponse(output, 403, "{\"error\":\"Forbidden\",\"message\":\"Blob access denied\"}")
+                        return
+                    }
+                    if (failNextThumbPuts.getAndUpdate { cur -> if (cur > 0) cur - 1 else 0 } > 0) {
+                        writeJsonResponse(output, 503, "{\"error\":\"Transient thumbnail failure\"}")
+                        return
+                    }
                     val mime = parsed.headers["content-type"] ?: "image/webp"
                     thumbnails[sha] = parsed.body
                     thumbnailMimes[sha] = mime
@@ -556,7 +579,9 @@ private class LoopbackTestServer : AutoCloseable {
         val reason = when (status) {
             200 -> "OK"
             201 -> "Created"
+            403 -> "Forbidden"
             404 -> "Not Found"
+            503 -> "Service Unavailable"
             else -> "Error"
         }
         val header = "HTTP/1.1 $status $reason\r\n" +
@@ -1188,6 +1213,141 @@ class MultipartMediaAndWatchSyncTest {
             assertNotNull(fileModel.loadState.value.fetchError)
             assertEquals(0, thumbLoaderCalls)
             assertEquals(0, blobFetcherCalls)
+        }
+    }
+
+    @Test
+    fun shareBlobUploadCoordinatorEstablishesBlobGrantBeforeUploadingThumbnailInDeferredAndImmediatePaths() = runBlocking {
+        val baseDir = tempFolder.newFolder("share-thumb-grant-ordering")
+        val dbPath = File(baseDir, "typica.db").absolutePath
+        val blobsDir = File(baseDir, "blobs").absolutePath
+
+        val deferredBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3, 4, 5)
+        val retryBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 6, 7, 8, 9, 10)
+        val immediateBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 11, 12, 13, 14, 15)
+        val thumbPayload = byteArrayOf(0x52, 0x49, 0x46, 0x46, 0x22, 0x33, 0x44)
+
+        val stubGenerator = object : MediaThumbnailGenerator {
+            override fun generateImageThumbnail(imageBytes: ByteArray, mimeType: String, maxDimensionPx: Int): GeneratedThumbnail {
+                return GeneratedThumbnail(bytes = thumbPayload, mimeType = "image/webp")
+            }
+
+            override fun generateVideoPoster(videoFile: File, mimeType: String, maxDimensionPx: Int): GeneratedThumbnail? = null
+        }
+
+        LoopbackTestServer(requireBlobGrantForThumbnail = true).use { server ->
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                val folder = repo.createFolder("Scoped Work")
+                val coordinator = ShareIngestionCoordinator(repo, baseDir, thumbnailGenerator = stubGenerator)
+                val uploader = ShareBlobUploadCoordinator(coordinator)
+
+                val deferredIngested = coordinator.ingest(
+                    ShareIngestionPayload.Image(
+                        bytes = deferredBytes,
+                        filename = "deferred.png",
+                        mimeType = "image/png",
+                        caption = "Deferred sync path",
+                    ),
+                    folderId = folder.id,
+                )
+                val deferredSha = deferredIngested.stagedBlob!!.sha256
+                assertNotNull(repo.getCachedBlob(deferredSha))
+                assertTrue(repo.outboxPendingCount() > 0uL)
+
+                val deferredResult = uploader.flushBlobsAndSyncRepository(
+                    repository = repo,
+                    endpointUrl = server.baseUrl,
+                    bearerToken = "pat_folder_scoped",
+                )
+                assertEquals(1, deferredResult.uploadedBlobs)
+                assertTrue(deferredResult.syncInvoked)
+                assertTrue(coordinator.pendingStagedBlobs().isEmpty())
+                assertEquals(0uL, repo.outboxPendingCount())
+                assertEquals(1, server.requestCount("POST", "/v1/blobs/presign"))
+                assertEquals(1, server.requestCount("PUT", "/v1/blobs/upload/$deferredSha"))
+                assertEquals(1, server.requestCount("POST", "/v1/sync/push"))
+                assertEquals(1, server.requestCount("PUT", "/v1/blobs/thumb/$deferredSha"))
+                assertArrayEquals(deferredBytes, server.storedBlob(deferredSha))
+                assertArrayEquals(thumbPayload, server.storedThumbnail(deferredSha))
+
+                val uploadIdx = server.recordedRequests.indexOf("PUT /v1/blobs/upload/$deferredSha")
+                val pushIdx = server.recordedRequests.indexOf("POST /v1/sync/push")
+                val thumbIdx = server.recordedRequests.indexOf("PUT /v1/blobs/thumb/$deferredSha")
+                assertTrue(uploadIdx >= 0)
+                assertTrue(pushIdx > uploadIdx)
+                assertTrue(thumbIdx > pushIdx)
+
+                server.recordedRequests.clear()
+                val retryIngested = coordinator.ingest(
+                    ShareIngestionPayload.Image(
+                        bytes = retryBytes,
+                        filename = "retry.png",
+                        mimeType = "image/png",
+                        caption = "Retry after thumb failure",
+                    ),
+                    folderId = folder.id,
+                )
+                val retrySha = retryIngested.stagedBlob!!.sha256
+                server.failNextThumbnailPuts(1)
+                var retryThrew = false
+                try {
+                    uploader.flushBlobsAndSyncRepository(
+                        repository = repo,
+                        endpointUrl = server.baseUrl,
+                        bearerToken = "pat_folder_scoped",
+                    )
+                } catch (_: Throwable) {
+                    retryThrew = true
+                }
+                assertTrue(retryThrew)
+                assertEquals(0uL, repo.outboxPendingCount())
+                assertEquals(1, coordinator.pendingStagedBlobs().size)
+                assertNull(server.storedThumbnail(retrySha))
+
+                server.recordedRequests.clear()
+                val recoveredResult = uploader.flushBlobsAndSyncRepository(
+                    repository = repo,
+                    endpointUrl = server.baseUrl,
+                    bearerToken = "pat_folder_scoped",
+                )
+                assertEquals(1, recoveredResult.uploadedBlobs)
+                assertTrue(coordinator.pendingStagedBlobs().isEmpty())
+                assertArrayEquals(thumbPayload, server.storedThumbnail(retrySha))
+                val retryPresignIdx = server.recordedRequests.indexOf("POST /v1/blobs/presign")
+                val retryThumbIdx = server.recordedRequests.indexOf("PUT /v1/blobs/thumb/$retrySha")
+                assertTrue(retryPresignIdx >= 0)
+                assertTrue(retryThumbIdx > retryPresignIdx)
+
+                server.recordedRequests.clear()
+                val immediateIngested = coordinator.ingest(
+                    ShareIngestionPayload.Image(
+                        bytes = immediateBytes,
+                        filename = "immediate.png",
+                        mimeType = "image/png",
+                        caption = "Immediate uploadPendingBlobs path",
+                    ),
+                    folderId = folder.id,
+                )
+                val immediateSha = immediateIngested.stagedBlob!!.sha256
+                assertNotNull(repo.getCachedBlob(immediateSha))
+                assertTrue(repo.outboxPendingCount() > 0uL)
+
+                val uploadedCount = uploader.uploadPendingBlobs(
+                    endpointUrl = server.baseUrl,
+                    bearerToken = "pat_folder_scoped",
+                )
+                assertEquals(1, uploadedCount)
+                assertTrue(coordinator.pendingStagedBlobs().isEmpty())
+                assertArrayEquals(immediateBytes, server.storedBlob(immediateSha))
+                assertArrayEquals(thumbPayload, server.storedThumbnail(immediateSha))
+
+                val immediateUploadIdx = server.recordedRequests.indexOf("PUT /v1/blobs/upload/$immediateSha")
+                val immediateCommitIdx = server.recordedRequests.indexOf("POST /v1/blobs/commit")
+                val immediateThumbIdx = server.recordedRequests.indexOf("PUT /v1/blobs/thumb/$immediateSha")
+                assertTrue(immediateUploadIdx >= 0)
+                assertTrue(immediateCommitIdx > immediateUploadIdx)
+                assertTrue(immediateThumbIdx > immediateCommitIdx)
+            }
         }
     }
 }
