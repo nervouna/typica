@@ -4754,3 +4754,92 @@ fn cli_config_get_set_and_ai_policy_commands() {
         "expected 403 forbidden error, got: {err_scope_ai}"
     );
 }
+
+#[test]
+fn cli_local_config_and_ai_policy_infer_cached_base_revision() {
+    let env = TestEnv::new();
+    let (url, _state, _srv) = spawn_mock_server();
+
+    assert!(
+        env.run_cli(&[
+            "auth",
+            "login",
+            "--server",
+            &url,
+            "--token",
+            "owner_cli_tok",
+        ])
+        .0
+    );
+
+    let (ok_set1, _, err_set1) = env.run_cli(&["config", "set", "theme.active", r#""nord""#]);
+    assert!(ok_set1, "initial config set failed: {err_set1}");
+    let (ok_set2, set2, err_set2) = env.run_cli(&[
+        "config",
+        "set",
+        "theme.active",
+        r#""ocean""#,
+        "--base-revision",
+        "1",
+    ]);
+    assert!(ok_set2, "second config set failed: {err_set2}");
+    assert_eq!(set2["revision"], 2);
+
+    let (ok_ai_init, ai_init, err_ai_init) = env.run_cli(&["ai", "policy", "--enable"]);
+    assert!(ok_ai_init, "initial ai policy failed: {err_ai_init}");
+    assert_eq!(ai_init["revision"], 1);
+
+    let (ok_local_theme, local_theme, err_local_theme) =
+        env.run_cli(&["config", "set", "theme.active", r#""dracula""#, "--local"]);
+    assert!(
+        ok_local_theme,
+        "local config set without --base-revision failed: {err_local_theme}"
+    );
+    assert_eq!(local_theme["value"], "dracula");
+    assert_eq!(local_theme["revision"], 3);
+
+    let (ok_local_ai, local_ai, err_local_ai) =
+        env.run_cli(&["ai", "policy", "--disable", "--local"]);
+    assert!(
+        ok_local_ai,
+        "local ai policy without --base-revision failed: {err_local_ai}"
+    );
+    assert_eq!(local_ai["enabled"], false);
+    assert_eq!(local_ai["revision"], 2);
+
+    let (ok_local_theme_2, local_theme_2, err_local_theme_2) =
+        env.run_cli(&["config", "set", "theme.active", r#""paper""#, "--local"]);
+    assert!(
+        ok_local_theme_2,
+        "second local config set failed: {err_local_theme_2}"
+    );
+    assert_eq!(local_theme_2["revision"], 4);
+
+    let (ok_local_new, local_new, err_local_new) =
+        env.run_cli(&["config", "set", "editor.tab_size", "4", "--local"]);
+    assert!(
+        ok_local_new,
+        "local config set for uncached key failed: {err_local_new}"
+    );
+    assert_eq!(local_new["revision"], 1);
+
+    let storage = Storage::open(env.db_path()).expect("open storage");
+    let outbox = storage.peek_outbox(20, i64::MAX).expect("peek outbox");
+    assert_eq!(outbox.len(), 4);
+
+    assert_eq!(outbox[0].entity_id.as_deref(), Some("theme.active"));
+    assert_eq!(outbox[0].op, SyncOp::Upsert);
+    assert_eq!(outbox[0].base_revision, Some(2));
+
+    assert_eq!(outbox[1].entity_id.as_deref(), Some("ai.global_enabled"));
+    assert_eq!(outbox[1].op, SyncOp::Upsert);
+    assert_eq!(outbox[1].base_revision, Some(1));
+
+    assert_eq!(outbox[2].entity_id.as_deref(), Some("theme.active"));
+    assert_eq!(outbox[2].op, SyncOp::Upsert);
+    assert_eq!(outbox[2].base_revision, Some(3));
+
+    assert_eq!(outbox[3].entity_id.as_deref(), Some("editor.tab_size"));
+    assert_eq!(outbox[3].op, SyncOp::Upsert);
+    assert_eq!(outbox[3].base_revision, None);
+}

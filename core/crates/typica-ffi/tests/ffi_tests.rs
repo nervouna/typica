@@ -5141,5 +5141,12 @@ fn ffi_remote_config_ai_global_policy_conflict_scope_and_cache() {
     assert!(!ws.get_cached_ai_global_enabled().unwrap().enabled);
     assert_eq!(ws.outbox_pending_count().unwrap(), 1);
 
+    let local_inferred = ws
+        .set_local_ai_global_enabled(true, None)
+        .expect("set_local_ai_global_enabled inferred base_revision");
+    assert!(local_inferred.enabled);
+    assert_eq!(local_inferred.revision, Some(4));
+    assert_eq!(ws.outbox_pending_count().unwrap(), 2);
+
     server.shutdown();
 }

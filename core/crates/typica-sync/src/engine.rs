@@ -294,10 +294,10 @@ impl SyncEngine {
     pub async fn get_remote_config(&self, key: &str) -> Result<Option<ConfigEntry>, SyncError> {
         let trimmed = validate_config_key(key)?;
         let res = self.client.get_remote_config(trimmed).await?;
-        match &res {
-            Some(entry) => self.storage.upsert_config_from_sync(entry)?,
-            None => {
-                if !self.storage.has_pending_config_outbox(trimmed)? {
+        if !self.storage.has_pending_config_outbox(trimmed)? {
+            match &res {
+                Some(entry) => self.storage.upsert_config_from_sync(entry)?,
+                None => {
                     let _ = self.storage.delete_config(trimmed)?;
                 }
             }

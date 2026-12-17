@@ -6936,3 +6936,159 @@ async fn remote_config_get_put_ai_global_policy_conflict_scope_and_cache_sync() 
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn remote_config_refresh_preserves_pending_local_edit() {
+    let server = MockServer::start("test-token").await;
+    {
+        let mut g = server.state.lock().unwrap();
+        g.configs.insert(
+            "theme.active".to_owned(),
+            ConfigEntry {
+                key: "theme.active".to_owned(),
+                value: json!("nord"),
+                revision: 1,
+                updated_at: 1_000,
+            },
+        );
+        g.configs.insert(
+            AI_GLOBAL_ENABLED_KEY.to_owned(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_owned(),
+                value: json!(true),
+                revision: 1,
+                updated_at: 1_000,
+            },
+        );
+    }
+
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let engine =
+        SyncEngine::new(client, Arc::clone(&storage), SyncEngineConfig::default()).unwrap();
+
+    let remote_theme = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote_theme.value, json!("nord"));
+    assert_eq!(remote_theme.revision, 1);
+    let remote_ai = engine.get_ai_global_enabled().await.unwrap();
+    assert!(remote_ai.enabled);
+    assert_eq!(remote_ai.revision, Some(1));
+
+    let local_theme = storage
+        .set_config("theme.active", json!("dracula"), Some(1), 2_000)
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "cfg-theme-local-1".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some("theme.active".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(serde_json::to_value(&local_theme).unwrap()),
+                payload: None,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    let local_ai = storage
+        .set_config(AI_GLOBAL_ENABLED_KEY, json!(false), Some(1), 2_000)
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "cfg-ai-local-1".to_owned(),
+                entity_type: SyncEntityType::Config,
+                entity_id: Some(AI_GLOBAL_ENABLED_KEY.to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(serde_json::to_value(&local_ai).unwrap()),
+                payload: None,
+            },
+            2_000,
+        )
+        .unwrap();
+
+    assert!(storage.has_pending_config_outbox("theme.active").unwrap());
+    assert!(
+        storage
+            .has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)
+            .unwrap()
+    );
+
+    let refreshed_theme = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed_theme.value, json!("nord"));
+    assert_eq!(refreshed_theme.revision, 1);
+
+    let cached_theme = engine.get_cached_config("theme.active").unwrap().unwrap();
+    assert_eq!(cached_theme.value, json!("dracula"));
+    assert_eq!(cached_theme.revision, 2);
+
+    let refreshed_ai = engine.get_ai_global_enabled().await.unwrap();
+    assert!(refreshed_ai.enabled);
+    assert_eq!(refreshed_ai.revision, Some(1));
+
+    let cached_ai = engine.get_cached_ai_global_enabled().unwrap();
+    assert!(!cached_ai.enabled);
+    assert!(cached_ai.configured);
+    assert_eq!(cached_ai.revision, Some(2));
+
+    let push_res = push_outbox_once(
+        engine.client(),
+        &storage,
+        &OutboxPushConfig::default(),
+        3_000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(push_res.applied_count, 2);
+    assert!(!storage.has_pending_config_outbox("theme.active").unwrap());
+    assert!(
+        !storage
+            .has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)
+            .unwrap()
+    );
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.configs.insert(
+            "theme.active".to_owned(),
+            ConfigEntry {
+                key: "theme.active".to_owned(),
+                value: json!("solarized"),
+                revision: 3,
+                updated_at: 4_000,
+            },
+        );
+    }
+    let post_sync_theme = engine
+        .get_remote_config("theme.active")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(post_sync_theme.value, json!("solarized"));
+    assert_eq!(
+        engine
+            .get_cached_config("theme.active")
+            .unwrap()
+            .unwrap()
+            .value,
+        json!("solarized")
+    );
+
+    server.shutdown();
+}

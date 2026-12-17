@@ -1468,14 +1468,19 @@ fn set_local_config_with_outbox(
     value: Value,
     base_revision: Option<u64>,
 ) -> Result<ConfigEntry, CliError> {
+    let trimmed = key.trim();
     let ts = now_ms();
-    let entry = storage.set_config(key, value, base_revision, ts)?;
+    let effective_base_revision = match base_revision {
+        Some(rev) => Some(rev),
+        None => storage.get_config(trimmed)?.map(|entry| entry.revision),
+    };
+    let entry = storage.set_config(trimmed, value, effective_base_revision, ts)?;
     let mutation = PushMutation {
         client_mutation_id: new_uuid()?,
         entity_type: SyncEntityType::Config,
         entity_id: Some(entry.key.clone()),
         op: SyncOp::Upsert,
-        base_revision,
+        base_revision: effective_base_revision,
         permanent: None,
         data: Some(serde_json::to_value(&entry)?),
         payload: None,
