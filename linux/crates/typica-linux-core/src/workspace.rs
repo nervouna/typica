@@ -4664,15 +4664,24 @@ impl LinuxWorkspaceState {
             return false;
         }
         self.config_state.is_saving_config = false;
+        self.config_state.saving_config_key = None;
+        if !self
+            .config_state
+            .is_ai_global_write_current(ticket.ai_global_write_generation)
+        {
+            return false;
+        }
         self.config_state.bump_config_mutation_epoch(&ticket.key);
         let token = self.current_sync_token();
         match result {
             Ok(ConfigSaveExecution::SavedRemote(entry)) => {
-                let _ = self.config_state.apply_saved_remote_config(
+                if let Ok(false) = self.config_state.apply_saved_remote_config(
                     &entry,
                     &self.storage,
                     token.as_deref(),
-                );
+                ) {
+                    return false;
+                }
             }
             Ok(ConfigSaveExecution::OfflineFallback) => {
                 let notice = if self.is_sync_configured() || self.is_signed_in() {
@@ -4865,16 +4874,24 @@ impl LinuxWorkspaceState {
             return false;
         }
         self.config_state.is_updating_ai_policy = false;
+        if !self
+            .config_state
+            .is_ai_global_write_current(Some(ticket.ai_global_write_generation))
+        {
+            return false;
+        }
         self.config_state
             .bump_config_mutation_epoch(AI_GLOBAL_ENABLED_KEY);
         let token = self.current_sync_token();
         match result {
             Ok(ConfigSaveExecution::SavedRemote(entry)) => {
-                let _ = self.config_state.apply_saved_remote_config(
+                if let Ok(false) = self.config_state.apply_saved_remote_config(
                     &entry,
                     &self.storage,
                     token.as_deref(),
-                );
+                ) {
+                    return false;
+                }
             }
             Ok(ConfigSaveExecution::OfflineFallback) => {
                 let notice = if self.is_sync_configured() || self.is_signed_in() {

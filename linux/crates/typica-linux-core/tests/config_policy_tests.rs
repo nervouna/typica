@@ -1,9 +1,9 @@
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use typica_linux_core::{
     AI_GLOBAL_ENABLED_KEY, ConfigFetchExecution, ConfigSaveExecution, InMemoryKeyring,
@@ -46,8 +46,118 @@ type RouteHandler = Arc<
 struct MockServer {
     base_url: String,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    ws_events: Arc<Mutex<VecDeque<String>>>,
     shutdown: Arc<Notify>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn mock_sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut data = input.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    data.push(0x80);
+    while (data.len() % 64) != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    for chunk in data.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (idx, word) in h.iter().enumerate() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn mock_base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn mock_ws_accept(key: &str) -> String {
+    let mut combined = key.trim().as_bytes().to_vec();
+    combined.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    mock_base64_encode(&mock_sha1_digest(&combined))
+}
+
+fn mock_ws_encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x80 | (opcode & 0x0F));
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
 }
 
 impl MockServer {
@@ -58,6 +168,8 @@ impl MockServer {
     {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let requests_ref = requests.clone();
+        let ws_events = Arc::new(Mutex::new(VecDeque::new()));
+        let ws_events_ref = ws_events.clone();
         let shutdown = Arc::new(Notify::new());
         let shutdown_ref = shutdown.clone();
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
@@ -85,10 +197,50 @@ impl MockServer {
                                 break;
                             };
                             let req_store = requests_ref.clone();
+                            let ws_queue = ws_events_ref.clone();
+                            let stop_notify = shutdown_ref.clone();
                             let h = wrapped.clone();
                             tokio::spawn(async move {
-                                let req = read_http_request(&mut stream).await;
+                                let (req, headers) = read_http_request(&mut stream).await;
                                 req_store.lock().expect("requests lock").push(req.clone());
+                                if req.method == "GET"
+                                    && req.path == "/v1/sync/ws"
+                                    && headers
+                                        .get("upgrade")
+                                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                                    && let Some(ws_key) = headers.get("sec-websocket-key")
+                                {
+                                    let accept = mock_ws_accept(ws_key);
+                                    let handshake = format!(
+                                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                                    );
+                                    if stream.write_all(handshake.as_bytes()).await.is_err() {
+                                        return;
+                                    }
+                                    let pending_events: Vec<String> = {
+                                        let mut g = ws_queue.lock().expect("ws events lock");
+                                        g.drain(..).collect()
+                                    };
+                                    for ev in pending_events {
+                                        let frame = mock_ws_encode_frame(0x1, ev.as_bytes());
+                                        if stream.write_all(&frame).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let mut drain = [0u8; 256];
+                                    loop {
+                                        tokio::select! {
+                                            _ = stop_notify.notified() => break,
+                                            n = stream.read(&mut drain) => {
+                                                match n {
+                                                    Ok(0) | Err(_) => break,
+                                                    Ok(_) => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return;
+                                }
                                 let resp = h(req).await;
                                 let reason = match resp.status {
                                     200 => "OK",
@@ -120,9 +272,17 @@ impl MockServer {
         Self {
             base_url,
             requests,
+            ws_events,
             shutdown,
             handle: Some(handle),
         }
+    }
+
+    fn queue_ws_event(&self, event: serde_json::Value) {
+        self.ws_events
+            .lock()
+            .expect("ws events lock")
+            .push_back(event.to_string());
     }
 
     fn requests(&self) -> Vec<RecordedRequest> {
@@ -139,11 +299,12 @@ impl Drop for MockServer {
     }
 }
 
-async fn read_http_request(stream: &mut tokio::net::TcpStream) -> RecordedRequest {
+async fn read_http_request(stream: &mut TcpStream) -> (RecordedRequest, HashMap<String, String>) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut header_end = None;
     let mut content_length = 0usize;
+    let mut headers = HashMap::new();
 
     loop {
         let n = stream.read(&mut chunk).await.unwrap_or(0);
@@ -157,10 +318,13 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> RecordedReques
             header_end = Some(pos + 4);
             let head = String::from_utf8_lossy(&buf[..pos]);
             for line in head.lines().skip(1) {
-                if let Some((k, v)) = line.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_string();
+                    if key == "content-length" {
+                        content_length = val.parse::<usize>().unwrap_or(0);
+                    }
+                    headers.insert(key, val);
                 }
             }
         }
@@ -184,7 +348,7 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> RecordedReques
     };
     let body_slice = &buf[end..buf.len().min(end + content_length)];
     let body = String::from_utf8_lossy(body_slice).into_owned();
-    RecordedRequest { method, path, body }
+    (RecordedRequest { method, path, body }, headers)
 }
 
 fn open_test_workspace() -> (TempDir, LinuxWorkspaceState) {
@@ -865,12 +1029,214 @@ fn ai_policy_409_conflict_pending_outbox_guard_and_watch_sync_reload() {
     assert_eq!(notice.base_revision, Some(1));
     assert_eq!(notice.current_revision, Some(5));
 
+    server_conflict.queue_ws_event(json!({
+        "seq": 1,
+        "entity_type": "config",
+        "entity_id": "ai.global_enabled",
+        "op": "upsert"
+    }));
     let watch_rep = ws
-        .watch_sync_once(None, Some(1), true)
+        .watch_sync_once(Some(1), Some(5), true)
         .expect("watch sync once");
     assert!(watch_rep.pulls_run >= 1);
+    assert_eq!(watch_rep.events_received, 1);
+    assert_eq!(watch_rep.stop_reason, "max_events");
     assert!(
         !ws.config_state().ai_global_policy.enabled,
         "watch_sync_once must reload cached policy"
+    );
+}
+
+#[test]
+fn policy_and_generic_config_writes_coordinate_ai_global_enabled_and_reject_stale_revisions() {
+    let (_temp, mut ws) = open_test_workspace();
+    let server = MockServer::start(|req| async move {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/sync/delta") => MockHttpResponse::json(
+                200,
+                json!({
+                    "since_seq": 0,
+                    "latest_seq": 1,
+                    "has_more": false,
+                    "entries": [
+                        {
+                            "seq": 1,
+                            "entity_type": "config",
+                            "entity_id": "ai.global_enabled",
+                            "op": "upsert",
+                            "created_at": 1_700_000_000_600_i64,
+                            "payload": null
+                        }
+                    ],
+                    "entities": {
+                        "items": [],
+                        "folders": [],
+                        "tags": [],
+                        "config": [
+                            {
+                                "key": "ai.global_enabled",
+                                "value": true,
+                                "revision": 6,
+                                "updated_at": 1_700_000_000_600_i64
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            ("POST", "/v1/sync/push") => {
+                MockHttpResponse::json(200, json!({ "results": [] }).to_string())
+            }
+            _ => MockHttpResponse::json(404, json!({ "error": "not found" }).to_string()),
+        }
+    });
+    ws.configure_sync(&server.base_url, Some("tok-coord".to_string()))
+        .expect("configure sync");
+
+    let policy_runner_1 = ws
+        .begin_set_ai_global_enabled(false, Some(1))
+        .expect("begin policy write 1");
+    let policy_ticket_1 = policy_runner_1.ticket().clone();
+
+    let cfg_runner_1 = ws
+        .begin_put_remote_config(AI_GLOBAL_ENABLED_KEY, "true", Some(2))
+        .expect("begin generic config write for ai.global_enabled");
+    let cfg_ticket_1 = cfg_runner_1.ticket().clone();
+
+    assert!(ws.finish_put_remote_config(
+        &cfg_ticket_1,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(true),
+            revision: 3,
+            updated_at: 300,
+        }))
+    ));
+    assert!(!ws.config_state().is_saving_config);
+    assert_eq!(ws.config_state().saving_config_key, None);
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(3));
+
+    assert!(!ws.finish_set_ai_global_enabled(
+        &policy_ticket_1,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 2,
+            updated_at: 200,
+        }))
+    ));
+    assert!(!ws.config_state().is_updating_ai_policy);
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(3));
+    let cached_after_first = ws
+        .get_cached_config(AI_GLOBAL_ENABLED_KEY)
+        .expect("cached config")
+        .expect("entry present");
+    assert_eq!(cached_after_first.revision, 3);
+    assert_eq!(cached_after_first.value, json!(true));
+
+    let cfg_runner_2 = ws
+        .begin_put_remote_config(AI_GLOBAL_ENABLED_KEY, "false", Some(3))
+        .expect("begin generic config write 2");
+    let cfg_ticket_2 = cfg_runner_2.ticket().clone();
+
+    let policy_runner_2 = ws
+        .begin_set_ai_global_enabled(true, Some(3))
+        .expect("begin policy write 2");
+    let policy_ticket_2 = policy_runner_2.ticket().clone();
+
+    assert!(ws.finish_set_ai_global_enabled(
+        &policy_ticket_2,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(true),
+            revision: 4,
+            updated_at: 400,
+        }))
+    ));
+    assert!(!ws.config_state().is_updating_ai_policy);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(4));
+
+    assert!(!ws.finish_put_remote_config(
+        &cfg_ticket_2,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 3,
+            updated_at: 350,
+        }))
+    ));
+    assert!(!ws.config_state().is_saving_config);
+    assert_eq!(ws.config_state().saving_config_key, None);
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(4));
+    let cached_after_second = ws
+        .get_cached_config(AI_GLOBAL_ENABLED_KEY)
+        .expect("cached config")
+        .expect("entry present");
+    assert_eq!(cached_after_second.revision, 4);
+    assert_eq!(cached_after_second.value, json!(true));
+
+    let policy_runner_3 = ws
+        .begin_set_ai_global_enabled(false, Some(4))
+        .expect("begin policy write 3 before sync");
+    let policy_ticket_3 = policy_runner_3.ticket().clone();
+
+    ws.sync_now().expect("sync pulls newer revision 6");
+
+    assert!(!ws.finish_set_ai_global_enabled(
+        &policy_ticket_3,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 5,
+            updated_at: 500,
+        }))
+    ));
+    assert!(!ws.config_state().is_updating_ai_policy);
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(6));
+    assert_eq!(
+        ws.get_cached_ai_global_enabled()
+            .expect("cached policy stays at rev 6")
+            .revision,
+        Some(6)
+    );
+
+    let policy_runner_4 = ws
+        .begin_set_ai_global_enabled(false, Some(6))
+        .expect("begin policy write 4");
+    let policy_ticket_4 = policy_runner_4.ticket().clone();
+    let other_cfg_runner = ws
+        .begin_put_remote_config("theme.active", "\"nord\"", None)
+        .expect("begin unrelated config write");
+    let other_cfg_ticket = other_cfg_runner.ticket().clone();
+
+    assert!(ws.finish_put_remote_config(
+        &other_cfg_ticket,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("nord"),
+            revision: 1,
+            updated_at: 650,
+        }))
+    ));
+    assert!(ws.finish_set_ai_global_enabled(
+        &policy_ticket_4,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 7,
+            updated_at: 700,
+        }))
+    ));
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(7));
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("unrelated config saved")
+            .map(|e| e.value),
+        Some(json!("nord"))
     );
 }

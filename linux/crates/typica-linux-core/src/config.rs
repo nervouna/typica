@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -102,6 +103,7 @@ pub struct ConfigLoadTicket {
 pub struct ConfigSaveTicket {
     pub epoch: u64,
     pub generation: u64,
+    pub ai_global_write_generation: Option<u64>,
     pub sync_config_generation: u64,
     pub endpoint: Option<String>,
     pub key: String,
@@ -122,6 +124,7 @@ pub struct AiGlobalPolicyLoadTicket {
 pub struct AiGlobalPolicyUpdateTicket {
     pub epoch: u64,
     pub generation: u64,
+    pub ai_global_write_generation: u64,
     pub sync_config_generation: u64,
     pub endpoint: Option<String>,
     pub enabled: bool,
@@ -284,6 +287,7 @@ pub struct WorkspaceConfigState {
     pub cached_configs: Vec<ConfigEntry>,
     pub is_loading_config: bool,
     pub is_saving_config: bool,
+    pub saving_config_key: Option<String>,
     pub config_is_cached_fallback: bool,
     pub config_message: Option<String>,
     pub config_error: Option<String>,
@@ -295,6 +299,8 @@ pub struct WorkspaceConfigState {
     config_read_generation: u64,
     config_write_generation: u64,
     config_mutation_epoch: u64,
+    ai_global_write_generation: u64,
+    applied_revisions: BTreeMap<String, u64>,
     active_endpoint: Option<String>,
     active_sync_config_generation: u64,
 }
@@ -313,6 +319,7 @@ impl Default for WorkspaceConfigState {
             cached_configs: Vec::new(),
             is_loading_config: false,
             is_saving_config: false,
+            saving_config_key: None,
             config_is_cached_fallback: false,
             config_message: None,
             config_error: None,
@@ -324,6 +331,8 @@ impl Default for WorkspaceConfigState {
             config_read_generation: 0,
             config_write_generation: 0,
             config_mutation_epoch: 0,
+            ai_global_write_generation: 0,
+            applied_revisions: BTreeMap::new(),
             active_endpoint: None,
             active_sync_config_generation: 0,
         }
@@ -357,6 +366,8 @@ impl WorkspaceConfigState {
         self.config_read_generation = self.config_read_generation.saturating_add(1);
         self.config_write_generation = self.config_write_generation.saturating_add(1);
         self.config_mutation_epoch = self.config_mutation_epoch.saturating_add(1);
+        self.ai_global_write_generation = self.ai_global_write_generation.saturating_add(1);
+        self.applied_revisions.clear();
         self.active_endpoint = None;
         self.active_sync_config_generation = 0;
         self.ai_global_policy = AiGlobalPolicy::from_config_entry(None);
@@ -370,10 +381,36 @@ impl WorkspaceConfigState {
         self.cached_configs.clear();
         self.is_loading_config = false;
         self.is_saving_config = false;
+        self.saving_config_key = None;
         self.config_is_cached_fallback = false;
         self.config_message = None;
         self.config_error = None;
         self.config_conflict = None;
+    }
+
+    pub(crate) fn is_saving_ai_policy_config(&self) -> bool {
+        self.is_saving_config && self.saving_config_key.as_deref() == Some(AI_GLOBAL_ENABLED_KEY)
+    }
+
+    pub(crate) fn is_ai_global_write_current(&self, ticket_gen: Option<u64>) -> bool {
+        match ticket_gen {
+            Some(generation) => generation == self.ai_global_write_generation,
+            None => true,
+        }
+    }
+
+    pub(crate) fn record_applied_revision(&mut self, key: &str, revision: u64) {
+        let entry = self.applied_revisions.entry(key.to_string()).or_insert(0);
+        if revision > *entry {
+            *entry = revision;
+        }
+    }
+
+    pub(crate) fn is_stale_revision(&self, key: &str, revision: u64) -> bool {
+        self.applied_revisions
+            .get(key)
+            .copied()
+            .is_some_and(|applied| revision < applied)
     }
 
     pub(crate) fn bump_config_mutation_epoch(&mut self, key: &str) {
@@ -394,7 +431,22 @@ impl WorkspaceConfigState {
         sync_configured: bool,
     ) -> Result<(), LinuxCoreError> {
         self.cached_configs = storage.list_configs(None)?;
-        if !self.is_updating_ai_policy {
+        if sync_configured {
+            let synced_revs: Vec<(String, u64)> = self
+                .cached_configs
+                .iter()
+                .filter(|entry| {
+                    !storage
+                        .has_pending_config_outbox(&entry.key)
+                        .unwrap_or(false)
+                })
+                .map(|entry| (entry.key.clone(), entry.revision))
+                .collect();
+            for (key, revision) in synced_revs {
+                self.record_applied_revision(&key, revision);
+            }
+        }
+        if !self.is_updating_ai_policy && !self.is_saving_ai_policy_config() {
             let entry = storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
             let policy = AiGlobalPolicy::from_config_entry(entry.as_ref());
             let has_pending = storage.has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)?;
@@ -414,7 +466,7 @@ impl WorkspaceConfigState {
         self.sync_endpoint(endpoint.clone(), sync_config_generation);
         self.config_read_generation = self.config_read_generation.saturating_add(1);
         self.is_loading_config = true;
-        if !self.is_saving_config {
+        if !self.is_saving_config && !(key == AI_GLOBAL_ENABLED_KEY && self.is_updating_ai_policy) {
             self.config_error = None;
             self.config_conflict = None;
             self.config_message = None;
@@ -439,8 +491,15 @@ impl WorkspaceConfigState {
     ) -> ConfigSaveTicket {
         self.sync_endpoint(endpoint.clone(), sync_config_generation);
         self.config_write_generation = self.config_write_generation.saturating_add(1);
+        let ai_global_write_generation = if key == AI_GLOBAL_ENABLED_KEY {
+            self.ai_global_write_generation = self.ai_global_write_generation.saturating_add(1);
+            Some(self.ai_global_write_generation)
+        } else {
+            None
+        };
         self.bump_config_mutation_epoch(key);
         self.is_saving_config = true;
+        self.saving_config_key = Some(key.to_string());
         self.config_error = None;
         self.config_conflict = None;
         self.config_message = None;
@@ -452,6 +511,7 @@ impl WorkspaceConfigState {
         ConfigSaveTicket {
             epoch: self.state_epoch,
             generation: self.config_write_generation,
+            ai_global_write_generation,
             sync_config_generation,
             endpoint,
             key: key.to_string(),
@@ -468,7 +528,7 @@ impl WorkspaceConfigState {
         self.sync_endpoint(endpoint.clone(), sync_config_generation);
         self.policy_read_generation = self.policy_read_generation.saturating_add(1);
         self.is_loading_ai_policy = true;
-        if !self.is_updating_ai_policy {
+        if !self.is_updating_ai_policy && !self.is_saving_ai_policy_config() {
             self.ai_policy_error = None;
             self.ai_policy_conflict = None;
             self.ai_policy_message = None;
@@ -491,6 +551,7 @@ impl WorkspaceConfigState {
     ) -> AiGlobalPolicyUpdateTicket {
         self.sync_endpoint(endpoint.clone(), sync_config_generation);
         self.policy_write_generation = self.policy_write_generation.saturating_add(1);
+        self.ai_global_write_generation = self.ai_global_write_generation.saturating_add(1);
         self.policy_mutation_epoch = self.policy_mutation_epoch.saturating_add(1);
         self.config_mutation_epoch = self.config_mutation_epoch.saturating_add(1);
         self.is_updating_ai_policy = true;
@@ -500,6 +561,7 @@ impl WorkspaceConfigState {
         AiGlobalPolicyUpdateTicket {
             epoch: self.state_epoch,
             generation: self.policy_write_generation,
+            ai_global_write_generation: self.ai_global_write_generation,
             sync_config_generation,
             endpoint,
             enabled,
@@ -576,7 +638,10 @@ impl WorkspaceConfigState {
             return false;
         }
         self.is_loading_config = false;
-        if ticket.mutation_epoch != self.config_mutation_epoch || self.is_saving_config {
+        if ticket.mutation_epoch != self.config_mutation_epoch
+            || self.is_saving_config
+            || (ticket.key == AI_GLOBAL_ENABLED_KEY && self.is_updating_ai_policy)
+        {
             return false;
         }
         match result {
@@ -585,6 +650,11 @@ impl WorkspaceConfigState {
                     .has_pending_config_outbox(&ticket.key)
                     .unwrap_or(false);
                 if !pending {
+                    if let Some(entry) = &entry_opt
+                        && self.is_stale_revision(&entry.key, entry.revision)
+                    {
+                        return false;
+                    }
                     let persist_res = match &entry_opt {
                         Some(entry) => storage.upsert_config_from_sync(entry),
                         None => storage.delete_config(&ticket.key).map(|_| ()),
@@ -592,6 +662,9 @@ impl WorkspaceConfigState {
                     if let Err(err) = persist_res {
                         self.config_error = Some(sanitize_error(&err.to_string(), bearer_token));
                         return true;
+                    }
+                    if let Some(entry) = &entry_opt {
+                        self.record_applied_revision(&entry.key, entry.revision);
                     }
                 }
                 let final_entry = if pending {
@@ -654,7 +727,10 @@ impl WorkspaceConfigState {
             return false;
         }
         self.is_loading_ai_policy = false;
-        if ticket.mutation_epoch != self.policy_mutation_epoch || self.is_updating_ai_policy {
+        if ticket.mutation_epoch != self.policy_mutation_epoch
+            || self.is_updating_ai_policy
+            || self.is_saving_ai_policy_config()
+        {
             return false;
         }
         match result {
@@ -663,6 +739,11 @@ impl WorkspaceConfigState {
                     .has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)
                     .unwrap_or(false);
                 if !pending {
+                    if let Some(entry) = &entry_opt
+                        && self.is_stale_revision(&entry.key, entry.revision)
+                    {
+                        return false;
+                    }
                     let persist_res = match &entry_opt {
                         Some(entry) => storage.upsert_config_from_sync(entry),
                         None => storage.delete_config(AI_GLOBAL_ENABLED_KEY).map(|_| ()),
@@ -670,6 +751,9 @@ impl WorkspaceConfigState {
                     if let Err(err) = persist_res {
                         self.ai_policy_error = Some(sanitize_error(&err.to_string(), bearer_token));
                         return true;
+                    }
+                    if let Some(entry) = &entry_opt {
+                        self.record_applied_revision(&entry.key, entry.revision);
                     }
                 }
                 let effective_entry = if pending {
@@ -721,12 +805,21 @@ impl WorkspaceConfigState {
         entry: &ConfigEntry,
         storage: &Arc<Storage>,
         bearer_token: Option<&str>,
-    ) -> Result<(), LinuxCoreError> {
+    ) -> Result<bool, LinuxCoreError> {
+        if self.is_stale_revision(&entry.key, entry.revision) {
+            let sync_configured = self.active_endpoint.is_some();
+            let _ = self.reload_cached_from_storage(storage, sync_configured);
+            return Ok(false);
+        }
         if let Err(err) = storage.upsert_config_from_sync(entry) {
             let msg = sanitize_error(&err.to_string(), bearer_token);
-            self.config_error = Some(msg);
+            self.config_error = Some(msg.clone());
+            if entry.key == AI_GLOBAL_ENABLED_KEY {
+                self.ai_policy_error = Some(msg);
+            }
             return Err(err.into());
         }
+        self.record_applied_revision(&entry.key, entry.revision);
         self.inspected_config = Some(entry.clone());
         self.config_is_cached_fallback = false;
         self.config_conflict = None;
@@ -746,7 +839,7 @@ impl WorkspaceConfigState {
                 "Global AI indexing disabled by workspace policy.".to_string()
             });
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn apply_config_conflict(
@@ -757,15 +850,19 @@ impl WorkspaceConfigState {
     ) {
         let key = input.key.as_str();
         let pending = storage.has_pending_config_outbox(key).unwrap_or(false);
-        if !pending && let Some(ref latest) = input.latest_entry {
-            let _ = storage.upsert_config_from_sync(latest);
+        let latest_non_stale = input
+            .latest_entry
+            .filter(|latest| !self.is_stale_revision(&latest.key, latest.revision));
+        if !pending
+            && let Some(ref latest) = latest_non_stale
+            && storage.upsert_config_from_sync(latest).is_ok()
+        {
+            self.record_applied_revision(&latest.key, latest.revision);
         }
         if let Ok(list) = storage.list_configs(None) {
             self.cached_configs = list;
         }
-        let refreshed_entry = input
-            .latest_entry
-            .or_else(|| storage.get_config(key).ok().flatten());
+        let refreshed_entry = latest_non_stale.or_else(|| storage.get_config(key).ok().flatten());
         let resolved_rev = input
             .current_revision
             .or_else(|| refreshed_entry.as_ref().map(|e| e.revision));

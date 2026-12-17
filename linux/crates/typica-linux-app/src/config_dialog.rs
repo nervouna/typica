@@ -6,10 +6,10 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_linux_core::{
-    AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket, AiGlobalPolicyUpdateRunner,
-    AiGlobalPolicyUpdateTicket, ConfigConflictNotice, ConfigEntry, ConfigFetchExecution,
-    ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution, ConfigSaveRunner, ConfigSaveTicket,
-    LinuxCoreError, validate_config_base_revision_input,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket,
+    AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket, ConfigConflictNotice, ConfigEntry,
+    ConfigFetchExecution, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution,
+    ConfigSaveRunner, ConfigSaveTicket, LinuxCoreError, validate_config_base_revision_input,
 };
 
 type RefreshUiCallback = Rc<dyn Fn()>;
@@ -44,6 +44,7 @@ pub struct WorkspaceConfigDialogSnapshot {
     pub cached_configs: Vec<ConfigEntry>,
     pub is_loading_config: bool,
     pub is_saving_config: bool,
+    pub saving_config_key: Option<String>,
     pub config_is_cached_fallback: bool,
     pub config_message: Option<String>,
     pub config_error: Option<String>,
@@ -96,14 +97,27 @@ pub(crate) fn validate_base_revision_input(raw: &str) -> Result<Option<u64>, Str
     validate_config_base_revision_input(raw).map_err(|e| e.to_string())
 }
 
+pub(crate) fn can_toggle_ai_policy(snap: &WorkspaceConfigDialogSnapshot) -> bool {
+    let saving_ai_policy_key =
+        snap.is_saving_config && snap.saving_config_key.as_deref() == Some(AI_GLOBAL_ENABLED_KEY);
+    !snap.is_app_locked
+        && !snap.is_loading_ai_policy
+        && !snap.is_updating_ai_policy
+        && !saving_ai_policy_key
+}
+
 pub(crate) fn can_fetch_remote_config(
     snap: &WorkspaceConfigDialogSnapshot,
     key_input: &str,
 ) -> bool {
+    let trimmed = key_input.trim();
+    let policy_conflict = trimmed == AI_GLOBAL_ENABLED_KEY
+        && (snap.is_loading_ai_policy || snap.is_updating_ai_policy);
     !snap.is_app_locked
         && !snap.is_loading_config
         && !snap.is_saving_config
-        && !key_input.trim().is_empty()
+        && !trimmed.is_empty()
+        && !policy_conflict
 }
 
 pub(crate) fn can_save_remote_config(
@@ -112,11 +126,15 @@ pub(crate) fn can_save_remote_config(
     value_input: &str,
     base_revision_input: &str,
 ) -> bool {
+    let trimmed = key_input.trim();
+    let policy_conflict = trimmed == AI_GLOBAL_ENABLED_KEY
+        && (snap.is_loading_ai_policy || snap.is_updating_ai_policy);
     !snap.is_app_locked
         && !snap.is_loading_config
         && !snap.is_saving_config
-        && !key_input.trim().is_empty()
+        && !trimmed.is_empty()
         && !value_input.trim().is_empty()
+        && !policy_conflict
         && validate_base_revision_input(base_revision_input).is_ok()
 }
 
@@ -453,12 +471,11 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
             let snap = ctx_ref.borrow().snapshot_config();
             sync_flag.set(true);
 
-            let policy_busy = snap.is_loading_ai_policy || snap.is_updating_ai_policy;
             if ai_toggle_row.is_active() != snap.ai_global_policy.enabled {
                 ai_toggle_row.set_active(snap.ai_global_policy.enabled);
             }
-            ai_toggle_row.set_sensitive(!snap.is_app_locked && !policy_busy);
-            refresh_all_btn.set_sensitive(!snap.is_app_locked && !snap.is_loading_ai_policy);
+            ai_toggle_row.set_sensitive(can_toggle_ai_policy(&snap));
+            refresh_all_btn.set_sensitive(can_toggle_ai_policy(&snap));
             refresh_all_btn.set_label(if snap.is_loading_ai_policy {
                 "Refreshing..."
             } else {
@@ -604,6 +621,11 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
             if sync_flag.get() {
                 return;
             }
+            let snap = ctx_ref.borrow().snapshot_config();
+            if !can_toggle_ai_policy(&snap) {
+                invoke_refresh_ui(&refresh_weak);
+                return;
+            }
             let enabled = row.is_active();
             let runner_res = ctx_ref
                 .borrow_mut()
@@ -686,6 +708,11 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
         let val_row = cfg_val_row.clone();
         let rev_row = cfg_rev_row.clone();
         cfg_save_btn.connect_clicked(move |_| {
+            let snap = ctx_ref.borrow().snapshot_config();
+            if !can_save_remote_config(&snap, &key_row.text(), &val_row.text(), &rev_row.text()) {
+                invoke_refresh_ui(&refresh_weak);
+                return;
+            }
             let Ok(base_rev) = validate_base_revision_input(&rev_row.text()) else {
                 invoke_refresh_ui(&refresh_weak);
                 return;
@@ -801,7 +828,6 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
 mod tests {
     use super::*;
     use serde_json::json;
-    use typica_linux_core::AI_GLOBAL_ENABLED_KEY;
 
     fn sample_snapshot() -> WorkspaceConfigDialogSnapshot {
         WorkspaceConfigDialogSnapshot {
@@ -818,6 +844,7 @@ mod tests {
             cached_configs: Vec::new(),
             is_loading_config: false,
             is_saving_config: false,
+            saving_config_key: None,
             config_is_cached_fallback: false,
             config_message: None,
             config_error: None,
@@ -865,6 +892,32 @@ mod tests {
         assert!(!can_fetch_remote_config(&snap, "theme.active"));
 
         snap.is_saving_config = false;
+        snap.saving_config_key = None;
+        snap.is_updating_ai_policy = true;
+        assert!(!can_toggle_ai_policy(&snap));
+        assert!(!can_save_remote_config(
+            &snap,
+            AI_GLOBAL_ENABLED_KEY,
+            "false",
+            ""
+        ));
+        assert!(!can_fetch_remote_config(&snap, AI_GLOBAL_ENABLED_KEY));
+        assert!(can_save_remote_config(
+            &snap,
+            "theme.active",
+            "\"dark\"",
+            ""
+        ));
+
+        snap.is_updating_ai_policy = false;
+        snap.is_saving_config = true;
+        snap.saving_config_key = Some(AI_GLOBAL_ENABLED_KEY.to_string());
+        assert!(!can_toggle_ai_policy(&snap));
+        snap.saving_config_key = Some("theme.active".to_string());
+        assert!(can_toggle_ai_policy(&snap));
+
+        snap.is_saving_config = false;
+        snap.saving_config_key = None;
         snap.is_app_locked = true;
         assert!(!can_save_remote_config(
             &snap,

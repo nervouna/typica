@@ -276,6 +276,7 @@ impl WorkspaceConfigUiContext for AppContext {
             cached_configs: cfg.cached_configs.clone(),
             is_loading_config: cfg.is_loading_config,
             is_saving_config: cfg.is_saving_config,
+            saving_config_key: cfg.saving_config_key.clone(),
             config_is_cached_fallback: cfg.config_is_cached_fallback,
             config_message: cfg.config_message.clone(),
             config_error: cfg.config_error.clone(),
