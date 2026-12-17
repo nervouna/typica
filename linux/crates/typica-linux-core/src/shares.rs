@@ -1,0 +1,798 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use url::Url;
+use zeroize::Zeroize;
+
+use crate::auth::EndpointValidator;
+use crate::error::LinuxCoreError;
+
+const MAX_SHARE_EXPIRY_SECONDS: u64 = 315_360_000;
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn redact_token(raw: &str, token: &str) -> String {
+    let trimmed = token.trim();
+    let mut out = if !token.is_empty() {
+        raw.replace(token, "[REDACTED]")
+    } else {
+        raw.to_string()
+    };
+    if !trimmed.is_empty() && trimmed != token {
+        out = out.replace(trimmed, "[REDACTED]");
+    }
+    out
+}
+
+pub fn is_valid_share_slug(slug: &str) -> bool {
+    let len = slug.len();
+    (4..=64).contains(&len)
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn resolve_share_url(
+    endpoint: &str,
+    share_url: &str,
+    slug: &str,
+) -> Result<String, LinuxCoreError> {
+    let normalized_endpoint = EndpointValidator::normalize(endpoint)?;
+    let trimmed_share_url = share_url.trim();
+    if trimmed_share_url.len() >= 7
+        && (trimmed_share_url[..7].eq_ignore_ascii_case("http://")
+            || (trimmed_share_url.len() >= 8
+                && trimmed_share_url[..8].eq_ignore_ascii_case("https://")))
+    {
+        return EndpointValidator::normalize(trimmed_share_url);
+    }
+
+    let mut base = Url::parse(&normalized_endpoint)
+        .map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+
+    if !trimmed_share_url.is_empty() {
+        let rel = if trimmed_share_url.starts_with('/') {
+            trimmed_share_url.to_string()
+        } else {
+            format!("/{trimmed_share_url}")
+        };
+        let joined = base
+            .join(&rel)
+            .map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+        return Ok(joined.to_string().trim_end_matches('/').to_string());
+    }
+
+    let trimmed_slug = slug.trim();
+    if trimmed_slug.is_empty() {
+        return Err(LinuxCoreError::InvalidInput(
+            "share slug must not be empty".to_string(),
+        ));
+    }
+    base.set_path("");
+    base.set_query(None);
+    base.set_fragment(None);
+    {
+        let mut segments = base
+            .path_segments_mut()
+            .map_err(|_| LinuxCoreError::InvalidInput("invalid share endpoint URL".to_string()))?;
+        segments.clear();
+        segments.push("s");
+        segments.push(trimmed_slug);
+    }
+    Ok(base.to_string())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareExpiryPreset {
+    #[default]
+    Never,
+    OneHour,
+    TwentyFourHours,
+    SevenDays,
+    ThirtyDays,
+}
+
+impl ShareExpiryPreset {
+    pub fn display_title(self) -> &'static str {
+        match self {
+            Self::Never => "Never",
+            Self::OneHour => "1 Hour",
+            Self::TwentyFourHours => "24 Hours",
+            Self::SevenDays => "7 Days",
+            Self::ThirtyDays => "30 Days",
+        }
+    }
+
+    pub fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Never => None,
+            Self::OneHour => Some(3_600),
+            Self::TwentyFourHours => Some(86_400),
+            Self::SevenDays => Some(604_800),
+            Self::ThirtyDays => Some(2_592_000),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicShareRecord {
+    pub slug: String,
+    pub item_id: String,
+    pub has_password: bool,
+    pub expires_at: Option<i64>,
+    pub allow_download: bool,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+    pub share_url: String,
+}
+
+impl PublicShareRecord {
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+
+    pub fn is_expired_at(&self, now_ms: i64) -> bool {
+        self.expires_at.is_some_and(|exp| exp <= now_ms)
+    }
+
+    pub fn is_active_at(&self, now_ms: i64) -> bool {
+        !self.is_revoked() && !self.is_expired_at(now_ms)
+    }
+
+    pub fn resolved_url(&self, endpoint: &str) -> Result<String, LinuxCoreError> {
+        resolve_share_url(endpoint, &self.share_url, &self.slug)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePublicShareRequest {
+    pub item_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    pub allow_download: bool,
+}
+
+impl CreatePublicShareRequest {
+    pub fn new(item_id: impl Into<String>) -> Self {
+        Self {
+            item_id: item_id.into(),
+            slug: None,
+            password: None,
+            expires_in_seconds: None,
+            expires_at: None,
+            allow_download: true,
+        }
+    }
+
+    pub fn normalized(&self) -> Result<Self, LinuxCoreError> {
+        let item_id = self.item_id.trim().to_string();
+        if item_id.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "Select an item before creating a share link.".to_string(),
+            ));
+        }
+
+        let slug = self
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref s) = slug
+            && !is_valid_share_slug(s)
+        {
+            return Err(LinuxCoreError::InvalidInput(
+                "Custom slug must be 4-64 characters using letters, numbers, '-' or '_'."
+                    .to_string(),
+            ));
+        }
+
+        if self.expires_in_seconds.is_some() && self.expires_at.is_some() {
+            return Err(LinuxCoreError::InvalidInput(
+                "Provide either a relative expiry duration or an explicit expiry timestamp."
+                    .to_string(),
+            ));
+        }
+        if let Some(seconds) = self.expires_in_seconds
+            && !(1..=MAX_SHARE_EXPIRY_SECONDS).contains(&seconds)
+        {
+            return Err(LinuxCoreError::InvalidInput(
+                "Expiry duration must be between 1 second and 10 years.".to_string(),
+            ));
+        }
+
+        let password = self.password.as_ref().filter(|p| !p.is_empty()).cloned();
+
+        Ok(Self {
+            item_id,
+            slug,
+            password,
+            expires_in_seconds: self.expires_in_seconds,
+            expires_at: self.expires_at,
+            allow_download: self.allow_download,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicShareListResponse {
+    pub shares: Vec<PublicShareRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokePublicShareResponse {
+    pub ok: bool,
+    pub slug: String,
+    pub revoked_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareErrorBody {
+    error: Option<String>,
+    message: Option<String>,
+}
+
+pub struct ShareLoadTicket {
+    pub item_id: String,
+    pub epoch: u64,
+    pub generation: u64,
+    pub(crate) endpoint: String,
+    pub(crate) token: String,
+}
+
+impl fmt::Debug for ShareLoadTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareLoadTicket")
+            .field("item_id", &self.item_id)
+            .field("epoch", &self.epoch)
+            .field("generation", &self.generation)
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ShareLoadTicket {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+pub struct ShareCreateTicket {
+    pub item_id: String,
+    pub epoch: u64,
+    pub generation: u64,
+    pub request: CreatePublicShareRequest,
+    pub(crate) endpoint: String,
+    pub(crate) token: String,
+}
+
+impl fmt::Debug for ShareCreateTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareCreateTicket")
+            .field("item_id", &self.item_id)
+            .field("epoch", &self.epoch)
+            .field("generation", &self.generation)
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ShareCreateTicket {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+pub struct ShareRevokeTicket {
+    pub item_id: Option<String>,
+    pub epoch: u64,
+    pub slug: String,
+    pub generation: u64,
+    pub(crate) endpoint: String,
+    pub(crate) token: String,
+}
+
+impl fmt::Debug for ShareRevokeTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShareRevokeTicket")
+            .field("item_id", &self.item_id)
+            .field("epoch", &self.epoch)
+            .field("slug", &self.slug)
+            .field("generation", &self.generation)
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ShareRevokeTicket {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+pub struct ShareHttpClient {
+    http: reqwest::Client,
+}
+
+impl Default for ShareHttpClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShareHttpClient {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { http }
+    }
+
+    pub async fn list_shares(
+        &self,
+        endpoint: &str,
+        token: &str,
+        item_id: Option<&str>,
+    ) -> Result<Vec<PublicShareRecord>, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let mut url = Url::parse(&format!("{base}/v1/shares"))
+            .map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+        if let Some(id) = item_id.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("item_id", id);
+        }
+        let resp: PublicShareListResponse = self
+            .send_json::<(), PublicShareListResponse>(Method::GET, url.as_str(), token, None)
+            .await?;
+        Ok(resp.shares)
+    }
+
+    pub async fn create_share(
+        &self,
+        endpoint: &str,
+        token: &str,
+        request: &CreatePublicShareRequest,
+    ) -> Result<PublicShareRecord, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let payload = request.normalized()?;
+        let url = format!("{base}/v1/shares");
+        self.send_json(Method::POST, &url, token, Some(&payload))
+            .await
+    }
+
+    pub async fn revoke_share(
+        &self,
+        endpoint: &str,
+        token: &str,
+        slug: &str,
+    ) -> Result<RevokePublicShareResponse, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed = slug.trim();
+        if trimmed.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "Share slug must not be empty.".to_string(),
+            ));
+        }
+        let mut url = Url::parse(&format!("{base}/v1/shares"))
+            .map_err(|e| LinuxCoreError::InvalidInput(e.to_string()))?;
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .map_err(|_| LinuxCoreError::InvalidInput("invalid endpoint URL".to_string()))?;
+            segments.push(trimmed);
+        }
+        self.send_json::<(), RevokePublicShareResponse>(Method::DELETE, url.as_str(), token, None)
+            .await
+    }
+
+    pub async fn execute_load(
+        &self,
+        ticket: &ShareLoadTicket,
+    ) -> Result<Vec<PublicShareRecord>, LinuxCoreError> {
+        self.list_shares(&ticket.endpoint, &ticket.token, Some(&ticket.item_id))
+            .await
+    }
+
+    pub async fn execute_create(
+        &self,
+        ticket: &ShareCreateTicket,
+    ) -> Result<PublicShareRecord, LinuxCoreError> {
+        self.create_share(&ticket.endpoint, &ticket.token, &ticket.request)
+            .await
+    }
+
+    pub async fn execute_revoke(
+        &self,
+        ticket: &ShareRevokeTicket,
+    ) -> Result<RevokePublicShareResponse, LinuxCoreError> {
+        self.revoke_share(&ticket.endpoint, &ticket.token, &ticket.slug)
+            .await
+    }
+
+    async fn send_json<B: Serialize + ?Sized, T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        url: &str,
+        token: &str,
+        body: Option<&B>,
+    ) -> Result<T, LinuxCoreError> {
+        let mut req = self
+            .http
+            .request(method, url)
+            .header("Accept", "application/json");
+        let trimmed_token = token.trim();
+        if !trimmed_token.is_empty() {
+            req = req.bearer_auth(trimmed_token);
+        }
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        let resp = req.send().await.map_err(|e| {
+            LinuxCoreError::Network(redact_token(&e.without_url().to_string(), token))
+        })?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| {
+            LinuxCoreError::Network(redact_token(&e.without_url().to_string(), token))
+        })?;
+        if !status.is_success() {
+            let parsed_msg = serde_json::from_str::<ShareErrorBody>(&text)
+                .ok()
+                .and_then(|b| {
+                    b.message
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| b.error.filter(|s| !s.trim().is_empty()))
+                });
+            let fallback = {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    format!("HTTP {}", status.as_u16())
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let message = redact_token(&parsed_msg.unwrap_or(fallback), token);
+            return Err(LinuxCoreError::Http {
+                status: status.as_u16(),
+                message,
+            });
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| LinuxCoreError::Network(redact_token(&e.to_string(), token)))
+    }
+}
+
+pub async fn list_shares(
+    endpoint: &str,
+    token: &str,
+    item_id: Option<&str>,
+) -> Result<Vec<PublicShareRecord>, LinuxCoreError> {
+    ShareHttpClient::new()
+        .list_shares(endpoint, token, item_id)
+        .await
+}
+
+pub async fn create_share(
+    endpoint: &str,
+    token: &str,
+    request: &CreatePublicShareRequest,
+) -> Result<PublicShareRecord, LinuxCoreError> {
+    ShareHttpClient::new()
+        .create_share(endpoint, token, request)
+        .await
+}
+
+pub async fn revoke_share(
+    endpoint: &str,
+    token: &str,
+    slug: &str,
+) -> Result<RevokePublicShareResponse, LinuxCoreError> {
+    ShareHttpClient::new()
+        .revoke_share(endpoint, token, slug)
+        .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicShareState {
+    pub active_item_id: Option<String>,
+    pub is_vault_blocked: bool,
+    pub active_shares: Vec<PublicShareRecord>,
+    pub is_loading: bool,
+    pub is_submitting: bool,
+    pub revoking_slugs: BTreeSet<String>,
+    pub custom_slug: String,
+    pub password: String,
+    pub expiry_preset: ShareExpiryPreset,
+    pub allow_download: bool,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+    pub last_copied_share_url: Option<String>,
+    item_epoch: u64,
+    load_generation: u64,
+    submit_generation: u64,
+    revoke_generations_by_slug: HashMap<String, u64>,
+}
+
+impl Default for PublicShareState {
+    fn default() -> Self {
+        Self {
+            active_item_id: None,
+            is_vault_blocked: false,
+            active_shares: Vec::new(),
+            is_loading: false,
+            is_submitting: false,
+            revoking_slugs: BTreeSet::new(),
+            custom_slug: String::new(),
+            password: String::new(),
+            expiry_preset: ShareExpiryPreset::Never,
+            allow_download: true,
+            status_message: None,
+            error_message: None,
+            last_copied_share_url: None,
+            item_epoch: 0,
+            load_generation: 0,
+            submit_generation: 0,
+            revoke_generations_by_slug: HashMap::new(),
+        }
+    }
+}
+
+impl PublicShareState {
+    pub fn is_revoking_slug(&self) -> Option<&str> {
+        self.revoking_slugs.iter().next().map(String::as_str)
+    }
+
+    pub fn reset_for_item_change(&mut self) {
+        self.item_epoch = self.item_epoch.wrapping_add(1);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.submit_generation = self.submit_generation.wrapping_add(1);
+        self.revoke_generations_by_slug.clear();
+        self.active_item_id = None;
+        self.is_vault_blocked = false;
+        self.active_shares.clear();
+        self.is_loading = false;
+        self.is_submitting = false;
+        self.revoking_slugs.clear();
+        self.status_message = None;
+        self.error_message = None;
+        self.last_copied_share_url = None;
+        self.custom_slug.clear();
+        self.password.clear();
+        self.expiry_preset = ShareExpiryPreset::Never;
+        self.allow_download = true;
+    }
+
+    pub fn prepare_active_item_context(&mut self, item_id: &str, preserve_draft_inputs: bool) {
+        if self.active_item_id.as_deref() != Some(item_id) {
+            if self.active_item_id.is_some() {
+                self.item_epoch = self.item_epoch.wrapping_add(1);
+                self.load_generation = self.load_generation.wrapping_add(1);
+                self.submit_generation = self.submit_generation.wrapping_add(1);
+                self.revoke_generations_by_slug.clear();
+                self.is_vault_blocked = false;
+                self.active_shares.clear();
+                self.is_loading = false;
+                self.is_submitting = false;
+                self.revoking_slugs.clear();
+                self.status_message = None;
+                self.error_message = None;
+                self.last_copied_share_url = None;
+                if !preserve_draft_inputs {
+                    self.custom_slug.clear();
+                    self.password.clear();
+                    self.expiry_preset = ShareExpiryPreset::Never;
+                    self.allow_download = true;
+                }
+            }
+            self.active_item_id = Some(item_id.to_string());
+        }
+    }
+
+    pub fn invalidate_load(&mut self) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_loading = false;
+    }
+
+    pub fn build_request_from_inputs(&self, item_id: &str) -> CreatePublicShareRequest {
+        let trimmed_slug = self.custom_slug.trim();
+        CreatePublicShareRequest {
+            item_id: item_id.trim().to_string(),
+            slug: (!trimmed_slug.is_empty()).then(|| trimmed_slug.to_string()),
+            password: (!self.password.is_empty()).then(|| self.password.clone()),
+            expires_in_seconds: self.expiry_preset.seconds(),
+            expires_at: None,
+            allow_download: self.allow_download,
+        }
+    }
+
+    pub(crate) fn block_vault_item(&mut self, item_id: &str) {
+        self.prepare_active_item_context(item_id, false);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_vault_blocked = true;
+        self.active_shares.clear();
+        self.is_loading = false;
+        self.is_submitting = false;
+        self.error_message = Some(LinuxCoreError::VaultItemNotShareable.to_string());
+    }
+
+    pub(crate) fn begin_load(
+        &mut self,
+        item_id: &str,
+        endpoint: String,
+        token: String,
+    ) -> ShareLoadTicket {
+        self.prepare_active_item_context(item_id, false);
+        self.is_vault_blocked = false;
+        self.error_message = None;
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_loading = true;
+        ShareLoadTicket {
+            item_id: item_id.to_string(),
+            epoch: self.item_epoch,
+            generation: self.load_generation,
+            endpoint,
+            token,
+        }
+    }
+
+    pub(crate) fn finish_load(
+        &mut self,
+        ticket: ShareLoadTicket,
+        result: Result<Vec<PublicShareRecord>, LinuxCoreError>,
+    ) -> bool {
+        if self.active_item_id.as_deref() != Some(ticket.item_id.as_str())
+            || self.item_epoch != ticket.epoch
+            || self.load_generation != ticket.generation
+        {
+            return false;
+        }
+        self.is_loading = false;
+        match result {
+            Ok(shares) => {
+                let now = current_epoch_ms();
+                self.active_shares = shares.into_iter().filter(|s| s.is_active_at(now)).collect();
+                self.error_message = None;
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err.to_string());
+                true
+            }
+        }
+    }
+
+    pub(crate) fn begin_create(
+        &mut self,
+        item_id: &str,
+        request: CreatePublicShareRequest,
+        endpoint: String,
+        token: String,
+    ) -> ShareCreateTicket {
+        self.prepare_active_item_context(item_id, true);
+        self.is_vault_blocked = false;
+        self.status_message = None;
+        self.error_message = None;
+        self.submit_generation = self.submit_generation.wrapping_add(1);
+        self.is_submitting = true;
+        ShareCreateTicket {
+            item_id: item_id.to_string(),
+            epoch: self.item_epoch,
+            generation: self.submit_generation,
+            request,
+            endpoint,
+            token,
+        }
+    }
+
+    pub(crate) fn finish_create(
+        &mut self,
+        ticket: ShareCreateTicket,
+        result: Result<PublicShareRecord, LinuxCoreError>,
+    ) -> Option<PublicShareRecord> {
+        if self.active_item_id.as_deref() != Some(ticket.item_id.as_str())
+            || self.item_epoch != ticket.epoch
+            || self.submit_generation != ticket.generation
+        {
+            return None;
+        }
+        self.is_submitting = false;
+        match result {
+            Ok(created) => {
+                self.invalidate_load();
+                self.active_shares.retain(|s| s.slug != created.slug);
+                self.active_shares.insert(0, created.clone());
+                self.custom_slug.clear();
+                self.password.clear();
+                let resolved = created
+                    .resolved_url(&ticket.endpoint)
+                    .unwrap_or_else(|_| created.share_url.clone());
+                self.status_message = Some(format!("Share link created: {resolved}"));
+                self.error_message = None;
+                Some(created)
+            }
+            Err(err) => {
+                self.error_message = Some(err.to_string());
+                None
+            }
+        }
+    }
+
+    pub(crate) fn begin_revoke(
+        &mut self,
+        slug: &str,
+        endpoint: String,
+        token: String,
+    ) -> ShareRevokeTicket {
+        self.status_message = None;
+        self.error_message = None;
+        let next_gen = self
+            .revoke_generations_by_slug
+            .get(slug)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.revoke_generations_by_slug
+            .insert(slug.to_string(), next_gen);
+        self.revoking_slugs.insert(slug.to_string());
+        ShareRevokeTicket {
+            item_id: self.active_item_id.clone(),
+            epoch: self.item_epoch,
+            slug: slug.to_string(),
+            generation: next_gen,
+            endpoint,
+            token,
+        }
+    }
+
+    pub(crate) fn finish_revoke(
+        &mut self,
+        ticket: ShareRevokeTicket,
+        result: Result<RevokePublicShareResponse, LinuxCoreError>,
+    ) -> bool {
+        let is_latest_for_slug = self.item_epoch == ticket.epoch
+            && self.revoke_generations_by_slug.get(&ticket.slug) == Some(&ticket.generation);
+        if is_latest_for_slug {
+            self.revoking_slugs.remove(&ticket.slug);
+        }
+        if self.active_item_id != ticket.item_id || !is_latest_for_slug {
+            return false;
+        }
+        match result {
+            Ok(_) => {
+                self.invalidate_load();
+                self.active_shares.retain(|s| s.slug != ticket.slug);
+                self.status_message = Some(format!("Revoked share link {}.", ticket.slug));
+                self.error_message = None;
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub(crate) fn record_copied(&mut self, url: &str) {
+        self.last_copied_share_url = Some(url.to_string());
+        self.status_message = Some(format!("Copied share link: {url}"));
+        self.error_message = None;
+    }
+}
