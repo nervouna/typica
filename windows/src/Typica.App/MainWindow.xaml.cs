@@ -31,6 +31,7 @@ public sealed partial class MainWindow : Window
     private KnowledgeGraphControl? _activeGraphControl;
     private string? _lastAiInspectedItemId;
     private bool _lastAiInspectedSyncConfigured;
+    private bool _lastAiInspectedGlobalPolicyEnabled = true;
     private bool _wasInspectorVisibleForAi;
     private bool _lastAiPolicySyncConfigured;
     private bool _wasInspectorVisibleForAiPolicy;
@@ -308,13 +309,19 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (propertyName is nameof(WorkspaceStore.AiGlobalPolicy)
+            or nameof(WorkspaceStore.IsAiGlobalEnabled))
+        {
+            RefreshAiInspectorSafe();
+            MaybeAutoRefreshAiStatus();
+            return;
+        }
+
         if (propertyName is nameof(WorkspaceStore.AiIndexStatus)
             or nameof(WorkspaceStore.IsLoadingAiStatus)
             or nameof(WorkspaceStore.IsReindexingAi)
             or nameof(WorkspaceStore.AiStatusMessage)
             or nameof(WorkspaceStore.AiStatusError)
-            or nameof(WorkspaceStore.AiGlobalPolicy)
-            or nameof(WorkspaceStore.IsAiGlobalEnabled)
             or nameof(WorkspaceStore.IsLoadingAiGlobalPolicy)
             or nameof(WorkspaceStore.IsUpdatingAiGlobalPolicy)
             or nameof(WorkspaceStore.AiGlobalPolicyMessage)
@@ -1160,18 +1167,21 @@ public sealed partial class MainWindow : Window
         {
             _lastAiInspectedItemId = detail.Item.Id;
             _lastAiInspectedSyncConfigured = _store.IsSyncConfigured;
+            _lastAiInspectedGlobalPolicyEnabled = _store.IsAiGlobalEnabled;
             _wasInspectorVisibleForAi = true;
             return;
         }
 
         var itemChanged = !string.Equals(_lastAiInspectedItemId, detail.Item.Id, StringComparison.Ordinal);
         var syncChanged = _lastAiInspectedSyncConfigured != _store.IsSyncConfigured;
+        var policyChanged = _lastAiInspectedGlobalPolicyEnabled != _store.IsAiGlobalEnabled;
         var reopened = !_wasInspectorVisibleForAi;
         _lastAiInspectedItemId = detail.Item.Id;
         _lastAiInspectedSyncConfigured = _store.IsSyncConfigured;
+        _lastAiInspectedGlobalPolicyEnabled = _store.IsAiGlobalEnabled;
         _wasInspectorVisibleForAi = true;
 
-        if (itemChanged || syncChanged || reopened)
+        if (itemChanged || syncChanged || reopened || (policyChanged && _store.IsSyncConfigured))
         {
             _ = _store.RefreshAiIndexStatusAsync(detail.Item.Id);
         }
