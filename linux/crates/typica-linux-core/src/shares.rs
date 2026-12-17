@@ -1,9 +1,16 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use typica_model::SyncEntityType;
+use typica_storage::Storage;
+use typica_sync::{
+    PushOutcomeKind, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient,
+};
 use url::Url;
 use zeroize::Zeroize;
 
@@ -273,6 +280,12 @@ impl Drop for ShareLoadTicket {
     }
 }
 
+pub(crate) struct ShareSyncContext {
+    pub(crate) storage: Arc<Storage>,
+    pub(crate) blobs_dir: Option<PathBuf>,
+    pub(crate) blob_max_bytes: u64,
+}
+
 pub struct ShareCreateTicket {
     pub item_id: String,
     pub epoch: u64,
@@ -280,6 +293,7 @@ pub struct ShareCreateTicket {
     pub request: CreatePublicShareRequest,
     pub(crate) endpoint: String,
     pub(crate) token: String,
+    pub(crate) sync_context: Option<ShareSyncContext>,
 }
 
 impl fmt::Debug for ShareCreateTicket {
@@ -416,8 +430,91 @@ impl ShareHttpClient {
         &self,
         ticket: &ShareCreateTicket,
     ) -> Result<PublicShareRecord, LinuxCoreError> {
+        self.sync_pending_item_mutations(ticket).await?;
         self.create_share(&ticket.endpoint, &ticket.token, &ticket.request)
             .await
+    }
+
+    async fn sync_pending_item_mutations(
+        &self,
+        ticket: &ShareCreateTicket,
+    ) -> Result<(), LinuxCoreError> {
+        let Some(ref ctx) = ticket.sync_context else {
+            return Ok(());
+        };
+        let storage = &ctx.storage;
+        let pending = storage.peek_outbox(10_000, i64::MAX)?;
+        let has_relevant_pending = pending.iter().any(|entry| {
+            entry.entity_type == SyncEntityType::Item
+                && entry.entity_id.as_deref() == Some(ticket.item_id.as_str())
+        });
+        if !has_relevant_pending {
+            return Ok(());
+        }
+
+        let sync_cfg =
+            SyncClientConfig::new(ticket.endpoint.clone()).with_bearer_token(ticket.token.clone());
+        let sync_client = SyncHttpClient::new(sync_cfg)?;
+        let engine_cfg = SyncEngineConfig {
+            blobs_dir: ctx.blobs_dir.clone(),
+            blob_max_bytes: ctx.blob_max_bytes,
+            ..SyncEngineConfig::default()
+        };
+        let engine = SyncEngine::new(sync_client, storage.clone(), engine_cfg)?;
+        let report = engine.push_now().await.map_err(|err| match err {
+            SyncError::Unauthorized { status, message }
+            | SyncError::HttpStatus {
+                status, message, ..
+            } => LinuxCoreError::Http {
+                status,
+                message: redact_token(&message, &ticket.token),
+            },
+            other => LinuxCoreError::Network(redact_token(&other.to_string(), &ticket.token)),
+        })?;
+
+        for outcome in &report.outcomes {
+            if outcome.entity_type == SyncEntityType::Item
+                && outcome.entity_id.as_deref() == Some(ticket.item_id.as_str())
+            {
+                match &outcome.kind {
+                    PushOutcomeKind::Applied { .. } => {}
+                    PushOutcomeKind::Conflict { reason, .. } => {
+                        return Err(LinuxCoreError::Conflict(redact_token(
+                            reason,
+                            &ticket.token,
+                        )));
+                    }
+                    PushOutcomeKind::Retried { error, .. } | PushOutcomeKind::Failed { error } => {
+                        return Err(LinuxCoreError::Network(redact_token(
+                            &format!(
+                                "failed to synchronize item {} before sharing: {error}",
+                                ticket.item_id
+                            ),
+                            &ticket.token,
+                        )));
+                    }
+                }
+            }
+        }
+
+        let remaining = storage.peek_outbox(10_000, i64::MAX)?;
+        if let Some(leftover) = remaining.into_iter().find(|entry| {
+            entry.entity_type == SyncEntityType::Item
+                && entry.entity_id.as_deref() == Some(ticket.item_id.as_str())
+        }) {
+            let detail = leftover
+                .last_error
+                .unwrap_or_else(|| "pending mutation could not be pushed yet".to_string());
+            return Err(LinuxCoreError::Network(redact_token(
+                &format!(
+                    "failed to synchronize item {} before sharing: {detail}",
+                    ticket.item_id
+                ),
+                &ticket.token,
+            )));
+        }
+
+        Ok(())
     }
 
     pub async fn execute_revoke(
@@ -525,6 +622,7 @@ pub struct PublicShareState {
     pub status_message: Option<String>,
     pub error_message: Option<String>,
     pub last_copied_share_url: Option<String>,
+    active_endpoint: Option<String>,
     item_epoch: u64,
     load_generation: u64,
     submit_generation: u64,
@@ -547,6 +645,7 @@ impl Default for PublicShareState {
             status_message: None,
             error_message: None,
             last_copied_share_url: None,
+            active_endpoint: None,
             item_epoch: 0,
             load_generation: 0,
             submit_generation: 0,
@@ -560,12 +659,17 @@ impl PublicShareState {
         self.revoking_slugs.iter().next().map(String::as_str)
     }
 
+    pub(crate) fn active_endpoint(&self) -> Option<&str> {
+        self.active_endpoint.as_deref()
+    }
+
     pub fn reset_for_item_change(&mut self) {
         self.item_epoch = self.item_epoch.wrapping_add(1);
         self.load_generation = self.load_generation.wrapping_add(1);
         self.submit_generation = self.submit_generation.wrapping_add(1);
         self.revoke_generations_by_slug.clear();
         self.active_item_id = None;
+        self.active_endpoint = None;
         self.is_vault_blocked = false;
         self.active_shares.clear();
         self.is_loading = false;
@@ -587,6 +691,7 @@ impl PublicShareState {
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.submit_generation = self.submit_generation.wrapping_add(1);
                 self.revoke_generations_by_slug.clear();
+                self.active_endpoint = None;
                 self.is_vault_blocked = false;
                 self.active_shares.clear();
                 self.is_loading = false;
@@ -669,6 +774,7 @@ impl PublicShareState {
             Ok(shares) => {
                 let now = current_epoch_ms();
                 self.active_shares = shares.into_iter().filter(|s| s.is_active_at(now)).collect();
+                self.active_endpoint = Some(ticket.endpoint.clone());
                 self.error_message = None;
                 true
             }
@@ -685,6 +791,7 @@ impl PublicShareState {
         request: CreatePublicShareRequest,
         endpoint: String,
         token: String,
+        sync_context: Option<ShareSyncContext>,
     ) -> ShareCreateTicket {
         self.prepare_active_item_context(item_id, true);
         self.is_vault_blocked = false;
@@ -699,6 +806,7 @@ impl PublicShareState {
             request,
             endpoint,
             token,
+            sync_context,
         }
     }
 
@@ -719,6 +827,7 @@ impl PublicShareState {
                 self.invalidate_load();
                 self.active_shares.retain(|s| s.slug != created.slug);
                 self.active_shares.insert(0, created.clone());
+                self.active_endpoint = Some(ticket.endpoint.clone());
                 self.custom_slug.clear();
                 self.password.clear();
                 let resolved = created

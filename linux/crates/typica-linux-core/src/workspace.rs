@@ -39,7 +39,8 @@ use crate::keyring::{
 use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
 use crate::shares::{
     CreatePublicShareRequest, PublicShareRecord, PublicShareState, RevokePublicShareResponse,
-    ShareCreateTicket, ShareHttpClient, ShareLoadTicket, ShareRevokeTicket, resolve_share_url,
+    ShareCreateTicket, ShareHttpClient, ShareLoadTicket, ShareRevokeTicket, ShareSyncContext,
+    resolve_share_url,
 };
 use crate::theme_css::{ThemeStudioDraft, generate_gtk_css};
 
@@ -2485,7 +2486,7 @@ impl LinuxWorkspaceState {
         let handled = match command {
             CommandId::NavCommandPalette | CommandId::NavQuickOpen => {
                 self.layout.open_command_palette();
-                true
+                return Ok(true);
             }
             CommandId::NavToggleSidebar => {
                 self.layout.toggle_sidebar();
@@ -2628,9 +2629,21 @@ impl LinuxWorkspaceState {
                 return Err(err);
             }
         };
-        Ok(self
-            .share_state
-            .begin_create(trimmed, normalized_req, endpoint, token))
+        let (blobs_dir, blob_max_bytes) = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            (guard.root_dir().to_path_buf(), guard.max_bytes())
+        };
+        Ok(self.share_state.begin_create(
+            trimmed,
+            normalized_req,
+            endpoint,
+            token,
+            Some(ShareSyncContext {
+                storage: self.storage.clone(),
+                blobs_dir: Some(blobs_dir),
+                blob_max_bytes,
+            }),
+        ))
     }
 
     pub fn finish_create_share(
@@ -2638,7 +2651,14 @@ impl LinuxWorkspaceState {
         ticket: ShareCreateTicket,
         result: Result<PublicShareRecord, LinuxCoreError>,
     ) -> Option<PublicShareRecord> {
-        self.share_state.finish_create(ticket, result)
+        let created = self.share_state.finish_create(ticket, result);
+        let _ = self.reload_filtered_items();
+        if let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+            && let Ok(latest) = self.get_item_snapshot(&selected_id)
+        {
+            self.layout.draft.reconcile(latest.as_ref());
+        }
+        created
     }
 
     pub fn create_share_for_item(
@@ -2719,7 +2739,18 @@ impl LinuxWorkspaceState {
         &self,
         share: &PublicShareRecord,
     ) -> Result<String, LinuxCoreError> {
-        let endpoint = self.resolve_share_endpoint()?;
+        let endpoint = if self.share_state.active_item_id.as_deref() == Some(share.item_id.as_str())
+            && self
+                .share_state
+                .active_shares
+                .iter()
+                .any(|s| s.slug == share.slug)
+            && let Some(ep) = self.share_state.active_endpoint()
+        {
+            EndpointValidator::normalize(ep)?
+        } else {
+            self.resolve_share_endpoint()?
+        };
         resolve_share_url(&endpoint, &share.share_url, &share.slug)
     }
 
@@ -2744,12 +2775,21 @@ impl LinuxWorkspaceState {
     }
 
     fn resolve_share_endpoint(&self) -> Result<String, LinuxCoreError> {
-        if let Some(ref ep) = self.auth_endpoint_url {
+        if self.is_signed_in
+            && let Some(ref ep) = self.auth_endpoint_url
+            && let Ok(Some(tok)) = self.load_sync_token_from_keyring()
+            && !tok.trim().is_empty()
+        {
             return EndpointValidator::normalize(ep);
         }
-        let guard = self.sync_config.lock().expect("sync config lock");
-        if let Some(ref cfg) = *guard {
-            return EndpointValidator::normalize(&cfg.base_url);
+        {
+            let guard = self.sync_config.lock().expect("sync config lock");
+            if let Some(ref cfg) = *guard {
+                return EndpointValidator::normalize(&cfg.base_url);
+            }
+        }
+        if let Some(ref ep) = self.auth_endpoint_url {
+            return EndpointValidator::normalize(ep);
         }
         Err(LinuxCoreError::Auth(
             "Enter a valid HTTPS server endpoint URL (or HTTP for localhost).".to_string(),
@@ -2787,6 +2827,7 @@ impl LinuxWorkspaceState {
             },
             LinuxCoreError::Network(m) => LinuxCoreError::Network(m.clone()),
             LinuxCoreError::InvalidInput(m) => LinuxCoreError::InvalidInput(m.clone()),
+            LinuxCoreError::Conflict(m) => LinuxCoreError::Conflict(m.clone()),
             LinuxCoreError::Auth(m) => LinuxCoreError::Auth(m.clone()),
             LinuxCoreError::VaultItemNotShareable => LinuxCoreError::VaultItemNotShareable,
             other => LinuxCoreError::Network(other.to_string()),
