@@ -1240,3 +1240,473 @@ fn policy_and_generic_config_writes_coordinate_ai_global_enabled_and_reject_stal
         Some(json!("nord"))
     );
 }
+
+#[test]
+fn config_delete_and_recreate_at_revision_one_and_prior_incarnation_rejection() {
+    let (_temp, mut ws) = open_test_workspace();
+    let store = Arc::new(Mutex::new(std::collections::BTreeMap::from([
+        (
+            AI_GLOBAL_ENABLED_KEY.to_string(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_string(),
+                value: json!(false),
+                revision: 4,
+                updated_at: 1_700_000_000_400,
+            },
+        ),
+        (
+            "theme.active".to_string(),
+            ConfigEntry {
+                key: "theme.active".to_string(),
+                value: json!("dark"),
+                revision: 5,
+                updated_at: 1_700_000_000_500,
+            },
+        ),
+    ])));
+    let pending_deltas = Arc::new(Mutex::new(VecDeque::<serde_json::Value>::new()));
+    let store_ref = store.clone();
+    let deltas_ref = pending_deltas.clone();
+
+    let server = MockServer::start(move |req| {
+        let store_inner = store_ref.clone();
+        let deltas_inner = deltas_ref.clone();
+        async move {
+            if req.method == "GET" && req.path == "/v1/sync/delta" {
+                let body = deltas_inner
+                    .lock()
+                    .expect("deltas lock")
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "since_seq": 1,
+                            "latest_seq": 1,
+                            "has_more": false,
+                            "entries": [],
+                            "entities": {
+                                "items": [],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                    });
+                return MockHttpResponse::json(200, body.to_string());
+            }
+            if req.method == "POST" && req.path == "/v1/sync/push" {
+                return MockHttpResponse::json(200, json!({ "results": [] }).to_string());
+            }
+            if let Some(key) = req.path.strip_prefix("/v1/config/") {
+                match req.method.as_str() {
+                    "GET" => {
+                        let guard = store_inner.lock().expect("store lock");
+                        if let Some(entry) = guard.get(key) {
+                            return MockHttpResponse::json(
+                                200,
+                                serde_json::to_string(entry).unwrap(),
+                            );
+                        }
+                        return MockHttpResponse::json(
+                            404,
+                            json!({ "error": "not found" }).to_string(),
+                        );
+                    }
+                    "PUT" => {
+                        let payload: serde_json::Value =
+                            serde_json::from_str(&req.body).expect("valid json");
+                        let value = payload
+                            .get("value")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        let base_revision = payload.get("base_revision").and_then(|v| v.as_u64());
+                        let mut guard = store_inner.lock().expect("store lock");
+                        let existing_rev = guard.get(key).map(|e| e.revision);
+                        if let Some(expected) = base_revision {
+                            let actual = existing_rev.unwrap_or(0);
+                            if actual != expected {
+                                return MockHttpResponse::json(
+                                    409,
+                                    json!({
+                                        "error": "config revision conflict",
+                                        "base_revision": expected,
+                                        "current_revision": actual
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        }
+                        let next_rev = existing_rev.unwrap_or(0) + 1;
+                        let entry = ConfigEntry {
+                            key: key.to_string(),
+                            value,
+                            revision: next_rev,
+                            updated_at: 1_700_000_001_000 + next_rev as i64,
+                        };
+                        guard.insert(key.to_string(), entry.clone());
+                        return MockHttpResponse::json(200, serde_json::to_string(&entry).unwrap());
+                    }
+                    _ => {}
+                }
+            }
+            MockHttpResponse::json(404, json!({ "error": "not found" }).to_string())
+        }
+    });
+
+    ws.configure_sync(&server.base_url, Some("tok-del".to_string()))
+        .expect("configure sync");
+
+    let initial_policy = ws.get_ai_global_enabled().expect("load initial policy");
+    assert!(!initial_policy.policy.enabled);
+    assert!(initial_policy.policy.configured);
+    assert_eq!(initial_policy.policy.revision, Some(4));
+
+    let initial_theme = ws
+        .get_remote_config("theme.active")
+        .expect("load initial theme");
+    assert_eq!(initial_theme.entry.as_ref().map(|e| e.revision), Some(5));
+
+    let stale_cfg_read_ticket = ws
+        .begin_get_remote_config(AI_GLOBAL_ENABLED_KEY)
+        .expect("begin cross-channel config read before deletion")
+        .ticket()
+        .clone();
+
+    {
+        let mut guard = store.lock().expect("store lock");
+        guard.remove(AI_GLOBAL_ENABLED_KEY);
+        guard.remove("theme.active");
+    }
+
+    let deleted_policy = ws
+        .get_ai_global_enabled()
+        .expect("remote GET 404 for ai.global_enabled");
+    assert!(deleted_policy.policy.enabled);
+    assert!(!deleted_policy.policy.configured);
+    assert_eq!(deleted_policy.policy.revision, None);
+    assert_eq!(
+        ws.get_cached_config(AI_GLOBAL_ENABLED_KEY)
+            .expect("cached policy deleted"),
+        None
+    );
+
+    assert!(!ws.finish_get_remote_config(
+        &stale_cfg_read_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 4,
+            updated_at: 1_700_000_000_400,
+        })))
+    ));
+    assert!(!ws.config_state().is_loading_config);
+    assert_eq!(
+        ws.get_cached_config(AI_GLOBAL_ENABLED_KEY)
+            .expect("prior incarnation read must not resurrect deleted policy"),
+        None
+    );
+
+    let unrelated_read_ticket = ws
+        .begin_get_remote_config("other.setting")
+        .expect("begin unrelated config read")
+        .ticket()
+        .clone();
+    let deleted_policy_again = ws
+        .get_ai_global_enabled()
+        .expect("remote GET 404 for ai.global_enabled while unrelated key read in flight");
+    assert_eq!(deleted_policy_again.policy.revision, None);
+    assert!(ws.finish_get_remote_config(
+        &unrelated_read_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: "other.setting".to_string(),
+            value: json!("keep"),
+            revision: 1,
+            updated_at: 1_700_000_000_900,
+        })))
+    ));
+
+    let deleted_theme = ws
+        .get_remote_config("theme.active")
+        .expect("remote GET 404 for theme.active");
+    assert_eq!(deleted_theme.entry, None);
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("cached theme deleted"),
+        None
+    );
+
+    {
+        let mut guard = store.lock().expect("store lock");
+        guard.insert(
+            AI_GLOBAL_ENABLED_KEY.to_string(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_string(),
+                value: json!(false),
+                revision: 1,
+                updated_at: 1_700_000_002_000,
+            },
+        );
+        guard.insert(
+            "theme.active".to_string(),
+            ConfigEntry {
+                key: "theme.active".to_string(),
+                value: json!("nord"),
+                revision: 1,
+                updated_at: 1_700_000_002_001,
+            },
+        );
+    }
+
+    let recreated_policy = ws
+        .get_ai_global_enabled()
+        .expect("recreated ai.global_enabled at rev 1 must load");
+    assert!(!recreated_policy.policy.enabled);
+    assert!(recreated_policy.policy.configured);
+    assert_eq!(recreated_policy.policy.revision, Some(1));
+
+    let recreated_theme = ws
+        .get_remote_config("theme.active")
+        .expect("recreated theme.active at rev 1 must load");
+    assert_eq!(
+        recreated_theme
+            .entry
+            .as_ref()
+            .map(|e| (e.revision, e.value.clone())),
+        Some((1, json!("nord")))
+    );
+
+    let updated_policy = ws
+        .set_ai_global_enabled(true, Some(1))
+        .expect("update recreated policy from rev 1");
+    assert_eq!(updated_policy.policy.revision, Some(2));
+    let updated_theme = ws
+        .put_remote_config("theme.active", "\"solarized\"", Some(1))
+        .expect("update recreated theme from rev 1");
+    assert_eq!(updated_theme.entry.revision, 2);
+
+    let stale_policy_write_ticket = ws
+        .begin_set_ai_global_enabled(false, Some(2))
+        .expect("begin policy write before sync delete")
+        .ticket()
+        .clone();
+    let stale_theme_write_ticket = ws
+        .begin_put_remote_config("theme.active", "\"dracula\"", Some(2))
+        .expect("begin config write before sync delete")
+        .ticket()
+        .clone();
+
+    pending_deltas
+        .lock()
+        .expect("deltas lock")
+        .push_back(json!({
+            "since_seq": 0,
+            "latest_seq": 2,
+            "has_more": false,
+            "entries": [
+                {
+                    "seq": 1,
+                    "entity_type": "config",
+                    "entity_id": AI_GLOBAL_ENABLED_KEY,
+                    "op": "delete",
+                    "created_at": 1_700_000_003_000_i64,
+                    "payload": null
+                },
+                {
+                    "seq": 2,
+                    "entity_type": "config",
+                    "entity_id": "theme.active",
+                    "op": "delete",
+                    "created_at": 1_700_000_003_001_i64,
+                    "payload": null
+                }
+            ],
+            "entities": {
+                "items": [],
+                "folders": [],
+                "tags": [],
+                "config": []
+            }
+        }));
+
+    {
+        let mut guard = store.lock().expect("store lock");
+        guard.remove(AI_GLOBAL_ENABLED_KEY);
+        guard.remove("theme.active");
+    }
+
+    ws.pull_now().expect("pull sync delete");
+    assert_eq!(
+        ws.get_cached_config(AI_GLOBAL_ENABLED_KEY)
+            .expect("cached policy removed by sync"),
+        None
+    );
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("cached theme removed by sync"),
+        None
+    );
+
+    assert!(!ws.finish_set_ai_global_enabled(
+        &stale_policy_write_ticket,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 3,
+            updated_at: 1_700_000_003_100,
+        }))
+    ));
+    assert!(!ws.config_state().is_updating_ai_policy);
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert!(!ws.config_state().ai_global_policy.configured);
+    assert_eq!(ws.config_state().ai_global_policy.revision, None);
+
+    assert!(!ws.finish_put_remote_config(
+        &stale_theme_write_ticket,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("dracula"),
+            revision: 3,
+            updated_at: 1_700_000_003_101,
+        }))
+    ));
+    assert!(!ws.config_state().is_saving_config);
+    assert_eq!(
+        ws.get_cached_config(AI_GLOBAL_ENABLED_KEY)
+            .expect("stale policy write must not resurrect"),
+        None
+    );
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("stale theme write must not resurrect"),
+        None
+    );
+
+    let recreated_via_put_policy = ws
+        .set_ai_global_enabled(false, None)
+        .expect("recreate ai.global_enabled at rev 1 after sync delete");
+    assert!(!recreated_via_put_policy.policy.enabled);
+    assert_eq!(recreated_via_put_policy.policy.revision, Some(1));
+
+    let recreated_via_put_theme = ws
+        .put_remote_config("theme.active", "\"catppuccin\"", None)
+        .expect("recreate theme.active at rev 1 after sync delete");
+    assert_eq!(recreated_via_put_theme.entry.revision, 1);
+    assert_eq!(recreated_via_put_theme.entry.value, json!("catppuccin"));
+
+    {
+        let mut guard = store.lock().expect("store lock");
+        guard.insert(
+            AI_GLOBAL_ENABLED_KEY.to_string(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_string(),
+                value: json!(true),
+                revision: 7,
+                updated_at: 1_700_000_004_000,
+            },
+        );
+        guard.insert(
+            "theme.active".to_string(),
+            ConfigEntry {
+                key: "theme.active".to_string(),
+                value: json!("gruvbox"),
+                revision: 8,
+                updated_at: 1_700_000_004_001,
+            },
+        );
+    }
+    let _ = ws.get_ai_global_enabled().expect("bump policy to rev 7");
+    let _ = ws
+        .get_remote_config("theme.active")
+        .expect("bump theme to rev 8");
+
+    pending_deltas
+        .lock()
+        .expect("deltas lock")
+        .push_back(json!({
+            "since_seq": 2,
+            "latest_seq": 4,
+            "has_more": false,
+            "entries": [
+                {
+                    "seq": 3,
+                    "entity_type": "config",
+                    "entity_id": AI_GLOBAL_ENABLED_KEY,
+                    "op": "upsert",
+                    "created_at": 1_700_000_005_000_i64,
+                    "payload": null
+                },
+                {
+                    "seq": 4,
+                    "entity_type": "config",
+                    "entity_id": "theme.active",
+                    "op": "upsert",
+                    "created_at": 1_700_000_005_001_i64,
+                    "payload": null
+                }
+            ],
+            "entities": {
+                "items": [],
+                "folders": [],
+                "tags": [],
+                "config": [
+                    {
+                        "key": AI_GLOBAL_ENABLED_KEY,
+                        "value": false,
+                        "revision": 1,
+                        "updated_at": 1_700_000_005_000_i64
+                    },
+                    {
+                        "key": "theme.active",
+                        "value": "monokai",
+                        "revision": 1,
+                        "updated_at": 1_700_000_005_001_i64
+                    }
+                ]
+            }
+        }));
+    {
+        let mut guard = store.lock().expect("store lock");
+        guard.insert(
+            AI_GLOBAL_ENABLED_KEY.to_string(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_string(),
+                value: json!(false),
+                revision: 1,
+                updated_at: 1_700_000_005_000,
+            },
+        );
+        guard.insert(
+            "theme.active".to_string(),
+            ConfigEntry {
+                key: "theme.active".to_string(),
+                value: json!("monokai"),
+                revision: 1,
+                updated_at: 1_700_000_005_001,
+            },
+        );
+    }
+
+    let pre_sync_recreate_read = ws
+        .begin_get_remote_config("theme.active")
+        .expect("begin read before sync delete+recreate")
+        .ticket()
+        .clone();
+    ws.sync_now().expect("sync pulls delete+recreate at rev 1");
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(1));
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert!(!ws.finish_get_remote_config(
+        &pre_sync_recreate_read,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("gruvbox"),
+            revision: 8,
+            updated_at: 1_700_000_004_001,
+        })))
+    ));
+    assert_eq!(
+        ws.get_remote_config("theme.active")
+            .expect("refresh theme after sync delete+recreate")
+            .entry
+            .map(|e| (e.revision, e.value)),
+        Some((1, json!("monokai")))
+    );
+}

@@ -4668,7 +4668,11 @@ impl LinuxWorkspaceState {
         if !self
             .config_state
             .is_ai_global_write_current(ticket.ai_global_write_generation)
+            || !self
+                .config_state
+                .is_key_incarnation_current(&ticket.key, ticket.key_incarnation)
         {
+            let _ = self.reload_cached_config_state();
             return false;
         }
         self.config_state.bump_config_mutation_epoch(&ticket.key);
@@ -4877,7 +4881,11 @@ impl LinuxWorkspaceState {
         if !self
             .config_state
             .is_ai_global_write_current(Some(ticket.ai_global_write_generation))
+            || !self
+                .config_state
+                .is_key_incarnation_current(AI_GLOBAL_ENABLED_KEY, ticket.key_incarnation)
         {
+            let _ = self.reload_cached_config_state();
             return false;
         }
         self.config_state
