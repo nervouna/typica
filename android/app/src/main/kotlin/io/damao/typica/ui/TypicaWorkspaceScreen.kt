@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
@@ -150,6 +151,20 @@ fun TypicaWorkspaceScreen(
         }
     }
 
+    LaunchedEffect(workspaceState, state.syncConfigured, state.isAppLocked) {
+        if (state.syncConfigured && !state.isAppLocked) {
+            workspaceState.startBackgroundWatchLoop()
+        } else {
+            workspaceState.stopBackgroundWatchLoop()
+        }
+    }
+
+    DisposableEffect(workspaceState) {
+        onDispose {
+            workspaceState.stopBackgroundWatchLoop()
+        }
+    }
+
     TypicaAppTheme(resolvedTheme = state.activeTheme) {
         if (state.isAppLocked) {
             DeviceLockGateScreen(
@@ -181,6 +196,8 @@ fun TypicaWorkspaceScreen(
                     onToggleInspector = workspaceState::toggleInspector,
                     onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
                     modifier = modifier,
+                    thumbnailLoader = workspaceState::loadBlobThumbnail,
+                    remoteBlobFetcher = workspaceState::fetchBlobOrThrow,
                 )
             }
         }

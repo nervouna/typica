@@ -644,10 +644,11 @@ class ShareReceiverActivity : FragmentActivity() {
                                             label = { Text("Inbox") },
                                         )
                                         folders.forEach { folder ->
+                                            val label = if (folder.isVault) "[Vault] ${folder.name}" else folder.name
                                             FilterChip(
                                                 selected = selectedFolderId == folder.id,
                                                 onClick = { selectedFolderId = folder.id },
-                                                label = { Text(folder.name) },
+                                                label = { Text(label) },
                                             )
                                         }
                                     }

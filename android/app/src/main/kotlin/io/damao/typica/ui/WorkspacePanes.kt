@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.viewers.TypicaViewerRouter
@@ -506,6 +507,8 @@ fun EditorPane(
     onToggleInspector: () -> Unit,
     onOpenVaultUnlock: () -> Unit = {},
     modifier: Modifier = Modifier,
+    thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
+    remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
 ) {
     val colors = LocalTypicaColors.current
     val draft = state.editorDraft
@@ -627,6 +630,8 @@ fun EditorPane(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
+            thumbnailLoader = thumbnailLoader,
+            remoteBlobFetcher = remoteBlobFetcher,
         )
     }
 }

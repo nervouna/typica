@@ -164,7 +164,7 @@ internal class ShareUploadRunner(
     private val blobsDir: String,
     private val storageBaseDir: File,
     private val credentialSource: SyncCredentialSource,
-    private val transport: ShareBlobUploadTransport = HttpUrlConnectionShareTransport(),
+    private val transport: ShareBlobUploadTransport? = null,
     private val endpointOverride: String? = null,
     private val syncHandler: (suspend (TypicaRepository, String, String) -> Unit)? = null,
 ) {
