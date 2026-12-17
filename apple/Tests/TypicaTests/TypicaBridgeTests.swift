@@ -361,4 +361,109 @@ final class TypicaBridgeTests: XCTestCase {
         XCTAssertEqual(timeoutReport.eventsReceived, 0)
         XCTAssertEqual(timeoutReport.stopReason, "timeout")
     }
+
+    func testConfigAndGlobalAiPolicyBridgeSyncAndAsyncRoundTripAndConflict() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_cfg_bridge")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        try bridge.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_cfg_bridge",
+                deviceId: "apple-cfg-bridge"
+            )
+        )
+
+        XCTAssertNil(try bridge.getCachedConfig(key: "theme.active"))
+        XCTAssertTrue(try bridge.listCachedConfigs().isEmpty)
+
+        let initialCachedAi = try bridge.getCachedAiGlobalEnabled()
+        XCTAssertEqual(initialCachedAi.key, TypicaWorkspaceBridge.aiGlobalEnabledConfigKey)
+        XCTAssertTrue(initialCachedAi.enabled)
+        XCTAssertFalse(initialCachedAi.configured)
+        XCTAssertNil(initialCachedAi.revision)
+
+        let initialRemoteConfig = try bridge.getRemoteConfig(key: "theme.active")
+        XCTAssertNil(initialRemoteConfig)
+
+        let initialRemoteAi = try bridge.getAiGlobalEnabled()
+        XCTAssertTrue(initialRemoteAi.enabled)
+        XCTAssertFalse(initialRemoteAi.configured)
+        XCTAssertNil(initialRemoteAi.revision)
+
+        let createdRemote = try bridge.putRemoteConfig(
+            key: "theme.active",
+            valueJson: "\"dark\"",
+            baseRevision: nil
+        )
+        XCTAssertEqual(createdRemote.key, "theme.active")
+        XCTAssertEqual(createdRemote.valueJson, "\"dark\"")
+        XCTAssertEqual(createdRemote.revision, 1)
+
+        let fetchedAsync = try await bridge.getRemoteConfigAsync(key: "theme.active")
+        XCTAssertEqual(fetchedAsync?.valueJson, "\"dark\"")
+        XCTAssertEqual(fetchedAsync?.revision, 1)
+
+        let cachedTheme = try await bridge.getCachedConfigAsync(key: "theme.active")
+        XCTAssertEqual(cachedTheme?.revision, 1)
+        let listedThemes = try await bridge.listCachedConfigsAsync(prefix: "theme.")
+        XCTAssertEqual(listedThemes.map(\.key), ["theme.active"])
+
+        do {
+            _ = try await bridge.putRemoteConfigAsync(
+                key: "theme.active",
+                valueJson: "\"light\"",
+                baseRevision: 99
+            )
+            XCTFail("Expected 409 conflict for stale baseRevision")
+        } catch let error as WorkspaceError {
+            guard case .conflict = error else {
+                return XCTFail("Expected conflict error, got \(error)")
+            }
+        }
+
+        let updatedRemote = try await bridge.putRemoteConfigAsync(
+            key: "theme.active",
+            valueJson: "\"high-contrast\"",
+            baseRevision: 1
+        )
+        XCTAssertEqual(updatedRemote.revision, 2)
+        XCTAssertEqual(updatedRemote.valueJson, "\"high-contrast\"")
+
+        let disabledAi = try await bridge.setAiGlobalEnabledAsync(false, baseRevision: nil)
+        XCTAssertFalse(disabledAi.enabled)
+        XCTAssertTrue(disabledAi.configured)
+        XCTAssertEqual(disabledAi.revision, 1)
+
+        let fetchedAiAsync = try await bridge.getAiGlobalEnabledAsync()
+        XCTAssertFalse(fetchedAiAsync.enabled)
+        XCTAssertTrue(fetchedAiAsync.configured)
+        XCTAssertEqual(fetchedAiAsync.revision, 1)
+
+        let cachedAiAsync = try await bridge.getCachedAiGlobalEnabledAsync()
+        XCTAssertFalse(cachedAiAsync.enabled)
+        XCTAssertEqual(cachedAiAsync.revision, 1)
+
+        do {
+            _ = try bridge.setAiGlobalEnabled(true, baseRevision: 42)
+            XCTFail("Expected 409 conflict for stale AI policy revision")
+        } catch let error as WorkspaceError {
+            guard case .conflict = error else {
+                return XCTFail("Expected conflict error, got \(error)")
+            }
+        }
+
+        let reenabledAi = try bridge.setAiGlobalEnabled(true, baseRevision: 1)
+        XCTAssertTrue(reenabledAi.enabled)
+        XCTAssertEqual(reenabledAi.revision, 2)
+
+        let localDisabled = try bridge.setLocalAiGlobalEnabled(false, baseRevision: 2)
+        XCTAssertFalse(localDisabled.enabled)
+        XCTAssertEqual(localDisabled.revision, 3)
+
+        let localReenabled = try await bridge.setLocalAiGlobalEnabledAsync(true, baseRevision: nil)
+        XCTAssertTrue(localReenabled.enabled)
+        XCTAssertEqual(localReenabled.revision, 4)
+    }
 }

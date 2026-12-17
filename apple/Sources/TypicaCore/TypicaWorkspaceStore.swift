@@ -85,6 +85,21 @@ public final class TypicaWorkspaceStore {
     public private(set) var isReindexingAi: Bool = false
     public private(set) var aiStatusMessage: String?
     public private(set) var aiStatusError: String?
+    public private(set) var aiGlobalPolicy: WorkspaceAiGlobalPolicy = WorkspaceAiGlobalPolicy()
+    public private(set) var aiGlobalPolicyIsCachedFallback: Bool = false
+    public private(set) var isLoadingAiGlobalPolicy: Bool = false
+    public private(set) var isUpdatingAiGlobalPolicy: Bool = false
+    public private(set) var aiGlobalPolicyMessage: String?
+    public private(set) var aiGlobalPolicyError: String?
+    public private(set) var aiGlobalPolicyConflict: String?
+    public private(set) var cachedConfigs: [WorkspaceConfigEntry] = []
+    public private(set) var inspectedConfigEntry: WorkspaceConfigEntry?
+    public private(set) var inspectedConfigIsCachedFallback: Bool = false
+    public private(set) var isLoadingConfig: Bool = false
+    public private(set) var isSavingConfig: Bool = false
+    public private(set) var configStatusMessage: String?
+    public private(set) var configError: String?
+    public private(set) var configConflict: String?
     public private(set) var commands: [WorkspaceCommand] = []
     public var lastError: String?
 
@@ -95,6 +110,10 @@ public final class TypicaWorkspaceStore {
     private var graphGeneration: UInt64 = 0
     private var aiStatusGeneration: UInt64 = 0
     private var aiReindexGeneration: UInt64 = 0
+    private var aiGlobalPolicyGeneration: UInt64 = 0
+    private var configGeneration: UInt64 = 0
+    private var syncEndpointGeneration: UInt64 = 0
+    private var configuredSyncEndpoint: String?
     private var hasAuthenticatedPinGateThisSession: Bool = false
     private var lockedSnapshot: WorkspaceColdStartSnapshot?
     private let defaults: UserDefaults
@@ -104,6 +123,10 @@ public final class TypicaWorkspaceStore {
     private let localGraphExecutor: @Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot
     private let aiStatusExecutor: @Sendable (String) async throws -> WorkspaceAiIndexStatus
     private let aiReindexExecutor: @Sendable (String) async throws -> WorkspaceAiReindexResult
+    private let aiGlobalPolicyFetchExecutor: @Sendable () async throws -> WorkspaceAiGlobalPolicy
+    private let aiGlobalPolicyUpdateExecutor: @Sendable (Bool, UInt64?) async throws -> WorkspaceAiGlobalPolicy
+    private let remoteConfigFetchExecutor: @Sendable (String) async throws -> WorkspaceConfigEntry?
+    private let remoteConfigPutExecutor: @Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     private static let maxUnthrottledPinAttempts = 5
@@ -117,7 +140,11 @@ public final class TypicaWorkspaceStore {
         watchExecutor: (@Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport)? = nil,
         localGraphExecutor: (@Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot)? = nil,
         aiStatusExecutor: (@Sendable (String) async throws -> WorkspaceAiIndexStatus)? = nil,
-        aiReindexExecutor: (@Sendable (String) async throws -> WorkspaceAiReindexResult)? = nil
+        aiReindexExecutor: (@Sendable (String) async throws -> WorkspaceAiReindexResult)? = nil,
+        aiGlobalPolicyFetchExecutor: (@Sendable () async throws -> WorkspaceAiGlobalPolicy)? = nil,
+        aiGlobalPolicyUpdateExecutor: (@Sendable (Bool, UInt64?) async throws -> WorkspaceAiGlobalPolicy)? = nil,
+        remoteConfigFetchExecutor: (@Sendable (String) async throws -> WorkspaceConfigEntry?)? = nil,
+        remoteConfigPutExecutor: (@Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry)? = nil
     ) {
         self.bridge = bridge
         self.defaults = defaults
@@ -143,6 +170,22 @@ public final class TypicaWorkspaceStore {
         }
         self.aiReindexExecutor = aiReindexExecutor ?? { itemId in
             try await bridge.triggerAiReindexAsync(itemId: itemId)
+        }
+        self.aiGlobalPolicyFetchExecutor = aiGlobalPolicyFetchExecutor ?? {
+            try await bridge.getAiGlobalEnabledAsync()
+        }
+        self.aiGlobalPolicyUpdateExecutor = aiGlobalPolicyUpdateExecutor ?? { enabled, baseRevision in
+            try await bridge.setAiGlobalEnabledAsync(enabled, baseRevision: baseRevision)
+        }
+        self.remoteConfigFetchExecutor = remoteConfigFetchExecutor ?? { key in
+            try await bridge.getRemoteConfigAsync(key: key)
+        }
+        self.remoteConfigPutExecutor = remoteConfigPutExecutor ?? { key, valueJson, baseRevision in
+            try await bridge.putRemoteConfigAsync(
+                key: key,
+                valueJson: valueJson,
+                baseRevision: baseRevision
+            )
         }
         loadPersistedPinRateLimitState()
     }
@@ -987,6 +1030,526 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    public func getCachedConfig(key: String) throws -> WorkspaceConfigEntry? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        return try bridge.getCachedConfig(key: key)
+    }
+
+    public func getCachedConfigAsync(key: String) async throws -> WorkspaceConfigEntry? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let entry = try await bridge.getCachedConfigAsync(key: key)
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        return entry
+    }
+
+    public func listCachedConfigs(prefix: String? = nil) throws -> [WorkspaceConfigEntry] {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let entries = try bridge.listCachedConfigs(prefix: prefix)
+        if prefix == nil {
+            cachedConfigs = entries
+        }
+        return entries
+    }
+
+    public func listCachedConfigsAsync(prefix: String? = nil) async throws -> [WorkspaceConfigEntry] {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let entries = try await bridge.listCachedConfigsAsync(prefix: prefix)
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        if prefix == nil {
+            cachedConfigs = entries
+        }
+        return entries
+    }
+
+    public func getCachedAiGlobalEnabled() throws -> WorkspaceAiGlobalPolicy {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let policy = try bridge.getCachedAiGlobalEnabled()
+        aiGlobalPolicy = policy
+        aiGlobalPolicyIsCachedFallback = policy.configured
+        refreshCachedConfigsQuietly()
+        return policy
+    }
+
+    public func getCachedAiGlobalEnabledAsync() async throws -> WorkspaceAiGlobalPolicy {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let policy = try await bridge.getCachedAiGlobalEnabledAsync()
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        aiGlobalPolicy = policy
+        aiGlobalPolicyIsCachedFallback = policy.configured
+        refreshCachedConfigsQuietly()
+        return policy
+    }
+
+    @discardableResult
+    public func setLocalAiGlobalEnabled(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceAiGlobalPolicy {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        aiGlobalPolicyGeneration &+= 1
+        aiGlobalPolicyConflict = nil
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyMessage = nil
+        do {
+            let policy = try bridge.setLocalAiGlobalEnabled(enabled, baseRevision: baseRevision)
+            aiGlobalPolicy = policy
+            aiGlobalPolicyIsCachedFallback = true
+            aiGlobalPolicyMessage = "Saved AI policy locally (pending sync)."
+            refreshCachedConfigsQuietly()
+            if let pending = try? bridge.outboxPendingCount() {
+                syncStatus.outboxPending = pending
+            }
+            lastError = nil
+            return policy
+        } catch let error as WorkspaceError {
+            if case .conflict(let message) = error {
+                aiGlobalPolicyConflict = message
+                aiGlobalPolicyError = message
+            } else {
+                aiGlobalPolicyError = error.localizedDescription
+            }
+            lastError = error.localizedDescription
+            throw error
+        } catch {
+            aiGlobalPolicyError = error.localizedDescription
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func setLocalAiGlobalEnabledAsync(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) async throws -> WorkspaceAiGlobalPolicy {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        aiGlobalPolicyGeneration &+= 1
+        let gen = aiGlobalPolicyGeneration
+        let endpointGen = syncEndpointGeneration
+        aiGlobalPolicyConflict = nil
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyMessage = nil
+        do {
+            let policy = try await bridge.setLocalAiGlobalEnabledAsync(enabled, baseRevision: baseRevision)
+            if isAppLocked {
+                throw WorkspaceError.auth("Workspace is locked")
+            }
+            if aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+                aiGlobalPolicy = policy
+                aiGlobalPolicyIsCachedFallback = true
+                aiGlobalPolicyMessage = "Saved AI policy locally (pending sync)."
+                refreshCachedConfigsQuietly()
+                if let pending = try? bridge.outboxPendingCount() {
+                    syncStatus.outboxPending = pending
+                }
+                lastError = nil
+            }
+            return policy
+        } catch let error as WorkspaceError {
+            if !isAppLocked && aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+                if case .conflict(let message) = error {
+                    aiGlobalPolicyConflict = message
+                    aiGlobalPolicyError = message
+                } else {
+                    aiGlobalPolicyError = error.localizedDescription
+                }
+                lastError = error.localizedDescription
+            }
+            throw error
+        } catch {
+            if !isAppLocked && aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+                aiGlobalPolicyError = error.localizedDescription
+                lastError = error.localizedDescription
+            }
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func getRemoteConfig(key: String) async -> WorkspaceConfigEntry? {
+        guard !isAppLocked else {
+            return nil
+        }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else {
+            configError = "Config key must be between 1 and 128 characters."
+            return nil
+        }
+        configGeneration &+= 1
+        let gen = configGeneration
+        let endpointGen = syncEndpointGeneration
+        configError = nil
+        configConflict = nil
+        configStatusMessage = nil
+
+        guard syncStatus.isConfigured else {
+            return loadCachedConfigFallback(
+                key: trimmed,
+                noticePrefix: "Sync not configured",
+                generation: gen,
+                endpointGeneration: endpointGen
+            )
+        }
+
+        isLoadingConfig = true
+        do {
+            let entry = try await remoteConfigFetchExecutor(trimmed)
+            guard configGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isLoadingConfig = false
+            inspectedConfigEntry = entry
+            inspectedConfigIsCachedFallback = false
+            configStatusMessage = entry == nil
+                ? "Config key '\(trimmed)' is not set on server."
+                : "Loaded '\(trimmed)' (rev \(entry!.revision))."
+            refreshCachedConfigsQuietly()
+            if trimmed == TypicaWorkspaceBridge.aiGlobalEnabledConfigKey {
+                syncAiPolicyFromLocalCache(isCachedFallback: false)
+            }
+            return entry
+        } catch is CancellationError {
+            if configGeneration == gen && syncEndpointGeneration == endpointGen {
+                isLoadingConfig = false
+            }
+            return nil
+        } catch let error as WorkspaceError {
+            guard configGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isLoadingConfig = false
+            switch error {
+            case .auth(let message), .invalidInput(let message):
+                configError = message
+                return nil
+            case .conflict(let message):
+                configConflict = message
+                configError = message
+                return nil
+            default:
+                return loadCachedConfigFallback(
+                    key: trimmed,
+                    noticePrefix: "Remote config unavailable",
+                    generation: gen,
+                    endpointGeneration: endpointGen
+                )
+            }
+        } catch {
+            guard configGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isLoadingConfig = false
+            return loadCachedConfigFallback(
+                key: trimmed,
+                noticePrefix: "Remote config unavailable",
+                generation: gen,
+                endpointGeneration: endpointGen
+            )
+        }
+    }
+
+    @discardableResult
+    public func putRemoteConfig(
+        key: String,
+        valueJson: String,
+        baseRevision: UInt64? = nil
+    ) async -> WorkspaceConfigEntry? {
+        guard !isAppLocked else {
+            return nil
+        }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else {
+            configError = "Config key must be between 1 and 128 characters."
+            return nil
+        }
+        configGeneration &+= 1
+        let gen = configGeneration
+        let endpointGen = syncEndpointGeneration
+        configError = nil
+        configConflict = nil
+        configStatusMessage = nil
+
+        guard syncStatus.isConfigured else {
+            configError = "Sync not configured — connect to a server to update remote config."
+            return nil
+        }
+
+        isSavingConfig = true
+        do {
+            let entry = try await remoteConfigPutExecutor(trimmed, valueJson, baseRevision)
+            guard configGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isSavingConfig = false
+            inspectedConfigEntry = entry
+            inspectedConfigIsCachedFallback = false
+            configConflict = nil
+            configError = nil
+            configStatusMessage = "Saved '\(entry.key)' (rev \(entry.revision))."
+            refreshCachedConfigsQuietly()
+            if entry.key == TypicaWorkspaceBridge.aiGlobalEnabledConfigKey {
+                syncAiPolicyFromLocalCache(isCachedFallback: false)
+                aiGlobalPolicyConflict = nil
+                aiGlobalPolicyError = nil
+            }
+            return entry
+        } catch is CancellationError {
+            if configGeneration == gen && syncEndpointGeneration == endpointGen {
+                isSavingConfig = false
+            }
+            return nil
+        } catch let error as WorkspaceError {
+            guard configGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isSavingConfig = false
+            if case .conflict(let message) = error {
+                configConflict = message
+                configError = message
+            } else {
+                configError = error.localizedDescription
+            }
+            return nil
+        } catch {
+            guard configGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isSavingConfig = false
+            configError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func getAiGlobalEnabled() async -> WorkspaceAiGlobalPolicy {
+        guard !isAppLocked else {
+            return WorkspaceAiGlobalPolicy()
+        }
+        aiGlobalPolicyGeneration &+= 1
+        let gen = aiGlobalPolicyGeneration
+        let endpointGen = syncEndpointGeneration
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyConflict = nil
+        aiGlobalPolicyMessage = nil
+
+        guard syncStatus.isConfigured else {
+            return loadCachedAiPolicyFallback(
+                notice: "Sync not configured — using cached AI policy.",
+                generation: gen,
+                endpointGeneration: endpointGen
+            )
+        }
+
+        isLoadingAiGlobalPolicy = true
+        do {
+            let policy = try await aiGlobalPolicyFetchExecutor()
+            guard aiGlobalPolicyGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return aiGlobalPolicy
+            }
+            aiGlobalPolicy = policy
+            aiGlobalPolicyIsCachedFallback = false
+            aiGlobalPolicyError = nil
+            aiGlobalPolicyConflict = nil
+            aiGlobalPolicyMessage = nil
+            isLoadingAiGlobalPolicy = false
+            refreshCachedConfigsQuietly()
+            return policy
+        } catch is CancellationError {
+            if aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+                isLoadingAiGlobalPolicy = false
+            }
+            return aiGlobalPolicy
+        } catch let error as WorkspaceError {
+            guard aiGlobalPolicyGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return aiGlobalPolicy
+            }
+            isLoadingAiGlobalPolicy = false
+            switch error {
+            case .auth(let message), .invalidInput(let message):
+                aiGlobalPolicyError = message
+                return aiGlobalPolicy
+            case .conflict(let message):
+                aiGlobalPolicyConflict = message
+                aiGlobalPolicyError = message
+                return aiGlobalPolicy
+            default:
+                return loadCachedAiPolicyFallback(
+                    notice: "Remote AI policy unavailable — using cached local policy.",
+                    generation: gen,
+                    endpointGeneration: endpointGen
+                )
+            }
+        } catch {
+            guard aiGlobalPolicyGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return aiGlobalPolicy
+            }
+            isLoadingAiGlobalPolicy = false
+            return loadCachedAiPolicyFallback(
+                notice: "Remote AI policy unavailable — using cached local policy.",
+                generation: gen,
+                endpointGeneration: endpointGen
+            )
+        }
+    }
+
+    @discardableResult
+    public func setAiGlobalEnabled(
+        _ enabled: Bool,
+        baseRevision: UInt64? = nil
+    ) async -> WorkspaceAiGlobalPolicy? {
+        guard !isAppLocked else {
+            return nil
+        }
+        aiGlobalPolicyGeneration &+= 1
+        let gen = aiGlobalPolicyGeneration
+        let endpointGen = syncEndpointGeneration
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyConflict = nil
+        aiGlobalPolicyMessage = nil
+
+        guard syncStatus.isConfigured else {
+            do {
+                let policy = try bridge.setLocalAiGlobalEnabled(
+                    enabled,
+                    baseRevision: baseRevision
+                )
+                guard aiGlobalPolicyGeneration == gen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                aiGlobalPolicy = policy
+                aiGlobalPolicyIsCachedFallback = true
+                aiGlobalPolicyMessage = "Sync not configured — saved AI policy locally (pending sync)."
+                refreshCachedConfigsQuietly()
+                if let pending = try? bridge.outboxPendingCount() {
+                    syncStatus.outboxPending = pending
+                }
+                return policy
+            } catch let error as WorkspaceError {
+                guard aiGlobalPolicyGeneration == gen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                if case .conflict(let message) = error {
+                    aiGlobalPolicyConflict = message
+                    aiGlobalPolicyError = message
+                } else {
+                    aiGlobalPolicyError = error.localizedDescription
+                }
+                return nil
+            } catch {
+                guard aiGlobalPolicyGeneration == gen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                aiGlobalPolicyError = error.localizedDescription
+                return nil
+            }
+        }
+
+        let effectiveBaseRevision = baseRevision ?? aiGlobalPolicy.revision
+        isUpdatingAiGlobalPolicy = true
+        do {
+            let policy = try await aiGlobalPolicyUpdateExecutor(enabled, effectiveBaseRevision)
+            guard aiGlobalPolicyGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isUpdatingAiGlobalPolicy = false
+            aiGlobalPolicy = policy
+            aiGlobalPolicyIsCachedFallback = false
+            aiGlobalPolicyConflict = nil
+            aiGlobalPolicyError = nil
+            aiGlobalPolicyMessage = policy.enabled
+                ? "Global AI indexing enabled."
+                : "Global AI indexing disabled by workspace policy."
+            refreshCachedConfigsQuietly()
+            return policy
+        } catch is CancellationError {
+            if aiGlobalPolicyGeneration == gen && syncEndpointGeneration == endpointGen {
+                isUpdatingAiGlobalPolicy = false
+            }
+            return nil
+        } catch let error as WorkspaceError {
+            guard aiGlobalPolicyGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isUpdatingAiGlobalPolicy = false
+            if case .conflict(let message) = error {
+                aiGlobalPolicyConflict = message
+                aiGlobalPolicyError = message
+            } else {
+                aiGlobalPolicyError = error.localizedDescription
+            }
+            return nil
+        } catch {
+            guard aiGlobalPolicyGeneration == gen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            isUpdatingAiGlobalPolicy = false
+            aiGlobalPolicyError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func clearAiGlobalPolicyError() {
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyConflict = nil
+    }
+
+    public func clearConfigError() {
+        configError = nil
+        configConflict = nil
+    }
+
     public func setupVault(passphrase: String) throws -> WorkspaceVaultSetup {
         if isAppLocked {
             throw WorkspaceError.auth("Workspace is locked")
@@ -1154,6 +1717,7 @@ public final class TypicaWorkspaceStore {
         searchUsedModeLabel = nil
         searchNotice = nil
         resetAiStatusState()
+        resetConfigAndAiPolicyState(resetPolicyToDefault: true)
         lastError = nil
         notifyAppLocked()
     }
@@ -1198,12 +1762,20 @@ public final class TypicaWorkspaceStore {
     }
 
     public func configureSync(_ config: WorkspaceSyncConfig) throws {
+        let normalizedEndpoint = Self.normalizedSyncEndpointKey(config.baseUrl)
+        let isEndpointSwitch = configuredSyncEndpoint != nil && configuredSyncEndpoint != normalizedEndpoint
+        syncEndpointGeneration &+= 1
         try bridge.configureSync(config)
+        configuredSyncEndpoint = normalizedEndpoint
         syncStatus.isConfigured = true
         syncStatus.lastError = nil
+        resetAiStatusState()
+        resetConfigAndAiPolicyState(resetPolicyToDefault: isEndpointSwitch)
     }
 
     public func clearSyncConfiguration() {
+        syncEndpointGeneration &+= 1
+        configuredSyncEndpoint = nil
         try? bridge.configureSync(
             WorkspaceSyncConfig(
                 baseUrl: "http://127.0.0.1:9",
@@ -1214,6 +1786,10 @@ public final class TypicaWorkspaceStore {
         syncStatus.isConfigured = false
         syncStatus.lastError = nil
         resetAiStatusState()
+        resetConfigAndAiPolicyState(resetPolicyToDefault: true)
+        if !isAppLocked {
+            reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured: true)
+        }
     }
 
     public func recordSyncError(_ message: String) {
@@ -1322,6 +1898,7 @@ public final class TypicaWorkspaceStore {
             searchUsedModeLabel = nil
             searchNotice = nil
             resetAiStatusState()
+            resetConfigAndAiPolicyState(resetPolicyToDefault: true)
             return
         }
 
@@ -1330,6 +1907,7 @@ public final class TypicaWorkspaceStore {
         folders = snapshot.folders
         tags = snapshot.tags
         items = snapshot.recentItems
+        reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured: false)
 
         if !snapshot.vaultUnlocked {
             if wasUnlocked {
@@ -1498,6 +2076,116 @@ public final class TypicaWorkspaceStore {
         isReindexingAi = false
         aiStatusMessage = nil
         aiStatusError = nil
+    }
+
+    private func resetConfigAndAiPolicyState(resetPolicyToDefault: Bool) {
+        aiGlobalPolicyGeneration &+= 1
+        configGeneration &+= 1
+        isLoadingAiGlobalPolicy = false
+        isUpdatingAiGlobalPolicy = false
+        aiGlobalPolicyMessage = nil
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyConflict = nil
+        isLoadingConfig = false
+        isSavingConfig = false
+        inspectedConfigEntry = nil
+        inspectedConfigIsCachedFallback = false
+        configStatusMessage = nil
+        configError = nil
+        configConflict = nil
+        if resetPolicyToDefault {
+            aiGlobalPolicy = WorkspaceAiGlobalPolicy()
+            aiGlobalPolicyIsCachedFallback = false
+            cachedConfigs = []
+        }
+    }
+
+    private func reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured: Bool) {
+        guard !isAppLocked else {
+            return
+        }
+        refreshCachedConfigsQuietly()
+        let cachedPolicy = (try? bridge.getCachedAiGlobalEnabled()) ?? WorkspaceAiGlobalPolicy()
+        aiGlobalPolicy = cachedPolicy
+        if markCachedFallbackIfConfigured {
+            aiGlobalPolicyIsCachedFallback = cachedPolicy.configured
+        }
+    }
+
+    private func syncAiPolicyFromLocalCache(isCachedFallback: Bool) {
+        guard !isAppLocked else {
+            return
+        }
+        if let policy = try? bridge.getCachedAiGlobalEnabled() {
+            aiGlobalPolicy = policy
+            aiGlobalPolicyIsCachedFallback = isCachedFallback
+        }
+    }
+
+    private func refreshCachedConfigsQuietly() {
+        guard !isAppLocked else {
+            return
+        }
+        if let entries = try? bridge.listCachedConfigs() {
+            cachedConfigs = entries
+        }
+    }
+
+    private func loadCachedAiPolicyFallback(
+        notice: String,
+        generation: UInt64,
+        endpointGeneration: UInt64
+    ) -> WorkspaceAiGlobalPolicy {
+        guard aiGlobalPolicyGeneration == generation,
+              syncEndpointGeneration == endpointGeneration,
+              !isAppLocked else {
+            return WorkspaceAiGlobalPolicy()
+        }
+        let cached = (try? bridge.getCachedAiGlobalEnabled()) ?? WorkspaceAiGlobalPolicy()
+        aiGlobalPolicy = cached
+        aiGlobalPolicyIsCachedFallback = true
+        aiGlobalPolicyError = nil
+        aiGlobalPolicyConflict = nil
+        aiGlobalPolicyMessage = notice
+        isLoadingAiGlobalPolicy = false
+        refreshCachedConfigsQuietly()
+        return cached
+    }
+
+    private func loadCachedConfigFallback(
+        key: String,
+        noticePrefix: String,
+        generation: UInt64,
+        endpointGeneration: UInt64
+    ) -> WorkspaceConfigEntry? {
+        guard configGeneration == generation,
+              syncEndpointGeneration == endpointGeneration,
+              !isAppLocked else {
+            return nil
+        }
+        let cached = try? bridge.getCachedConfig(key: key)
+        inspectedConfigEntry = cached
+        inspectedConfigIsCachedFallback = true
+        configError = nil
+        configConflict = nil
+        configStatusMessage = cached == nil
+            ? "\(noticePrefix) — no cached config for '\(key)'."
+            : "\(noticePrefix) — showing cached config for '\(key)'."
+        isLoadingConfig = false
+        refreshCachedConfigsQuietly()
+        return cached
+    }
+
+    private static func normalizedSyncEndpointKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: trimmed) {
+            var s = url.absoluteString
+            while s.hasSuffix("/") && s.count > 1 {
+                s.removeLast()
+            }
+            return s.lowercased()
+        }
+        return trimmed.lowercased()
     }
 
     private func reloadFilteredItems() throws {
