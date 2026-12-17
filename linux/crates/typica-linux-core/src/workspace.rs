@@ -33,6 +33,13 @@ use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets, resolve_custom
 use crate::auth::{
     AuthHttpClient, AuthSessionResponse, EndpointValidator, PinRateLimitState, VaultSetupOutput,
 };
+use crate::config::{
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket,
+    AiGlobalPolicyOutcome, AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket,
+    ConfigConflictInput, ConfigConflictNotice, ConfigEntry, ConfigFetchExecution,
+    ConfigLoadOutcome, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution, ConfigSaveOutcome,
+    ConfigSaveRunner, ConfigSaveTicket, WorkspaceConfigState, validate_config_key,
+};
 use crate::error::LinuxCoreError;
 use crate::keyring::{
     KEYRING_ACCOUNT_LOCAL_PIN, KEYRING_ACCOUNT_SYNC_TOKEN, KEYRING_ACCOUNT_VAULT_PASSPHRASE,
@@ -143,6 +150,7 @@ pub struct ColdStartSnapshot {
     pub active_theme: ResolvedTheme,
     pub keymap_mode: KeymapMode,
     pub keymap_overrides_json: Option<String>,
+    pub ai_global_policy: AiGlobalPolicy,
     pub vault_configured: bool,
     pub vault_unlocked: bool,
     pub pin_configured: bool,
@@ -623,6 +631,7 @@ pub struct LinuxWorkspaceState {
     vault_index_generation: Arc<AtomicU64>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     sync_config: Mutex<Option<SyncConfiguration>>,
+    sync_config_generation: AtomicU64,
     keyring: Arc<dyn SecretKeyring>,
     runtime: tokio::runtime::Runtime,
     folders: Vec<Folder>,
@@ -637,6 +646,7 @@ pub struct LinuxWorkspaceState {
     search_state: SearchState,
     graph_state: GraphState,
     ai_state: AiIndexState,
+    config_state: WorkspaceConfigState,
     sealed_pending_draft: Option<SealedPendingDraft>,
     vault_configured: bool,
     vault_unlocked: bool,
@@ -708,6 +718,7 @@ impl LinuxWorkspaceState {
             vault_index_generation: Arc::new(AtomicU64::new(0)),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             sync_config: Mutex::new(None),
+            sync_config_generation: AtomicU64::new(0),
             keyring,
             runtime,
             folders: Vec::new(),
@@ -722,6 +733,7 @@ impl LinuxWorkspaceState {
             search_state: SearchState::default(),
             graph_state: GraphState::default(),
             ai_state: AiIndexState::default(),
+            config_state: WorkspaceConfigState::default(),
             sealed_pending_draft: None,
             vault_configured: false,
             vault_unlocked: false,
@@ -811,6 +823,14 @@ impl LinuxWorkspaceState {
 
     pub fn ai_state_mut(&mut self) -> &mut AiIndexState {
         &mut self.ai_state
+    }
+
+    pub fn config_state(&self) -> &WorkspaceConfigState {
+        &self.config_state
+    }
+
+    pub fn config_state_mut(&mut self) -> &mut WorkspaceConfigState {
+        &mut self.config_state
     }
 
     pub fn vault_configured(&self) -> bool {
@@ -941,16 +961,24 @@ impl LinuxWorkspaceState {
         self.last_synced_seq = last_synced_seq;
         self.cold_start_latency_ms = Some(elapsed_ms);
         self.layout.draft.reconcile(last_open_item.as_ref());
-        if self.app_locked {
+        let ai_global_policy = if self.app_locked {
             self.ai_state.reset_for_lock_or_logout();
+            self.config_state.reset_for_lock_or_logout();
+            AiGlobalPolicy::from_config_entry(None)
         } else {
+            self.config_state.sync_endpoint(
+                self.current_sync_endpoint(),
+                self.current_sync_config_generation(),
+            );
+            self.reload_cached_config_state()?;
             let is_vault = last_open_item_id
                 .as_deref()
                 .and_then(|id| self.is_item_id_vault_isolated(id).ok())
                 .unwrap_or(false);
             self.ai_state
                 .prepare_active_item_context(last_open_item_id.as_deref(), is_vault);
-        }
+            self.config_state.ai_global_policy.clone()
+        };
 
         Ok(ColdStartSnapshot {
             last_open_item_id,
@@ -961,6 +989,7 @@ impl LinuxWorkspaceState {
             active_theme,
             keymap_mode,
             keymap_overrides_json,
+            ai_global_policy,
             vault_configured,
             vault_unlocked,
             pin_configured,
@@ -1795,6 +1824,9 @@ impl LinuxWorkspaceState {
             ts,
         )?;
         self.enqueue_config_upsert(CONFIG_THEME_ACTIVE, existing_rev, &entry, ts)?;
+        self.config_state
+            .bump_config_mutation_epoch(CONFIG_THEME_ACTIVE);
+        self.reload_cached_config_state()?;
         self.active_theme = resolved.clone();
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         Ok(resolved)
@@ -1817,6 +1849,7 @@ impl LinuxWorkspaceState {
         let value = serde_json::from_str::<Value>(&json)?;
         let entry = self.storage.set_config(&key, value, existing_rev, ts)?;
         self.enqueue_config_upsert(&key, existing_rev, &entry, ts)?;
+        self.config_state.bump_config_mutation_epoch(&key);
         if activate {
             let active_rev = self
                 .storage
@@ -1829,8 +1862,11 @@ impl LinuxWorkspaceState {
                 ts,
             )?;
             self.enqueue_config_upsert(CONFIG_THEME_ACTIVE, active_rev, &active_entry, ts)?;
+            self.config_state
+                .bump_config_mutation_epoch(CONFIG_THEME_ACTIVE);
             self.active_theme = resolved.clone();
         }
+        self.reload_cached_config_state()?;
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         Ok(resolved)
     }
@@ -1883,6 +1919,9 @@ impl LinuxWorkspaceState {
             ts,
         )?;
         self.enqueue_config_upsert(CONFIG_KEYMAP_MODE, existing_rev, &entry, ts)?;
+        self.config_state
+            .bump_config_mutation_epoch(CONFIG_KEYMAP_MODE);
+        self.reload_cached_config_state()?;
         self.keymap_mode = mode;
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         Ok(())
@@ -2135,6 +2174,12 @@ impl LinuxWorkspaceState {
         self.vault_unlocked = false;
         self.search_state.strip_vault_hits_on_lock();
         self.graph_state.strip_vault_on_lock(&self.storage);
+        self.config_state.reset_for_lock_or_logout();
+        self.config_state.sync_endpoint(
+            self.current_sync_endpoint(),
+            self.current_sync_config_generation(),
+        );
+        self.reload_cached_config_state()?;
         if let Some(active_id) = self.ai_state.active_item_id.clone()
             && self.is_item_id_vault_isolated(&active_id).unwrap_or(false)
         {
@@ -2212,6 +2257,7 @@ impl LinuxWorkspaceState {
         self.search_state.reset_for_lock_or_logout();
         self.graph_state.reset_for_lock_or_logout();
         self.ai_state.reset_for_lock_or_logout();
+        self.config_state.reset_for_lock_or_logout();
         self.app_locked = true;
         Ok(())
     }
@@ -2239,6 +2285,11 @@ impl LinuxWorkspaceState {
         self.reset_pin_rate_limit_state()?;
         self.app_locked = false;
         self.load_persisted_session_if_unlocked();
+        self.config_state.sync_endpoint(
+            self.current_sync_endpoint(),
+            self.current_sync_config_generation(),
+        );
+        self.reload_cached_config_state()?;
         Ok(true)
     }
 
@@ -2273,10 +2324,17 @@ impl LinuxWorkspaceState {
         bearer_token: Option<String>,
     ) -> Result<(), LinuxCoreError> {
         let normalized = EndpointValidator::normalize(base_url)?;
-        *self.sync_config.lock().expect("sync config lock") = Some(SyncConfiguration {
+        let mut guard = self.sync_config.lock().expect("sync config lock");
+        let changed = guard
+            .as_ref()
+            .is_none_or(|prev| prev.base_url != normalized || prev.bearer_token != bearer_token);
+        *guard = Some(SyncConfiguration {
             base_url: normalized,
             bearer_token,
         });
+        if changed {
+            self.sync_config_generation.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -2338,6 +2396,7 @@ impl LinuxWorkspaceState {
         }
         let _ = self.delete_sync_token_from_keyring()?;
         *self.sync_config.lock().expect("sync config lock") = None;
+        self.sync_config_generation.fetch_add(1, Ordering::SeqCst);
         let _ = self.storage.delete_sync_state(SYNC_STATE_AUTH_USERNAME)?;
         self.signed_in_username = None;
         self.is_signed_in = false;
@@ -2348,6 +2407,7 @@ impl LinuxWorkspaceState {
         self.search_state.reset_for_lock_or_logout();
         self.graph_state.reset_for_lock_or_logout();
         self.ai_state.reset_for_lock_or_logout();
+        self.config_state.reset_for_lock_or_logout();
         Ok(())
     }
 
@@ -2402,6 +2462,12 @@ impl LinuxWorkspaceState {
             self.search_state.reset_for_lock_or_logout();
             self.graph_state.reset_for_lock_or_logout();
             self.ai_state.reset_for_lock_or_logout();
+            self.config_state.reset_for_lock_or_logout();
+            self.config_state.sync_endpoint(
+                Some(normalized_endpoint.to_string()),
+                self.current_sync_config_generation(),
+            );
+            let _ = self.reload_cached_config_state();
         }
         if endpoint_changed
             || active_token_endpoint
@@ -2553,6 +2619,10 @@ impl LinuxWorkspaceState {
         if Self::pull_mutated_items_or_tags(&rep) || rep.entries_applied > 0 {
             self.search_state.invalidate_results();
         }
+        if rep.configs_upserted > 0 || rep.configs_deleted > 0 || rep.entries_applied > 0 {
+            self.config_state.bump_all_mutation_epochs();
+            self.reload_cached_config_state()?;
+        }
         self.reload_filtered_items()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
@@ -2585,6 +2655,10 @@ impl LinuxWorkspaceState {
                 return Err(err.into());
             }
         };
+        if rep.applied_count > 0 || rep.conflict_count > 0 {
+            self.config_state.bump_all_mutation_epochs();
+            self.reload_cached_config_state()?;
+        }
         self.reload_filtered_items()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
@@ -2621,6 +2695,13 @@ impl LinuxWorkspaceState {
         if res.report.last_synced_seq != prev_synced_seq || res.report.pulls_run > 0 {
             self.search_state.invalidate_results();
         }
+        if res.report.last_synced_seq != prev_synced_seq
+            || res.report.pulls_run > 0
+            || res.report.pushes_run > 0
+        {
+            self.config_state.bump_all_mutation_epochs();
+        }
+        self.reload_cached_config_state()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
@@ -2663,6 +2744,11 @@ impl LinuxWorkspaceState {
         if res.pulled_changes > 0 || self.last_synced_seq != prev_synced_seq {
             self.search_state.invalidate_results();
         }
+        if res.pulled_changes > 0 || res.pushed_acked > 0 || self.last_synced_seq != prev_synced_seq
+        {
+            self.config_state.bump_all_mutation_epochs();
+        }
+        self.reload_cached_config_state()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
@@ -4405,6 +4491,597 @@ impl LinuxWorkspaceState {
                 self.finish_trigger_ai_reindex(&ticket, Err(err));
                 Err(cloned)
             }
+        }
+    }
+
+    pub fn get_cached_config(&self, key: &str) -> Result<Option<ConfigEntry>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = validate_config_key(key)?;
+        Ok(self.storage.get_config(&trimmed)?)
+    }
+
+    pub fn list_cached_configs(
+        &self,
+        prefix: Option<&str>,
+    ) -> Result<Vec<ConfigEntry>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        Ok(self.storage.list_configs(prefix)?)
+    }
+
+    pub fn get_cached_ai_global_enabled(&self) -> Result<AiGlobalPolicy, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let entry = self.storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
+        Ok(AiGlobalPolicy::from_config_entry(entry.as_ref()))
+    }
+
+    pub fn set_local_ai_global_enabled(
+        &mut self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<AiGlobalPolicy, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.config_state
+            .bump_config_mutation_epoch(AI_GLOBAL_ENABLED_KEY);
+        let entry = self.save_local_config_with_outbox(
+            AI_GLOBAL_ENABLED_KEY,
+            if enabled { "true" } else { "false" },
+            base_revision,
+            "Saved AI policy locally (pending sync).",
+        )?;
+        Ok(AiGlobalPolicy::from_config_entry(Some(&entry)))
+    }
+
+    pub fn clear_config_feedback(&mut self) {
+        self.config_state.config_error = None;
+        self.config_state.config_conflict = None;
+        self.config_state.config_message = None;
+    }
+
+    pub fn clear_ai_policy_feedback(&mut self) {
+        self.config_state.ai_policy_error = None;
+        self.config_state.ai_policy_conflict = None;
+        self.config_state.ai_policy_message = None;
+    }
+
+    pub fn begin_get_remote_config(
+        &mut self,
+        key: &str,
+    ) -> Result<ConfigLoadRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = match validate_config_key(key) {
+            Ok(k) => k,
+            Err(err) => {
+                self.config_state.config_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        let ticket = self
+            .config_state
+            .begin_config_read(&trimmed, endpoint, sync_gen);
+        let client = self.build_sync_http_client().ok();
+        Ok(ConfigLoadRunner { ticket, client })
+    }
+
+    pub fn finish_get_remote_config(
+        &mut self,
+        ticket: &ConfigLoadTicket,
+        result: Result<ConfigFetchExecution, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        let token = self.current_sync_token();
+        self.config_state.finish_config_read_impl(
+            ticket,
+            result,
+            &self.storage,
+            endpoint,
+            sync_gen,
+            token.as_deref(),
+        )
+    }
+
+    pub fn get_remote_config(&mut self, key: &str) -> Result<ConfigLoadOutcome, LinuxCoreError> {
+        let runner = self.begin_get_remote_config(key)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(exec) => {
+                let is_cached_fallback = matches!(&exec, ConfigFetchExecution::OfflineFallback(_));
+                if !self.finish_get_remote_config(&ticket, Ok(exec)) {
+                    return Err(LinuxCoreError::Conflict(
+                        "config fetch was superseded before completion".to_string(),
+                    ));
+                }
+                if let Some(err_msg) = self.config_state.config_error.clone() {
+                    return Err(LinuxCoreError::Network(err_msg));
+                }
+                Ok(ConfigLoadOutcome {
+                    key: ticket.key,
+                    entry: self.config_state.inspected_config.clone(),
+                    is_cached_fallback: is_cached_fallback
+                        || self.config_state.config_is_cached_fallback,
+                    notice: self.config_state.config_message.clone(),
+                })
+            }
+            Err(err) => {
+                let cloned = Self::clone_config_error(&err);
+                self.finish_get_remote_config(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    pub fn begin_put_remote_config(
+        &mut self,
+        key: &str,
+        value_json: &str,
+        base_revision: Option<u64>,
+    ) -> Result<ConfigSaveRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let trimmed = match validate_config_key(key) {
+            Ok(k) => k,
+            Err(err) => {
+                self.config_state.config_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        if let Err(err) = WorkspaceConfigState::parse_json_value(value_json) {
+            self.config_state.config_error = Some(err.to_string());
+            return Err(err);
+        }
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        let ticket = self.config_state.begin_config_write(
+            &trimmed,
+            value_json.trim(),
+            base_revision,
+            endpoint,
+            sync_gen,
+        );
+        let client = self.build_sync_http_client().ok();
+        Ok(ConfigSaveRunner { ticket, client })
+    }
+
+    pub fn finish_put_remote_config(
+        &mut self,
+        ticket: &ConfigSaveTicket,
+        result: Result<ConfigSaveExecution, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        if !self
+            .config_state
+            .is_config_write_ticket_current(ticket, endpoint, sync_gen)
+        {
+            return false;
+        }
+        self.config_state.is_saving_config = false;
+        self.config_state.bump_config_mutation_epoch(&ticket.key);
+        let token = self.current_sync_token();
+        match result {
+            Ok(ConfigSaveExecution::SavedRemote(entry)) => {
+                let _ = self.config_state.apply_saved_remote_config(
+                    &entry,
+                    &self.storage,
+                    token.as_deref(),
+                );
+            }
+            Ok(ConfigSaveExecution::OfflineFallback) => {
+                let notice = if self.is_sync_configured() || self.is_signed_in() {
+                    "Server unreachable — saved config locally for sync."
+                } else {
+                    "Sync not configured — saved config locally for sync."
+                };
+                let _ = self.save_local_config_with_outbox(
+                    &ticket.key,
+                    &ticket.value_json,
+                    ticket.base_revision,
+                    notice,
+                );
+            }
+            Ok(ConfigSaveExecution::Conflict {
+                base_revision,
+                current_revision,
+                latest_entry,
+                message,
+            }) => {
+                self.config_state.apply_config_conflict(
+                    ConfigConflictInput {
+                        key: ticket.key.clone(),
+                        base_revision,
+                        current_revision,
+                        latest_entry,
+                        message,
+                    },
+                    &self.storage,
+                    token.as_deref(),
+                );
+            }
+            Err(err) => {
+                let msg = sanitize_error(&err.to_string(), token.as_deref());
+                self.config_state.config_error = Some(msg.clone());
+                if ticket.key == AI_GLOBAL_ENABLED_KEY {
+                    self.config_state.ai_policy_error = Some(msg);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn put_remote_config(
+        &mut self,
+        key: &str,
+        value_json: &str,
+        base_revision: Option<u64>,
+    ) -> Result<ConfigSaveOutcome, LinuxCoreError> {
+        let runner = self.begin_put_remote_config(key, value_json, base_revision)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(exec) => {
+                let is_conflict = matches!(&exec, ConfigSaveExecution::Conflict { .. });
+                let is_local = matches!(&exec, ConfigSaveExecution::OfflineFallback);
+                if !self.finish_put_remote_config(&ticket, Ok(exec)) {
+                    return Err(LinuxCoreError::Conflict(
+                        "config update was superseded before completion".to_string(),
+                    ));
+                }
+                if is_conflict || self.config_state.config_conflict.is_some() {
+                    let msg = self
+                        .config_state
+                        .config_conflict
+                        .as_ref()
+                        .map(|c| c.message.clone())
+                        .unwrap_or_else(|| "config revision conflict".to_string());
+                    return Err(LinuxCoreError::Conflict(msg));
+                }
+                if let Some(err_msg) = self.config_state.config_error.clone() {
+                    return Err(LinuxCoreError::Storage(StorageError::Validation(err_msg)));
+                }
+                let entry =
+                    self.config_state.inspected_config.clone().ok_or_else(|| {
+                        LinuxCoreError::NotFound("saved config missing".to_string())
+                    })?;
+                Ok(ConfigSaveOutcome {
+                    entry,
+                    is_local_fallback: is_local,
+                    notice: self.config_state.config_message.clone(),
+                })
+            }
+            Err(err) => {
+                let cloned = Self::clone_config_error(&err);
+                self.finish_put_remote_config(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    pub fn begin_refresh_ai_global_policy(
+        &mut self,
+    ) -> Result<AiGlobalPolicyLoadRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        let ticket = self.config_state.begin_policy_read(endpoint, sync_gen);
+        let client = self.build_sync_http_client().ok();
+        Ok(AiGlobalPolicyLoadRunner { ticket, client })
+    }
+
+    pub fn finish_refresh_ai_global_policy(
+        &mut self,
+        ticket: &AiGlobalPolicyLoadTicket,
+        result: Result<ConfigFetchExecution, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        let token = self.current_sync_token();
+        self.config_state.finish_policy_read_impl(
+            ticket,
+            result,
+            &self.storage,
+            endpoint,
+            sync_gen,
+            token.as_deref(),
+        )
+    }
+
+    pub fn get_ai_global_enabled(&mut self) -> Result<AiGlobalPolicyOutcome, LinuxCoreError> {
+        let runner = self.begin_refresh_ai_global_policy()?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(exec) => {
+                let is_cached = matches!(&exec, ConfigFetchExecution::OfflineFallback(_));
+                if !self.finish_refresh_ai_global_policy(&ticket, Ok(exec)) {
+                    return Err(LinuxCoreError::Conflict(
+                        "AI global policy fetch was superseded before completion".to_string(),
+                    ));
+                }
+                if let Some(err_msg) = self.config_state.ai_policy_error.clone() {
+                    return Err(LinuxCoreError::Network(err_msg));
+                }
+                Ok(AiGlobalPolicyOutcome {
+                    policy: self.config_state.ai_global_policy.clone(),
+                    is_cached_fallback: is_cached || self.config_state.ai_policy_is_cached_fallback,
+                    notice: self.config_state.ai_policy_message.clone(),
+                })
+            }
+            Err(err) => {
+                let cloned = Self::clone_config_error(&err);
+                self.finish_refresh_ai_global_policy(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    pub fn begin_set_ai_global_enabled(
+        &mut self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<AiGlobalPolicyUpdateRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        let client = self.build_sync_http_client().ok();
+        let effective_base_revision = if client.is_some() {
+            base_revision.or(self.config_state.ai_global_policy.revision)
+        } else {
+            base_revision
+        };
+        let ticket = self.config_state.begin_policy_write(
+            enabled,
+            effective_base_revision,
+            endpoint,
+            sync_gen,
+        );
+        Ok(AiGlobalPolicyUpdateRunner { ticket, client })
+    }
+
+    pub fn finish_set_ai_global_enabled(
+        &mut self,
+        ticket: &AiGlobalPolicyUpdateTicket,
+        result: Result<ConfigSaveExecution, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked {
+            return false;
+        }
+        let endpoint = self.current_sync_endpoint();
+        let sync_gen = self.current_sync_config_generation();
+        if !self
+            .config_state
+            .is_policy_write_ticket_current(ticket, endpoint, sync_gen)
+        {
+            return false;
+        }
+        self.config_state.is_updating_ai_policy = false;
+        self.config_state
+            .bump_config_mutation_epoch(AI_GLOBAL_ENABLED_KEY);
+        let token = self.current_sync_token();
+        match result {
+            Ok(ConfigSaveExecution::SavedRemote(entry)) => {
+                let _ = self.config_state.apply_saved_remote_config(
+                    &entry,
+                    &self.storage,
+                    token.as_deref(),
+                );
+            }
+            Ok(ConfigSaveExecution::OfflineFallback) => {
+                let notice = if self.is_sync_configured() || self.is_signed_in() {
+                    "Server unreachable — saved AI policy locally for sync."
+                } else {
+                    "Sync not configured — saved AI policy locally for sync."
+                };
+                let value_json = if ticket.enabled { "true" } else { "false" };
+                let _ = self.save_local_config_with_outbox(
+                    AI_GLOBAL_ENABLED_KEY,
+                    value_json,
+                    ticket.base_revision,
+                    notice,
+                );
+            }
+            Ok(ConfigSaveExecution::Conflict {
+                base_revision,
+                current_revision,
+                latest_entry,
+                message,
+            }) => {
+                self.config_state.apply_config_conflict(
+                    ConfigConflictInput {
+                        key: AI_GLOBAL_ENABLED_KEY.to_string(),
+                        base_revision,
+                        current_revision,
+                        latest_entry,
+                        message,
+                    },
+                    &self.storage,
+                    token.as_deref(),
+                );
+            }
+            Err(err) => {
+                self.config_state.ai_policy_error =
+                    Some(sanitize_error(&err.to_string(), token.as_deref()));
+            }
+        }
+        true
+    }
+
+    pub fn set_ai_global_enabled(
+        &mut self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<AiGlobalPolicyOutcome, LinuxCoreError> {
+        let runner = self.begin_set_ai_global_enabled(enabled, base_revision)?;
+        let ticket = runner.ticket().clone();
+        let res = self.runtime.block_on(runner.run());
+        match res {
+            Ok(exec) => {
+                let is_conflict = matches!(&exec, ConfigSaveExecution::Conflict { .. });
+                let is_local = matches!(&exec, ConfigSaveExecution::OfflineFallback);
+                if !self.finish_set_ai_global_enabled(&ticket, Ok(exec)) {
+                    return Err(LinuxCoreError::Conflict(
+                        "AI global policy update was superseded before completion".to_string(),
+                    ));
+                }
+                if is_conflict || self.config_state.ai_policy_conflict.is_some() {
+                    let msg = self
+                        .config_state
+                        .ai_policy_conflict
+                        .as_ref()
+                        .map(|c| c.message.clone())
+                        .unwrap_or_else(|| "config revision conflict".to_string());
+                    return Err(LinuxCoreError::Conflict(msg));
+                }
+                if let Some(err_msg) = self.config_state.ai_policy_error.clone() {
+                    return Err(LinuxCoreError::Storage(StorageError::Validation(err_msg)));
+                }
+                Ok(AiGlobalPolicyOutcome {
+                    policy: self.config_state.ai_global_policy.clone(),
+                    is_cached_fallback: is_local || self.config_state.ai_policy_is_cached_fallback,
+                    notice: self.config_state.ai_policy_message.clone(),
+                })
+            }
+            Err(err) => {
+                let cloned = Self::clone_config_error(&err);
+                self.finish_set_ai_global_enabled(&ticket, Err(err));
+                Err(cloned)
+            }
+        }
+    }
+
+    fn save_local_config_with_outbox(
+        &mut self,
+        key: &str,
+        value_json: &str,
+        base_revision: Option<u64>,
+        notice: &str,
+    ) -> Result<ConfigEntry, LinuxCoreError> {
+        let trimmed = validate_config_key(key)?;
+        let parsed = WorkspaceConfigState::parse_json_value(value_json)?;
+        let effective_base = match base_revision {
+            Some(rev) => Some(rev),
+            None => self.storage.get_config(&trimmed)?.map(|e| e.revision),
+        };
+        let ts = now_ms();
+        let entry = match self
+            .storage
+            .set_config(&trimmed, parsed, effective_base, ts)
+        {
+            Ok(entry) => entry,
+            Err(StorageError::RevisionConflict { expected, actual }) => {
+                let existing = self.storage.get_config(&trimmed).ok().flatten();
+                let msg = format!(
+                    "config revision conflict for '{trimmed}': expected rev {expected}, local rev {actual}"
+                );
+                let notice = ConfigConflictNotice {
+                    key: trimmed.clone(),
+                    base_revision: Some(expected),
+                    current_revision: Some(actual),
+                    current_entry: existing.clone(),
+                    message: msg.clone(),
+                };
+                self.config_state.config_conflict = Some(notice.clone());
+                self.config_state.config_error = Some(msg.clone());
+                if trimmed == AI_GLOBAL_ENABLED_KEY {
+                    self.config_state.ai_policy_conflict = Some(notice);
+                    self.config_state.ai_policy_error = Some(msg.clone());
+                }
+                return Err(LinuxCoreError::Conflict(msg));
+            }
+            Err(err) => {
+                self.config_state.config_error = Some(err.to_string());
+                if trimmed == AI_GLOBAL_ENABLED_KEY {
+                    self.config_state.ai_policy_error = Some(err.to_string());
+                }
+                return Err(err.into());
+            }
+        };
+        self.enqueue_config_upsert(&trimmed, effective_base, &entry, ts)?;
+        self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+        self.config_state.inspected_config = Some(entry.clone());
+        self.config_state.config_is_cached_fallback = true;
+        self.config_state.config_conflict = None;
+        self.config_state.config_error = None;
+        self.config_state.config_message = Some(notice.to_string());
+        self.config_state.cached_configs = self.storage.list_configs(None)?;
+        if trimmed == AI_GLOBAL_ENABLED_KEY {
+            self.config_state.ai_global_policy = AiGlobalPolicy::from_config_entry(Some(&entry));
+            self.config_state.ai_policy_is_cached_fallback = true;
+            self.config_state.ai_policy_conflict = None;
+            self.config_state.ai_policy_error = None;
+            self.config_state.ai_policy_message = Some(notice.to_string());
+        }
+        Ok(entry)
+    }
+
+    fn reload_cached_config_state(&mut self) -> Result<(), LinuxCoreError> {
+        if self.app_locked {
+            return Ok(());
+        }
+        let sync_ready = self.is_signed_in || self.is_sync_configured();
+        self.config_state
+            .reload_cached_from_storage(&self.storage, sync_ready)
+    }
+
+    fn current_sync_config_generation(&self) -> u64 {
+        self.sync_config_generation.load(Ordering::SeqCst)
+    }
+
+    fn clone_config_error(err: &LinuxCoreError) -> LinuxCoreError {
+        match err {
+            LinuxCoreError::Sync(SyncError::Unauthorized { status, message }) => {
+                LinuxCoreError::Sync(SyncError::Unauthorized {
+                    status: *status,
+                    message: message.clone(),
+                })
+            }
+            LinuxCoreError::Sync(SyncError::ScopeForbidden { status, message }) => {
+                LinuxCoreError::Sync(SyncError::ScopeForbidden {
+                    status: *status,
+                    message: message.clone(),
+                })
+            }
+            LinuxCoreError::Sync(SyncError::ConfigConflict {
+                key,
+                base_revision,
+                current_revision,
+                etag,
+                message,
+            }) => LinuxCoreError::Sync(SyncError::ConfigConflict {
+                key: key.clone(),
+                base_revision: *base_revision,
+                current_revision: *current_revision,
+                etag: etag.clone(),
+                message: message.clone(),
+            }),
+            LinuxCoreError::Sync(SyncError::HttpStatus {
+                status,
+                message,
+                body,
+                retry_after_ms,
+            }) => LinuxCoreError::Sync(SyncError::HttpStatus {
+                status: *status,
+                message: message.clone(),
+                body: body.clone(),
+                retry_after_ms: *retry_after_ms,
+            }),
+            LinuxCoreError::Sync(SyncError::InvalidRequest(m)) => {
+                LinuxCoreError::Sync(SyncError::InvalidRequest(m.clone()))
+            }
+            LinuxCoreError::Sync(SyncError::InvalidResponse(m)) => {
+                LinuxCoreError::Sync(SyncError::InvalidResponse(m.clone()))
+            }
+            other => Self::clone_share_error(other),
         }
     }
 

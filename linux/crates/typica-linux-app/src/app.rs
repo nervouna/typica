@@ -11,20 +11,27 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_keymap::{CommandId, CommandInvocation, KeymapMode, VimMode};
 use typica_linux_core::{
-    AiIndexState, AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
-    CreatePublicShareRequest, CreatedAuthTokenResponse, GraphLoadRunner, GraphLoadTicket,
-    GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction, ImeCoordinator,
-    KEYRING_APPLICATION_ID, KeyController, KeyModifiers, LayoutMode, LinuxCoreError,
-    LinuxItemCreate, LinuxWorkspaceState, PublicShareRecord, RevokeAuthTokenResponse,
-    RevokePublicShareResponse, SaveDraftOutcome, SearchMode, SecretKeyring, ShareCreateTicket,
-    ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket,
-    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, WorkspaceSearchHit,
+    AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket, AiGlobalPolicyUpdateRunner,
+    AiGlobalPolicyUpdateTicket, AiIndexState, AuthTokenRecord, AuthTokenScope, AuthTokenType,
+    ConfigFetchExecution, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution,
+    ConfigSaveRunner, ConfigSaveTicket, CreateAuthTokenRequest, CreatePublicShareRequest,
+    CreatedAuthTokenResponse, GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner,
+    GraphResolveTicket, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController,
+    KeyModifiers, LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState,
+    PublicShareRecord, RevokeAuthTokenResponse, RevokePublicShareResponse, SaveDraftOutcome,
+    SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
+    ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket,
+    TokenRevokeTicket, WorkspaceSearchHit,
 };
 use typica_model::{AiIndexStatus, EncryptionMode, ItemKind};
 
 use crate::auth_dialog::{
     SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
     present_auth_security_dialog,
+};
+use crate::config_dialog::{
+    WorkspaceConfigDialogHandle, WorkspaceConfigDialogSnapshot, WorkspaceConfigUiContext,
+    present_workspace_config_dialog,
 };
 use crate::editor::MarkdownLiveDecorator;
 use crate::knowledge_graph::{
@@ -123,15 +130,19 @@ struct AppContext {
     inspector_box: gtk4::Box,
     inspector_meta_label: gtk4::Label,
     ai_section_box: gtk4::Box,
+    ai_policy_banner_label: gtk4::Label,
     ai_status_badge: gtk4::Label,
     ai_detail_label: gtk4::Label,
     ai_buttons_box: gtk4::Box,
     ai_refresh_btn: gtk4::Button,
     ai_reindex_btn: gtk4::Button,
+    ai_policy_btn: gtk4::Button,
+    config_btn: gtk4::Button,
     graph_btn: gtk4::Button,
     share_btn: gtk4::Button,
     watch_btn: gtk4::Button,
     active_graph_dialog: Option<KnowledgeGraphHandle>,
+    active_config_dialog: Option<WorkspaceConfigDialogHandle>,
     watch_in_flight: bool,
     sync_in_flight: bool,
     sync_programmatic_edit: Rc<Cell<bool>>,
@@ -210,6 +221,141 @@ fn format_ai_detail(ai_state: &AiIndexState, sync_configured: bool) -> (Option<S
         );
     }
     (None, false)
+}
+
+fn format_ai_global_policy_banner(
+    is_vault_blocked: bool,
+    policy: &AiGlobalPolicy,
+    is_cached_fallback: bool,
+) -> Option<String> {
+    if is_vault_blocked || policy.enabled {
+        return None;
+    }
+    if is_cached_fallback {
+        Some(
+            "AI indexing is disabled by workspace policy (ai.global_enabled = false). Using cached offline workspace policy."
+                .to_string(),
+        )
+    } else {
+        Some("AI indexing is disabled by workspace policy (ai.global_enabled = false).".to_string())
+    }
+}
+
+fn can_refresh_ai_status(ai_state: &AiIndexState, sync_ready: bool, app_locked: bool) -> bool {
+    !app_locked && sync_ready && !ai_state.is_vault_blocked && !ai_state.is_loading_status
+}
+
+fn can_trigger_ai_reindex(
+    ai_state: &AiIndexState,
+    policy: &AiGlobalPolicy,
+    sync_ready: bool,
+    app_locked: bool,
+) -> bool {
+    !app_locked
+        && sync_ready
+        && !ai_state.is_vault_blocked
+        && policy.enabled
+        && !ai_state.is_reindexing
+}
+
+impl WorkspaceConfigUiContext for AppContext {
+    fn snapshot_config(&self) -> WorkspaceConfigDialogSnapshot {
+        let cfg = self.workspace.config_state();
+        WorkspaceConfigDialogSnapshot {
+            is_app_locked: self.workspace.is_app_locked(),
+            is_sync_configured: self.workspace.is_signed_in()
+                || self.workspace.is_sync_configured(),
+            ai_global_policy: cfg.ai_global_policy.clone(),
+            is_loading_ai_policy: cfg.is_loading_ai_policy,
+            is_updating_ai_policy: cfg.is_updating_ai_policy,
+            ai_policy_is_cached_fallback: cfg.ai_policy_is_cached_fallback,
+            ai_policy_message: cfg.ai_policy_message.clone(),
+            ai_policy_error: cfg.ai_policy_error.clone(),
+            ai_policy_conflict: cfg.ai_policy_conflict.clone(),
+            inspected_config: cfg.inspected_config.clone(),
+            cached_configs: cfg.cached_configs.clone(),
+            is_loading_config: cfg.is_loading_config,
+            is_saving_config: cfg.is_saving_config,
+            config_is_cached_fallback: cfg.config_is_cached_fallback,
+            config_message: cfg.config_message.clone(),
+            config_error: cfg.config_error.clone(),
+            config_conflict: cfg.config_conflict.clone(),
+        }
+    }
+
+    fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.workspace.tokio_handle()
+    }
+
+    fn begin_refresh_ai_global_policy(
+        &mut self,
+    ) -> Result<AiGlobalPolicyLoadRunner, LinuxCoreError> {
+        self.workspace.begin_refresh_ai_global_policy()
+    }
+
+    fn finish_refresh_ai_global_policy(
+        &mut self,
+        ticket: &AiGlobalPolicyLoadTicket,
+        result: Result<ConfigFetchExecution, LinuxCoreError>,
+    ) -> bool {
+        self.workspace
+            .finish_refresh_ai_global_policy(ticket, result)
+    }
+
+    fn begin_set_ai_global_enabled(
+        &mut self,
+        enabled: bool,
+        base_revision: Option<u64>,
+    ) -> Result<AiGlobalPolicyUpdateRunner, LinuxCoreError> {
+        self.workspace
+            .begin_set_ai_global_enabled(enabled, base_revision)
+    }
+
+    fn finish_set_ai_global_enabled(
+        &mut self,
+        ticket: &AiGlobalPolicyUpdateTicket,
+        result: Result<ConfigSaveExecution, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_set_ai_global_enabled(ticket, result)
+    }
+
+    fn begin_get_remote_config(&mut self, key: &str) -> Result<ConfigLoadRunner, LinuxCoreError> {
+        self.workspace.begin_get_remote_config(key)
+    }
+
+    fn finish_get_remote_config(
+        &mut self,
+        ticket: &ConfigLoadTicket,
+        result: Result<ConfigFetchExecution, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_get_remote_config(ticket, result)
+    }
+
+    fn begin_put_remote_config(
+        &mut self,
+        key: &str,
+        value_json: &str,
+        base_revision: Option<u64>,
+    ) -> Result<ConfigSaveRunner, LinuxCoreError> {
+        self.workspace
+            .begin_put_remote_config(key, value_json, base_revision)
+    }
+
+    fn finish_put_remote_config(
+        &mut self,
+        ticket: &ConfigSaveTicket,
+        result: Result<ConfigSaveExecution, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_put_remote_config(ticket, result)
+    }
+
+    fn clear_ai_policy_feedback(&mut self) {
+        self.workspace.clear_ai_policy_feedback();
+    }
+
+    fn clear_config_feedback(&mut self) {
+        self.workspace.clear_config_feedback();
+    }
 }
 
 impl GraphUiContext for AppContext {
@@ -439,6 +585,7 @@ impl SecurityUiContext for AppContext {
     fn lock_app(&mut self) -> Result<(), String> {
         self.workspace.lock_app().map_err(|e| e.to_string())?;
         self.close_knowledge_graph_dialog();
+        self.close_workspace_config_dialog();
         clear_list_box(&self.item_list);
         {
             let _edit_guard = ProgrammaticEditGuard::new(self.sync_programmatic_edit.clone());
@@ -450,6 +597,7 @@ impl SecurityUiContext for AppContext {
             self.editor_buffer.set_text("");
             self.title_entry.set_sensitive(false);
             self.editor_view.set_editable(false);
+            self.config_btn.set_sensitive(false);
             self.graph_btn.set_sensitive(false);
             self.share_btn.set_sensitive(false);
             self.watch_btn.set_sensitive(false);
@@ -646,6 +794,7 @@ impl AppContext {
             ("pinned", "Pinned"),
             ("graph", "Knowledge Graph..."),
             ("studio", "Open Theme Studio..."),
+            ("config", "Workspace Config & AI..."),
             ("security", "Auth, Tokens & Vault..."),
             ("theme:light", "Theme: Light"),
             ("theme:dark", "Theme: Dark"),
@@ -873,6 +1022,7 @@ impl AppContext {
             decorator,
             viewer_pane,
             window_width,
+            config_btn,
             graph_btn,
             share_btn,
             watch_btn,
@@ -938,6 +1088,7 @@ impl AppContext {
                 guard.decorator.clone(),
                 guard.viewer_pane.clone(),
                 width,
+                guard.config_btn.clone(),
                 guard.graph_btn.clone(),
                 guard.share_btn.clone(),
                 guard.watch_btn.clone(),
@@ -952,6 +1103,7 @@ impl AppContext {
         editor_buffer.set_text(&content);
         title_entry.set_sensitive(has_item && !locked);
         editor_view.set_editable(has_item && !locked);
+        config_btn.set_sensitive(!app_locked);
         graph_btn.set_sensitive(!app_locked);
         share_btn.set_sensitive(has_item);
         watch_btn.set_sensitive(!app_locked && !watch_in_flight);
@@ -1005,8 +1157,21 @@ impl AppContext {
         }
 
         self.ai_section_box.set_visible(true);
+        let app_locked = self.workspace.is_app_locked();
         let sync_ready = self.workspace.is_signed_in() || self.workspace.is_sync_configured();
         let ai_state = self.workspace.ai_state();
+        let cfg_state = self.workspace.config_state();
+        if let Some(policy_banner) = format_ai_global_policy_banner(
+            ai_state.is_vault_blocked,
+            &cfg_state.ai_global_policy,
+            cfg_state.ai_policy_is_cached_fallback,
+        ) {
+            self.ai_policy_banner_label.set_text(&policy_banner);
+            self.ai_policy_banner_label.set_visible(true);
+        } else {
+            self.ai_policy_banner_label.set_text("");
+            self.ai_policy_banner_label.set_visible(false);
+        }
         self.ai_status_badge
             .set_text(format_ai_status_label(ai_state, sync_ready));
         let (detail_opt, is_err) = format_ai_detail(ai_state, sync_ready);
@@ -1027,18 +1192,24 @@ impl AppContext {
             self.ai_buttons_box.set_visible(false);
             self.ai_refresh_btn.set_sensitive(false);
             self.ai_reindex_btn.set_sensitive(false);
+            self.ai_policy_btn.set_visible(false);
         } else {
             self.ai_buttons_box.set_visible(true);
-            let can_query = sync_ready && !self.workspace.is_app_locked();
             self.ai_refresh_btn
-                .set_sensitive(can_query && !ai_state.is_loading_status);
-            self.ai_reindex_btn
-                .set_sensitive(can_query && !ai_state.is_reindexing);
+                .set_sensitive(can_refresh_ai_status(ai_state, sync_ready, app_locked));
+            self.ai_reindex_btn.set_sensitive(can_trigger_ai_reindex(
+                ai_state,
+                &cfg_state.ai_global_policy,
+                sync_ready,
+                app_locked,
+            ));
             self.ai_reindex_btn.set_label(if ai_state.is_reindexing {
                 "Reindexing..."
             } else {
                 "Reindex AI"
             });
+            self.ai_policy_btn.set_visible(true);
+            self.ai_policy_btn.set_sensitive(!app_locked);
         }
     }
 
@@ -1189,6 +1360,35 @@ impl AppContext {
         if let Some(handle) = self.active_graph_dialog.take() {
             handle.close_and_clear();
         }
+    }
+
+    fn close_workspace_config_dialog(&mut self) {
+        if let Some(handle) = self.active_config_dialog.take() {
+            handle.close_and_clear();
+        }
+    }
+
+    fn open_workspace_config_dialog(ctx: &Rc<RefCell<Self>>) {
+        let parent = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            guard.close_workspace_config_dialog();
+            guard.window.clone()
+        };
+        let ctx_refresh = ctx.clone();
+        let handle = present_workspace_config_dialog(
+            &parent,
+            ctx.clone(),
+            Rc::new(move || {
+                let guard = ctx_refresh.borrow();
+                guard.refresh_inspector();
+                guard.refresh_sidebar();
+                guard.update_security_badge();
+            }),
+        );
+        ctx.borrow_mut().active_config_dialog = Some(handle);
     }
 
     fn open_security_dialog(ctx: &Rc<RefCell<Self>>) {
@@ -2229,6 +2429,7 @@ pub fn build_application() -> adw::Application {
 
         let palette_btn = gtk4::Button::with_label("Commands");
         let theme_btn = gtk4::Button::with_label("Theme Studio");
+        let config_btn = gtk4::Button::with_label("Config & AI");
         let security_btn = gtk4::Button::with_label("Security");
         let graph_btn = gtk4::Button::with_label("Graph");
         let watch_btn = gtk4::Button::with_label("Watch");
@@ -2250,6 +2451,7 @@ pub fn build_application() -> adw::Application {
         detail_header.pack_end(&graph_btn);
         detail_header.pack_end(&watch_btn);
         detail_header.pack_end(&security_btn);
+        detail_header.pack_end(&config_btn);
         detail_header.pack_end(&theme_btn);
 
         let status_label = gtk4::Label::new(None);
@@ -2308,6 +2510,11 @@ pub fn build_application() -> adw::Application {
         let ai_title_label = gtk4::Label::new(Some("AI Index"));
         ai_title_label.set_halign(gtk4::Align::Start);
         ai_title_label.add_css_class("heading");
+        let ai_policy_banner_label = gtk4::Label::new(None);
+        ai_policy_banner_label.set_halign(gtk4::Align::Start);
+        ai_policy_banner_label.set_wrap(true);
+        ai_policy_banner_label.add_css_class("typica-status-banner");
+        ai_policy_banner_label.set_visible(false);
         let ai_status_badge = gtk4::Label::new(Some("Unknown"));
         ai_status_badge.set_halign(gtk4::Align::Start);
         ai_status_badge.add_css_class("typica-vim-badge");
@@ -2322,12 +2529,16 @@ pub fn build_application() -> adw::Application {
         let ai_buttons_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         ai_buttons_box.append(&ai_refresh_btn);
         ai_buttons_box.append(&ai_reindex_btn);
+        let ai_policy_btn = gtk4::Button::with_label("Policy Settings...");
+        ai_policy_btn.set_halign(gtk4::Align::Start);
         let ai_section_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         ai_section_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         ai_section_box.append(&ai_title_label);
+        ai_section_box.append(&ai_policy_banner_label);
         ai_section_box.append(&ai_status_badge);
         ai_section_box.append(&ai_detail_label);
         ai_section_box.append(&ai_buttons_box);
+        ai_section_box.append(&ai_policy_btn);
         ai_section_box.set_visible(false);
         let inspector_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         inspector_box.add_css_class("typica-inspector");
@@ -2410,15 +2621,19 @@ pub fn build_application() -> adw::Application {
             inspector_box,
             inspector_meta_label,
             ai_section_box,
+            ai_policy_banner_label,
             ai_status_badge,
             ai_detail_label,
             ai_buttons_box,
             ai_refresh_btn: ai_refresh_btn.clone(),
             ai_reindex_btn: ai_reindex_btn.clone(),
+            ai_policy_btn: ai_policy_btn.clone(),
+            config_btn: config_btn.clone(),
             graph_btn: graph_btn.clone(),
             share_btn: share_btn.clone(),
             watch_btn: watch_btn.clone(),
             active_graph_dialog: None,
+            active_config_dialog: None,
             watch_in_flight: false,
             sync_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
@@ -2662,6 +2877,10 @@ pub fn build_application() -> adw::Application {
                 }
                 if name == "studio" {
                     AppContext::open_theme_studio(&ctx_ref);
+                    return;
+                }
+                if name == "config" {
+                    AppContext::open_workspace_config_dialog(&ctx_ref);
                     return;
                 }
                 if name == "security" {
@@ -3006,6 +3225,12 @@ pub fn build_application() -> adw::Application {
         }
         {
             let ctx_ref = ctx.clone();
+            config_btn.connect_clicked(move |_| {
+                AppContext::open_workspace_config_dialog(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
             security_btn.connect_clicked(move |_| {
                 AppContext::open_security_dialog(&ctx_ref);
             });
@@ -3044,6 +3269,12 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             ai_reindex_btn.connect_clicked(move |_| {
                 AppContext::trigger_ai_reindex(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            ai_policy_btn.connect_clicked(move |_| {
+                AppContext::open_workspace_config_dialog(&ctx_ref);
             });
         }
         {
@@ -3174,5 +3405,60 @@ mod tests {
         let (err_msg, err_flag) = format_ai_detail(&st, true);
         assert!(err_flag);
         assert_eq!(err_msg.as_deref(), Some("Server timeout"));
+    }
+
+    #[test]
+    fn global_ai_policy_banner_and_reindex_gating_preserve_vault_exclusion() {
+        let disabled_policy = AiGlobalPolicy {
+            key: typica_linux_core::AI_GLOBAL_ENABLED_KEY.to_string(),
+            enabled: false,
+            configured: true,
+            revision: Some(2),
+            updated_at: Some(200),
+        };
+        let enabled_policy = AiGlobalPolicy::from_config_entry(None);
+
+        assert_eq!(
+            format_ai_global_policy_banner(true, &disabled_policy, true),
+            None
+        );
+        let online_banner = format_ai_global_policy_banner(false, &disabled_policy, false)
+            .expect("disabled banner");
+        assert!(online_banner.contains("ai.global_enabled = false"));
+        assert!(!online_banner.contains("cached offline"));
+
+        let offline_banner = format_ai_global_policy_banner(false, &disabled_policy, true)
+            .expect("offline disabled banner");
+        assert!(offline_banner.contains("ai.global_enabled = false"));
+        assert!(offline_banner.contains("cached offline"));
+
+        assert_eq!(
+            format_ai_global_policy_banner(false, &enabled_policy, false),
+            None
+        );
+
+        let mut ai_state = AiIndexState::default();
+        assert!(!can_trigger_ai_reindex(
+            &ai_state,
+            &disabled_policy,
+            true,
+            false
+        ));
+        assert!(can_refresh_ai_status(&ai_state, true, false));
+        assert!(can_trigger_ai_reindex(
+            &ai_state,
+            &enabled_policy,
+            true,
+            false
+        ));
+
+        ai_state.is_vault_blocked = true;
+        assert!(!can_trigger_ai_reindex(
+            &ai_state,
+            &enabled_policy,
+            true,
+            false
+        ));
+        assert!(!can_refresh_ai_status(&ai_state, true, false));
     }
 }

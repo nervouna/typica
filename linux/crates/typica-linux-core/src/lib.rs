@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod config;
 pub mod error;
 pub mod ime;
 pub mod keymap;
@@ -15,6 +16,13 @@ pub mod workspace;
 pub use auth::{
     AuthHttpClient, AuthOwnerInfo, AuthSessionResponse, EndpointValidator, PinRateLimitPolicy,
     PinRateLimitState, VaultParamsResponse, VaultSetupOutput,
+};
+pub use config::{
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket,
+    AiGlobalPolicyOutcome, AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket,
+    ConfigConflictNotice, ConfigEntry, ConfigFetchExecution, ConfigLoadOutcome, ConfigLoadRunner,
+    ConfigLoadTicket, ConfigSaveExecution, ConfigSaveOutcome, ConfigSaveRunner, ConfigSaveTicket,
+    WorkspaceConfigState, validate_config_base_revision_input, validate_config_key,
 };
 pub use error::LinuxCoreError;
 #[cfg(target_os = "linux")]

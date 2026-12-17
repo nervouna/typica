@@ -1,0 +1,876 @@
+use serde_json::json;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use typica_linux_core::{
+    AI_GLOBAL_ENABLED_KEY, ConfigFetchExecution, ConfigSaveExecution, InMemoryKeyring,
+    LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState, SecretKeyring,
+    validate_config_base_revision_input, validate_config_key,
+};
+use typica_model::{ConfigEntry, ItemKind};
+use typica_sync::SyncError;
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    body: String,
+}
+
+#[derive(Debug, Clone)]
+struct MockHttpResponse {
+    status: u16,
+    body: String,
+}
+
+impl MockHttpResponse {
+    fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: body.into(),
+        }
+    }
+}
+
+type RouteHandler = Arc<
+    dyn Fn(
+            RecordedRequest,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = MockHttpResponse> + Send>>
+        + Send
+        + Sync,
+>;
+
+struct MockServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    shutdown: Arc<Notify>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockServer {
+    fn start<F, Fut>(handler: F) -> Self
+    where
+        F: Fn(RecordedRequest) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = MockHttpResponse> + Send + 'static,
+    {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_ref = requests.clone();
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_ref = shutdown.clone();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let wrapped: RouteHandler = Arc::new(move |req: RecordedRequest| Box::pin(handler(req)));
+
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("mock server runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock listener");
+                let addr = listener.local_addr().expect("local addr");
+                addr_tx
+                    .send(format!("http://127.0.0.1:{}", addr.port()))
+                    .expect("send addr");
+
+                loop {
+                    tokio::select! {
+                        _ = shutdown_ref.notified() => break,
+                        accepted = listener.accept() => {
+                            let Ok((mut stream, _)) = accepted else {
+                                break;
+                            };
+                            let req_store = requests_ref.clone();
+                            let h = wrapped.clone();
+                            tokio::spawn(async move {
+                                let req = read_http_request(&mut stream).await;
+                                req_store.lock().expect("requests lock").push(req.clone());
+                                let resp = h(req).await;
+                                let reason = match resp.status {
+                                    200 => "OK",
+                                    400 => "Bad Request",
+                                    401 => "Unauthorized",
+                                    403 => "Forbidden",
+                                    404 => "Not Found",
+                                    409 => "Conflict",
+                                    503 => "Service Unavailable",
+                                    _ => "Internal Server Error",
+                                };
+                                let raw = format!(
+                                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp.status,
+                                    reason,
+                                    resp.body.len(),
+                                    resp.body
+                                );
+                                let _ = stream.write_all(raw.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let base_url = addr_rx.recv().expect("receive mock server url");
+        Self {
+            base_url,
+            requests,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.shutdown.notify_waiters();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> RecordedRequest {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+
+    loop {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let head = String::from_utf8_lossy(&buf[..pos]);
+            for line in head.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_length
+        {
+            break;
+        }
+    }
+
+    let end = header_end.unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, _query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let body_slice = &buf[end..buf.len().min(end + content_length)];
+    let body = String::from_utf8_lossy(body_slice).into_owned();
+    RecordedRequest { method, path, body }
+}
+
+fn open_test_workspace() -> (TempDir, LinuxWorkspaceState) {
+    let temp = TempDir::new().expect("temp dir");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let workspace = LinuxWorkspaceState::open_in_memory(temp.path().join("blobs"), keyring)
+        .expect("open workspace");
+    (temp, workspace)
+}
+
+#[test]
+fn config_key_and_base_revision_validation_rules() {
+    assert_eq!(
+        validate_config_key("  theme.active  ").unwrap(),
+        "theme.active"
+    );
+    assert!(matches!(
+        validate_config_key("   "),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+    let too_long = "k".repeat(129);
+    assert!(matches!(
+        validate_config_key(&too_long),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+
+    assert_eq!(validate_config_base_revision_input("").unwrap(), None);
+    assert_eq!(validate_config_base_revision_input("   ").unwrap(), None);
+    assert_eq!(
+        validate_config_base_revision_input(" 42 ").unwrap(),
+        Some(42)
+    );
+    assert!(matches!(
+        validate_config_base_revision_input("0"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        validate_config_base_revision_input("-3"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        validate_config_base_revision_input("abc"),
+        Err(LinuxCoreError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn remote_config_get_put_and_409_conflict_surfacing() {
+    let (_temp, mut ws) = open_test_workspace();
+    let store = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, ConfigEntry>::new(),
+    ));
+    let store_ref = store.clone();
+
+    let server = MockServer::start(move |req| {
+        let store_inner = store_ref.clone();
+        async move {
+            let key = req
+                .path
+                .strip_prefix("/v1/config/")
+                .unwrap_or("")
+                .to_string();
+            match req.method.as_str() {
+                "GET" => {
+                    let guard = store_inner.lock().expect("store lock");
+                    if let Some(entry) = guard.get(&key) {
+                        MockHttpResponse::json(200, serde_json::to_string(entry).unwrap())
+                    } else {
+                        MockHttpResponse::json(404, json!({ "error": "not found" }).to_string())
+                    }
+                }
+                "PUT" => {
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&req.body).expect("valid json body");
+                    let value = payload
+                        .get("value")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    let base_revision = payload.get("base_revision").and_then(|v| v.as_u64());
+                    let mut guard = store_inner.lock().expect("store lock");
+                    let existing_rev = guard.get(&key).map(|e| e.revision);
+                    if let Some(expected) = base_revision {
+                        let actual = existing_rev.unwrap_or(0);
+                        if actual != expected {
+                            return MockHttpResponse::json(
+                                409,
+                                json!({
+                                    "error": "config revision conflict",
+                                    "base_revision": expected,
+                                    "current_revision": actual
+                                })
+                                .to_string(),
+                            );
+                        }
+                    }
+                    let next_rev = existing_rev.unwrap_or(0) + 1;
+                    let entry = ConfigEntry {
+                        key: key.clone(),
+                        value,
+                        revision: next_rev,
+                        updated_at: 1_700_000_000_000 + next_rev as i64,
+                    };
+                    guard.insert(key, entry.clone());
+                    MockHttpResponse::json(200, serde_json::to_string(&entry).unwrap())
+                }
+                _ => MockHttpResponse::json(404, json!({ "error": "not found" }).to_string()),
+            }
+        }
+    });
+
+    ws.configure_sync(&server.base_url, Some("secret-pat-xyz".to_string()))
+        .expect("configure sync");
+
+    let missing = ws
+        .get_remote_config("theme.active")
+        .expect("missing config get succeeds");
+    assert_eq!(missing.entry, None);
+    assert!(!missing.is_cached_fallback);
+
+    let created = ws
+        .put_remote_config("theme.active", "\"dark\"", None)
+        .expect("create remote config");
+    assert_eq!(created.entry.key, "theme.active");
+    assert_eq!(created.entry.revision, 1);
+    assert!(!created.is_local_fallback);
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("cached config")
+            .map(|e| e.revision),
+        Some(1)
+    );
+
+    store.lock().expect("store lock").insert(
+        "theme.active".to_string(),
+        ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("high-contrast"),
+            revision: 3,
+            updated_at: 1_700_000_000_100,
+        },
+    );
+
+    let conflict_err = ws
+        .put_remote_config("theme.active", "\"light\"", Some(1))
+        .expect_err("stale base_revision must return conflict");
+    assert!(matches!(conflict_err, LinuxCoreError::Conflict(_)));
+    let conflict = ws
+        .config_state()
+        .config_conflict
+        .as_ref()
+        .expect("conflict notice populated");
+    assert_eq!(conflict.key, "theme.active");
+    assert_eq!(conflict.base_revision, Some(1));
+    assert_eq!(conflict.current_revision, Some(3));
+    assert_eq!(
+        conflict.current_entry.as_ref().map(|e| e.value.clone()),
+        Some(json!("high-contrast"))
+    );
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("cache refreshed to latest rev on 409")
+            .map(|e| (e.revision, e.value)),
+        Some((3, json!("high-contrast")))
+    );
+}
+
+#[test]
+fn global_ai_policy_toggle_offline_fallback_and_auth_error_preservation() {
+    let (_temp, mut ws) = open_test_workspace();
+
+    let default_policy = ws
+        .get_cached_ai_global_enabled()
+        .expect("default cached policy");
+    assert!(default_policy.enabled);
+    assert!(!default_policy.configured);
+
+    let offline_get = ws
+        .get_ai_global_enabled()
+        .expect("offline get falls back to cached policy");
+    assert!(offline_get.policy.enabled);
+    assert!(offline_get.is_cached_fallback);
+
+    let offline_set = ws
+        .set_ai_global_enabled(false, None)
+        .expect("offline set saves locally and enqueues outbox");
+    assert!(!offline_set.policy.enabled);
+    assert!(offline_set.policy.configured);
+    assert_eq!(offline_set.policy.revision, Some(1));
+    assert!(offline_set.is_cached_fallback);
+    assert!(ws.outbox_pending() >= 1);
+
+    let server_401 = MockServer::start(|_req| async {
+        MockHttpResponse::json(
+            401,
+            json!({ "error": "invalid secret-token-999" }).to_string(),
+        )
+    });
+    ws.configure_sync(&server_401.base_url, Some("secret-token-999".to_string()))
+        .expect("configure sync");
+
+    let err_401 = ws
+        .set_ai_global_enabled(true, None)
+        .expect_err("401 must not fall back to local save");
+    assert!(matches!(
+        err_401,
+        LinuxCoreError::Sync(SyncError::Unauthorized { .. })
+    ));
+    let err_text = ws
+        .config_state()
+        .ai_policy_error
+        .as_deref()
+        .expect("error surfaced");
+    assert!(!err_text.contains("secret-token-999"));
+    assert!(
+        !ws.get_cached_ai_global_enabled()
+            .expect("cached policy unchanged after 401")
+            .enabled
+    );
+
+    let server_503 = MockServer::start(|_req| async {
+        MockHttpResponse::json(
+            503,
+            json!({ "error": "temporarily unavailable" }).to_string(),
+        )
+    });
+    ws.configure_sync(&server_503.base_url, Some("secret-token-999".to_string()))
+        .expect("configure sync 503");
+
+    let fallback_get = ws
+        .get_ai_global_enabled()
+        .expect("transient 503 falls back to cached policy");
+    assert!(fallback_get.is_cached_fallback);
+    assert!(!fallback_get.policy.enabled);
+}
+
+#[test]
+fn overlapping_read_vs_write_generations_and_mutation_epoch_guards() {
+    let (_temp, mut ws) = open_test_workspace();
+    ws.configure_sync("https://example.invalid", Some("tok".to_string()))
+        .expect("configure sync");
+
+    let read_runner = ws
+        .begin_refresh_ai_global_policy()
+        .expect("begin refresh policy");
+    let read_ticket = read_runner.ticket().clone();
+    assert!(ws.config_state().is_loading_ai_policy);
+    assert!(!ws.config_state().is_updating_ai_policy);
+
+    let write_runner = ws
+        .begin_set_ai_global_enabled(false, None)
+        .expect("begin set policy while read in flight");
+    let write_ticket = write_runner.ticket().clone();
+    assert!(ws.config_state().is_loading_ai_policy);
+    assert!(ws.config_state().is_updating_ai_policy);
+
+    let write_entry = ConfigEntry {
+        key: AI_GLOBAL_ENABLED_KEY.to_string(),
+        value: json!(false),
+        revision: 2,
+        updated_at: 200,
+    };
+    assert!(ws.finish_set_ai_global_enabled(
+        &write_ticket,
+        Ok(ConfigSaveExecution::SavedRemote(write_entry))
+    ));
+    assert!(!ws.config_state().is_updating_ai_policy);
+    assert!(ws.config_state().is_loading_ai_policy);
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(2));
+
+    let stale_read_entry = ConfigEntry {
+        key: AI_GLOBAL_ENABLED_KEY.to_string(),
+        value: json!(true),
+        revision: 1,
+        updated_at: 100,
+    };
+    assert!(!ws.finish_refresh_ai_global_policy(
+        &read_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(stale_read_entry)))
+    ));
+    assert!(
+        !ws.config_state().is_loading_ai_policy,
+        "overlapping write must not strand loading flag"
+    );
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert_eq!(
+        ws.get_cached_ai_global_enabled()
+            .expect("cache not overwritten by stale read")
+            .revision,
+        Some(2)
+    );
+
+    let read2 = ws.begin_refresh_ai_global_policy().expect("begin read2");
+    let read2_ticket = read2.ticket().clone();
+    let write2 = ws
+        .begin_set_ai_global_enabled(true, Some(2))
+        .expect("begin write2");
+    let write2_ticket = write2.ticket().clone();
+
+    assert!(!ws.finish_refresh_ai_global_policy(
+        &read2_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(false),
+            revision: 2,
+            updated_at: 200,
+        })))
+    ));
+    assert!(!ws.config_state().is_loading_ai_policy);
+    assert!(
+        ws.config_state().is_updating_ai_policy,
+        "read completion must not clear active write flag"
+    );
+    assert!(ws.finish_set_ai_global_enabled(
+        &write2_ticket,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(true),
+            revision: 3,
+            updated_at: 300,
+        }))
+    ));
+    assert!(!ws.config_state().is_updating_ai_policy);
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(3));
+
+    let cfg_read = ws
+        .begin_get_remote_config("theme.active")
+        .expect("begin config read");
+    let cfg_read_ticket = cfg_read.ticket().clone();
+    let cfg_write = ws
+        .begin_put_remote_config("theme.active", "\"solarized\"", None)
+        .expect("begin config write");
+    let cfg_write_ticket = cfg_write.ticket().clone();
+    assert!(ws.config_state().is_loading_config);
+    assert!(ws.config_state().is_saving_config);
+
+    assert!(ws.finish_put_remote_config(
+        &cfg_write_ticket,
+        Ok(ConfigSaveExecution::SavedRemote(ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("solarized"),
+            revision: 5,
+            updated_at: 500,
+        }))
+    ));
+    assert!(!ws.config_state().is_saving_config);
+    assert!(ws.config_state().is_loading_config);
+
+    assert!(!ws.finish_get_remote_config(
+        &cfg_read_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("old"),
+            revision: 4,
+            updated_at: 400,
+        })))
+    ));
+    assert!(!ws.config_state().is_loading_config);
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("cached theme")
+            .map(|e| e.value),
+        Some(json!("solarized"))
+    );
+}
+
+#[test]
+fn sync_reload_vault_isolation_app_lock_logout_and_endpoint_switch_guards() {
+    let (_temp, mut ws) = open_test_workspace();
+    ws.setup_vault("vault-pass-123").expect("setup vault");
+    let vault_item = ws
+        .create_item(LinuxItemCreate {
+            title: "Secret".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Vault body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: true,
+        })
+        .expect("create vault item");
+    let plain_item = ws
+        .create_item(LinuxItemCreate {
+            title: "Public".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Public body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create plain item");
+    ws.select_item(Some(&vault_item.item.id))
+        .expect("select vault item");
+
+    let delta_queue = Arc::new(Mutex::new(VecDeque::from(vec![json!({
+        "since_seq": 0,
+        "latest_seq": 1,
+        "has_more": false,
+        "entries": [
+            {
+                "seq": 1,
+                "entity_type": "config",
+                "entity_id": "ai.global_enabled",
+                "op": "upsert",
+                "created_at": 1_700_000_000_001_i64,
+                "payload": null
+            }
+        ],
+        "entities": {
+            "items": [],
+            "folders": [],
+            "tags": [],
+            "config": [
+                {
+                    "key": "ai.global_enabled",
+                    "value": false,
+                    "revision": 4,
+                    "updated_at": 1_700_000_000_001_i64
+                }
+            ]
+        }
+    })])));
+    let queue_ref = delta_queue.clone();
+    let server_a = MockServer::start(move |req| {
+        let q = queue_ref.clone();
+        async move {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/sync/delta") => {
+                    let body = q
+                        .lock()
+                        .expect("queue lock")
+                        .pop_front()
+                        .unwrap_or_else(|| {
+                            json!({
+                                "since_seq": 1,
+                                "latest_seq": 1,
+                                "has_more": false,
+                                "entries": [],
+                                "entities": {
+                                    "items": [],
+                                    "folders": [],
+                                    "tags": [],
+                                    "config": []
+                                }
+                            })
+                        });
+                    MockHttpResponse::json(200, body.to_string())
+                }
+                ("POST", "/v1/sync/push") => {
+                    MockHttpResponse::json(200, json!({ "results": [] }).to_string())
+                }
+                ("GET", "/v1/config/ai.global_enabled") => MockHttpResponse::json(
+                    200,
+                    json!({
+                        "key": "ai.global_enabled",
+                        "value": false,
+                        "revision": 4,
+                        "updated_at": 1_700_000_000_001_i64
+                    })
+                    .to_string(),
+                ),
+                _ => MockHttpResponse::json(404, json!({ "error": "not found" }).to_string()),
+            }
+        }
+    });
+
+    ws.configure_sync(&server_a.base_url, Some("tok-a".to_string()))
+        .expect("configure sync A");
+    ws.sync_now().expect("sync now pulls config delta");
+
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(4));
+    assert!(
+        server_a
+            .requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.path == "/v1/sync/delta")
+    );
+
+    let cold = ws.bootstrap_cold_start(10).expect("cold start");
+    assert!(!cold.ai_global_policy.enabled);
+    assert_eq!(cold.ai_global_policy.revision, Some(4));
+
+    assert!(ws.ai_state().is_vault_blocked);
+    assert!(ws.begin_refresh_ai_status(&vault_item.item.id).is_err());
+    assert!(ws.begin_trigger_ai_reindex(&vault_item.item.id).is_err());
+    assert!(
+        !server_a
+            .requests()
+            .iter()
+            .any(|r| r.path.starts_with("/v1/ai/reindex/")),
+        "vault AI requests must never hit network"
+    );
+
+    let pre_endpoint_ticket = ws
+        .begin_refresh_ai_global_policy()
+        .expect("begin ticket on A")
+        .ticket()
+        .clone();
+
+    let server_b = MockServer::start(|_req| async {
+        MockHttpResponse::json(404, json!({ "error": "not found" }).to_string())
+    });
+    ws.configure_sync(&server_b.base_url, Some("tok-b".to_string()))
+        .expect("switch to B");
+    ws.configure_sync(&server_a.base_url, Some("tok-a".to_string()))
+        .expect("switch back to A (ABA test)");
+
+    assert!(!ws.finish_refresh_ai_global_policy(
+        &pre_endpoint_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(true),
+            revision: 99,
+            updated_at: 999,
+        })))
+    ));
+    assert!(!ws.config_state().is_loading_ai_policy);
+    assert_eq!(
+        ws.get_cached_ai_global_enabled()
+            .expect("ABA endpoint switch must reject stale cache write")
+            .revision,
+        Some(4)
+    );
+
+    ws.select_item(Some(&plain_item.item.id))
+        .expect("select plain item");
+    assert!(!ws.ai_state().is_vault_blocked);
+
+    ws.lock_vault().expect("lock vault");
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(4));
+
+    let pre_lock_ticket = ws
+        .begin_get_remote_config("theme.active")
+        .expect("begin config before app lock")
+        .ticket()
+        .clone();
+    ws.set_local_pin("1234").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(ws.get_cached_config("ai.global_enabled").is_err());
+    assert!(ws.list_cached_configs(None).is_err());
+    assert!(ws.get_cached_ai_global_enabled().is_err());
+    assert!(ws.begin_get_remote_config("theme.active").is_err());
+    assert!(!ws.finish_get_remote_config(
+        &pre_lock_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: "theme.active".to_string(),
+            value: json!("dark"),
+            revision: 7,
+            updated_at: 700,
+        })))
+    ));
+
+    assert!(ws.unlock_app_with_pin("1234").expect("unlock app"));
+    assert!(!ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(4));
+    assert_eq!(
+        ws.get_cached_config("theme.active")
+            .expect("cached theme after unlock"),
+        None
+    );
+
+    let pre_logout_ticket = ws
+        .begin_refresh_ai_global_policy()
+        .expect("begin before logout")
+        .ticket()
+        .clone();
+    ws.logout_sync().expect("logout sync");
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().inspected_config, None);
+    assert!(!ws.finish_refresh_ai_global_policy(
+        &pre_logout_ticket,
+        Ok(ConfigFetchExecution::Remote(Some(ConfigEntry {
+            key: AI_GLOBAL_ENABLED_KEY.to_string(),
+            value: json!(true),
+            revision: 12,
+            updated_at: 1200,
+        })))
+    ));
+    assert_eq!(
+        ws.get_cached_ai_global_enabled()
+            .expect("logout rejects stale write")
+            .revision,
+        Some(4)
+    );
+}
+
+#[test]
+fn ai_policy_409_conflict_pending_outbox_guard_and_watch_sync_reload() {
+    let (_temp, mut ws) = open_test_workspace();
+
+    ws.set_local_ai_global_enabled(false, None)
+        .expect("queue local ai policy change");
+    assert!(!ws.get_cached_ai_global_enabled().unwrap().enabled);
+
+    let server_conflict = MockServer::start(|req| async move {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/v1/config/ai.global_enabled") => MockHttpResponse::json(
+                200,
+                json!({
+                    "key": "ai.global_enabled",
+                    "value": true,
+                    "revision": 5,
+                    "updated_at": 1_700_000_000_500_i64
+                })
+                .to_string(),
+            ),
+            ("PUT", "/v1/config/ai.global_enabled") => MockHttpResponse::json(
+                409,
+                json!({
+                    "error": "revision mismatch",
+                    "base_revision": 1,
+                    "current_revision": 5
+                })
+                .to_string(),
+            ),
+            ("GET", "/v1/sync/delta") => MockHttpResponse::json(
+                200,
+                json!({
+                    "since_seq": 0,
+                    "latest_seq": 1,
+                    "has_more": false,
+                    "entries": [
+                        {
+                            "seq": 1,
+                            "entity_type": "config",
+                            "entity_id": "ai.global_enabled",
+                            "op": "upsert",
+                            "created_at": 1_700_000_000_600_i64,
+                            "payload": null
+                        }
+                    ],
+                    "entities": {
+                        "items": [],
+                        "folders": [],
+                        "tags": [],
+                        "config": [
+                            {
+                                "key": "ai.global_enabled",
+                                "value": false,
+                                "revision": 6,
+                                "updated_at": 1_700_000_000_600_i64
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+            _ => MockHttpResponse::json(404, json!({ "error": "not found" }).to_string()),
+        }
+    });
+
+    ws.configure_sync(&server_conflict.base_url, Some("tok".to_string()))
+        .expect("configure sync");
+
+    let refresh_while_pending = ws
+        .get_ai_global_enabled()
+        .expect("refresh while outbox pending");
+    assert!(
+        !refresh_while_pending.policy.enabled,
+        "pending local outbox config must not be overwritten by remote GET"
+    );
+    assert!(refresh_while_pending.is_cached_fallback);
+
+    let conflict_err = ws
+        .set_ai_global_enabled(false, Some(1))
+        .expect_err("stale revision must surface 409 conflict");
+    assert!(matches!(conflict_err, LinuxCoreError::Conflict(_)));
+    let notice = ws
+        .config_state()
+        .ai_policy_conflict
+        .as_ref()
+        .expect("ai policy conflict notice set");
+    assert_eq!(notice.key, AI_GLOBAL_ENABLED_KEY);
+    assert_eq!(notice.base_revision, Some(1));
+    assert_eq!(notice.current_revision, Some(5));
+
+    let watch_rep = ws
+        .watch_sync_once(None, Some(1), true)
+        .expect("watch sync once");
+    assert!(watch_rep.pulls_run >= 1);
+    assert!(
+        !ws.config_state().ai_global_policy.enabled,
+        "watch_sync_once must reload cached policy"
+    );
+}
