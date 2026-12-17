@@ -261,9 +261,32 @@ fn populate_table_column_view(
     view.set_model(Some(&selection));
 }
 
+#[derive(Clone)]
+pub struct ViewerBlobCallbacks {
+    pub on_fetch_blob: Rc<dyn Fn(String, bool)>,
+    pub on_fetch_thumbnail: Rc<dyn Fn(String)>,
+    pub on_upload_thumbnail: Rc<dyn Fn(String, Vec<u8>, String)>,
+}
+
+fn infer_image_mime_from_path(path: &str) -> &'static str {
+    match std::path::Path::new(path.trim())
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        _ => "image/webp",
+    }
+}
+
 pub struct MultiFormatViewerPane {
     root: gtk4::Stack,
     sync_guard: Rc<Cell<bool>>,
+    blob_callbacks: Rc<RefCell<Option<ViewerBlobCallbacks>>>,
     json_pane: JsonPaneWidgets,
     xml_pane: XmlPaneWidgets,
     jsonl_pane: JsonlPaneWidgets,
@@ -323,8 +346,14 @@ struct LinkPaneWidgets {
 
 struct ImagePaneWidgets {
     model: Rc<RefCell<ImageViewerModel>>,
+    active_sha256: Rc<RefCell<Option<String>>>,
+    cached_bytes: Rc<RefCell<Option<Vec<u8>>>>,
     picture: gtk4::Picture,
     zoom_label: gtk4::Label,
+    blob_status_label: gtk4::Label,
+    fetch_blob_btn: gtk4::Button,
+    fetch_thumb_btn: gtk4::Button,
+    upload_thumb_btn: gtk4::Button,
     caption_entry: gtk4::Entry,
     alt_entry: gtk4::Entry,
     ocr_buffer: gtk4::TextBuffer,
@@ -333,7 +362,13 @@ struct ImagePaneWidgets {
 
 struct MediaPaneWidgets {
     model: Rc<RefCell<MediaViewerModel>>,
+    active_sha256: Rc<RefCell<Option<String>>>,
     info_label: gtk4::Label,
+    blob_status_label: gtk4::Label,
+    poster_picture: gtk4::Picture,
+    fetch_blob_btn: gtk4::Button,
+    fetch_poster_btn: gtk4::Button,
+    upload_poster_btn: gtk4::Button,
     segments_list: gtk4::ListBox,
     transcript_buffer: gtk4::TextBuffer,
     notes_buffer: gtk4::TextBuffer,
@@ -341,7 +376,13 @@ struct MediaPaneWidgets {
 
 struct FilePaneWidgets {
     model: Rc<RefCell<FileViewerModel>>,
+    active_sha256: Rc<RefCell<Option<String>>>,
     header_label: gtk4::Label,
+    blob_status_label: gtk4::Label,
+    thumb_picture: gtk4::Picture,
+    fetch_blob_btn: gtk4::Button,
+    fetch_thumb_btn: gtk4::Button,
+    upload_thumb_btn: gtk4::Button,
     csv_view: gtk4::ColumnView,
     text_buffer: gtk4::TextBuffer,
     notes_buffer: gtk4::TextBuffer,
@@ -359,6 +400,7 @@ impl MultiFormatViewerPane {
         root.add_named(markdown_editor_widget, Some("editor"));
 
         let sync_guard = Rc::new(Cell::new(false));
+        let blob_callbacks: Rc<RefCell<Option<ViewerBlobCallbacks>>> = Rc::new(RefCell::new(None));
         let on_content_changed: Rc<dyn Fn(String)> = Rc::new(on_content_changed);
 
         let (json_root, json_pane) = Self::build_json_pane(&sync_guard, &on_content_changed);
@@ -366,9 +408,12 @@ impl MultiFormatViewerPane {
         let (jsonl_root, jsonl_pane) = Self::build_jsonl_pane(&sync_guard, &on_content_changed);
         let (html_root, html_pane) = Self::build_html_pane(&sync_guard, &on_content_changed);
         let (link_root, link_pane) = Self::build_link_pane(&sync_guard, &on_content_changed);
-        let (image_root, image_pane) = Self::build_image_pane(&sync_guard, &on_content_changed);
-        let (media_root, media_pane) = Self::build_media_pane(&sync_guard, &on_content_changed);
-        let (file_root, file_pane) = Self::build_file_pane(&sync_guard, &on_content_changed);
+        let (image_root, image_pane) =
+            Self::build_image_pane(&sync_guard, &on_content_changed, &blob_callbacks);
+        let (media_root, media_pane) =
+            Self::build_media_pane(&sync_guard, &on_content_changed, &blob_callbacks);
+        let (file_root, file_pane) =
+            Self::build_file_pane(&sync_guard, &on_content_changed, &blob_callbacks);
 
         root.add_named(&json_root, Some("json"));
         root.add_named(&xml_root, Some("xml"));
@@ -382,6 +427,7 @@ impl MultiFormatViewerPane {
         Rc::new(Self {
             root,
             sync_guard,
+            blob_callbacks,
             json_pane,
             xml_pane,
             jsonl_pane,
@@ -391,6 +437,94 @@ impl MultiFormatViewerPane {
             media_pane,
             file_pane,
         })
+    }
+
+    pub fn set_blob_callbacks(&self, callbacks: ViewerBlobCallbacks) {
+        *self.blob_callbacks.borrow_mut() = Some(callbacks);
+    }
+
+    pub fn apply_fetched_thumbnail(&self, sha256: &str, bytes: Option<&[u8]>) {
+        if self.image_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+            match bytes {
+                Some(raw) => {
+                    if self.image_pane.cached_bytes.borrow().is_none()
+                        && let Some(tex) = load_texture_from_bytes(raw)
+                    {
+                        let w = tex.width();
+                        let h = tex.height();
+                        self.image_pane.base_size.set((w, h));
+                        self.image_pane.picture.set_paintable(Some(&tex));
+                        self.image_pane
+                            .picture
+                            .set_size_request(w.min(720), h.min(480));
+                    }
+                    self.image_pane
+                        .blob_status_label
+                        .set_text(&format!("Thumbnail loaded ({} bytes).", raw.len()));
+                }
+                None => {
+                    self.image_pane
+                        .blob_status_label
+                        .set_text("No remote thumbnail found.");
+                }
+            }
+        }
+        if self.media_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+            match bytes {
+                Some(raw) => {
+                    if let Some(tex) = load_texture_from_bytes(raw) {
+                        self.media_pane.poster_picture.set_paintable(Some(&tex));
+                        self.media_pane.poster_picture.set_visible(true);
+                    }
+                    self.media_pane
+                        .blob_status_label
+                        .set_text(&format!("Poster loaded ({} bytes).", raw.len()));
+                }
+                None => {
+                    self.media_pane
+                        .poster_picture
+                        .set_paintable(None::<&gdk::Paintable>);
+                    self.media_pane.poster_picture.set_visible(false);
+                    self.media_pane
+                        .blob_status_label
+                        .set_text("No remote poster found.");
+                }
+            }
+        }
+        if self.file_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+            match bytes {
+                Some(raw) => {
+                    if let Some(tex) = load_texture_from_bytes(raw) {
+                        self.file_pane.thumb_picture.set_paintable(Some(&tex));
+                        self.file_pane.thumb_picture.set_visible(true);
+                    }
+                    self.file_pane
+                        .blob_status_label
+                        .set_text(&format!("Thumbnail loaded ({} bytes).", raw.len()));
+                }
+                None => {
+                    self.file_pane
+                        .thumb_picture
+                        .set_paintable(None::<&gdk::Paintable>);
+                    self.file_pane.thumb_picture.set_visible(false);
+                    self.file_pane
+                        .blob_status_label
+                        .set_text("No remote thumbnail found.");
+                }
+            }
+        }
+    }
+
+    pub fn set_blob_action_status(&self, sha256: &str, message: &str) {
+        if self.image_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+            self.image_pane.blob_status_label.set_text(message);
+        }
+        if self.media_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+            self.media_pane.blob_status_label.set_text(message);
+        }
+        if self.file_pane.active_sha256.borrow().as_deref() == Some(sha256) {
+            self.file_pane.blob_status_label.set_text(message);
+        }
     }
 
     pub fn widget(&self) -> &gtk4::Stack {
@@ -447,17 +581,11 @@ impl MultiFormatViewerPane {
                 self.root.set_visible_child_name("image");
             }
             ItemKind::Audio | ItemKind::Video => {
-                self.load_media(detail.item.kind, content_override, cached_blob.is_some());
+                self.load_media(detail, content_override, cached_blob);
                 self.root.set_visible_child_name("media");
             }
             ItemKind::File => {
-                self.load_file(
-                    &detail.item.title,
-                    &detail.item.mime_type,
-                    detail.item.byte_size,
-                    content_override,
-                    cached_blob,
-                );
+                self.load_file(detail, content_override, cached_blob);
                 self.root.set_visible_child_name("file");
             }
         }
@@ -667,6 +795,13 @@ impl MultiFormatViewerPane {
         content_inline: &str,
         cached_blob: Option<&[u8]>,
     ) {
+        *self.image_pane.active_sha256.borrow_mut() = sha256.map(str::to_string);
+        *self.image_pane.cached_bytes.borrow_mut() = cached_blob.map(ToOwned::to_owned);
+        let has_sha = sha256.is_some();
+        self.image_pane.fetch_blob_btn.set_sensitive(has_sha);
+        self.image_pane.fetch_thumb_btn.set_sensitive(has_sha);
+        self.image_pane.upload_thumb_btn.set_sensitive(has_sha);
+
         let mut model = self.image_pane.model.borrow_mut();
         model.load(mime_type, sha256, content_inline);
         model.reset_zoom();
@@ -684,25 +819,54 @@ impl MultiFormatViewerPane {
             self.image_pane
                 .picture
                 .set_size_request(w.min(720), h.min(480));
+            self.image_pane
+                .blob_status_label
+                .set_text(&format!("Cached locally ({} bytes)", bytes.len()));
         } else {
             self.image_pane.base_size.set((0, 0));
             self.image_pane
                 .picture
                 .set_paintable(None::<&gdk::Paintable>);
             self.image_pane.picture.set_size_request(-1, 160);
+            if let Some(sha) = sha256 {
+                let short = &sha[..sha.len().min(12)];
+                self.image_pane
+                    .blob_status_label
+                    .set_text(&format!("Remote blob {short} (not cached)"));
+            } else {
+                self.image_pane
+                    .blob_status_label
+                    .set_text("No binary blob attached");
+            }
         }
     }
 
-    fn load_media(&self, kind: ItemKind, content_inline: &str, has_local_blob: bool) {
+    fn load_media(
+        &self,
+        detail: &ItemViewDetail,
+        content_inline: &str,
+        cached_blob: Option<&[u8]>,
+    ) {
+        let sha_opt = detail.item.blob_sha256.as_deref();
+        *self.media_pane.active_sha256.borrow_mut() = sha_opt.map(str::to_string);
+        let has_sha = sha_opt.is_some();
+        self.media_pane.fetch_blob_btn.set_sensitive(has_sha);
+        self.media_pane.fetch_poster_btn.set_sensitive(has_sha);
+        self.media_pane.upload_poster_btn.set_sensitive(has_sha);
+        self.media_pane
+            .poster_picture
+            .set_paintable(None::<&gdk::Paintable>);
+        self.media_pane.poster_picture.set_visible(false);
+
         let mut model = self.media_pane.model.borrow_mut();
         model.load(content_inline);
-        let kind_name = if kind == ItemKind::Audio {
+        let kind_name = if detail.item.kind == ItemKind::Audio {
             "Audio"
         } else {
             "Video"
         };
-        let source_desc = if has_local_blob {
-            "Local cached blob".to_string()
+        let source_desc = if let Some(bytes) = cached_blob {
+            format!("Local cached blob ({} bytes)", bytes.len())
         } else if let Some(url) = &model.source_url {
             url.clone()
         } else {
@@ -712,6 +876,22 @@ impl MultiFormatViewerPane {
             "{kind_name} | Source: {source_desc} | Duration: {}",
             MediaViewerModel::format_timestamp(model.duration_seconds)
         ));
+        if let Some(sha) = sha_opt {
+            let short = &sha[..sha.len().min(12)];
+            if let Some(bytes) = cached_blob {
+                self.media_pane
+                    .blob_status_label
+                    .set_text(&format!("Blob {short} cached ({} bytes)", bytes.len()));
+            } else {
+                self.media_pane
+                    .blob_status_label
+                    .set_text(&format!("Remote media blob {short} (not cached)"));
+            }
+        } else {
+            self.media_pane
+                .blob_status_label
+                .set_text("No media blob attached");
+        }
         self.media_pane
             .transcript_buffer
             .set_text(&model.transcript_text);
@@ -734,20 +914,46 @@ impl MultiFormatViewerPane {
         }
     }
 
-    fn load_file(
-        &self,
-        title: &str,
-        mime_type: &str,
-        byte_size: u64,
-        content_inline: &str,
-        cached_blob: Option<&[u8]>,
-    ) {
+    fn load_file(&self, detail: &ItemViewDetail, content_inline: &str, cached_blob: Option<&[u8]>) {
+        let sha_opt = detail.item.blob_sha256.as_deref();
+        *self.file_pane.active_sha256.borrow_mut() = sha_opt.map(str::to_string);
+        let has_sha = sha_opt.is_some();
+        self.file_pane.fetch_blob_btn.set_sensitive(has_sha);
+        self.file_pane.fetch_thumb_btn.set_sensitive(has_sha);
+        self.file_pane.upload_thumb_btn.set_sensitive(has_sha);
+        self.file_pane
+            .thumb_picture
+            .set_paintable(None::<&gdk::Paintable>);
+        self.file_pane.thumb_picture.set_visible(false);
+
         let mut model = self.file_pane.model.borrow_mut();
-        model.load(title, mime_type, byte_size, content_inline, cached_blob);
+        model.load(
+            &detail.item.title,
+            &detail.item.mime_type,
+            detail.item.byte_size,
+            content_inline,
+            cached_blob,
+        );
         self.file_pane.header_label.set_text(&format!(
             "{} | {} | {} bytes",
             model.filename, model.mime_type, model.byte_size
         ));
+        if let Some(sha) = sha_opt {
+            let short = &sha[..sha.len().min(12)];
+            if let Some(bytes) = cached_blob {
+                self.file_pane
+                    .blob_status_label
+                    .set_text(&format!("Blob {short} cached ({} bytes)", bytes.len()));
+            } else {
+                self.file_pane
+                    .blob_status_label
+                    .set_text(&format!("Remote file blob {short} (not cached)"));
+            }
+        } else {
+            self.file_pane
+                .blob_status_label
+                .set_text("No file blob attached");
+        }
         self.file_pane.notes_buffer.set_text(&model.notes_text);
         match model.preview_kind {
             FilePreviewKind::Csv => {
@@ -1572,6 +1778,7 @@ impl MultiFormatViewerPane {
     fn build_image_pane(
         sync_guard: &Rc<Cell<bool>>,
         on_content_changed: &Rc<dyn Fn(String)>,
+        blob_callbacks: &Rc<RefCell<Option<ViewerBlobCallbacks>>>,
     ) -> (gtk4::Box, ImagePaneWidgets) {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
@@ -1579,10 +1786,26 @@ impl MultiFormatViewerPane {
         let zoom_reset_btn = gtk4::Button::with_label("100%");
         let zoom_in_btn = gtk4::Button::with_label("+");
         let zoom_label = gtk4::Label::new(Some("100%"));
+        let fetch_blob_btn = gtk4::Button::with_label("Fetch Blob");
+        let fetch_thumb_btn = gtk4::Button::with_label("Fetch Thumb");
+        let upload_thumb_btn = gtk4::Button::with_label("Upload Thumb");
+        let thumb_path_entry = gtk4::Entry::new();
+        thumb_path_entry.set_placeholder_text(Some("Optional thumbnail file path..."));
+        thumb_path_entry.set_hexpand(true);
         toolbar.append(&zoom_out_btn);
         toolbar.append(&zoom_reset_btn);
         toolbar.append(&zoom_in_btn);
         toolbar.append(&zoom_label);
+        toolbar.append(&fetch_blob_btn);
+        toolbar.append(&fetch_thumb_btn);
+        toolbar.append(&upload_thumb_btn);
+
+        let blob_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let blob_status_label = gtk4::Label::new(Some("No binary blob attached"));
+        blob_status_label.set_halign(gtk4::Align::Start);
+        blob_status_label.add_css_class("dim-label");
+        blob_bar.append(&blob_status_label);
+        blob_bar.append(&thumb_path_entry);
 
         let picture = gtk4::Picture::new();
         picture.set_can_shrink(true);
@@ -1608,11 +1831,77 @@ impl MultiFormatViewerPane {
         meta_box.append(&ocr_view);
 
         root.append(&toolbar);
+        root.append(&blob_bar);
         root.append(&pic_scroller);
         root.append(&meta_box);
 
         let model = Rc::new(RefCell::new(ImageViewerModel::default()));
+        let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let cached_bytes: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
         let base_size = Rc::new(Cell::new((0i32, 0i32)));
+
+        {
+            let sha_ref = active_sha256.clone();
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            fetch_blob_btn.connect_clicked(move |_| {
+                if let Some(sha) = sha_ref.borrow().clone()
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Fetching blob...");
+                    (cbs.on_fetch_blob)(sha, true);
+                }
+            });
+        }
+        {
+            let sha_ref = active_sha256.clone();
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            fetch_thumb_btn.connect_clicked(move |_| {
+                if let Some(sha) = sha_ref.borrow().clone()
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Fetching thumbnail...");
+                    (cbs.on_fetch_thumbnail)(sha);
+                }
+            });
+        }
+        {
+            let sha_ref = active_sha256.clone();
+            let cached_ref = cached_bytes.clone();
+            let model_ref = model.clone();
+            let path_ref = thumb_path_entry;
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            upload_thumb_btn.connect_clicked(move |_| {
+                let Some(sha) = sha_ref.borrow().clone() else {
+                    return;
+                };
+                let path_str = path_ref.text().trim().to_string();
+                let payload = if !path_str.is_empty() {
+                    match std::fs::read(&path_str) {
+                        Ok(bytes) => {
+                            Some((bytes, infer_image_mime_from_path(&path_str).to_string()))
+                        }
+                        Err(err) => {
+                            status_ref.set_text(&format!("Failed to read file: {err}"));
+                            None
+                        }
+                    }
+                } else if let Some(bytes) = cached_ref.borrow().clone() {
+                    Some((bytes, model_ref.borrow().mime_type.clone()))
+                } else {
+                    status_ref.set_text("Enter a thumbnail file path or fetch the blob first.");
+                    None
+                };
+                if let Some((bytes, mime)) = payload
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Uploading thumbnail...");
+                    (cbs.on_upload_thumbnail)(sha, bytes, mime);
+                }
+            });
+        }
 
         let apply_zoom =
             |m: &ImageViewerModel, pic: &gtk4::Picture, lbl: &gtk4::Label, base: (i32, i32)| {
@@ -1711,8 +2000,14 @@ impl MultiFormatViewerPane {
 
         let pane = ImagePaneWidgets {
             model,
+            active_sha256,
+            cached_bytes,
             picture,
             zoom_label,
+            blob_status_label,
+            fetch_blob_btn,
+            fetch_thumb_btn,
+            upload_thumb_btn,
             caption_entry,
             alt_entry,
             ocr_buffer,
@@ -1724,15 +2019,38 @@ impl MultiFormatViewerPane {
     fn build_media_pane(
         sync_guard: &Rc<Cell<bool>>,
         on_content_changed: &Rc<dyn Fn(String)>,
+        blob_callbacks: &Rc<RefCell<Option<ViewerBlobCallbacks>>>,
     ) -> (gtk4::Box, MediaPaneWidgets) {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         let info_label = gtk4::Label::new(Some("Media"));
         info_label.set_halign(gtk4::Align::Start);
         info_label.set_hexpand(true);
+        let fetch_blob_btn = gtk4::Button::with_label("Fetch Media");
+        let fetch_poster_btn = gtk4::Button::with_label("Fetch Poster");
+        let upload_poster_btn = gtk4::Button::with_label("Upload Poster");
         let stamp_btn = gtk4::Button::with_label("Insert Timestamp");
         toolbar.append(&info_label);
+        toolbar.append(&fetch_blob_btn);
+        toolbar.append(&fetch_poster_btn);
+        toolbar.append(&upload_poster_btn);
         toolbar.append(&stamp_btn);
+
+        let blob_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let blob_status_label = gtk4::Label::new(Some("No media blob attached"));
+        blob_status_label.set_halign(gtk4::Align::Start);
+        blob_status_label.add_css_class("dim-label");
+        let poster_path_entry = gtk4::Entry::new();
+        poster_path_entry.set_placeholder_text(Some("Poster image file path..."));
+        poster_path_entry.set_hexpand(true);
+        blob_bar.append(&blob_status_label);
+        blob_bar.append(&poster_path_entry);
+
+        let poster_picture = gtk4::Picture::new();
+        poster_picture.set_can_shrink(true);
+        poster_picture.set_content_fit(gtk4::ContentFit::Contain);
+        poster_picture.set_size_request(-1, 180);
+        poster_picture.set_visible(false);
 
         let segments_list = gtk4::ListBox::new();
         let seg_scroller = gtk4::ScrolledWindow::builder()
@@ -1756,6 +2074,8 @@ impl MultiFormatViewerPane {
         let notes_buffer = notes_view.buffer();
 
         root.append(&toolbar);
+        root.append(&blob_bar);
+        root.append(&poster_picture);
         root.append(&gtk4::Label::new(Some("Timestamped Segments")));
         root.append(&seg_scroller);
         root.append(&gtk4::Label::new(Some("Transcript")));
@@ -1764,6 +2084,62 @@ impl MultiFormatViewerPane {
         root.append(&notes_view);
 
         let model = Rc::new(RefCell::new(MediaViewerModel::default()));
+        let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        {
+            let sha_ref = active_sha256.clone();
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            fetch_blob_btn.connect_clicked(move |_| {
+                if let Some(sha) = sha_ref.borrow().clone()
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Fetching media blob...");
+                    (cbs.on_fetch_blob)(sha, true);
+                }
+            });
+        }
+        {
+            let sha_ref = active_sha256.clone();
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            fetch_poster_btn.connect_clicked(move |_| {
+                if let Some(sha) = sha_ref.borrow().clone()
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Fetching poster...");
+                    (cbs.on_fetch_thumbnail)(sha);
+                }
+            });
+        }
+        {
+            let sha_ref = active_sha256.clone();
+            let path_ref = poster_path_entry;
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            upload_poster_btn.connect_clicked(move |_| {
+                let Some(sha) = sha_ref.borrow().clone() else {
+                    return;
+                };
+                let path_str = path_ref.text().trim().to_string();
+                if path_str.is_empty() {
+                    status_ref.set_text("Enter a poster image file path to upload.");
+                    return;
+                }
+                match std::fs::read(&path_str) {
+                    Ok(bytes) => {
+                        if let Some(cbs) = cb_ref.borrow().as_ref() {
+                            status_ref.set_text("Uploading poster...");
+                            (cbs.on_upload_thumbnail)(
+                                sha,
+                                bytes,
+                                infer_image_mime_from_path(&path_str).to_string(),
+                            );
+                        }
+                    }
+                    Err(err) => status_ref.set_text(&format!("Failed to read poster: {err}")),
+                }
+            });
+        }
         {
             let m_ref = model.clone();
             let t_buf = transcript_buffer.clone();
@@ -1823,7 +2199,13 @@ impl MultiFormatViewerPane {
 
         let pane = MediaPaneWidgets {
             model,
+            active_sha256,
             info_label,
+            blob_status_label,
+            poster_picture,
+            fetch_blob_btn,
+            fetch_poster_btn,
+            upload_poster_btn,
             segments_list,
             transcript_buffer,
             notes_buffer,
@@ -1834,11 +2216,34 @@ impl MultiFormatViewerPane {
     fn build_file_pane(
         sync_guard: &Rc<Cell<bool>>,
         on_content_changed: &Rc<dyn Fn(String)>,
+        blob_callbacks: &Rc<RefCell<Option<ViewerBlobCallbacks>>>,
     ) -> (gtk4::Box, FilePaneWidgets) {
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         let header_label = gtk4::Label::new(Some("File"));
         header_label.set_halign(gtk4::Align::Start);
         header_label.add_css_class("typica-viewer-card");
+
+        let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let fetch_blob_btn = gtk4::Button::with_label("Fetch File Blob");
+        let fetch_thumb_btn = gtk4::Button::with_label("Fetch Thumb");
+        let upload_thumb_btn = gtk4::Button::with_label("Upload Thumb");
+        let blob_status_label = gtk4::Label::new(Some("No file blob attached"));
+        blob_status_label.set_halign(gtk4::Align::Start);
+        blob_status_label.set_hexpand(true);
+        blob_status_label.add_css_class("dim-label");
+        let thumb_path_entry = gtk4::Entry::new();
+        thumb_path_entry.set_placeholder_text(Some("Thumbnail image file path..."));
+        toolbar.append(&fetch_blob_btn);
+        toolbar.append(&fetch_thumb_btn);
+        toolbar.append(&upload_thumb_btn);
+        toolbar.append(&thumb_path_entry);
+        toolbar.append(&blob_status_label);
+
+        let thumb_picture = gtk4::Picture::new();
+        thumb_picture.set_can_shrink(true);
+        thumb_picture.set_content_fit(gtk4::ContentFit::Contain);
+        thumb_picture.set_size_request(-1, 140);
+        thumb_picture.set_visible(false);
 
         let csv_view = gtk4::ColumnView::new(None::<gtk4::SingleSelection>);
         csv_view.set_show_column_separators(true);
@@ -1869,11 +2274,69 @@ impl MultiFormatViewerPane {
         let notes_buffer = notes_view.buffer();
 
         root.append(&header_label);
+        root.append(&toolbar);
+        root.append(&thumb_picture);
         root.append(&preview_stack);
         root.append(&gtk4::Label::new(Some("Notes")));
         root.append(&notes_view);
 
         let model = Rc::new(RefCell::new(FileViewerModel::default()));
+        let active_sha256: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        {
+            let sha_ref = active_sha256.clone();
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            fetch_blob_btn.connect_clicked(move |_| {
+                if let Some(sha) = sha_ref.borrow().clone()
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Fetching file blob...");
+                    (cbs.on_fetch_blob)(sha, true);
+                }
+            });
+        }
+        {
+            let sha_ref = active_sha256.clone();
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            fetch_thumb_btn.connect_clicked(move |_| {
+                if let Some(sha) = sha_ref.borrow().clone()
+                    && let Some(cbs) = cb_ref.borrow().as_ref()
+                {
+                    status_ref.set_text("Fetching thumbnail...");
+                    (cbs.on_fetch_thumbnail)(sha);
+                }
+            });
+        }
+        {
+            let sha_ref = active_sha256.clone();
+            let path_ref = thumb_path_entry;
+            let cb_ref = blob_callbacks.clone();
+            let status_ref = blob_status_label.clone();
+            upload_thumb_btn.connect_clicked(move |_| {
+                let Some(sha) = sha_ref.borrow().clone() else {
+                    return;
+                };
+                let path_str = path_ref.text().trim().to_string();
+                if path_str.is_empty() {
+                    status_ref.set_text("Enter a thumbnail image file path to upload.");
+                    return;
+                }
+                match std::fs::read(&path_str) {
+                    Ok(bytes) => {
+                        if let Some(cbs) = cb_ref.borrow().as_ref() {
+                            status_ref.set_text("Uploading thumbnail...");
+                            (cbs.on_upload_thumbnail)(
+                                sha,
+                                bytes,
+                                infer_image_mime_from_path(&path_str).to_string(),
+                            );
+                        }
+                    }
+                    Err(err) => status_ref.set_text(&format!("Failed to read file: {err}")),
+                }
+            });
+        }
         {
             let guard_flag = sync_guard.clone();
             let cb = on_content_changed.clone();
@@ -1896,7 +2359,13 @@ impl MultiFormatViewerPane {
 
         let pane = FilePaneWidgets {
             model,
+            active_sha256,
             header_label,
+            blob_status_label,
+            thumb_picture,
+            fetch_blob_btn,
+            fetch_thumb_btn,
+            upload_thumb_btn,
             csv_view,
             text_buffer,
             notes_buffer,

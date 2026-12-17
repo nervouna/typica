@@ -1712,3 +1712,89 @@ fn begin_revoke_share_and_inflight_guards_reject_endpoint_mismatch_on_sync_recon
     assert!(revoked_b.ok);
     assert!(ws.share_state().active_shares.is_empty());
 }
+
+#[test]
+fn all_shares_tracks_active_revoked_and_expired_links_across_load_create_and_revoke() {
+    let (_dir, mut ws) = make_workspace();
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "All Shares Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+
+    let item_id = note.item.id.clone();
+    let sync_seq = Arc::new(AtomicU64::new(0));
+    let server = MockServer::start(move |req| {
+        let iid = item_id.clone();
+        let sync_seq = sync_seq.clone();
+        async move {
+            if req.method == "POST" && req.target == "/v1/sync/push" {
+                return mock_sync_push_applied(&req.body, &sync_seq);
+            }
+            if req.method == "GET" && req.target == format!("/v1/shares?item_id={iid}") {
+                return MockHttpResponse::json(
+                    200,
+                    format!(
+                        r#"{{"shares":[{{"slug":"live-1","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603200000,"revoked_at":null,"share_url":"/s/live-1"}},{{"slug":"revoked-1","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603100000,"revoked_at":1735603150000,"share_url":"/s/revoked-1"}},{{"slug":"expired-1","item_id":"{iid}","has_password":true,"expires_at":1700000000000,"allow_download":false,"created_at":1699000000000,"revoked_at":null,"share_url":"/s/expired-1"}}]}}"#
+                    ),
+                );
+            }
+            if req.method == "POST" && req.target == "/v1/shares" {
+                return MockHttpResponse::json(
+                    201,
+                    format!(
+                        r#"{{"slug":"new-live-2","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603300000,"revoked_at":null,"share_url":"/s/new-live-2"}}"#
+                    ),
+                );
+            }
+            if req.method == "DELETE" && req.target == "/v1/shares/new-live-2" {
+                return MockHttpResponse::json(
+                    200,
+                    r#"{"ok":true,"slug":"new-live-2","revoked_at":1735603400000}"#,
+                );
+            }
+            MockHttpResponse::json(404, "{}")
+        }
+    });
+
+    ws.configure_pat(&server.base_url, "pat_all_shares")
+        .expect("configure pat");
+    let active = ws.load_shares_for_item(&note.item.id).expect("load shares");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].slug, "live-1");
+    assert_eq!(ws.share_state().all_shares.len(), 3);
+
+    let now = typica_linux_core::current_share_epoch_ms();
+    assert_eq!(ws.share_state().all_shares[0].status_label(now), "Active");
+    assert_eq!(ws.share_state().all_shares[1].status_label(now), "Revoked");
+    assert_eq!(ws.share_state().all_shares[2].status_label(now), "Expired");
+    assert_eq!(ShareExpiryPreset::all().len(), 5);
+
+    let created = ws
+        .create_share_for_item(
+            &note.item.id,
+            CreatePublicShareRequest::new(note.item.id.clone()),
+        )
+        .expect("create share");
+    assert_eq!(created.slug, "new-live-2");
+    assert_eq!(ws.share_state().active_shares.len(), 2);
+    assert_eq!(ws.share_state().all_shares.len(), 4);
+
+    ws.revoke_share("new-live-2").expect("revoke new-live-2");
+    assert_eq!(ws.share_state().active_shares.len(), 1);
+    assert_eq!(ws.share_state().all_shares.len(), 4);
+    assert!(
+        ws.share_state()
+            .all_shares
+            .iter()
+            .find(|s| s.slug == "new-live-2")
+            .expect("revoked record remains in all_shares")
+            .is_revoked()
+    );
+}

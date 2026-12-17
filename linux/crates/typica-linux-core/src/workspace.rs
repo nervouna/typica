@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,6 +25,7 @@ use typica_storage::{
 };
 use typica_sync::{
     DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
+    SyncNotification, WatchOptions, WatchStopReason,
 };
 use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets, resolve_custom_theme_json};
 
@@ -184,6 +185,322 @@ pub struct SyncReport {
     pub outbox_pending: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchReport {
+    pub events_received: u64,
+    pub pulls_run: u64,
+    pub pushes_run: u64,
+    pub reconnects: u64,
+    pub last_synced_seq: u64,
+    pub stop_reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchRunOutcome {
+    pub report: WatchReport,
+}
+
+#[derive(Clone)]
+pub struct LinuxBlobService {
+    storage: Arc<Storage>,
+    blob_cache: Arc<Mutex<BlobCache>>,
+    client: SyncHttpClient,
+    vault_vmk: Option<VaultMasterKey>,
+}
+
+impl LinuxBlobService {
+    fn ensure_valid_sha256(sha256: &str) -> Result<(), LinuxCoreError> {
+        if !BlobMeta::is_valid_sha256(sha256) {
+            return Err(LinuxCoreError::InvalidInput(format!(
+                "invalid sha256: {sha256}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn build_engine(&self) -> Result<SyncEngine, LinuxCoreError> {
+        let (blobs_dir, blob_max_bytes) = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            (guard.root_dir().to_path_buf(), guard.max_bytes())
+        };
+        let engine = SyncEngine::new(
+            self.client.clone(),
+            self.storage.clone(),
+            SyncEngineConfig {
+                blobs_dir: Some(blobs_dir),
+                blob_max_bytes,
+                ..SyncEngineConfig::default()
+            },
+        )?;
+        engine.set_vault_master_key(self.vault_vmk.clone());
+        Ok(engine)
+    }
+
+    pub async fn upload_blob(&self, sha256: &str) -> Result<(), LinuxCoreError> {
+        Self::ensure_valid_sha256(sha256)?;
+        let engine = self.build_engine()?;
+        let bytes = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            guard.get(&self.storage, sha256, now_ms())?
+        }
+        .ok_or_else(|| {
+            LinuxCoreError::NotFound(format!("blob not found in local cache: {sha256}"))
+        })?;
+        let meta = self.storage.get_blob_meta(sha256)?;
+        let mime_type = meta
+            .as_ref()
+            .map_or("application/octet-stream", |m| m.mime_type.as_str());
+        let is_encrypted = meta.as_ref().is_some_and(|m| m.is_encrypted);
+        let thumb_r2_key = meta.as_ref().and_then(|m| m.thumb_r2_key.as_deref());
+        let _ = engine
+            .upload_blob(&bytes, mime_type, is_encrypted, thumb_r2_key)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn fetch_blob(&self, sha256: &str, pinned: bool) -> Result<Vec<u8>, LinuxCoreError> {
+        Self::ensure_valid_sha256(sha256)?;
+        let ts = now_ms();
+        {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            if let Some(cached) = guard.get(&self.storage, sha256, ts)? {
+                if pinned {
+                    let _ = guard.pin(&self.storage, sha256, true)?;
+                }
+                if self.storage.get_blob_meta(sha256)?.is_none() {
+                    self.storage.upsert_blob_meta(&BlobMeta {
+                        sha256: sha256.to_string(),
+                        r2_key: BlobMeta::r2_key_for_sha256(sha256)?,
+                        mime_type: "application/octet-stream".to_string(),
+                        byte_size: cached.len() as u64,
+                        is_encrypted: false,
+                        thumb_r2_key: None,
+                        created_at: ts,
+                    })?;
+                }
+                return Ok(cached);
+            }
+        }
+
+        let downloaded = self.client.download_blob(sha256).await?;
+        {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            if (downloaded.bytes.len() as u64) <= guard.max_bytes() {
+                let _ = guard.put(&self.storage, Some(sha256), &downloaded.bytes, pinned, ts)?;
+            }
+        }
+        let existing_meta = self.storage.get_blob_meta(sha256)?;
+        self.storage.upsert_blob_meta(&BlobMeta {
+            sha256: sha256.to_string(),
+            r2_key: existing_meta
+                .as_ref()
+                .map(|m| m.r2_key.clone())
+                .unwrap_or(BlobMeta::r2_key_for_sha256(sha256)?),
+            mime_type: downloaded.content_type,
+            byte_size: downloaded.bytes.len() as u64,
+            is_encrypted: existing_meta.as_ref().is_some_and(|m| m.is_encrypted),
+            thumb_r2_key: existing_meta.and_then(|m| m.thumb_r2_key),
+            created_at: ts,
+        })?;
+        Ok(downloaded.bytes)
+    }
+
+    pub async fn upload_blob_thumbnail(
+        &self,
+        sha256: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<(), LinuxCoreError> {
+        Self::ensure_valid_sha256(sha256)?;
+        if bytes.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "thumbnail payload must not be empty".to_string(),
+            ));
+        }
+        let uploaded = self
+            .client
+            .upload_blob_thumbnail(sha256, bytes, mime_type)
+            .await?;
+        if let Some(mut meta) = self.storage.get_blob_meta(sha256)? {
+            meta.thumb_r2_key = Some(uploaded.thumb_r2_key);
+            self.storage.upsert_blob_meta(&meta)?;
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_blob_thumbnail(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<Vec<u8>>, LinuxCoreError> {
+        Self::ensure_valid_sha256(sha256)?;
+        let downloaded = self.client.fetch_blob_thumbnail(sha256).await?;
+        Ok(downloaded.map(|d| d.bytes))
+    }
+}
+
+pub struct LinuxWatchRunner {
+    engine: Arc<SyncEngine>,
+    storage: Arc<Storage>,
+    vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
+    vault_index: Arc<Mutex<Option<VaultSearchIndex>>>,
+    vault_index_generation: Arc<AtomicU64>,
+    initial_seq: u64,
+}
+
+impl LinuxWatchRunner {
+    pub async fn run(
+        self,
+        max_events: Option<u64>,
+        timeout_secs: Option<u64>,
+        pull_only: bool,
+    ) -> Result<WatchRunOutcome, LinuxCoreError> {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let timeout = match (max_events, timeout_secs) {
+            (_, Some(secs)) => Some(Duration::from_secs(secs)),
+            (None, None) => Some(Duration::from_secs(30)),
+            (Some(_), None) => None,
+        };
+        let options = WatchOptions {
+            pull_only,
+            max_events: max_events.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+            timeout,
+        };
+        let mut pushes_run: u64 = 0;
+        let mut last_refreshed_seq = self.initial_seq;
+        let mut needs_refresh = false;
+        let mut refresh_err: Option<LinuxCoreError> = None;
+
+        let rep = {
+            let mut try_refresh = || {
+                needs_refresh = true;
+                if refresh_err.is_none() {
+                    match install_vault_index_parts(
+                        &self.storage,
+                        &self.vault_vmk,
+                        &self.vault_index,
+                        &self.vault_index_generation,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            needs_refresh = false;
+                            if let Ok(seq) = self.storage.last_synced_seq() {
+                                last_refreshed_seq = last_refreshed_seq.max(seq);
+                            }
+                        }
+                        Err(err) => refresh_err = Some(err),
+                    }
+                }
+            };
+            match self
+                .engine
+                .watch_with_callback(options, shutdown_rx, |note| match note {
+                    SyncNotification::DeltaSynced(delta) => {
+                        if LinuxWorkspaceState::pull_mutated_items_or_tags(delta) {
+                            try_refresh();
+                        }
+                    }
+                    SyncNotification::OutboxPushed(push) => {
+                        pushes_run = pushes_run.saturating_add(1);
+                        if push.applied_count > 0 || push.conflict_count > 0 {
+                            try_refresh();
+                        }
+                    }
+                    SyncNotification::Error { .. } => {
+                        try_refresh();
+                    }
+                    _ => {}
+                })
+                .await
+            {
+                Ok(rep) => rep,
+                Err(err) => {
+                    let _ = install_vault_index_parts(
+                        &self.storage,
+                        &self.vault_vmk,
+                        &self.vault_index,
+                        &self.vault_index_generation,
+                        None,
+                    );
+                    return Err(err.into());
+                }
+            }
+        };
+
+        if let Some(err) = refresh_err {
+            return Err(err);
+        }
+        if needs_refresh || self.storage.last_synced_seq()? != last_refreshed_seq {
+            install_vault_index_parts(
+                &self.storage,
+                &self.vault_vmk,
+                &self.vault_index,
+                &self.vault_index_generation,
+                None,
+            )?;
+        }
+
+        let stop_reason = match rep.stop_reason {
+            WatchStopReason::MaxEvents => "max_events".to_string(),
+            WatchStopReason::Timeout => "timeout".to_string(),
+            WatchStopReason::Shutdown => "shutdown".to_string(),
+            WatchStopReason::Completed => "completed".to_string(),
+        };
+
+        Ok(WatchRunOutcome {
+            report: WatchReport {
+                events_received: rep.events_received as u64,
+                pulls_run: rep.deltas_pulled as u64,
+                pushes_run,
+                reconnects: u64::from(rep.reconnect_count),
+                last_synced_seq: self.storage.last_synced_seq()?,
+                stop_reason,
+            },
+        })
+    }
+}
+
+fn install_vault_index_parts(
+    storage: &Arc<Storage>,
+    vault_vmk: &Arc<Mutex<Option<VaultMasterKey>>>,
+    vault_index: &Arc<Mutex<Option<VaultSearchIndex>>>,
+    vault_index_generation: &Arc<AtomicU64>,
+    target_vmk: Option<VaultMasterKey>,
+) -> Result<(), LinuxCoreError> {
+    const MAX_REFRESH_RETRIES: usize = 4;
+    for _ in 0..MAX_REFRESH_RETRIES {
+        let (vmk, start_gen) = {
+            let vmk_guard = vault_vmk.lock().expect("vmk lock");
+            let vmk = match target_vmk.as_ref() {
+                Some(vmk) => vmk.clone(),
+                None => match vmk_guard.as_ref() {
+                    Some(vmk) => vmk.clone(),
+                    None => return Ok(()),
+                },
+            };
+            let _idx_guard = vault_index.lock().expect("vault idx lock");
+            (vmk, vault_index_generation.load(Ordering::SeqCst))
+        };
+        if target_vmk.is_some() {
+            let _ = storage.rekey_all_verified_conflict_copies(&vmk)?;
+        }
+        let refreshed = VaultSearchIndex::unlock_from_storage(storage, &vmk)?;
+        let mut vmk_guard = vault_vmk.lock().expect("vmk lock");
+        if target_vmk.is_none() && vmk_guard.is_none() {
+            return Ok(());
+        }
+        let mut idx_guard = vault_index.lock().expect("vault idx lock");
+        if vault_index_generation.load(Ordering::SeqCst) == start_gen {
+            if let Some(vmk) = target_vmk {
+                *vmk_guard = Some(vmk);
+            }
+            *idx_guard = Some(refreshed);
+            vault_index_generation.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub enum SaveDraftOutcome {
     NoChanges,
@@ -205,10 +522,10 @@ struct SealedPendingDraft {
 
 pub struct LinuxWorkspaceState {
     storage: Arc<Storage>,
-    blob_cache: Mutex<BlobCache>,
-    vault_vmk: Mutex<Option<VaultMasterKey>>,
-    vault_index: Mutex<Option<VaultSearchIndex>>,
-    vault_index_generation: AtomicU64,
+    blob_cache: Arc<Mutex<BlobCache>>,
+    vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
+    vault_index: Arc<Mutex<Option<VaultSearchIndex>>>,
+    vault_index_generation: Arc<AtomicU64>,
     sync_config: Mutex<Option<SyncConfiguration>>,
     keyring: Arc<dyn SecretKeyring>,
     runtime: tokio::runtime::Runtime,
@@ -285,10 +602,10 @@ impl LinuxWorkspaceState {
         })?;
         Ok(Self {
             storage: Arc::new(storage),
-            blob_cache: Mutex::new(blob_cache),
-            vault_vmk: Mutex::new(None),
-            vault_index: Mutex::new(None),
-            vault_index_generation: AtomicU64::new(0),
+            blob_cache: Arc::new(Mutex::new(blob_cache)),
+            vault_vmk: Arc::new(Mutex::new(None)),
+            vault_index: Arc::new(Mutex::new(None)),
+            vault_index_generation: Arc::new(AtomicU64::new(0)),
             sync_config: Mutex::new(None),
             keyring,
             runtime,
@@ -397,6 +714,10 @@ impl LinuxWorkspaceState {
 
     pub fn is_sync_configured(&self) -> bool {
         self.sync_config.lock().expect("sync config lock").is_some()
+    }
+
+    pub fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
     }
 
     pub fn outbox_pending(&self) -> u64 {
@@ -717,12 +1038,44 @@ impl LinuxWorkspaceState {
         input: LinuxItemCreate,
         actor: &str,
     ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.create_item_with_blob_and_actor(input, None, None, actor)
+    }
+
+    pub fn create_item_with_blob(
+        &mut self,
+        input: LinuxItemCreate,
+        blob_sha256: Option<String>,
+        mime_type: Option<String>,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.create_item_with_blob_and_actor(input, blob_sha256, mime_type, "owner")
+    }
+
+    pub fn create_item_with_blob_and_actor(
+        &mut self,
+        input: LinuxItemCreate,
+        blob_sha256: Option<String>,
+        mime_type: Option<String>,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
         let ts = now_ms();
         let item_id = new_uuid()?;
+        if let Some(ref sha) = blob_sha256 {
+            LinuxBlobService::ensure_valid_sha256(sha)?;
+        }
         let folder_is_vault = self.is_vault_folder(input.folder_id.as_deref())?;
         let should_encrypt = input.encrypt || folder_is_vault;
+        if should_encrypt && blob_sha256.is_some() {
+            return Err(LinuxCoreError::InvalidInput(
+                "cannot create unencrypted blob-backed item in vault or E2EE mode".to_string(),
+            ));
+        }
         let tag_ids = self.resolve_or_create_tag_ids(&input.tag_names, ts)?;
-        let mime_type = input.kind.default_mime_type().to_string();
+        let resolved_mime_type = mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| input.kind.default_mime_type().to_string());
 
         let (stored_title, stored_content, enc_mode, enc_meta, stored_tags) = if should_encrypt {
             let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
@@ -758,8 +1111,8 @@ impl LinuxWorkspaceState {
                 kind: input.kind,
                 title: stored_title,
                 content_inline: stored_content,
-                blob_sha256: None,
-                mime_type: Some(mime_type),
+                blob_sha256,
+                mime_type: Some(resolved_mime_type),
                 metadata: None,
                 extracted_text: None,
                 folder_id: input.folder_id,
@@ -1891,16 +2244,154 @@ impl LinuxWorkspaceState {
             let guard = self.blob_cache.lock().expect("blob cache lock");
             let _ = guard.put(&self.storage, Some(&sha), bytes, pinned, ts)?;
         }
+        let existing_meta = self.storage.get_blob_meta(&sha)?;
         self.storage.upsert_blob_meta(&BlobMeta {
             sha256: sha.clone(),
             r2_key: BlobMeta::r2_key_for_sha256(&sha)?,
             mime_type: resolved_mime,
             byte_size: bytes.len() as u64,
-            is_encrypted: false,
-            thumb_r2_key: None,
+            is_encrypted: existing_meta.as_ref().is_some_and(|m| m.is_encrypted),
+            thumb_r2_key: existing_meta.and_then(|m| m.thumb_r2_key),
             created_at: ts,
         })?;
         Ok(sha)
+    }
+
+    pub fn get_blob_meta(&self, sha256: &str) -> Result<Option<BlobMeta>, LinuxCoreError> {
+        LinuxBlobService::ensure_valid_sha256(sha256)?;
+        Ok(self.storage.get_blob_meta(sha256)?)
+    }
+
+    pub fn prepare_blob_service(&self) -> Result<LinuxBlobService, LinuxCoreError> {
+        let client = self.build_sync_http_client()?;
+        let vault_vmk = self.vault_vmk.lock().expect("vmk lock").clone();
+        Ok(LinuxBlobService {
+            storage: self.storage.clone(),
+            blob_cache: self.blob_cache.clone(),
+            client,
+            vault_vmk,
+        })
+    }
+
+    pub fn upload_blob(&self, sha256: &str) -> Result<(), LinuxCoreError> {
+        let service = self.prepare_blob_service()?;
+        self.runtime.block_on(service.upload_blob(sha256))
+    }
+
+    pub fn fetch_blob(&self, sha256: &str, pinned: bool) -> Result<Vec<u8>, LinuxCoreError> {
+        let service = self.prepare_blob_service()?;
+        self.runtime.block_on(service.fetch_blob(sha256, pinned))
+    }
+
+    pub fn upload_blob_thumbnail(
+        &self,
+        sha256: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<(), LinuxCoreError> {
+        let service = self.prepare_blob_service()?;
+        self.runtime
+            .block_on(service.upload_blob_thumbnail(sha256, bytes, mime_type))
+    }
+
+    pub fn fetch_blob_thumbnail(&self, sha256: &str) -> Result<Option<Vec<u8>>, LinuxCoreError> {
+        let service = self.prepare_blob_service()?;
+        self.runtime.block_on(service.fetch_blob_thumbnail(sha256))
+    }
+
+    pub fn pull_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        let engine = self.build_sync_engine()?;
+        let rep = match self.runtime.block_on(engine.pull_now()) {
+            Ok(rep) => {
+                if Self::pull_mutated_items_or_tags(&rep) {
+                    self.refresh_vault_index_if_unlocked()?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                return Err(err.into());
+            }
+        };
+        self.reload_filtered_items()?;
+        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+            let latest = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(latest.as_ref());
+        }
+        Ok(SyncReport {
+            pulled_changes: rep.entries_applied as u64,
+            pushed_acked: 0,
+            pushed_rejected: 0,
+            last_synced_seq: self.last_synced_seq,
+            outbox_pending: self.outbox_pending,
+        })
+    }
+
+    pub fn push_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        let engine = self.build_sync_engine()?;
+        let rep = match self.runtime.block_on(engine.push_now()) {
+            Ok(rep) => {
+                if rep.applied_count > 0 || rep.conflict_count > 0 {
+                    self.refresh_vault_index_if_unlocked()?;
+                }
+                rep
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                return Err(err.into());
+            }
+        };
+        self.reload_filtered_items()?;
+        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+            let latest = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(latest.as_ref());
+        }
+        Ok(SyncReport {
+            pulled_changes: 0,
+            pushed_acked: rep.applied_count as u64,
+            pushed_rejected: rep.mutations_processed.saturating_sub(rep.applied_count) as u64,
+            last_synced_seq: self.last_synced_seq,
+            outbox_pending: self.outbox_pending,
+        })
+    }
+
+    pub fn begin_watch_sync(&self) -> Result<LinuxWatchRunner, LinuxCoreError> {
+        let engine = Arc::new(self.build_sync_engine()?);
+        let initial_seq = self.storage.last_synced_seq()?;
+        Ok(LinuxWatchRunner {
+            engine,
+            storage: self.storage.clone(),
+            vault_vmk: self.vault_vmk.clone(),
+            vault_index: self.vault_index.clone(),
+            vault_index_generation: self.vault_index_generation.clone(),
+            initial_seq,
+        })
+    }
+
+    pub fn finish_watch_sync(
+        &mut self,
+        outcome: Result<WatchRunOutcome, LinuxCoreError>,
+    ) -> Result<WatchReport, LinuxCoreError> {
+        let res = outcome?;
+        self.reload_filtered_items()?;
+        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+            let latest = self.get_item_snapshot(&selected_id)?;
+            self.layout.draft.reconcile(latest.as_ref());
+        }
+        Ok(res.report)
+    }
+
+    pub fn watch_sync_once(
+        &mut self,
+        max_events: Option<u64>,
+        timeout_secs: Option<u64>,
+        pull_only: bool,
+    ) -> Result<WatchReport, LinuxCoreError> {
+        let runner = self.begin_watch_sync()?;
+        let outcome = self
+            .runtime
+            .block_on(runner.run(max_events, timeout_secs, pull_only));
+        self.finish_watch_sync(outcome)
     }
 
     pub fn sync_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
@@ -2309,54 +2800,44 @@ impl LinuxWorkspaceState {
         &self,
         target_vmk: Option<VaultMasterKey>,
     ) -> Result<(), LinuxCoreError> {
-        const MAX_REFRESH_RETRIES: usize = 4;
-        for _ in 0..MAX_REFRESH_RETRIES {
-            let (vmk, start_gen) = {
-                let vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-                let vmk = match target_vmk.as_ref() {
-                    Some(vmk) => vmk.clone(),
-                    None => match vmk_guard.as_ref() {
-                        Some(vmk) => vmk.clone(),
-                        None => return Ok(()),
-                    },
-                };
-                let _idx_guard = self.vault_index.lock().expect("vault idx lock");
-                (vmk, self.vault_index_generation.load(Ordering::SeqCst))
-            };
-            if target_vmk.is_some() {
-                let _ = self.storage.rekey_all_verified_conflict_copies(&vmk)?;
-            }
-            let refreshed = VaultSearchIndex::unlock_from_storage(&self.storage, &vmk)?;
-            let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
-            if target_vmk.is_none() && vmk_guard.is_none() {
-                return Ok(());
-            }
-            let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
-            if self.vault_index_generation.load(Ordering::SeqCst) == start_gen {
-                if let Some(vmk) = target_vmk {
-                    *vmk_guard = Some(vmk);
-                }
-                *idx_guard = Some(refreshed);
-                self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
-                return Ok(());
-            }
-        }
-        Ok(())
+        install_vault_index_parts(
+            &self.storage,
+            &self.vault_vmk,
+            &self.vault_index,
+            &self.vault_index_generation,
+            target_vmk,
+        )
     }
 
     fn refresh_vault_index_if_unlocked(&self) -> Result<(), LinuxCoreError> {
         self.install_vault_index(None)
     }
 
-    fn build_sync_engine(&self) -> Result<SyncEngine, LinuxCoreError> {
+    fn build_sync_http_client(&self) -> Result<SyncHttpClient, LinuxCoreError> {
         let guard = self.sync_config.lock().expect("sync config lock");
         let cfg_in = guard
             .as_ref()
             .ok_or_else(|| LinuxCoreError::Auth("sync is not configured".to_string()))?;
         let mut cfg = SyncClientConfig::new(cfg_in.base_url.clone());
         cfg.bearer_token = cfg_in.bearer_token.clone();
-        let client = SyncHttpClient::new(cfg)?;
-        let engine = SyncEngine::new(client, self.storage.clone(), SyncEngineConfig::default())?;
+        Ok(SyncHttpClient::new(cfg)?)
+    }
+
+    fn build_sync_engine(&self) -> Result<SyncEngine, LinuxCoreError> {
+        let client = self.build_sync_http_client()?;
+        let (blobs_dir, blob_max_bytes) = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            (guard.root_dir().to_path_buf(), guard.max_bytes())
+        };
+        let engine = SyncEngine::new(
+            client,
+            self.storage.clone(),
+            SyncEngineConfig {
+                blobs_dir: Some(blobs_dir),
+                blob_max_bytes,
+                ..SyncEngineConfig::default()
+            },
+        )?;
         let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
         engine.set_vault_master_key(vmk);
         Ok(engine)
@@ -2564,6 +3045,7 @@ impl LinuxWorkspaceState {
             Err(err) => {
                 self.share_state.prepare_active_item_context(trimmed, false);
                 self.share_state.active_shares.clear();
+                self.share_state.all_shares.clear();
                 self.share_state.is_loading = false;
                 self.share_state.error_message = Some(err.to_string());
                 return Err(err);

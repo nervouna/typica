@@ -10,8 +10,10 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_keymap::{CommandId, CommandInvocation, KeymapMode, VimMode};
 use typica_linux_core::{
-    ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController, KeyModifiers, LayoutMode,
-    LinuxItemCreate, LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring, ThemeStudioDraft,
+    CreatePublicShareRequest, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController,
+    KeyModifiers, LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState,
+    PublicShareRecord, RevokePublicShareResponse, SaveDraftOutcome, SecretKeyring,
+    ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, ThemeStudioDraft,
 };
 use typica_model::ItemKind;
 
@@ -20,9 +22,12 @@ use crate::editor::MarkdownLiveDecorator;
 use crate::libsecret_keyring::LibsecretKeyring;
 use crate::palette::present_command_palette;
 use crate::quick_capture::present_quick_capture;
+use crate::share_dialog::{
+    ShareDialogSnapshot, ShareUiContext, build_share_row_snapshots, present_share_dialog,
+};
 use crate::theme::ThemeCssController;
 use crate::theme_studio::present_theme_studio;
-use crate::viewers::MultiFormatViewerPane;
+use crate::viewers::{MultiFormatViewerPane, ViewerBlobCallbacks};
 
 fn clear_list_box(list: &gtk4::ListBox) {
     while let Some(child) = list.first_child() {
@@ -102,7 +107,115 @@ struct AppContext {
     security_badge: gtk4::Label,
     inspector_box: gtk4::Box,
     inspector_meta_label: gtk4::Label,
+    share_btn: gtk4::Button,
+    watch_btn: gtk4::Button,
+    watch_in_flight: bool,
     sync_programmatic_edit: Rc<Cell<bool>>,
+}
+
+impl ShareUiContext for AppContext {
+    fn snapshot_shares(&self) -> ShareDialogSnapshot {
+        let state = self.workspace.share_state();
+        let item_id = state.active_item_id.clone();
+        let item_title = item_id
+            .as_deref()
+            .and_then(|id| self.workspace.get_item_snapshot(id).ok().flatten())
+            .map(|d| d.item.title)
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "Selected Item".to_string());
+        let source_records = if state.all_shares.is_empty() {
+            &state.active_shares
+        } else {
+            &state.all_shares
+        };
+        let shares = build_share_row_snapshots(source_records, |record| {
+            self.workspace
+                .resolve_share_url_for_record(record)
+                .unwrap_or_else(|_| record.share_url.clone())
+        });
+        ShareDialogSnapshot {
+            item_id,
+            item_title,
+            is_vault_blocked: state.is_vault_blocked,
+            is_signed_in: self.workspace.is_signed_in() || self.workspace.is_sync_configured(),
+            is_loading: state.is_loading,
+            is_submitting: state.is_submitting,
+            revoking_slugs: state.revoking_slugs.clone(),
+            custom_slug: state.custom_slug.clone(),
+            password: state.password.clone(),
+            expiry_preset: state.expiry_preset,
+            allow_download: state.allow_download,
+            status_message: state.status_message.clone(),
+            error_message: state.error_message.clone(),
+            shares,
+        }
+    }
+
+    fn tokio_handle(&self) -> tokio::runtime::Handle {
+        self.workspace.tokio_handle()
+    }
+
+    fn update_share_inputs(
+        &mut self,
+        custom_slug: String,
+        password: String,
+        expiry_preset: ShareExpiryPreset,
+        allow_download: bool,
+    ) {
+        let state = self.workspace.share_state_mut();
+        state.custom_slug = custom_slug;
+        state.password = password;
+        state.expiry_preset = expiry_preset;
+        state.allow_download = allow_download;
+    }
+
+    fn begin_load_shares(&mut self, item_id: &str) -> Result<ShareLoadTicket, LinuxCoreError> {
+        self.workspace.begin_load_shares(item_id)
+    }
+
+    fn finish_load_shares(
+        &mut self,
+        ticket: ShareLoadTicket,
+        result: Result<Vec<PublicShareRecord>, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_load_shares(ticket, result)
+    }
+
+    fn begin_create_share(
+        &mut self,
+        item_id: &str,
+        request: CreatePublicShareRequest,
+    ) -> Result<ShareCreateTicket, LinuxCoreError> {
+        self.workspace.begin_create_share(item_id, request)
+    }
+
+    fn finish_create_share(
+        &mut self,
+        ticket: ShareCreateTicket,
+        result: Result<PublicShareRecord, LinuxCoreError>,
+    ) -> Option<PublicShareRecord> {
+        self.workspace.finish_create_share(ticket, result)
+    }
+
+    fn begin_revoke_share(&mut self, slug: &str) -> Result<ShareRevokeTicket, LinuxCoreError> {
+        self.workspace.begin_revoke_share(slug)
+    }
+
+    fn finish_revoke_share(
+        &mut self,
+        ticket: ShareRevokeTicket,
+        result: Result<RevokePublicShareResponse, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_revoke_share(ticket, result)
+    }
+
+    fn copy_share_link(&mut self, share: &PublicShareRecord) -> Result<String, LinuxCoreError> {
+        self.workspace.copy_share_link(share)
+    }
+
+    fn close_share_sheet(&mut self) {
+        self.workspace.close_share_sheet();
+    }
 }
 
 impl SecurityUiContext for AppContext {
@@ -144,6 +257,8 @@ impl SecurityUiContext for AppContext {
             self.editor_buffer.set_text("");
             self.title_entry.set_sensitive(false);
             self.editor_view.set_editable(false);
+            self.share_btn.set_sensitive(false);
+            self.watch_btn.set_sensitive(false);
         }
         self.viewer_pane.load_item(None, "", None);
         self.sync_lock_gate_view();
@@ -358,6 +473,12 @@ impl AppContext {
         self.status_label.set_visible(true);
     }
 
+    fn set_info_status(&self, message: &str) {
+        self.status_label.remove_css_class("typica-status-error");
+        self.status_label.set_text(message);
+        self.status_label.set_visible(true);
+    }
+
     fn clear_status(&self) {
         self.status_label.remove_css_class("typica-status-error");
         self.status_label.set_text("");
@@ -381,6 +502,9 @@ impl AppContext {
             decorator,
             viewer_pane,
             window_width,
+            share_btn,
+            watch_btn,
+            watch_in_flight,
         ) = {
             let guard = ctx.borrow();
             guard.refresh_inspector();
@@ -430,6 +554,9 @@ impl AppContext {
                 guard.decorator.clone(),
                 guard.viewer_pane.clone(),
                 width,
+                guard.share_btn.clone(),
+                guard.watch_btn.clone(),
+                guard.watch_in_flight,
             )
         };
         let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
@@ -437,6 +564,8 @@ impl AppContext {
         editor_buffer.set_text(&content);
         title_entry.set_sensitive(has_item && !locked);
         editor_view.set_editable(has_item && !locked);
+        share_btn.set_sensitive(has_item);
+        watch_btn.set_sensitive(!app_locked && !watch_in_flight);
         if app_locked {
             viewer_pane.load_item(None, "", None);
             return;
@@ -615,6 +744,90 @@ impl AppContext {
         );
     }
 
+    fn open_share_dialog(ctx: &Rc<RefCell<Self>>) {
+        let parent = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            if let Err(err) = guard.workspace.open_share_sheet() {
+                guard.set_error_status(&format!("Cannot share item: {err}"));
+                return;
+            }
+            guard.clear_status();
+            guard.window.clone()
+        };
+        let ctx_refresh = ctx.clone();
+        present_share_dialog(
+            &parent,
+            ctx.clone(),
+            Rc::new(move || {
+                {
+                    let guard = ctx_refresh.borrow();
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
+                }
+                Self::sync_editor_from_draft(&ctx_refresh);
+            }),
+        );
+    }
+
+    fn trigger_watch_sync(ctx: &Rc<RefCell<Self>>) {
+        let (runner, handle, watch_btn) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() || guard.watch_in_flight {
+                return;
+            }
+            let runner = match guard.workspace.begin_watch_sync() {
+                Ok(r) => r,
+                Err(err) => {
+                    guard.set_error_status(&format!("Watch sync unavailable: {err}"));
+                    return;
+                }
+            };
+            guard.watch_in_flight = true;
+            guard.watch_btn.set_sensitive(false);
+            guard.set_info_status("Watching sync updates...");
+            (
+                runner,
+                guard.workspace.tokio_handle(),
+                guard.watch_btn.clone(),
+            )
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.spawn(async move {
+            let res = runner.run(Some(5), Some(10), false).await;
+            let _ = tx.send(res);
+        });
+        let ctx_done = ctx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(outcome) = rx.await {
+                {
+                    let mut guard = ctx_done.borrow_mut();
+                    guard.watch_in_flight = false;
+                    watch_btn.set_sensitive(!guard.workspace.is_app_locked());
+                    match guard.workspace.finish_watch_sync(outcome) {
+                        Ok(report) => {
+                            guard.set_info_status(&format!(
+                                "Watch sync: {} events, {} pulls, {} pushes ({})",
+                                report.events_received,
+                                report.pulls_run,
+                                report.pushes_run,
+                                report.stop_reason
+                            ));
+                        }
+                        Err(err) => {
+                            guard.set_error_status(&format!("Watch sync failed: {err}"));
+                        }
+                    }
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                }
+                Self::sync_editor_from_draft(&ctx_done);
+            }
+        });
+    }
+
     fn apply_ime_actions(
         editor_buffer: &gtk4::TextBuffer,
         im_context: &gtk4::IMMulticontext,
@@ -738,6 +951,10 @@ impl AppContext {
                 guard.refresh_inspector();
                 true
             }
+            CommandId::ItemShare => {
+                Self::open_share_dialog(ctx);
+                true
+            }
             CommandId::SyncTrigger => {
                 {
                     let mut guard = ctx.borrow_mut();
@@ -767,6 +984,8 @@ impl AppContext {
                 match inv.text_arg.as_deref().map(str::trim) {
                     Some("w" | "write") => Self::dispatch_command(ctx, CommandId::ItemSave),
                     Some("lock") => Self::dispatch_command(ctx, CommandId::AppLockVault),
+                    Some("share") => Self::open_share_dialog(ctx),
+                    Some("watch") => Self::trigger_watch_sync(ctx),
                     Some("theme") => Self::open_theme_studio(ctx),
                     Some("auth" | "security") => Self::open_security_dialog(ctx),
                     _ => {}
@@ -1246,6 +1465,8 @@ pub fn build_application() -> adw::Application {
         let palette_btn = gtk4::Button::with_label("Commands");
         let theme_btn = gtk4::Button::with_label("Theme Studio");
         let security_btn = gtk4::Button::with_label("Security");
+        let watch_btn = gtk4::Button::with_label("Watch");
+        let share_btn = gtk4::Button::with_label("Share");
         let save_btn = gtk4::Button::with_label("Save");
         let inspector_btn = gtk4::Button::with_label("Inspector");
         let mode_badge = gtk4::Label::new(Some("DEFAULT"));
@@ -1259,6 +1480,8 @@ pub fn build_application() -> adw::Application {
         detail_header.pack_start(&security_badge);
         detail_header.pack_end(&inspector_btn);
         detail_header.pack_end(&save_btn);
+        detail_header.pack_end(&share_btn);
+        detail_header.pack_end(&watch_btn);
         detail_header.pack_end(&security_btn);
         detail_header.pack_end(&theme_btn);
 
@@ -1391,9 +1614,153 @@ pub fn build_application() -> adw::Application {
             security_badge,
             inspector_box,
             inspector_meta_label,
+            share_btn: share_btn.clone(),
+            watch_btn: watch_btn.clone(),
+            watch_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
         }));
         *draft_content_sink.borrow_mut() = Some(ctx.clone());
+
+        {
+            let ctx_weak_fetch = Rc::downgrade(&ctx);
+            let ctx_weak_thumb = Rc::downgrade(&ctx);
+            let ctx_weak_upload = Rc::downgrade(&ctx);
+            let viewer_ref = ctx.borrow().viewer_pane.clone();
+            viewer_ref.set_blob_callbacks(ViewerBlobCallbacks {
+                on_fetch_blob: Rc::new(move |sha, pinned| {
+                    let Some(ctx_rc) = ctx_weak_fetch.upgrade() else {
+                        return;
+                    };
+                    let (service, handle, pane) = {
+                        let guard = ctx_rc.borrow();
+                        match guard.workspace.prepare_blob_service() {
+                            Ok(svc) => (
+                                svc,
+                                guard.workspace.tokio_handle(),
+                                guard.viewer_pane.clone(),
+                            ),
+                            Err(err) => {
+                                guard
+                                    .viewer_pane
+                                    .set_blob_action_status(&sha, &format!("Fetch failed: {err}"));
+                                return;
+                            }
+                        }
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let sha_bg = sha.clone();
+                    handle.spawn(async move {
+                        let res = service.fetch_blob(&sha_bg, pinned).await;
+                        let _ = tx.send(res);
+                    });
+                    glib::MainContext::default().spawn_local(async move {
+                        if let Ok(res) = rx.await {
+                            match res {
+                                Ok(_) => {
+                                    ctx_rc.borrow().clear_status();
+                                    AppContext::sync_editor_from_draft(&ctx_rc);
+                                }
+                                Err(err) => {
+                                    pane.set_blob_action_status(
+                                        &sha,
+                                        &format!("Fetch blob failed: {err}"),
+                                    );
+                                    ctx_rc
+                                        .borrow()
+                                        .set_error_status(&format!("Fetch blob failed: {err}"));
+                                }
+                            }
+                        }
+                    });
+                }),
+                on_fetch_thumbnail: Rc::new(move |sha| {
+                    let Some(ctx_rc) = ctx_weak_thumb.upgrade() else {
+                        return;
+                    };
+                    let (service, handle, pane) = {
+                        let guard = ctx_rc.borrow();
+                        match guard.workspace.prepare_blob_service() {
+                            Ok(svc) => (
+                                svc,
+                                guard.workspace.tokio_handle(),
+                                guard.viewer_pane.clone(),
+                            ),
+                            Err(err) => {
+                                guard.viewer_pane.set_blob_action_status(
+                                    &sha,
+                                    &format!("Fetch thumb failed: {err}"),
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let sha_bg = sha.clone();
+                    handle.spawn(async move {
+                        let res = service.fetch_blob_thumbnail(&sha_bg).await;
+                        let _ = tx.send(res);
+                    });
+                    glib::MainContext::default().spawn_local(async move {
+                        if let Ok(res) = rx.await {
+                            match res {
+                                Ok(bytes_opt) => {
+                                    pane.apply_fetched_thumbnail(&sha, bytes_opt.as_deref());
+                                }
+                                Err(err) => {
+                                    pane.set_blob_action_status(
+                                        &sha,
+                                        &format!("Fetch thumb failed: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }),
+                on_upload_thumbnail: Rc::new(move |sha, bytes, mime| {
+                    let Some(ctx_rc) = ctx_weak_upload.upgrade() else {
+                        return;
+                    };
+                    let (service, handle, pane) = {
+                        let guard = ctx_rc.borrow();
+                        match guard.workspace.prepare_blob_service() {
+                            Ok(svc) => (
+                                svc,
+                                guard.workspace.tokio_handle(),
+                                guard.viewer_pane.clone(),
+                            ),
+                            Err(err) => {
+                                guard.viewer_pane.set_blob_action_status(
+                                    &sha,
+                                    &format!("Upload thumb failed: {err}"),
+                                );
+                                return;
+                            }
+                        }
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let sha_bg = sha.clone();
+                    handle.spawn(async move {
+                        let res = service.upload_blob_thumbnail(&sha_bg, &bytes, &mime).await;
+                        let _ = tx.send(res);
+                    });
+                    glib::MainContext::default().spawn_local(async move {
+                        if let Ok(res) = rx.await {
+                            match res {
+                                Ok(()) => {
+                                    pane.set_blob_action_status(&sha, "Thumbnail uploaded.");
+                                }
+                                Err(err) => {
+                                    pane.set_blob_action_status(
+                                        &sha,
+                                        &format!("Upload thumb failed: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }),
+            });
+        }
 
         {
             let mut guard = ctx.borrow_mut();
@@ -1759,6 +2126,18 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             save_btn.connect_clicked(move |_| {
                 AppContext::dispatch_command(&ctx_ref, CommandId::ItemSave);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            share_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::ItemShare);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            watch_btn.connect_clicked(move |_| {
+                AppContext::trigger_watch_sync(&ctx_ref);
             });
         }
         {

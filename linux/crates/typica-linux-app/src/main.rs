@@ -4,6 +4,7 @@ mod editor;
 mod libsecret_keyring;
 mod palette;
 mod quick_capture;
+mod share_dialog;
 mod theme;
 mod theme_studio;
 mod viewers;

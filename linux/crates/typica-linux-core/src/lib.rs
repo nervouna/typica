@@ -42,8 +42,8 @@ pub use markdown_tags::{
 pub use shares::{
     CreatePublicShareRequest, PublicShareListResponse, PublicShareRecord, PublicShareState,
     RevokePublicShareResponse, ShareCreateTicket, ShareExpiryPreset, ShareHttpClient,
-    ShareLoadTicket, ShareRevokeTicket, create_share, is_valid_share_slug, list_shares,
-    resolve_share_url, revoke_share,
+    ShareLoadTicket, ShareRevokeTicket, create_share, current_share_epoch_ms, is_valid_share_slug,
+    list_shares, resolve_share_url, revoke_share,
 };
 pub use theme_css::{
     ThemeStudioDraft, generate_gtk_css, generate_gtk_css_from_custom_json, generate_gtk_css_from_id,
@@ -56,6 +56,7 @@ pub use viewers::{
     StructuredViewerMode, XmlTreeModel, XmlTreeNode, XmlViewerMode, parse_csv_table,
 };
 pub use workspace::{
-    ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxItemCreate, LinuxItemPatch,
-    LinuxWorkspaceState, SaveDraftOutcome, SyncConfiguration, SyncReport,
+    ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxBlobService, LinuxItemCreate,
+    LinuxItemPatch, LinuxWatchRunner, LinuxWorkspaceState, SaveDraftOutcome, SyncConfiguration,
+    SyncReport, WatchReport, WatchRunOutcome,
 };
