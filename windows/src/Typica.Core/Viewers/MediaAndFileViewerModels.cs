@@ -817,7 +817,7 @@ public sealed class FileViewerModel
     private readonly Dictionary<string, JsonNode?> _extraFields = new(StringComparer.Ordinal);
     private string? _activeItemId;
     private string? _activeBlobSha256;
-    private string? _lastContentOverride;
+    private bool _hasLoadedTarget;
 
     public FilePreviewKind PreviewKind { get; private set; } = FilePreviewKind.Binary;
     public string Filename { get; set; } = string.Empty;
@@ -842,7 +842,7 @@ public sealed class FileViewerModel
             && string.Equals(_activeBlobSha256, item.BlobSha256, StringComparison.Ordinal);
         _activeItemId = item.Id;
         _activeBlobSha256 = item.BlobSha256;
-        _lastContentOverride = contentOverride;
+        _hasLoadedTarget = true;
         if (!sameTarget)
         {
             IsFetchingFileBlob = false;
@@ -851,9 +851,6 @@ public sealed class FileViewerModel
         var effectiveMime = (mimeTypeOverride ?? item.MimeType ?? "application/octet-stream").ToLowerInvariant();
         MimeType = effectiveMime;
         _extraFields.Clear();
-        CsvData = null;
-        TextPreview = null;
-        LocalFilePath = null;
 
         var raw = contentOverride ?? item.ContentInline ?? string.Empty;
         var trimmed = raw.Trim();
@@ -893,11 +890,19 @@ public sealed class FileViewerModel
             effectiveBytes = Encoding.UTF8.GetBytes(raw);
         }
 
+        ApplyBlobPreview(item.Id, effectiveMime, effectiveBytes);
+    }
+
+    private void ApplyBlobPreview(string itemId, string effectiveMime, byte[]? effectiveBytes)
+    {
+        CsvData = null;
+        TextPreview = null;
+        LocalFilePath = null;
         ByteSize = effectiveBytes is null ? 0UL : (ulong)effectiveBytes.Length;
         if (effectiveBytes is not null)
         {
             var ext = BlobPreviewTempStore.FileExtensionForMime(effectiveMime, Filename);
-            LocalFilePath = BlobPreviewTempStore.WriteCachedFile(effectiveBytes, item.Id, ext);
+            LocalFilePath = BlobPreviewTempStore.WriteCachedFile(effectiveBytes, itemId, ext);
         }
 
         var lowerName = Filename.ToLowerInvariant();
@@ -957,9 +962,14 @@ public sealed class FileViewerModel
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(item);
+        var isProtected = item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked;
+        if (!isProtected && (!_hasLoadedTarget || !string.Equals(_activeItemId, item.Id, StringComparison.Ordinal)))
+        {
+            Load(item, null);
+        }
         _activeItemId = item.Id;
         _activeBlobSha256 = item.BlobSha256;
-        if (item.EncryptionMode == FfiEncryptionMode.E2eeV1 || item.DecryptionLocked)
+        if (isProtected)
         {
             FetchError = "Privacy Vault items cannot fetch unencrypted blobs from remote routes.";
             return;
@@ -980,7 +990,7 @@ public sealed class FileViewerModel
             {
                 return;
             }
-            Load(item, data, contentOverride: _lastContentOverride);
+            ApplyBlobPreview(item.Id, MimeType, data);
         }
         catch (OperationCanceledException)
         {

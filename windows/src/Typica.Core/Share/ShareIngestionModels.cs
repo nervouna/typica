@@ -129,6 +129,34 @@ public static class SharePayloadClassifier
         return FfiItemKind.File;
     }
 
+    public static bool IsInlineTextKind(FfiItemKind kind) => kind is
+        FfiItemKind.Json or
+        FfiItemKind.Jsonl or
+        FfiItemKind.Xml or
+        FfiItemKind.Html or
+        FfiItemKind.Markdown or
+        FfiItemKind.Plaintext;
+
+    public static bool TryDecodeInlineText(byte[]? data, FfiItemKind kind, int maxBytes, out string text)
+    {
+        if (!IsInlineTextKind(kind) || data is null || data.Length > maxBytes)
+        {
+            text = string.Empty;
+            return false;
+        }
+        try
+        {
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            text = utf8.GetString(data);
+            return !text.Contains('\0');
+        }
+        catch (DecoderFallbackException)
+        {
+            text = string.Empty;
+            return false;
+        }
+    }
+
     public static string DefaultMimeType(FfiItemKind kind) => kind switch
     {
         FfiItemKind.Markdown => "text/markdown",

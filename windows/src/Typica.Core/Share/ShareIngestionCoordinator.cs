@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 using System.Text.Json;
 using Typica.Core.Ffi;
 using Typica.Core.Security;
@@ -133,15 +132,7 @@ public sealed class ShareIngestionCoordinator
             case ShareIngestionPayload.FilePayload file:
             {
                 var classified = SharePayloadClassifier.ClassifyKind(file.MimeType, file.Filename);
-                var isInlineTextKind = classified is
-                    FfiItemKind.Json or
-                    FfiItemKind.Jsonl or
-                    FfiItemKind.Xml or
-                    FfiItemKind.Html or
-                    FfiItemKind.Markdown or
-                    FfiItemKind.Plaintext;
-
-                if (isInlineTextKind && file.Data.Length <= InlineTextMaxBytes && TryDecodeUtf8(file.Data, out var textBody))
+                if (SharePayloadClassifier.TryDecodeInlineText(file.Data, classified, InlineTextMaxBytes, out var textBody))
                 {
                     kind = classified;
                     contentInline = textBody;
@@ -400,20 +391,5 @@ public sealed class ShareIngestionCoordinator
             dict[extraKey] = extraValue;
         }
         return JsonSerializer.Serialize(dict);
-    }
-
-    private static bool TryDecodeUtf8(byte[] data, out string text)
-    {
-        try
-        {
-            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-            text = utf8.GetString(data);
-            return !text.Contains('\0');
-        }
-        catch (DecoderFallbackException)
-        {
-            text = string.Empty;
-            return false;
-        }
     }
 }

@@ -282,7 +282,8 @@ public sealed class MultipartBlobThumbnailAndWatchTests : IDisposable
 
         _ = Task.Run(async () =>
         {
-            await Task.Delay(350);
+            await server.WaitForWebSocketClientAsync(TimeSpan.FromSeconds(2));
+            await Task.Delay(50);
             server.BroadcastItemEvent(seeded);
         });
 
@@ -495,15 +496,21 @@ public sealed class MultipartBlobThumbnailAndWatchTests : IDisposable
             Kind = FfiItemKind.File,
             MimeType = "text/csv",
             Title = "data.csv",
-            ContentInline = "{}",
+            ContentInline = "{\"filename\":\"data.csv\",\"notes\":\"Initial note\",\"custom_tag\":\"keep-me\"}",
             BlobSha256 = csvSha
         };
         var fileVm = new FileViewerModel();
-        fileVm.Load(fileItem, null);
+        fileVm.Load(fileItem, null, contentOverride: "{\"filename\":\"data.csv\",\"notes\":\"Initial note\",\"custom_tag\":\"keep-me\"}");
         Assert.Equal(0UL, fileVm.ByteSize);
+        fileVm.NotesText = "Edited unsaved attachment notes";
         await fileVm.FetchFileBlobAsync(fileItem, bridge);
         Assert.Equal(FilePreviewKind.Csv, fileVm.PreviewKind);
         Assert.NotNull(fileVm.CsvData);
+        Assert.Equal("Edited unsaved attachment notes", fileVm.NotesText);
+        Assert.Equal("data.csv", fileVm.Filename);
+        var serializedFileNotes = JsonDocument.Parse(fileVm.SerializedContentInline()).RootElement;
+        Assert.Equal("Edited unsaved attachment notes", serializedFileNotes.GetProperty("notes").GetString());
+        Assert.Equal("keep-me", serializedFileNotes.GetProperty("custom_tag").GetString());
 
         var vaultFolder = bridge.CreateFolder("Vault Root", isVault: true);
         var vaultChild = bridge.CreateFolder("Vault Nested", parentId: vaultFolder.Id, isVault: false);
@@ -576,5 +583,102 @@ public sealed class MultipartBlobThumbnailAndWatchTests : IDisposable
         Assert.Equal(uploadedSha, createdItem.Item.BlobSha256);
         Assert.Equal(uploadedBytes, server.StoredBlob(uploadedSha));
         Assert.Equal(uploadedThumb, server.StoredThumbnail(uploadedSha));
+    }
+
+    [Fact]
+    public async Task ImportFileAsyncRoutesTextFormatsToInlineContentAndBinaryFormatsToBlobUpload()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_import");
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "import.db"),
+            Path.Combine(_tempRoot, "import-blobs"));
+        await using var syncCoord = new SyncHubCoordinator(bridge);
+        using var store = new WorkspaceStore(bridge, syncCoord);
+        store.BootstrapColdStart();
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_import", "win-import"));
+
+        var textCases = new (string Filename, string? MimeType, string Body, FfiItemKind ExpectedKind)[]
+        {
+            ("notes.txt", "text/plain", "Plain text body", FfiItemKind.Plaintext),
+            ("readme.md", "text/markdown", "# Heading\nBody", FfiItemKind.Markdown),
+            ("config.json", "application/json", "{\"enabled\":true}", FfiItemKind.Json),
+            ("events.jsonl", "application/x-ndjson", "{\"seq\":1}\n{\"seq\":2}", FfiItemKind.Jsonl),
+            ("feed.xml", "application/xml", "<feed><item>1</item></feed>", FfiItemKind.Xml),
+            ("page.html", "text/html", "<p>Hello</p>", FfiItemKind.Html),
+        };
+
+        foreach (var (filename, mimeType, body, expectedKind) in textCases)
+        {
+            var rawBytes = Encoding.UTF8.GetBytes(body);
+            var imported = await store.ImportFileAsync(
+                filename: filename,
+                mimeType: mimeType,
+                bytes: rawBytes,
+                title: filename,
+                tagNames: ["imported"]);
+            Assert.NotNull(imported);
+            Assert.Equal(expectedKind, imported.Item.Kind);
+            Assert.Equal(body, imported.Item.ContentInline);
+            Assert.Null(imported.Item.BlobSha256);
+            var sha = Convert.ToHexString(SHA256.HashData(rawBytes)).ToLowerInvariant();
+            Assert.Null(server.StoredBlob(sha));
+        }
+
+        var invalidUtf8Bytes = new byte[] { 0xFF, 0xFE, 0x00, 0x01 };
+        var fallbackFile = await store.ImportFileAsync(
+            filename: "broken.txt",
+            mimeType: "text/plain",
+            bytes: invalidUtf8Bytes,
+            title: "broken.txt");
+        Assert.NotNull(fallbackFile);
+        Assert.Equal(FfiItemKind.File, fallbackFile.Item.Kind);
+        var fallbackSha = Convert.ToHexString(SHA256.HashData(invalidUtf8Bytes)).ToLowerInvariant();
+        Assert.Equal(fallbackSha, fallbackFile.Item.BlobSha256);
+        Assert.Equal(invalidUtf8Bytes, server.StoredBlob(fallbackSha));
+
+        var pngBytes = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        var pngThumb = new byte[] { 0x52, 0x49, 0x46, 0x46, 0x11, 0x22 };
+        var pngSha = Convert.ToHexString(SHA256.HashData(pngBytes)).ToLowerInvariant();
+        var importedImage = await store.ImportFileAsync(
+            filename: "photo.png",
+            mimeType: "image/png",
+            bytes: pngBytes,
+            title: "photo.png",
+            thumbnailBytes: pngThumb,
+            thumbnailMimeType: "image/webp");
+        Assert.NotNull(importedImage);
+        Assert.Equal(FfiItemKind.Image, importedImage.Item.Kind);
+        Assert.Equal(pngSha, importedImage.Item.BlobSha256);
+        Assert.Equal(pngBytes, server.StoredBlob(pngSha));
+        Assert.Equal(pngThumb, server.StoredThumbnail(pngSha));
+
+        bridge.SetupVault("import-vault-pass");
+        store.BootstrapColdStart();
+        var realVaultFolder = store.CreateFolder("Vault Root", isVault: true);
+        Assert.NotNull(realVaultFolder);
+        var vaultTextBytes = Encoding.UTF8.GetBytes("Encrypted note import");
+        var vaultText = await store.ImportFileAsync(
+            filename: "secret.md",
+            mimeType: "text/markdown",
+            bytes: vaultTextBytes,
+            folderId: realVaultFolder.Id);
+        Assert.NotNull(vaultText);
+        Assert.Equal(FfiItemKind.Markdown, vaultText.Item.Kind);
+        Assert.Equal(FfiEncryptionMode.E2eeV1, vaultText.Item.EncryptionMode);
+        Assert.Equal("Encrypted note import", vaultText.Item.ContentInline);
+        Assert.Null(vaultText.Item.BlobSha256);
+
+        await Assert.ThrowsAsync<VaultIsolationException>(() =>
+            store.ImportFileAsync(
+                filename: "secret.png",
+                mimeType: "image/png",
+                bytes: pngBytes,
+                folderId: realVaultFolder.Id));
+        await Assert.ThrowsAsync<VaultIsolationException>(() =>
+            store.ImportFileAsync(
+                filename: "secret.pdf",
+                mimeType: "application/pdf",
+                bytes: Encoding.UTF8.GetBytes("%PDF-1.7"),
+                encrypt: true));
     }
 }

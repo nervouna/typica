@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Typica.Core.Ffi;
 using Typica.Core.Security;
+using Typica.Core.Share;
 
 namespace Typica.Core;
 
@@ -927,6 +928,78 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
 
         return created;
+    }
+
+    public async Task<FfiItemDetail?> ImportFileAsync(
+        string filename,
+        string? mimeType,
+        byte[] bytes,
+        string? title = null,
+        string? folderId = null,
+        IReadOnlyList<string>? tagNames = null,
+        bool pinned = false,
+        bool encrypt = false,
+        byte[]? thumbnailBytes = null,
+        string thumbnailMimeType = "image/webp",
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(bytes);
+
+        var effectiveFilename = string.IsNullOrWhiteSpace(filename) ? "Imported File" : filename.Trim();
+        var effectiveTitle = string.IsNullOrWhiteSpace(title) ? effectiveFilename : title.Trim();
+        var classified = SharePayloadClassifier.ClassifyKind(mimeType, effectiveFilename);
+        var effectiveMime = string.IsNullOrWhiteSpace(mimeType)
+            ? SharePayloadClassifier.DefaultMimeType(classified)
+            : mimeType.Trim();
+
+        if (SharePayloadClassifier.TryDecodeInlineText(bytes, classified, ShareIngestionCoordinator.InlineTextMaxBytes, out var textBody))
+        {
+            var created = CreateItem(
+                title: effectiveTitle,
+                content: textBody,
+                kind: classified,
+                folderId: folderId,
+                tagNames: tagNames,
+                pinned: pinned,
+                encrypt: encrypt || IsVaultFolder(folderId));
+
+            if (created is not null && _syncCoordinator?.CurrentConfiguration is not null)
+            {
+                try
+                {
+                    await TriggerBackgroundSyncAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    LastError = ex.Message;
+                }
+            }
+
+            return created;
+        }
+
+        if (encrypt)
+        {
+            throw new VaultIsolationException("Privacy Vault items cannot store unencrypted blob-backed items or thumbnails.");
+        }
+
+        var blobKind = SharePayloadClassifier.IsInlineTextKind(classified)
+            ? FfiItemKind.File
+            : classified;
+
+        return await CreateBlobItemAndUploadAsync(
+            title: effectiveTitle,
+            filename: effectiveFilename,
+            mimeType: effectiveMime,
+            bytes: bytes,
+            kind: blobKind,
+            folderId: folderId,
+            tagNames: tagNames,
+            pinned: pinned,
+            thumbnailBytes: thumbnailBytes,
+            thumbnailMimeType: thumbnailMimeType,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<FfiSyncReport?> TriggerBackgroundSyncAsync(CancellationToken cancellationToken = default)

@@ -635,27 +635,31 @@ public sealed partial class MainWindow : Window
             var mime = string.IsNullOrWhiteSpace(file.ContentType)
                 ? SharePayloadClassifier.DefaultMimeType(kind)
                 : file.ContentType;
-            var thumbGen = new WinRtShareThumbnailGenerator();
-            GeneratedThumbnail? thumb = kind switch
+            GeneratedThumbnail? thumb = null;
+            if (kind is FfiItemKind.Image or FfiItemKind.Video)
             {
-                FfiItemKind.Image => thumbGen.GenerateImageThumbnail(bytes, mime),
-                FfiItemKind.Video => thumbGen.GenerateVideoPoster(file.Path, mime),
-                _ => null
-            };
+                var thumbGen = new WinRtShareThumbnailGenerator();
+                thumb = kind == FfiItemKind.Image
+                    ? thumbGen.GenerateImageThumbnail(bytes, mime)
+                    : thumbGen.GenerateVideoPoster(file.Path, mime);
+            }
             IReadOnlyList<string> tags = string.IsNullOrWhiteSpace(_store.SelectedTagName)
                 ? []
                 : [_store.SelectedTagName];
-            await _store.CreateBlobItemAndUploadAsync(
-                title: file.Name,
+            var imported = await _store.ImportFileAsync(
                 filename: file.Name,
                 mimeType: mime,
                 bytes: bytes,
-                kind: kind,
+                title: file.Name,
                 folderId: _store.SelectedFolderId,
                 tagNames: tags,
                 pinned: false,
                 thumbnailBytes: thumb?.Bytes,
                 thumbnailMimeType: thumb?.MimeType ?? "image/png");
+            if (imported is null && !string.IsNullOrWhiteSpace(_store.LastError))
+            {
+                SyncStatusText.Text = _store.LastError;
+            }
         }
         catch (Exception ex)
         {

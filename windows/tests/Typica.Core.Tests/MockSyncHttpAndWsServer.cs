@@ -115,6 +115,23 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         return item;
     }
 
+    public async Task<bool> WaitForWebSocketClientAsync(TimeSpan timeout, CancellationToken ct = default)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline && !ct.IsCancellationRequested)
+        {
+            lock (_wsGate)
+            {
+                if (_wsClients.Count > 0)
+                {
+                    return true;
+                }
+            }
+            await Task.Delay(15, ct).ConfigureAwait(false);
+        }
+        return false;
+    }
+
     public void BroadcastItemEvent(SeededItem item)
     {
         var json = JsonSerializer.Serialize(new
@@ -261,44 +278,53 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 }
             }
             List<object> entries;
+            List<object> items;
             long latestSeq;
             lock (_syncGate)
             {
                 latestSeq = _latestSeq;
-                entries = _items
+                var deltaItems = _items
                     .Where(i => i.Seq > sinceSeq)
                     .OrderBy(i => i.Seq)
+                    .ToList();
+                entries = deltaItems
                     .Select(i => (object)new
                     {
                         seq = i.Seq,
                         entity_type = "item",
                         entity_id = i.Id,
                         op = "upsert",
+                        payload = (object?)null,
+                        created_at = 1700000000000L + i.Seq
+                    })
+                    .ToList();
+                items = deltaItems
+                    .Select(i => (object)new
+                    {
+                        id = i.Id,
+                        folder_id = i.FolderId,
+                        kind = i.Kind,
+                        mime_type = i.MimeType,
+                        title = i.Title,
+                        content_inline = i.ContentInline,
+                        blob_sha256 = i.BlobSha256,
+                        blob_url = (string?)null,
+                        byte_size = i.BlobSha256 is not null && _blobs.TryGetValue(i.BlobSha256, out var b)
+                            ? b.Bytes.Length
+                            : (i.ContentInline is not null ? Encoding.UTF8.GetByteCount(i.ContentInline) : 0),
+                        metadata = new { },
+                        extracted_text = (string?)null,
+                        encryption_mode = "none",
+                        encryption_meta = (object?)null,
+                        ai_index_status = "pending",
+                        revision = i.Revision,
+                        pinned = false,
                         created_at = 1700000000000L + i.Seq,
-                        item = new
-                        {
-                            id = i.Id,
-                            folder_id = i.FolderId,
-                            kind = i.Kind,
-                            mime_type = i.MimeType,
-                            title = i.Title,
-                            content_inline = i.ContentInline,
-                            blob_sha256 = i.BlobSha256,
-                            byte_size = i.BlobSha256 is not null && _blobs.TryGetValue(i.BlobSha256, out var b) ? b.Bytes.Length : (i.ContentInline?.Length ?? 0),
-                            metadata = new { },
-                            extracted_text = (string?)null,
-                            encryption_mode = "none",
-                            encryption_meta = (object?)null,
-                            ai_index_status = "pending",
-                            revision = i.Revision,
-                            pinned = false,
-                            archived = false,
-                            created_at = 1700000000000L + i.Seq,
-                            updated_at = 1700000000000L + i.Seq,
-                            deleted_at = (long?)null,
-                            tags = Array.Empty<object>(),
-                            tag_ids = Array.Empty<string>()
-                        }
+                        updated_at = 1700000000000L + i.Seq,
+                        deleted_at = (long?)null,
+                        tags = Array.Empty<object>(),
+                        backlinks = Array.Empty<object>(),
+                        outgoing_links = Array.Empty<object>()
                     })
                     .ToList();
             }
@@ -307,7 +333,14 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 since_seq = sinceSeq,
                 latest_seq = latestSeq,
                 has_more = false,
-                entries
+                entries,
+                entities = new
+                {
+                    items,
+                    folders = Array.Empty<object>(),
+                    tags = Array.Empty<object>(),
+                    config = Array.Empty<object>()
+                }
             });
             await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
             return;
