@@ -10,13 +10,34 @@ import XCTest
 @testable import TypicaViewers
 
 private final class MockShareUploadTransport: ShareBlobUploadTransport, @unchecked Sendable {
+    private struct MultipartSession {
+        let sha256: String
+        var parts: [Int: (etag: String, data: Data)]
+    }
+
     private let lock = NSLock()
     private var uploadedBytesBySha: [String: Data] = [:]
     private var uploadedURLsBySha: [String: URL] = [:]
     private var committedShas: Set<String> = []
     private var recordedEvents: [String] = []
+    private var multipartSessions: [String: MultipartSession] = [:]
+    private var abortedMultipartUploads: [(uploadId: String, sha256: String)] = []
+    private var recordedPartSizes: [Int] = []
+    private var recordedPercentEncodedPaths: [String] = []
+    private var multipartCounter: Int = 0
     var failPresignStatusCode: Int?
+    var failMultipartCreateStatusCode: Int?
+    var failMultipartPartNumber: Int?
+    var failMultipartPartStatusCode: Int?
+    var failMultipartCompleteStatusCode: Int?
+    var failCommitStatusCode: Int?
     var presignUploadURLOverride: String?
+    var presignCreateURLOverride: String?
+    var presignCommitURLOverride: String?
+    var multipartThresholdBytes: Int?
+    var multipartPartSizeBytes: Int = 5 * 1024 * 1024
+    var multipartCreateDeduplicated: Bool = false
+    var multipartUploadIdOverride: String?
     var delayNanoseconds: UInt64 = 0
 
     func uploadedData(for sha256: String) -> Data? {
@@ -55,25 +76,188 @@ private final class MockShareUploadTransport: ShareBlobUploadTransport, @uncheck
         }
     }
 
+    func abortedUploads() -> [(uploadId: String, sha256: String)] {
+        lock.withLock { abortedMultipartUploads }
+    }
+
+    func partSizes() -> [Int] {
+        lock.withLock { recordedPartSizes }
+    }
+
+    func percentEncodedPaths() -> [String] {
+        lock.withLock { recordedPercentEncodedPaths }
+    }
+
+    func activeMultipartSessionCount() -> Int {
+        lock.withLock { multipartSessions.count }
+    }
+
     func send(_ request: URLRequest, body: Data?) async throws -> (Data, HTTPURLResponse) {
         let delay = lock.withLock { delayNanoseconds }
         if delay > 0 {
             try await Task.sleep(nanoseconds: delay)
         }
         let url = request.url!
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let encodedPath = components?.percentEncodedPath ?? url.path
         let path = url.path
-        if path == "/v1/blobs/presign" {
+        let method = request.httpMethod ?? "GET"
+        lock.withLock { recordedPercentEncodedPaths.append(encodedPath) }
+        if method == "POST" && path == "/v1/blobs/presign" {
             lock.withLock { recordedEvents.append("blob.presign") }
             if let failStatus = lock.withLock({ failPresignStatusCode }) {
                 return (Data("{\"error\":\"presign failed\"}".utf8), HTTPURLResponse(url: url, statusCode: failStatus, httpVersion: nil, headerFields: nil)!)
             }
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let sha = (obj?["sha256"] as? String) ?? ""
+            let byteSize = (obj?["byte_size"] as? Int) ?? 0
+            let commitPath = lock.withLock { presignCommitURLOverride } ?? "/v1/blobs/commit"
+            if let threshold = lock.withLock({ multipartThresholdBytes }), byteSize > threshold {
+                let createPath = lock.withLock { presignCreateURLOverride } ?? "/v1/blobs/multipart/create"
+                let partSize = lock.withLock { multipartPartSizeBytes }
+                let responseObj: [String: Any] = [
+                    "exists": false,
+                    "deduplicated": false,
+                    "sha256": sha,
+                    "upload_method": "MULTIPART",
+                    "upload_url": NSNull(),
+                    "commit_url": commitPath,
+                    "multipart": [
+                        "create_url": createPath,
+                        "part_size_bytes": partSize,
+                        "threshold_bytes": threshold,
+                    ],
+                ]
+                let responseData = try JSONSerialization.data(withJSONObject: responseObj)
+                return (responseData, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
             let uploadPath = lock.withLock { presignUploadURLOverride } ?? "/v1/blobs/upload/\(sha)"
-            let responseJson = "{\"exists\":false,\"method\":\"PUT\",\"upload_url\":\"\(uploadPath)\"}"
+            let responseJson = "{\"exists\":false,\"method\":\"PUT\",\"upload_url\":\"\(uploadPath)\",\"commit_url\":\"\(commitPath)\"}"
             return (Data(responseJson.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        if path.hasPrefix("/v1/blobs/upload/") {
+        if method == "POST" && path == "/v1/blobs/multipart/create" {
+            lock.withLock { recordedEvents.append("blob.multipart.create") }
+            if let failStatus = lock.withLock({ failMultipartCreateStatusCode }) {
+                return (Data("{\"error\":\"create failed\"}".utf8), HTTPURLResponse(url: url, statusCode: failStatus, httpVersion: nil, headerFields: nil)!)
+            }
+            let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
+            let sha = (obj?["sha256"] as? String) ?? ""
+            if lock.withLock({ multipartCreateDeduplicated }) {
+                let responseObj: [String: Any] = [
+                    "deduplicated": true,
+                    "exists": true,
+                    "upload_id": NSNull(),
+                    "sha256": sha,
+                ]
+                let responseData = try JSONSerialization.data(withJSONObject: responseObj)
+                return (responseData, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+            let uploadId: String = lock.withLock {
+                multipartCounter += 1
+                let id = multipartUploadIdOverride ?? "mp-\(multipartCounter)"
+                multipartSessions[id] = MultipartSession(sha256: sha, parts: [:])
+                return id
+            }
+            let responseObj: [String: Any] = [
+                "deduplicated": false,
+                "exists": false,
+                "upload_id": uploadId,
+                "sha256": sha,
+            ]
+            let responseData = try JSONSerialization.data(withJSONObject: responseObj)
+            return (responseData, HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!)
+        }
+        if method == "PUT" && encodedPath.hasPrefix("/v1/blobs/multipart/") && encodedPath.contains("/part/") {
+            let suffix = String(encodedPath.dropFirst("/v1/blobs/multipart/".count))
+            let partsRange = suffix.range(of: "/part/")!
+            let rawUploadId = String(suffix[..<partsRange.lowerBound])
+            let uploadId = rawUploadId.removingPercentEncoding ?? rawUploadId
+            let partNumber = Int(String(suffix[partsRange.upperBound...])) ?? 0
+            let querySha = components?.queryItems?.first(where: { $0.name == "sha256" })?.value ?? ""
+            lock.withLock { recordedEvents.append("blob.multipart.part.\(partNumber)") }
+            if let failNum = lock.withLock({ failMultipartPartNumber }),
+               failNum == partNumber {
+                let code = lock.withLock { failMultipartPartStatusCode } ?? 500
+                return (Data("{\"error\":\"part failed\"}".utf8), HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!)
+            }
+            let chunk = body ?? Data()
+            let digest = SHA256.hash(data: chunk).map { String(format: "%02x", $0) }.joined()
+            let etag = "\"etag-\(partNumber)-\(digest.prefix(8))\""
+            let validSession: Bool = lock.withLock {
+                guard var session = multipartSessions[uploadId], session.sha256 == querySha else {
+                    return false
+                }
+                session.parts[partNumber] = (etag, chunk)
+                multipartSessions[uploadId] = session
+                recordedPartSizes.append(chunk.count)
+                return true
+            }
+            guard validSession else {
+                return (Data("{\"error\":\"upload not found\"}".utf8), HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+            }
+            let responseObj: [String: Any] = [
+                "part_number": partNumber,
+                "etag": etag,
+            ]
+            let responseData = try JSONSerialization.data(withJSONObject: responseObj)
+            return (responseData, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        if method == "POST" && encodedPath.hasPrefix("/v1/blobs/multipart/") && encodedPath.hasSuffix("/complete") {
+            let trimmed = String(encodedPath.dropFirst("/v1/blobs/multipart/".count).dropLast("/complete".count))
+            let uploadId = trimmed.removingPercentEncoding ?? trimmed
+            lock.withLock { recordedEvents.append("blob.multipart.complete") }
+            if let failStatus = lock.withLock({ failMultipartCompleteStatusCode }) {
+                return (Data("{\"error\":\"complete failed\"}".utf8), HTTPURLResponse(url: url, statusCode: failStatus, httpVersion: nil, headerFields: nil)!)
+            }
+            let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
+            let sha = (obj?["sha256"] as? String) ?? ""
+            let reqParts = (obj?["parts"] as? [[String: Any]]) ?? []
+            let assembled: Data? = lock.withLock {
+                guard let session = multipartSessions.removeValue(forKey: uploadId), session.sha256 == sha else {
+                    return nil
+                }
+                var out = Data()
+                for part in reqParts.sorted(by: { ($0["part_number"] as? Int ?? 0) < ($1["part_number"] as? Int ?? 0) }) {
+                    let num = (part["part_number"] as? Int) ?? 0
+                    let etag = (part["etag"] as? String) ?? ""
+                    guard let stored = session.parts[num], stored.etag == etag else {
+                        return nil
+                    }
+                    out.append(stored.data)
+                }
+                uploadedBytesBySha[sha] = out
+                return out
+            }
+            guard let assembled else {
+                return (Data("{\"error\":\"complete invalid\"}".utf8), HTTPURLResponse(url: url, statusCode: 422, httpVersion: nil, headerFields: nil)!)
+            }
+            let responseObj: [String: Any] = [
+                "sha256": sha,
+                "r2_key": "blobs/\(sha.prefix(2))/\(sha.dropFirst(2).prefix(2))/\(sha)",
+                "byte_size": assembled.count,
+                "mime_type": (obj?["mime_type"] as? String) ?? "application/octet-stream",
+            ]
+            let responseData = try JSONSerialization.data(withJSONObject: responseObj)
+            return (responseData, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        if method == "DELETE" && encodedPath.hasPrefix("/v1/blobs/multipart/") {
+            let rawUploadId = String(encodedPath.dropFirst("/v1/blobs/multipart/".count))
+            let uploadId = rawUploadId.removingPercentEncoding ?? rawUploadId
+            let querySha = components?.queryItems?.first(where: { $0.name == "sha256" })?.value ?? ""
+            lock.withLock {
+                recordedEvents.append("blob.multipart.abort")
+                multipartSessions.removeValue(forKey: uploadId)
+                abortedMultipartUploads.append((uploadId, querySha))
+            }
+            let responseObj: [String: Any] = [
+                "aborted": true,
+                "upload_id": uploadId,
+                "sha256": querySha,
+            ]
+            let responseData = try JSONSerialization.data(withJSONObject: responseObj)
+            return (responseData, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        if method == "PUT" && path.hasPrefix("/v1/blobs/upload/") {
             let sha = String(path.dropFirst("/v1/blobs/upload/".count))
             lock.withLock {
                 recordedEvents.append("blob.upload")
@@ -83,11 +267,16 @@ private final class MockShareUploadTransport: ShareBlobUploadTransport, @uncheck
             let responseJson = "{\"sha256\":\"\(sha)\",\"uploaded\":true}"
             return (Data(responseJson.utf8), HTTPURLResponse(url: url, statusCode: 201, httpVersion: nil, headerFields: nil)!)
         }
-        if path == "/v1/blobs/commit" {
+        if method == "POST" && path == "/v1/blobs/commit" {
             let obj = try JSONSerialization.jsonObject(with: body ?? Data()) as? [String: Any]
             let sha = (obj?["sha256"] as? String) ?? ""
             lock.withLock {
                 recordedEvents.append("blob.commit")
+            }
+            if let failStatus = lock.withLock({ failCommitStatusCode }) {
+                return (Data("{\"error\":\"commit failed\"}".utf8), HTTPURLResponse(url: url, statusCode: failStatus, httpVersion: nil, headerFields: nil)!)
+            }
+            lock.withLock {
                 _ = committedShas.insert(sha)
             }
             let responseJson = "{\"sha256\":\"\(sha)\",\"committed\":true}"
@@ -775,6 +964,222 @@ final class ShareExtensionIngestionTests: XCTestCase {
             XCTAssertTrue(body.contains("# iPad Capture"))
         } else {
             XCTFail("Expected markdown payload from file URL provider, got \(loaded[5])")
+        }
+    }
+
+    @MainActor
+    func testMultipartShareBlobUploadOver20MBViaFlushCoordinatorAndPercentEncoding() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let partSize = 5 * 1024 * 1024
+        let threshold = 20 * 1024 * 1024
+        let largeSize = threshold + 513
+        let largeData = Data((0..<largeSize).map { UInt8($0 & 0xFF) })
+        let expectedSha = SHA256.hash(data: largeData).map { String(format: "%02x", $0) }.joined()
+
+        let ingested = try coordinator.ingest(
+            .video(data: largeData, filename: "capture.mp4", mimeType: "video/mp4", notes: "Large clip"),
+            folderId: nil,
+            tagNames: ["video"]
+        )
+        XCTAssertEqual(ingested.stagedBlob?.sha256, expectedSha)
+        XCTAssertEqual(ingested.stagedBlob?.byteSize, largeSize)
+
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
+        let bridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL
+        )
+        let transport = MockShareUploadTransport()
+        transport.multipartThresholdBytes = threshold
+        transport.multipartPartSizeBytes = partSize
+        transport.multipartUploadIdOverride = "stg.0123456789abcdef0123456789abcdef.r2/id/with/slash"
+
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                transport.recordExternalEvent("sync.trigger")
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let suiteName = "typica-multipart-share-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("https://notes.example.com", forKey: "typica.auth.endpoint_url")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_multipart", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            settingsDefaults: defaults
+        )
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: containerBaseURL,
+            transport: transport
+        )
+
+        let uploadedCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(uploadedCount, 1)
+        XCTAssertNil(flushCoordinator.lastFlushError)
+        XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
+        XCTAssertTrue(transport.isCommitted(expectedSha))
+        XCTAssertEqual(transport.uploadedData(for: expectedSha), largeData)
+        XCTAssertEqual(transport.partSizes(), [partSize, partSize, partSize, partSize, 513])
+        XCTAssertEqual(
+            transport.events(),
+            [
+                "blob.presign",
+                "blob.multipart.create",
+                "blob.multipart.part.1",
+                "blob.multipart.part.2",
+                "blob.multipart.part.3",
+                "blob.multipart.part.4",
+                "blob.multipart.part.5",
+                "blob.multipart.complete",
+                "blob.commit",
+                "sync.trigger",
+            ]
+        )
+        XCTAssertTrue(
+            transport.percentEncodedPaths().contains(
+                "/v1/blobs/multipart/stg.0123456789abcdef0123456789abcdef.r2%2Fid%2Fwith%2Fslash/part/1"
+            )
+        )
+        XCTAssertTrue(transport.abortedUploads().isEmpty)
+    }
+
+    @MainActor
+    func testMultipartShareBlobUploadAbortsOnPartCompleteAndCommitErrors() async throws {
+        let coordinator = try ShareIngestionCoordinator(containerBaseURL: containerBaseURL)
+        let blobData = Data(repeating: 0xAB, count: 14_000)
+        let expectedSha = SHA256.hash(data: blobData).map { String(format: "%02x", $0) }.joined()
+        _ = try coordinator.ingest(
+            .video(data: blobData, filename: "clip.mp4", mimeType: "video/mp4", notes: nil)
+        )
+
+        let locations = TypicaWorkspaceBridge.defaultStorageLocations(appGroupOrSupportBase: containerBaseURL)
+        let bridge = try TypicaWorkspaceBridge(
+            databaseURL: locations.databaseURL,
+            blobsDirectoryURL: locations.blobsDirectoryURL
+        )
+        let transport = MockShareUploadTransport()
+        transport.multipartThresholdBytes = 10_000
+        transport.multipartPartSizeBytes = 5_000
+
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            syncExecutor: {
+                transport.recordExternalEvent("sync.trigger")
+                return WorkspaceSyncReport(
+                    pulledChanges: 0,
+                    pushedAcked: 1,
+                    pushedRejected: 0,
+                    lastSyncedSeq: 1,
+                    outboxPending: 0
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let suiteName = "typica-multipart-abort-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("https://notes.example.com", forKey: "typica.auth.endpoint_url")
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_abort", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            settingsDefaults: defaults
+        )
+        let flushCoordinator = ShareBlobFlushCoordinator(
+            containerBaseURL: containerBaseURL,
+            transport: transport
+        )
+
+        transport.failMultipartPartNumber = 2
+        transport.failMultipartPartStatusCode = 500
+        let partFailCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(partFailCount, 0)
+        XCTAssertNotNil(flushCoordinator.lastFlushError)
+        XCTAssertNotNil(store.syncStatus.lastError)
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+        XCTAssertFalse(transport.events().contains("blob.multipart.complete"))
+        XCTAssertFalse(transport.events().contains("blob.commit"))
+        XCTAssertFalse(transport.events().contains("sync.trigger"))
+        XCTAssertEqual(transport.abortedUploads().count, 1)
+        XCTAssertEqual(transport.abortedUploads().last?.sha256, expectedSha)
+        XCTAssertEqual(transport.activeMultipartSessionCount(), 0)
+
+        transport.failMultipartPartNumber = nil
+        transport.failMultipartPartStatusCode = nil
+        transport.failMultipartCompleteStatusCode = 422
+        transport.resetEvents()
+        let completeFailCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(completeFailCount, 0)
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+        XCTAssertFalse(transport.events().contains("blob.commit"))
+        XCTAssertFalse(transport.events().contains("sync.trigger"))
+        XCTAssertEqual(transport.abortedUploads().count, 2)
+        XCTAssertEqual(transport.abortedUploads().last?.sha256, expectedSha)
+
+        transport.failMultipartCompleteStatusCode = nil
+        transport.failCommitStatusCode = 500
+        transport.resetEvents()
+        let commitFailCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(commitFailCount, 0)
+        XCTAssertEqual(try coordinator.pendingStagedBlobs().count, 1)
+        XCTAssertFalse(transport.events().contains("sync.trigger"))
+        XCTAssertEqual(transport.abortedUploads().count, 3)
+        XCTAssertEqual(transport.abortedUploads().last?.sha256, expectedSha)
+
+        transport.failCommitStatusCode = nil
+        transport.resetEvents()
+        let recoveredCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(recoveredCount, 1)
+        XCTAssertTrue(try coordinator.pendingStagedBlobs().isEmpty)
+        XCTAssertTrue(transport.isCommitted(expectedSha))
+        XCTAssertTrue(transport.events().contains("sync.trigger"))
+
+        _ = try coordinator.ingest(
+            .video(data: blobData, filename: "dedup.mp4", mimeType: "video/mp4", notes: nil)
+        )
+        transport.multipartCreateDeduplicated = true
+        transport.resetEvents()
+        let dedupCount = await flushCoordinator.activateUnlockedWorkspace(store: store, authStore: authStore)
+        XCTAssertEqual(dedupCount, 1)
+        XCTAssertEqual(
+            transport.events(),
+            ["blob.presign", "blob.multipart.create", "blob.commit", "sync.trigger"]
+        )
+        XCTAssertEqual(transport.abortedUploads().count, 3)
+
+        _ = try coordinator.ingest(
+            .video(data: blobData, filename: "bad-url.mp4", mimeType: "video/mp4", notes: nil)
+        )
+        transport.multipartCreateDeduplicated = false
+        transport.presignCreateURLOverride = "http://remote.example.com/v1/blobs/multipart/create"
+        let uploader = ShareBackgroundUploader(coordinator: coordinator, transport: transport)
+        do {
+            _ = try await uploader.uploadPendingBlobs(
+                endpointURL: "https://notes.example.com",
+                bearerToken: "tok_abort"
+            )
+            XCTFail("Expected cleartext remote create_url to be rejected")
+        } catch let error as WorkspaceError {
+            guard case .invalidInput = error else {
+                XCTFail("Expected invalidInput, got \(error)")
+                return
+            }
         }
     }
 }

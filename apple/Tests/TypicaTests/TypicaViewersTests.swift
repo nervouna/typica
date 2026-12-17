@@ -596,4 +596,122 @@ final class TypicaViewersTests: XCTestCase {
         XCTAssertEqual(vm.rows.first?.cells["id"], "1")
         XCTAssertEqual(vm.rows.first?.cells["user.name"], "Ada")
     }
+
+    func testMediaViewerPosterThumbnailFetchCacheAndNonBlockingColdStart() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_thumb_viewer")
+        defer { server.stop() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-poster-viewer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("workspace.db", isDirectory: false)
+        let blobsURL = tempDir.appendingPathComponent("blobs", isDirectory: true)
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        try bridge.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_thumb_viewer",
+                deviceId: "apple-viewer"
+            )
+        )
+
+        let videoBytes = Data("ftypmp42poster-video-bytes".utf8)
+        let videoSha = SHA256.hash(data: videoBytes).map { String(format: "%02x", $0) }.joined()
+        let posterPngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01])
+        server.putBlob(sha256: videoSha, bytes: videoBytes, mimeType: "video/mp4")
+        server.putThumbnail(sha256: videoSha, bytes: posterPngBytes, mimeType: "image/png")
+
+        _ = server.seedItem(
+            id: "poster-video-1",
+            kind: "video",
+            mimeType: "video/mp4",
+            title: "Poster Video",
+            contentInline: "{\"notes\":\"Streamed video\"}",
+            blobSha256: videoSha
+        )
+        _ = try bridge.pullNow()
+        let videoCreated = try XCTUnwrap(try bridge.getItem(id: "poster-video-1"))
+        try bridge.setLastOpenItemId(videoCreated.item.id)
+        XCTAssertNil(try bridge.getCachedBlob(sha256: videoSha))
+
+        let coldStart = try TypicaWorkspaceBridge.openAndColdStart(
+            databaseURL: dbURL,
+            blobsDirectoryURL: blobsURL,
+            recentLimit: 20
+        )
+        try coldStart.bridge.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_thumb_viewer",
+                deviceId: "apple-viewer"
+            )
+        )
+        XCTAssertLessThan(coldStart.timing.elapsedMilliseconds, 80.0)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(videoSha)/thumb"), 0)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(videoSha)"), 0)
+
+        let mediaVm = MediaPlayerViewModel(kind: .video)
+        mediaVm.load(item: videoCreated.item, bridge: coldStart.bridge)
+        XCTAssertNil(mediaVm.posterImageData)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(videoSha)/thumb"), 0)
+
+        await mediaVm.loadPosterThumbnail(item: videoCreated.item, bridge: coldStart.bridge)
+        XCTAssertEqual(mediaVm.posterImageData, posterPngBytes)
+        XCTAssertFalse(mediaVm.isPosterFromLocalCache)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(videoSha)/thumb"), 1)
+
+        let secondMediaVm = MediaPlayerViewModel(kind: .video)
+        secondMediaVm.load(item: videoCreated.item, bridge: coldStart.bridge)
+        await secondMediaVm.loadPosterThumbnail(item: videoCreated.item, bridge: coldStart.bridge)
+        XCTAssertEqual(secondMediaVm.posterImageData, posterPngBytes)
+        XCTAssertTrue(secondMediaVm.isPosterFromLocalCache)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(videoSha)/thumb"), 1)
+
+        await mediaVm.fetchMediaBlob(item: videoCreated.item, bridge: coldStart.bridge)
+        XCTAssertTrue(mediaVm.isUsingLocalCache)
+        XCTAssertEqual(mediaVm.playbackURL?.isFileURL, true)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(videoSha)"), 1)
+
+        let imageBytes = Data([0x89, 0x50, 0x4E, 0x47, 0xAA, 0xBB])
+        let imageSha = SHA256.hash(data: imageBytes).map { String(format: "%02x", $0) }.joined()
+        let imageThumbBytes = Data([0x52, 0x49, 0x46, 0x46, 0xCC, 0xDD])
+        server.putBlob(sha256: imageSha, bytes: imageBytes, mimeType: "image/png")
+        server.putThumbnail(sha256: imageSha, bytes: imageThumbBytes, mimeType: "image/webp")
+
+        let imageItem = WorkspaceItem(
+            id: "remote-image-thumb-1",
+            kind: .image,
+            mimeType: "image/png",
+            title: "Remote Image",
+            contentInline: "{\"caption\":\"Poster test\"}",
+            blobSha256: imageSha
+        )
+        let imageVm = ImageViewerViewModel()
+        imageVm.load(item: imageItem, cachedBlobData: nil)
+        XCTAssertNil(imageVm.thumbnailData)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(imageSha)/thumb"), 0)
+
+        await imageVm.loadThumbnail(item: imageItem, bridge: coldStart.bridge)
+        XCTAssertEqual(imageVm.thumbnailData, imageThumbBytes)
+        XCTAssertFalse(imageVm.isThumbnailFromLocalCache)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(imageSha)/thumb"), 1)
+
+        await imageVm.fetchFullImage(item: imageItem, bridge: coldStart.bridge, pinned: false)
+        XCTAssertEqual(imageVm.imageData, imageBytes)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(imageSha)"), 1)
+
+        _ = AVMediaPlayerView(
+            item: videoCreated.item,
+            sourceText: .constant(videoCreated.item.contentInline ?? ""),
+            bridge: coldStart.bridge,
+            theme: .fallbackLight
+        )
+        _ = ImageViewerView(
+            item: imageItem,
+            sourceText: .constant(imageItem.contentInline ?? ""),
+            bridge: coldStart.bridge,
+            theme: .fallbackLight
+        )
+    }
 }

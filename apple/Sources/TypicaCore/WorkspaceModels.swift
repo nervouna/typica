@@ -570,6 +570,50 @@ public struct WorkspaceSyncReport: Hashable, Sendable {
     }
 }
 
+public struct WorkspaceWatchReport: Hashable, Sendable {
+    public let eventsReceived: UInt64
+    public let pullsRun: UInt64
+    public let pushesRun: UInt64
+    public let reconnects: UInt64
+    public let lastSyncedSeq: UInt64
+    public let stopReason: String
+
+    public init(
+        eventsReceived: UInt64,
+        pullsRun: UInt64,
+        pushesRun: UInt64,
+        reconnects: UInt64,
+        lastSyncedSeq: UInt64,
+        stopReason: String
+    ) {
+        self.eventsReceived = eventsReceived
+        self.pullsRun = pullsRun
+        self.pushesRun = pushesRun
+        self.reconnects = reconnects
+        self.lastSyncedSeq = lastSyncedSeq
+        self.stopReason = stopReason
+    }
+
+    init(ffi: FfiWatchReport) {
+        self.eventsReceived = ffi.eventsReceived
+        self.pullsRun = ffi.pullsRun
+        self.pushesRun = ffi.pushesRun
+        self.reconnects = ffi.reconnects
+        self.lastSyncedSeq = ffi.lastSyncedSeq
+        self.stopReason = ffi.stopReason
+    }
+}
+
+public struct BlobThumbnailLoadResult: Equatable, Sendable {
+    public let bytes: Data
+    public let fromCache: Bool
+
+    public init(bytes: Data, fromCache: Bool) {
+        self.bytes = bytes
+        self.fromCache = fromCache
+    }
+}
+
 public struct WorkspaceSyncStatus: Equatable, Sendable {
     public var isConfigured: Bool
     public var isSyncing: Bool

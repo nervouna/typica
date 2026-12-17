@@ -64,6 +64,7 @@ public final class TypicaWorkspaceStore {
     public private(set) var pinFailedAttempts: Int = 0
     public private(set) var pinLockedUntil: Date?
     public private(set) var syncStatus: WorkspaceSyncStatus = WorkspaceSyncStatus()
+    public private(set) var lastWatchReport: WorkspaceWatchReport?
     public private(set) var coldStartLatencyMs: Double?
     public private(set) var searchQuery: String = ""
     public private(set) var searchHits: [WorkspaceSearchHit] = []
@@ -76,6 +77,7 @@ public final class TypicaWorkspaceStore {
     private let defaults: UserDefaults
     private let now: () -> Date
     private let syncExecutor: @Sendable () async throws -> WorkspaceSyncReport
+    private let watchExecutor: @Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     private static let maxUnthrottledPinAttempts = 5
@@ -85,13 +87,21 @@ public final class TypicaWorkspaceStore {
         bridge: TypicaWorkspaceBridge,
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = { Date() },
-        syncExecutor: (@Sendable () async throws -> WorkspaceSyncReport)? = nil
+        syncExecutor: (@Sendable () async throws -> WorkspaceSyncReport)? = nil,
+        watchExecutor: (@Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport)? = nil
     ) {
         self.bridge = bridge
         self.defaults = defaults
         self.now = now
         self.syncExecutor = syncExecutor ?? {
             try await bridge.triggerSyncAsync()
+        }
+        self.watchExecutor = watchExecutor ?? { maxEvents, timeoutSecs, pullOnly in
+            try await bridge.watchSyncOnceAsync(
+                maxEvents: maxEvents,
+                timeoutSecs: timeoutSecs,
+                pullOnly: pullOnly
+            )
         }
         loadPersistedPinRateLimitState()
     }
@@ -660,6 +670,40 @@ public final class TypicaWorkspaceStore {
             if let pending = try? bridge.outboxPendingCount() {
                 syncStatus.outboxPending = pending
             }
+        }
+    }
+
+    @discardableResult
+    public func watchSyncOnce(
+        maxEvents: UInt64? = nil,
+        timeoutSecs: UInt64? = 15,
+        pullOnly: Bool = false
+    ) async -> WorkspaceWatchReport? {
+        guard !isAppLocked, syncStatus.isConfigured, !syncStatus.isSyncing else {
+            return nil
+        }
+        syncStatus.isSyncing = true
+        syncStatus.lastError = nil
+        defer { syncStatus.isSyncing = false }
+
+        do {
+            let report = try await watchExecutor(maxEvents, timeoutSecs, pullOnly)
+            lastWatchReport = report
+            syncStatus.lastSyncedSeq = report.lastSyncedSeq
+            if let pending = try? bridge.outboxPendingCount() {
+                syncStatus.outboxPending = pending
+            }
+            syncStatus.lastSyncedAt = Date()
+            if report.pullsRun > 0 || report.pushesRun > 0 {
+                await refreshFromStorage()
+            }
+            return report
+        } catch {
+            syncStatus.lastError = error.localizedDescription
+            if let pending = try? bridge.outboxPendingCount() {
+                syncStatus.outboxPending = pending
+            }
+            return nil
         }
     }
 

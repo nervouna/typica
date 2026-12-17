@@ -125,17 +125,34 @@ public final class ImageViewerViewModel {
     public var ocrText: String = ""
     public var sourceURL: URL?
     public private(set) var imageData: Data?
+    public private(set) var thumbnailData: Data?
+    public private(set) var isThumbnailFromLocalCache: Bool = false
+    public private(set) var isLoadingThumbnail: Bool = false
+    public private(set) var isFetchingFullImage: Bool = false
+    public private(set) var fetchError: String?
     public private(set) var mimeType: String = "image/png"
     public private(set) var blobSha256: String?
 
     private var extraFields: [String: Any] = [:]
+    private var activeItemId: String?
+    private var activeBlobSha256: String?
 
     public init() {}
 
     public func load(item: WorkspaceItem, cachedBlobData: Data?, contentOverride: String? = nil) {
+        let sameMediaTarget = (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && item.encryptionMode != .e2eeV1 && !item.decryptionLocked)
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
         mimeType = item.mimeType
         blobSha256 = item.blobSha256
         imageData = cachedBlobData
+        if !sameMediaTarget {
+            thumbnailData = nil
+            isThumbnailFromLocalCache = false
+            isLoadingThumbnail = false
+            isFetchingFullImage = false
+            fetchError = nil
+        }
         extraFields = [:]
 
         let raw = contentOverride ?? item.contentInline ?? ""
@@ -194,6 +211,60 @@ public final class ImageViewerViewModel {
         }
         return SidecarPayloadCodec.encodeObject(payload)
     }
+
+    public func loadThumbnail(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?) async {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        guard item.encryptionMode != .e2eeV1, !item.decryptionLocked else {
+            thumbnailData = nil
+            isThumbnailFromLocalCache = false
+            return
+        }
+        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
+            return
+        }
+        isLoadingThumbnail = true
+        defer {
+            if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
+                isLoadingThumbnail = false
+            }
+        }
+        guard let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha256) else {
+            return
+        }
+        guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
+            return
+        }
+        thumbnailData = result.bytes
+        isThumbnailFromLocalCache = result.fromCache
+    }
+
+    public func fetchFullImage(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, pinned: Bool = false) async {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
+            return
+        }
+        isFetchingFullImage = true
+        fetchError = nil
+        defer {
+            if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
+                isFetchingFullImage = false
+            }
+        }
+        do {
+            let data = try await bridge.fetchBlobAsync(sha256: sha256, pinned: pinned)
+            guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
+                return
+            }
+            imageData = data
+        } catch {
+            guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
+                return
+            }
+            fetchError = error.localizedDescription
+        }
+    }
 }
 
 public struct MediaTranscriptSegment: Identifiable, Hashable, Sendable {
@@ -216,11 +287,16 @@ public final class MediaPlayerViewModel {
     public let kind: ItemKind
     public var sourceURL: URL?
     public var playbackURL: URL?
+    public var posterURL: URL?
     public var mediaURL: URL? {
         get { playbackURL }
         set { playbackURL = newValue }
     }
     public private(set) var isUsingLocalCache: Bool = false
+    public private(set) var posterImageData: Data?
+    public private(set) var isPosterFromLocalCache: Bool = false
+    public private(set) var isLoadingPoster: Bool = false
+    public private(set) var isFetchingMediaBlob: Bool = false
     public private(set) var playbackError: String?
     public var currentTimeSeconds: Double = 0
     public var durationSeconds: Double = 0
@@ -236,19 +312,33 @@ public final class MediaPlayerViewModel {
 
     private var extraFields: [String: Any] = [:]
     private var sourceURLFieldKey: String = "url"
+    private var posterURLFieldKey: String?
+    private var activeItemId: String?
+    private var activeBlobSha256: String?
 
     public init(kind: ItemKind) {
         self.kind = kind
     }
 
     public func load(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, contentOverride: String? = nil) {
+        let sameMediaTarget = (activeItemId == item.id && activeBlobSha256 == item.blobSha256 && item.encryptionMode != .e2eeV1 && !item.decryptionLocked)
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
         playbackError = nil
         extraFields = [:]
         sourceURL = nil
         playbackURL = nil
+        posterURL = nil
         sourceURLFieldKey = "url"
+        posterURLFieldKey = nil
         durationSeconds = 0
         isUsingLocalCache = false
+        if !sameMediaTarget {
+            posterImageData = nil
+            isPosterFromLocalCache = false
+            isLoadingPoster = false
+            isFetchingMediaBlob = false
+        }
 
         let raw = contentOverride ?? item.contentInline ?? ""
         if let dict = SidecarPayloadCodec.decodeObject(from: raw) {
@@ -264,10 +354,20 @@ public final class MediaPlayerViewModel {
                 sourceURL = parsed
                 sourceURLFieldKey = "stream_url"
             }
+            if let posterStr = dict["poster_url"] as? String, let parsed = URL(string: posterStr) {
+                posterURL = parsed
+                posterURLFieldKey = "poster_url"
+            } else if let thumbStr = dict["thumb_url"] as? String, let parsed = URL(string: thumbStr) {
+                posterURL = parsed
+                posterURLFieldKey = "thumb_url"
+            }
             playbackURL = sourceURL
             var known: Set<String> = ["transcript", "notes", "duration"]
             if sourceURL != nil {
                 known.insert(sourceURLFieldKey)
+            }
+            if let posterURLFieldKey {
+                known.insert(posterURLFieldKey)
             }
             for (k, v) in dict where !known.contains(k) {
                 extraFields[k] = v
@@ -302,6 +402,68 @@ public final class MediaPlayerViewModel {
         segments = Self.parseTranscriptSegments(transcriptText)
     }
 
+    public func loadPosterThumbnail(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?) async {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        guard item.encryptionMode != .e2eeV1, !item.decryptionLocked else {
+            posterImageData = nil
+            isPosterFromLocalCache = false
+            return
+        }
+        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
+            return
+        }
+        isLoadingPoster = true
+        defer {
+            if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
+                isLoadingPoster = false
+            }
+        }
+        guard let result = try? await bridge.loadBlobThumbnailAsync(sha256: sha256) else {
+            return
+        }
+        guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
+            return
+        }
+        posterImageData = result.bytes
+        isPosterFromLocalCache = result.fromCache
+    }
+
+    public func fetchMediaBlob(item: WorkspaceItem, bridge: TypicaWorkspaceBridge?, pinned: Bool = true) async {
+        activeItemId = item.id
+        activeBlobSha256 = item.blobSha256
+        guard let sha256 = item.blobSha256, !sha256.isEmpty, let bridge else {
+            return
+        }
+        isFetchingMediaBlob = true
+        playbackError = nil
+        defer {
+            if activeItemId == item.id && activeBlobSha256 == item.blobSha256 {
+                isFetchingMediaBlob = false
+            }
+        }
+        do {
+            let data = try await bridge.fetchBlobAsync(sha256: sha256, pinned: pinned)
+            guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
+                return
+            }
+            let ext = BlobTempFileStore.fileExtension(forMimeType: item.mimeType)
+            if let localURL = BlobTempFileStore.writeCachedFile(
+                data: data,
+                itemId: item.id,
+                preferredExtension: ext
+            ) {
+                playbackURL = localURL
+                isUsingLocalCache = true
+            }
+        } catch {
+            guard !Task.isCancelled, activeItemId == item.id, activeBlobSha256 == item.blobSha256 else {
+                return
+            }
+            playbackError = error.localizedDescription
+        }
+    }
+
     public func seek(toSeconds seconds: Double) {
         currentTimeSeconds = max(0, seconds)
     }
@@ -320,6 +482,9 @@ public final class MediaPlayerViewModel {
         var payload = extraFields
         if let sourceURL, !sourceURL.isFileURL {
             payload[sourceURLFieldKey] = sourceURL.absoluteString
+        }
+        if let posterURL, let posterURLFieldKey {
+            payload[posterURLFieldKey] = posterURL.absoluteString
         }
         if !transcriptText.isEmpty {
             payload["transcript"] = transcriptText

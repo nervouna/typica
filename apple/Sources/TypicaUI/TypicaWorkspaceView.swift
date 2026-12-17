@@ -373,6 +373,15 @@ public struct TypicaWorkspaceView: View {
                     Image(systemName: store.syncStatus.isSyncing ? "arrow.triangle.2.circlepath" : "icloud")
                     Text("Outbox: \(store.syncStatus.outboxPending)")
                     Spacer()
+                    if store.syncStatus.isConfigured {
+                        Button("Watch") {
+                            Task {
+                                await store.watchSyncOnce(maxEvents: 10, timeoutSecs: 15, pullOnly: false)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(store.syncStatus.isSyncing)
+                    }
                     Button("Sync") {
                         Task {
                             await shareFlushCoordinator.syncWithPendingShareFlush(

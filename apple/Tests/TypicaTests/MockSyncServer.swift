@@ -1,0 +1,701 @@
+import CryptoKit
+import Foundation
+import Network
+
+final class MockSyncHttpAndWsServer: @unchecked Sendable {
+    private struct State {
+        var seq: UInt64 = 0
+        var items: [String: [String: Any]] = [:]
+        var syncLog: [[String: Any]] = []
+        var blobs: [String: (data: Data, mimeType: String)] = [:]
+        var stagedBlobs: [String: (data: Data, mimeType: String)] = [:]
+        var thumbnails: [String: (data: Data, mimeType: String, etag: String)] = [:]
+        var requests: [(method: String, path: String)] = []
+        var wsConnections: [NWConnection] = []
+        var pendingWsMessages: [String] = []
+    }
+
+    private let expectedToken: String
+    private let queue = DispatchQueue(label: "typica.mock.sync.server")
+    private let lock = NSLock()
+    private var state = State()
+    private var listener: NWListener?
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
+    public private(set) var port: UInt16 = 0
+
+    var baseURL: String {
+        "http://127.0.0.1:\(port)"
+    }
+
+    init(expectedToken: String = "pat_test") throws {
+        self.expectedToken = expectedToken
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let listener = try NWListener(using: params, on: .any)
+        self.listener = listener
+
+        let readySemaphore = DispatchSemaphore(value: 0)
+        final class StartupBox: @unchecked Sendable {
+            var error: Error?
+            var port: UInt16 = 0
+        }
+        let startup = StartupBox()
+
+        listener.stateUpdateHandler = { [weak listener] newState in
+            switch newState {
+            case .ready:
+                startup.port = listener?.port?.rawValue ?? 0
+                readySemaphore.signal()
+            case .failed(let err):
+                startup.error = err
+                readySemaphore.signal()
+            case .cancelled:
+                readySemaphore.signal()
+            default:
+                break
+            }
+        }
+
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.acceptConnection(conn)
+        }
+
+        listener.start(queue: queue)
+        readySemaphore.wait()
+        if let err = startup.error {
+            listener.cancel()
+            throw err
+        }
+        self.port = startup.port
+    }
+
+    deinit {
+        stop()
+    }
+
+    func stop() {
+        let connectionsToCancel: [NWConnection]
+        let currentListener: NWListener?
+        lock.lock()
+        connectionsToCancel = Array(activeConnections.values)
+        activeConnections.removeAll()
+        state.wsConnections.removeAll()
+        currentListener = listener
+        listener = nil
+        lock.unlock()
+
+        currentListener?.cancel()
+        for conn in connectionsToCancel {
+            conn.cancel()
+        }
+    }
+
+    func putThumbnail(sha256: String, bytes: Data, mimeType: String = "image/webp") {
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        lock.withLock {
+            state.thumbnails[sha256] = (bytes, mimeType, "\"thumb-\(digest)\"")
+        }
+    }
+
+    func putBlob(sha256: String, bytes: Data, mimeType: String = "application/octet-stream") {
+        lock.withLock {
+            state.blobs[sha256] = (bytes, mimeType)
+        }
+    }
+
+    func seedItem(
+        id: String,
+        kind: String = "markdown",
+        mimeType: String = "text/markdown",
+        title: String,
+        contentInline: String?,
+        blobSha256: String? = nil
+    ) -> UInt64 {
+        let seq: UInt64 = lock.withLock {
+            state.seq += 1
+            let nextSeq = state.seq
+            let itemObj: [String: Any] = [
+                "id": id,
+                "kind": kind,
+                "mime_type": mimeType,
+                "title": title,
+                "content_inline": contentInline as Any,
+                "blob_sha256": blobSha256 ?? NSNull(),
+                "folder_id": NSNull(),
+                "encryption_mode": "none",
+                "encryption_meta": NSNull(),
+                "ai_index_status": "pending",
+                "byte_size": (contentInline?.utf8.count ?? 0),
+                "metadata": [String: Any](),
+                "pinned": false,
+                "revision": 1,
+                "created_at": 1_000,
+                "updated_at": 1_000,
+                "deleted_at": NSNull(),
+                "tags": [Any](),
+                "backlinks": [Any](),
+                "outgoing_links": [Any](),
+            ]
+            state.items[id] = itemObj
+            state.syncLog.append([
+                "seq": nextSeq,
+                "entity_type": "item",
+                "entity_id": id,
+                "op": "upsert",
+                "payload": NSNull(),
+                "created_at": 1_000,
+            ])
+            return nextSeq
+        }
+        return seq
+    }
+
+    func broadcastWsItemUpsert(seq: UInt64, itemId: String) {
+        let payload: [String: Any] = [
+            "seq": seq,
+            "entity_type": "item",
+            "entity_id": itemId,
+            "op": "upsert",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let targets: [NWConnection] = lock.withLock {
+            if state.wsConnections.isEmpty {
+                state.pendingWsMessages.append(text)
+                return []
+            }
+            return state.wsConnections
+        }
+        for conn in targets {
+            sendWebSocketTextFrame(text, on: conn)
+        }
+    }
+
+    func requestCount(method: String, path: String) -> Int {
+        lock.withLock {
+            state.requests.filter { $0.method == method && $0.path == path }.count
+        }
+    }
+
+    func wsConnectionCount() -> Int {
+        lock.withLock { state.wsConnections.count }
+    }
+
+    func storedBlob(sha256: String) -> Data? {
+        lock.withLock { state.blobs[sha256]?.data }
+    }
+
+    func storedThumbnail(sha256: String) -> Data? {
+        lock.withLock { state.thumbnails[sha256]?.data }
+    }
+
+    private func acceptConnection(_ conn: NWConnection) {
+        let id = ObjectIdentifier(conn)
+        lock.withLock {
+            activeConnections[id] = conn
+        }
+        conn.stateUpdateHandler = { [weak self] connState in
+            if case .failed = connState {
+                self?.removeConnection(conn)
+            } else if case .cancelled = connState {
+                self?.removeConnection(conn)
+            }
+        }
+        conn.start(queue: queue)
+        readLoop(conn: conn, buffer: Data())
+    }
+
+    private func removeConnection(_ conn: NWConnection) {
+        let id = ObjectIdentifier(conn)
+        lock.withLock {
+            activeConnections.removeValue(forKey: id)
+            state.wsConnections.removeAll { ObjectIdentifier($0) == id }
+        }
+    }
+
+    private func readLoop(conn: NWConnection, buffer: Data) {
+        var working = buffer
+        while true {
+            guard let headerEnd = working.range(of: Data("\r\n\r\n".utf8)) else {
+                break
+            }
+            let headerData = working[..<headerEnd.lowerBound]
+            guard let headerText = String(data: headerData, encoding: .utf8) else {
+                conn.cancel()
+                return
+            }
+            let lines = headerText.components(separatedBy: "\r\n")
+            guard let requestLine = lines.first else {
+                conn.cancel()
+                return
+            }
+            let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+            guard parts.count >= 2 else {
+                conn.cancel()
+                return
+            }
+            let method = String(parts[0])
+            let target = String(parts[1])
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() {
+                if let colon = line.firstIndex(of: ":") {
+                    let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                    let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                    headers[key] = val
+                }
+            }
+            let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+            let bodyStart = headerEnd.upperBound
+            let totalNeeded = bodyStart + contentLength
+            if working.count < totalNeeded {
+                break
+            }
+            let body = Data(working[bodyStart..<totalNeeded])
+            working = Data(working[totalNeeded...])
+
+            if headers["upgrade"]?.lowercased() == "websocket" {
+                handleWebSocketUpgrade(conn: conn, target: target, headers: headers)
+                return
+            }
+
+            let responseData = handleHttpRequest(method: method, target: target, headers: headers, body: body)
+            conn.send(content: responseData, completion: .contentProcessed { _ in })
+            if headers["connection"]?.lowercased() == "close" {
+                conn.cancel()
+                return
+            }
+        }
+
+        let remainingBuffer = working
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                return
+            }
+            if let data, !data.isEmpty {
+                var next = remainingBuffer
+                next.append(data)
+                self.readLoop(conn: conn, buffer: next)
+                return
+            }
+            if isComplete || error != nil {
+                conn.cancel()
+                self.removeConnection(conn)
+            }
+        }
+    }
+
+    private func handleWebSocketUpgrade(conn: NWConnection, target: String, headers: [String: String]) {
+        guard headers["authorization"] == "Bearer \(expectedToken)",
+              let wsKey = headers["sec-websocket-key"] else {
+            let unauth = httpResponse(status: 401, contentType: "application/json", body: Data("{\"error\":\"Unauthorized\"}".utf8), extraHeaders: ["Connection": "close"])
+            conn.send(content: unauth, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+
+        let targetComponents = URLComponents(string: "http://localhost\(target)")
+        let path = targetComponents?.path ?? target
+        lock.withLock {
+            state.requests.append(("WS", path))
+        }
+
+        let magic = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let acceptDigest = Insecure.SHA1.hash(data: Data(magic.utf8))
+        let accept = Data(acceptDigest).base64EncodedString()
+        let handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+
+        let pendingToSend: [String] = lock.withLock {
+            state.wsConnections.append(conn)
+            let queued = state.pendingWsMessages
+            state.pendingWsMessages.removeAll()
+            return queued
+        }
+
+        conn.send(content: Data(handshake.utf8), completion: .contentProcessed { [weak self] error in
+            guard error == nil, let self else {
+                return
+            }
+            for msg in pendingToSend {
+                self.sendWebSocketTextFrame(msg, on: conn)
+            }
+        })
+        readWebSocketFrames(conn: conn, buffer: Data())
+    }
+
+    private func readWebSocketFrames(conn: NWConnection, buffer: Data) {
+        var working = buffer
+        while working.count >= 2 {
+            let b0 = working[working.startIndex]
+            let b1 = working[working.startIndex + 1]
+            let opcode = b0 & 0x0F
+            let masked = (b1 & 0x80) != 0
+            var length = Int(b1 & 0x7F)
+            var offset = 2
+            if length == 126 {
+                guard working.count >= 4 else { break }
+                length = (Int(working[working.startIndex + 2]) << 8) | Int(working[working.startIndex + 3])
+                offset = 4
+            } else if length == 127 {
+                guard working.count >= 10 else { break }
+                var acc: UInt64 = 0
+                for idx in 0..<8 {
+                    acc = (acc << 8) | UInt64(working[working.startIndex + 2 + idx])
+                }
+                length = Int(acc)
+                offset = 10
+            }
+            let maskLen = masked ? 4 : 0
+            guard working.count >= offset + maskLen + length else {
+                break
+            }
+            var payload = Data(working[(working.startIndex + offset + maskLen)..<(working.startIndex + offset + maskLen + length)])
+            if masked {
+                let maskStart = working.startIndex + offset
+                let mask = [working[maskStart], working[maskStart + 1], working[maskStart + 2], working[maskStart + 3]]
+                for idx in 0..<payload.count {
+                    payload[payload.startIndex + idx] ^= mask[idx % 4]
+                }
+            }
+            working = Data(working[(working.startIndex + offset + maskLen + length)...])
+
+            if opcode == 0x8 {
+                let closeFrame = Data([0x88, 0x00])
+                conn.send(content: closeFrame, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+                removeConnection(conn)
+                return
+            } else if opcode == 0x9 {
+                var pong = Data([0x8A, UInt8(min(125, payload.count))])
+                pong.append(payload.prefix(125))
+                conn.send(content: pong, completion: .contentProcessed { _ in })
+            }
+        }
+
+        let remainingWsBuffer = working
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                return
+            }
+            if let data, !data.isEmpty {
+                var next = remainingWsBuffer
+                next.append(data)
+                self.readWebSocketFrames(conn: conn, buffer: next)
+                return
+            }
+            if isComplete || error != nil {
+                conn.cancel()
+                self.removeConnection(conn)
+            }
+        }
+    }
+
+    private func sendWebSocketTextFrame(_ text: String, on conn: NWConnection) {
+        let payload = Data(text.utf8)
+        var frame = Data([0x81])
+        if payload.count < 126 {
+            frame.append(UInt8(payload.count))
+        } else if payload.count <= 65535 {
+            frame.append(126)
+            frame.append(UInt8((payload.count >> 8) & 0xFF))
+            frame.append(UInt8(payload.count & 0xFF))
+        } else {
+            frame.append(127)
+            let len64 = UInt64(payload.count)
+            for shift in stride(from: 56, through: 0, by: -8) {
+                frame.append(UInt8((len64 >> shift) & 0xFF))
+            }
+        }
+        frame.append(payload)
+        conn.send(content: frame, completion: .contentProcessed { _ in })
+    }
+
+    private func handleHttpRequest(method: String, target: String, headers: [String: String], body: Data) -> Data {
+        let components = URLComponents(string: "http://localhost\(target)")
+        let path = components?.path ?? target
+        let queryItems = components?.queryItems ?? []
+
+        lock.withLock {
+            state.requests.append((method, path))
+        }
+
+        guard headers["authorization"] == "Bearer \(expectedToken)" else {
+            return jsonResponse(status: 401, object: ["error": "Unauthorized"])
+        }
+
+        if method == "GET" && path == "/v1/sync/delta" {
+            let sinceRaw = queryItems.first(where: { $0.name == "since_seq" })?.value ?? "0"
+            let sinceSeq = UInt64(sinceRaw) ?? 0
+            let payload: [String: Any] = lock.withLock {
+                var entries: [[String: Any]] = []
+                var items: [[String: Any]] = []
+                var seenItems: Set<String> = []
+                for entry in state.syncLog {
+                    let seq = (entry["seq"] as? UInt64) ?? 0
+                    if seq <= sinceSeq {
+                        continue
+                    }
+                    entries.append(entry)
+                    if let etype = entry["entity_type"] as? String,
+                       etype == "item",
+                       let eid = entry["entity_id"] as? String,
+                       !seenItems.contains(eid),
+                       let item = state.items[eid] {
+                        seenItems.insert(eid)
+                        items.append(item)
+                    }
+                }
+                return [
+                    "since_seq": sinceSeq,
+                    "latest_seq": state.seq,
+                    "has_more": false,
+                    "entries": entries,
+                    "entities": [
+                        "items": items,
+                        "folders": [Any](),
+                        "tags": [Any](),
+                        "config": [Any](),
+                    ],
+                ]
+            }
+            return jsonResponse(status: 200, object: payload)
+        }
+
+        if method == "POST" && path == "/v1/sync/push" {
+            let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            let mutations = (parsed?["mutations"] as? [[String: Any]]) ?? []
+            let responseObj: [String: Any] = lock.withLock {
+                var results: [[String: Any]] = []
+                for m in mutations {
+                    let cid = (m["client_mutation_id"] as? String) ?? ""
+                    let etype = (m["entity_type"] as? String) ?? "item"
+                    let eid = (m["entity_id"] as? String) ?? ""
+                    let op = (m["op"] as? String) ?? "upsert"
+                    state.seq += 1
+                    let seq = state.seq
+                    if etype == "item" && op == "upsert", let data = m["data"] as? [String: Any] {
+                        let blobSha = data["blob_sha256"]
+                        let itemObj: [String: Any] = [
+                            "id": eid,
+                            "kind": data["kind"] ?? "markdown",
+                            "mime_type": data["mime_type"] ?? "text/markdown",
+                            "title": data["title"] ?? "",
+                            "content_inline": data["content_inline"] ?? NSNull(),
+                            "blob_sha256": blobSha ?? NSNull(),
+                            "folder_id": data["folder_id"] ?? NSNull(),
+                            "encryption_mode": data["encryption_mode"] ?? "none",
+                            "encryption_meta": data["encryption_meta"] ?? NSNull(),
+                            "ai_index_status": "pending",
+                            "byte_size": 0,
+                            "metadata": [String: Any](),
+                            "pinned": data["pinned"] ?? false,
+                            "revision": 1,
+                            "created_at": 1_000,
+                            "updated_at": 1_000,
+                            "deleted_at": NSNull(),
+                            "tags": [Any](),
+                            "backlinks": [Any](),
+                            "outgoing_links": [Any](),
+                        ]
+                        state.items[eid] = itemObj
+                        state.syncLog.append([
+                            "seq": seq,
+                            "entity_type": "item",
+                            "entity_id": eid,
+                            "op": "upsert",
+                            "payload": NSNull(),
+                            "created_at": 1_000,
+                        ])
+                        results.append([
+                            "client_mutation_id": cid,
+                            "status": "applied",
+                            "replayed": false,
+                            "entity_type": "item",
+                            "entity_id": eid,
+                            "op": "upsert",
+                            "seq": seq,
+                            "revision": 1,
+                            "item": itemObj,
+                        ])
+                    } else {
+                        results.append([
+                            "client_mutation_id": cid,
+                            "status": "applied",
+                            "replayed": false,
+                            "entity_type": etype,
+                            "entity_id": eid,
+                            "op": op,
+                            "seq": seq,
+                        ])
+                    }
+                }
+                return [
+                    "results": results,
+                    "conflicts": [Any](),
+                    "latest_seq": state.seq,
+                ]
+            }
+            return jsonResponse(status: 200, object: responseObj)
+        }
+
+        if method == "POST" && path == "/v1/blobs/presign" {
+            let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            let sha = (parsed?["sha256"] as? String) ?? ""
+            let mime = (parsed?["mime_type"] as? String) ?? "application/octet-stream"
+            let byteSize = (parsed?["byte_size"] as? Int) ?? 0
+            let r2Key = "blobs/\(sha.prefix(2))/\(sha.dropFirst(2).prefix(2))/\(sha)"
+            let existing: (data: Data, mimeType: String)? = lock.withLock { state.blobs[sha] }
+            if let existing {
+                return jsonResponse(status: 200, object: [
+                    "exists": true,
+                    "deduplicated": true,
+                    "sha256": sha,
+                    "r2_key": r2Key,
+                    "commit_url": "/v1/blobs/commit",
+                    "blob": [
+                        "sha256": sha,
+                        "r2_key": r2Key,
+                        "mime_type": existing.mimeType,
+                        "byte_size": existing.data.count,
+                        "is_encrypted": false,
+                        "thumb_r2_key": NSNull(),
+                        "created_at": 1_000,
+                    ],
+                ])
+            }
+            return jsonResponse(status: 200, object: [
+                "exists": false,
+                "deduplicated": false,
+                "sha256": sha,
+                "r2_key": r2Key,
+                "mime_type": mime,
+                "byte_size": byteSize,
+                "upload_method": "PUT",
+                "upload_url": "/v1/blobs/upload/\(sha)",
+                "commit_url": "/v1/blobs/commit",
+            ])
+        }
+
+        if method == "PUT" && path.hasPrefix("/v1/blobs/upload/") {
+            let sha = String(path.dropFirst("/v1/blobs/upload/".count))
+            let mime = headers["content-type"] ?? "application/octet-stream"
+            let r2Key = "blobs/\(sha.prefix(2))/\(sha.dropFirst(2).prefix(2))/\(sha)"
+            lock.withLock {
+                state.stagedBlobs[sha] = (body, mime)
+            }
+            return jsonResponse(status: 201, object: [
+                "sha256": sha,
+                "r2_key": r2Key,
+                "byte_size": body.count,
+                "mime_type": mime,
+                "deduplicated": false,
+            ])
+        }
+
+        if method == "POST" && path == "/v1/blobs/commit" {
+            let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            let sha = (parsed?["sha256"] as? String) ?? ""
+            let mime = (parsed?["mime_type"] as? String) ?? "application/octet-stream"
+            let isEncrypted = (parsed?["is_encrypted"] as? Bool) ?? false
+            let thumbKey = parsed?["thumb_r2_key"] ?? NSNull()
+            let committedData: Data? = lock.withLock {
+                if let staged = state.stagedBlobs[sha] {
+                    state.blobs[sha] = (staged.data, mime)
+                    return staged.data
+                }
+                return state.blobs[sha]?.data
+            }
+            guard let committedData else {
+                return jsonResponse(status: 404, object: ["error": "Uploaded blob not found"])
+            }
+            let r2Key = "blobs/\(sha.prefix(2))/\(sha.dropFirst(2).prefix(2))/\(sha)"
+            return jsonResponse(status: 201, object: [
+                "sha256": sha,
+                "r2_key": r2Key,
+                "mime_type": mime,
+                "byte_size": committedData.count,
+                "is_encrypted": isEncrypted,
+                "thumb_r2_key": thumbKey,
+                "created_at": 1_000,
+                "deduplicated": false,
+            ])
+        }
+
+        if method == "PUT" && path.hasPrefix("/v1/blobs/thumb/") {
+            let sha = String(path.dropFirst("/v1/blobs/thumb/".count))
+            let mime = headers["content-type"] ?? "image/webp"
+            let r2Key = "thumbs/\(sha.prefix(2))/\(sha.dropFirst(2).prefix(2))/\(sha).webp"
+            let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+            let etag = "\"thumb-\(digest)\""
+            let existed: Bool = lock.withLock {
+                let had = state.thumbnails[sha] != nil
+                state.thumbnails[sha] = (body, mime, etag)
+                return had
+            }
+            return jsonResponse(status: existed ? 200 : 201, object: [
+                "sha256": sha,
+                "thumb_r2_key": r2Key,
+                "byte_size": body.count,
+                "mime_type": mime,
+                "etag": etag,
+            ])
+        }
+
+        if method == "GET" && path.hasPrefix("/v1/blobs/") && path.hasSuffix("/thumb") {
+            let trimmed = String(path.dropFirst("/v1/blobs/".count))
+            let sha = String(trimmed.dropLast("/thumb".count))
+            let entry: (data: Data, mimeType: String, etag: String)? = lock.withLock {
+                state.thumbnails[sha]
+            }
+            guard let entry else {
+                return jsonResponse(status: 404, object: ["error": "Thumbnail not found"])
+            }
+            return httpResponse(
+                status: 200,
+                contentType: entry.mimeType,
+                body: entry.data,
+                extraHeaders: ["ETag": entry.etag]
+            )
+        }
+
+        if method == "GET" && path.hasPrefix("/v1/blobs/") {
+            let sha = String(path.dropFirst("/v1/blobs/".count))
+            let entry: (data: Data, mimeType: String)? = lock.withLock {
+                state.blobs[sha]
+            }
+            guard let entry else {
+                return jsonResponse(status: 404, object: ["error": "Blob not found"])
+            }
+            return httpResponse(status: 200, contentType: entry.mimeType, body: entry.data)
+        }
+
+        return jsonResponse(status: 404, object: ["error": "Not found"])
+    }
+
+    private func jsonResponse(status: Int, object: [String: Any]) -> Data {
+        let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+        return httpResponse(status: status, contentType: "application/json", body: body)
+    }
+
+    private func httpResponse(status: Int, contentType: String, body: Data, extraHeaders: [String: String] = [:]) -> Data {
+        let reason: String
+        switch status {
+        case 200: reason = "OK"
+        case 201: reason = "Created"
+        case 401: reason = "Unauthorized"
+        case 404: reason = "Not Found"
+        default: reason = "Status"
+        }
+        var headerText = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"
+        for (k, v) in extraHeaders {
+            headerText += "\(k): \(v)\r\n"
+        }
+        headerText += "\r\n"
+        var out = Data(headerText.utf8)
+        out.append(body)
+        return out
+    }
+}

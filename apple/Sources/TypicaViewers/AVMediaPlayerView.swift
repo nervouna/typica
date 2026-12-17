@@ -54,6 +54,9 @@ public struct AVMediaPlayerView: View {
             }
             reloadFromExternalSourceText()
         }
+        .task(id: "\(item.id):\(item.blobSha256 ?? "")") {
+            await viewModel.loadPosterThumbnail(item: item, bridge: bridge)
+        }
     }
 
     private var toolbarBar: some View {
@@ -96,9 +99,21 @@ public struct AVMediaPlayerView: View {
     private var playerPane: some View {
         if let player {
             VStack(spacing: 12) {
-                VideoPlayer(player: player)
-                    .frame(minHeight: item.kind == .audio ? 140 : 280, maxHeight: .infinity)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                if item.kind == .audio && hasPosterVisual {
+                    posterVisualView
+                        .frame(maxHeight: 200)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                ZStack {
+                    VideoPlayer(player: player)
+                    if item.kind == .video && !viewModel.isPlaying && viewModel.currentTimeSeconds == 0 && hasPosterVisual {
+                        posterVisualView
+                            .allowsHitTesting(false)
+                    }
+                }
+                .frame(minHeight: item.kind == .audio ? 140 : 280, maxHeight: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 HStack(spacing: 12) {
                     Button {
@@ -133,11 +148,71 @@ public struct AVMediaPlayerView: View {
             }
             .padding(14)
         } else {
-            ContentUnavailableView(
-                item.kind == .audio ? "Audio Stream Unavailable" : "Video Stream Unavailable",
-                systemImage: item.kind == .audio ? "waveform" : "play.rectangle",
-                description: Text("Cache the media blob or attach a streaming URL to play with AVKit.")
-            )
+            VStack(spacing: 14) {
+                if hasPosterVisual {
+                    posterVisualView
+                        .frame(maxHeight: 280)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    ContentUnavailableView(
+                        item.kind == .audio ? "Audio Stream Unavailable" : "Video Stream Unavailable",
+                        systemImage: item.kind == .audio ? "waveform" : "play.rectangle",
+                        description: Text("Cache the media blob or attach a streaming URL to play with AVKit.")
+                    )
+                }
+
+                if let error = viewModel.playbackError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(Color(viewerHex: theme.tokens.error))
+                }
+
+                if item.blobSha256 != nil, bridge != nil {
+                    Button {
+                        Task {
+                            await viewModel.fetchMediaBlob(item: item, bridge: bridge)
+                            if let nextURL = viewModel.playbackURL ?? viewModel.sourceURL {
+                                detachPlayer()
+                                rebuildPlayer(for: nextURL)
+                            }
+                        }
+                    } label: {
+                        if viewModel.isFetchingMediaBlob {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label("Download Media", systemImage: "arrow.down.circle")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isFetchingMediaBlob)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private var hasPosterVisual: Bool {
+        if let data = viewModel.posterImageData, PlatformImageDecoder.image(from: data) != nil {
+            return true
+        }
+        return viewModel.posterURL != nil
+    }
+
+    @ViewBuilder
+    private var posterVisualView: some View {
+        if let data = viewModel.posterImageData, let poster = PlatformImageDecoder.image(from: data) {
+            poster
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+        } else if let posterURL = viewModel.posterURL {
+            AsyncImage(url: posterURL) { phase in
+                if case .success(let image) = phase {
+                    image
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                }
+            }
         }
     }
 
