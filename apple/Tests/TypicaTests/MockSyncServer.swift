@@ -13,6 +13,13 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         var requests: [(method: String, path: String)] = []
         var wsConnections: [NWConnection] = []
         var pendingWsMessages: [String] = []
+        var remoteGraphResponse: [String: Any]?
+        var remoteSearchResults: [[String: Any]] = []
+        var remoteSearchModeUsedOverride: String?
+        var remoteSearchDegraded: Bool = false
+        var searchRequests: [(mode: String, query: String, folderId: String?)] = []
+        var aiStatuses: [String: [String: Any]] = [:]
+        var aiRequests: [(method: String, itemId: String)] = []
     }
 
     private let expectedToken: String
@@ -189,6 +196,55 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
 
     func storedThumbnail(sha256: String) -> Data? {
         lock.withLock { state.thumbnails[sha256]?.data }
+    }
+
+    func setRemoteGraph(nodes: [[String: Any]], edges: [[String: Any]]) {
+        lock.withLock {
+            state.remoteGraphResponse = [
+                "nodes": nodes,
+                "edges": edges,
+            ]
+        }
+    }
+
+    func setRemoteSearchResponse(
+        results: [[String: Any]],
+        modeUsedOverride: String? = nil,
+        degraded: Bool = false
+    ) {
+        lock.withLock {
+            state.remoteSearchResults = results
+            state.remoteSearchModeUsedOverride = modeUsedOverride
+            state.remoteSearchDegraded = degraded
+        }
+    }
+
+    func setAiStatus(
+        itemId: String,
+        status: String,
+        aiEnabled: Bool = true,
+        policyReason: String? = nil,
+        revision: UInt64 = 1,
+        updatedAt: Int64 = 1_000
+    ) {
+        lock.withLock {
+            state.aiStatuses[itemId] = [
+                "item_id": itemId,
+                "ai_index_status": status,
+                "ai_enabled": aiEnabled,
+                "policy_reason": policyReason ?? NSNull(),
+                "revision": revision,
+                "updated_at": updatedAt,
+            ]
+        }
+    }
+
+    func recordedSearchRequests() -> [(mode: String, query: String, folderId: String?)] {
+        lock.withLock { state.searchRequests }
+    }
+
+    func recordedAiRequests() -> [(method: String, itemId: String)] {
+        lock.withLock { state.aiRequests }
     }
 
     private func acceptConnection(_ conn: NWConnection) {
@@ -670,6 +726,131 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                 return jsonResponse(status: 404, object: ["error": "Blob not found"])
             }
             return httpResponse(status: 200, contentType: entry.mimeType, body: entry.data)
+        }
+
+        if method == "GET" && path == "/v1/graph" {
+            let folderFilter = queryItems.first(where: { $0.name == "folder_id" })?.value
+            if folderFilter == "forbidden-folder" {
+                return jsonResponse(status: 403, object: ["error": "Forbidden"])
+            }
+            if folderFilter == "missing-folder" {
+                return jsonResponse(status: 404, object: ["error": "Folder not found"])
+            }
+            let payload: [String: Any] = lock.withLock {
+                if let custom = state.remoteGraphResponse {
+                    let rawNodes = (custom["nodes"] as? [[String: Any]]) ?? []
+                    let rawEdges = (custom["edges"] as? [[String: Any]]) ?? []
+                    let nodes: [[String: Any]]
+                    if let folderFilter, !folderFilter.isEmpty {
+                        nodes = rawNodes.filter { ($0["folder_id"] as? String) == folderFilter }
+                    } else {
+                        nodes = rawNodes
+                    }
+                    let nodeIds = Set(nodes.compactMap { $0["id"] as? String })
+                    let edges = rawEdges.filter { edge in
+                        guard let s = edge["source"] as? String,
+                              let t = edge["target"] as? String else {
+                            return false
+                        }
+                        return nodeIds.contains(s) && nodeIds.contains(t)
+                    }
+                    return ["nodes": nodes, "edges": edges]
+                }
+                return ["nodes": [Any](), "edges": [Any]()]
+            }
+            return jsonResponse(status: 200, object: payload)
+        }
+
+        if method == "POST" && path == "/v1/search" {
+            let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+            let query = (parsed?["query"] as? String) ?? ""
+            let mode = (parsed?["mode"] as? String) ?? "hybrid"
+            let folderFilter = parsed?["folder_id"] as? String
+            let kindFilter = parsed?["kind"] as? String
+            let limit = (parsed?["limit"] as? Int) ?? 20
+            let offset = (parsed?["offset"] as? Int) ?? 0
+
+            let responseObj: [String: Any] = lock.withLock {
+                state.searchRequests.append((mode: mode, query: query, folderId: folderFilter))
+                let filtered = state.remoteSearchResults.filter { hit in
+                    if let folderFilter, !folderFilter.isEmpty,
+                       (hit["folder_id"] as? String) != folderFilter {
+                        return false
+                    }
+                    if let kindFilter, !kindFilter.isEmpty,
+                       (hit["kind"] as? String) != kindFilter {
+                        return false
+                    }
+                    return true
+                }
+                let sliced = Array(filtered.dropFirst(offset).prefix(limit))
+                let modeUsed: String
+                if let override = state.remoteSearchModeUsedOverride {
+                    modeUsed = override
+                } else {
+                    switch mode {
+                    case "keyword": modeUsed = "fts5_only"
+                    case "semantic": modeUsed = "semantic"
+                    default: modeUsed = "hybrid"
+                    }
+                }
+                return [
+                    "query": query,
+                    "mode_requested": mode,
+                    "mode_used": modeUsed,
+                    "degraded": state.remoteSearchDegraded,
+                    "total": filtered.count,
+                    "limit": limit,
+                    "offset": offset,
+                    "results": sliced,
+                ]
+            }
+            return jsonResponse(status: 200, object: responseObj)
+        }
+
+        if path.hasPrefix("/v1/ai/reindex/") {
+            let itemId = String(path.dropFirst("/v1/ai/reindex/".count))
+            lock.withLock {
+                state.aiRequests.append((method: method, itemId: itemId))
+            }
+            if itemId == "remote-forbidden" {
+                return jsonResponse(status: 403, object: ["error": "Forbidden"])
+            }
+            if method == "GET" {
+                let statusObj: [String: Any]? = lock.withLock { state.aiStatuses[itemId] }
+                guard let statusObj else {
+                    return jsonResponse(status: 404, object: ["error": "Item not found"])
+                }
+                return jsonResponse(status: 200, object: statusObj)
+            }
+            if method == "POST" {
+                let resultObj: [String: Any]? = lock.withLock {
+                    guard var existing = state.aiStatuses[itemId] else {
+                        return nil
+                    }
+                    let aiEnabled = (existing["ai_enabled"] as? Bool) ?? true
+                    if !aiEnabled {
+                        return [
+                            "item_id": itemId,
+                            "queued": false,
+                            "ai_index_status": existing["ai_index_status"] ?? "disabled",
+                            "reason": existing["policy_reason"] ?? "disabled_by_policy",
+                        ]
+                    }
+                    existing["ai_index_status"] = "pending"
+                    state.aiStatuses[itemId] = existing
+                    return [
+                        "item_id": itemId,
+                        "queued": true,
+                        "ai_index_status": "pending",
+                        "reason": NSNull(),
+                    ]
+                }
+                guard let resultObj else {
+                    return jsonResponse(status: 404, object: ["error": "Item not found"])
+                }
+                return jsonResponse(status: 200, object: resultObj)
+            }
         }
 
         return jsonResponse(status: 404, object: ["error": "Not found"])
