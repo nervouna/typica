@@ -65,7 +65,9 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private ulong _graphGeneration;
     private ulong _aiStatusGeneration;
     private ulong _aiReindexGeneration;
-    private ulong _aiGlobalPolicyGeneration;
+    private ulong _aiPolicyRefreshGeneration;
+    private ulong _aiPolicyUpdateGeneration;
+    private ulong _aiPolicyMutationEpoch;
     private ulong _remoteConfigGeneration;
     private ulong _syncEndpointGeneration;
     private string? _lastConfiguredEndpointKey;
@@ -75,7 +77,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private CancellationTokenSource? _graphCts;
     private CancellationTokenSource? _aiStatusCts;
     private CancellationTokenSource? _aiReindexCts;
-    private CancellationTokenSource? _aiGlobalPolicyCts;
+    private CancellationTokenSource? _aiPolicyRefreshCts;
+    private CancellationTokenSource? _aiPolicyUpdateCts;
     private CancellationTokenSource? _remoteConfigCts;
     private string _draftTitle = string.Empty;
     private string _draftContent = string.Empty;
@@ -1217,8 +1220,6 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         var normalizedUrl = EndpointValidator.NormalizeOrThrow(config.BaseUrl);
         var endpointChanged = _lastConfiguredEndpointKey is not null
             && !string.Equals(_lastConfiguredEndpointKey, normalizedUrl, StringComparison.OrdinalIgnoreCase);
-        _lastConfiguredEndpointKey = normalizedUrl;
-        _syncEndpointGeneration++;
 
         if (_syncCoordinator is not null)
         {
@@ -1228,32 +1229,28 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         {
             _bridge.ConfigureSync(config);
         }
-        IsSyncConfigured = true;
+
+        _lastConfiguredEndpointKey = normalizedUrl;
+        _syncEndpointGeneration++;
         ResetAiStatusState();
         ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: endpointChanged);
+        IsSyncConfigured = true;
     }
 
     public void ClearSyncConfiguration()
     {
         _syncEndpointGeneration++;
         _syncCoordinator?.ClearConfiguration();
-        IsSyncConfigured = false;
-        IsWatching = false;
-        LastWatchReport = null;
-        if (SyncStatus == SyncStatusState.Syncing)
-        {
-            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
-        }
-        else
-        {
-            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
-        }
-        SyncStatusMessage = OutboxPendingCount > 0
-            ? $"{OutboxPendingCount} local change(s)"
-            : "Local ready";
         ResetAiStatusState();
         ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: false);
         LoadCachedAiGlobalPolicySafe();
+        IsSyncConfigured = false;
+        IsWatching = false;
+        LastWatchReport = null;
+        SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
+        SyncStatusMessage = OutboxPendingCount > 0
+            ? $"{OutboxPendingCount} local change(s)"
+            : "Local ready";
     }
 
     public async Task<FfiWatchReport?> WatchSyncOnceAsync(
@@ -1763,7 +1760,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     return null;
                 }
                 LastRemoteConfigEntry = entry;
-                if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
+                if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal)
+                    && !IsUpdatingAiGlobalPolicy)
                 {
                     LoadCachedAiGlobalPolicySafe();
                 }
@@ -1847,6 +1845,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 ConfigMessage = $"Saved config '{trimmedKey}' (rev {updated.Revision}).";
                 if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
                 {
+                    _aiPolicyMutationEpoch++;
                     AiGlobalPolicyConflict = null;
                     AiGlobalPolicyError = null;
                     LoadCachedAiGlobalPolicySafe();
@@ -1889,6 +1888,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 ConfigError = ex.Message;
                 if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
                 {
+                    _aiPolicyMutationEpoch++;
                     AiGlobalPolicyConflict = conflict;
                     AiGlobalPolicyError = ex.Message;
                     LoadCachedAiGlobalPolicySafe();
@@ -1929,22 +1929,29 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             return null;
         }
 
-        CancelAndDisposeCts(ref _aiGlobalPolicyCts);
+        CancelAndDisposeCts(ref _aiPolicyRefreshCts);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = cts.Token;
-        _aiGlobalPolicyCts = cts;
-        var gen = ++_aiGlobalPolicyGeneration;
+        _aiPolicyRefreshCts = cts;
+        var gen = ++_aiPolicyRefreshGeneration;
         var endpointGen = _syncEndpointGeneration;
+        var updateGenAtStart = _aiPolicyUpdateGeneration;
+        var mutationEpochAtStart = _aiPolicyMutationEpoch;
 
         try
         {
+            if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
+            {
+                return null;
+            }
+
             AiGlobalPolicyError = null;
             AiGlobalPolicyMessage = null;
 
             if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
             {
                 var cached = _bridge.GetCachedAiGlobalEnabled();
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
                 {
                     return null;
                 }
@@ -1957,7 +1964,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             try
             {
                 var policy = await _bridge.GetAiGlobalEnabledAsync(token);
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
                 {
                     return null;
                 }
@@ -1975,7 +1982,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             }
             catch (FfiException.Sync)
             {
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
                 {
                     return null;
                 }
@@ -1987,23 +1994,20 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             }
             catch (Exception ex)
             {
-                if (!IsAiPolicyOpStale(token, gen, endpointGen))
+                if (!IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
                 {
                     AiGlobalPolicyError = ex.Message;
                 }
                 return null;
             }
-            finally
-            {
-                if (_aiGlobalPolicyGeneration == gen)
-                {
-                    IsLoadingAiGlobalPolicy = false;
-                }
-            }
         }
         finally
         {
-            DisposeCtsIfOwned(ref _aiGlobalPolicyCts, cts);
+            if (_aiPolicyRefreshGeneration == gen)
+            {
+                IsLoadingAiGlobalPolicy = false;
+            }
+            DisposeCtsIfOwned(ref _aiPolicyRefreshCts, cts);
         }
     }
 
@@ -2017,15 +2021,24 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             return null;
         }
 
-        CancelAndDisposeCts(ref _aiGlobalPolicyCts);
+        CancelAndDisposeCts(ref _aiPolicyRefreshCts);
+        _aiPolicyRefreshGeneration++;
+        IsLoadingAiGlobalPolicy = false;
+
+        CancelAndDisposeCts(ref _aiPolicyUpdateCts);
         var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = cts.Token;
-        _aiGlobalPolicyCts = cts;
-        var gen = ++_aiGlobalPolicyGeneration;
+        _aiPolicyUpdateCts = cts;
+        var gen = ++_aiPolicyUpdateGeneration;
         var endpointGen = _syncEndpointGeneration;
 
         try
         {
+            if (IsAiPolicyUpdateStale(token, gen, endpointGen))
+            {
+                return null;
+            }
+
             AiGlobalPolicyError = null;
             AiGlobalPolicyMessage = null;
             AiGlobalPolicyConflict = null;
@@ -2033,10 +2046,12 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
             if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
             {
-                return TrySaveLocalAiPolicyFallback(
+                var offlineSaved = TrySaveLocalAiPolicyFallback(
                     enabled,
                     baseRevision,
                     "Offline — saved AI policy locally for sync.");
+                _aiPolicyMutationEpoch++;
+                return offlineSaved;
             }
 
             var effectiveBaseRevision = baseRevision ?? (_aiGlobalPolicy.Configured ? _aiGlobalPolicy.Revision : null);
@@ -2044,10 +2059,11 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             try
             {
                 var updated = await _bridge.SetAiGlobalEnabledAsync(enabled, effectiveBaseRevision, token);
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
                 {
                     return null;
                 }
+                _aiPolicyMutationEpoch++;
                 AiGlobalPolicy = updated;
                 AiGlobalPolicyConflict = null;
                 ActiveConfigConflict = null;
@@ -2063,7 +2079,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             }
             catch (FfiException.Conflict ex)
             {
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
                 {
                     return null;
                 }
@@ -2075,10 +2091,11 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 catch
                 {
                 }
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
                 {
                     return null;
                 }
+                _aiPolicyMutationEpoch++;
                 if (latest is not null)
                 {
                     AiGlobalPolicy = latest;
@@ -2099,10 +2116,11 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             }
             catch (FfiException.Sync)
             {
-                if (IsAiPolicyOpStale(token, gen, endpointGen))
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
                 {
                     return null;
                 }
+                _aiPolicyMutationEpoch++;
                 return TrySaveLocalAiPolicyFallback(
                     enabled,
                     baseRevision,
@@ -2110,23 +2128,20 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             }
             catch (Exception ex)
             {
-                if (!IsAiPolicyOpStale(token, gen, endpointGen))
+                if (!IsAiPolicyUpdateStale(token, gen, endpointGen))
                 {
                     AiGlobalPolicyError = ex.Message;
                 }
                 return null;
             }
-            finally
-            {
-                if (_aiGlobalPolicyGeneration == gen)
-                {
-                    IsUpdatingAiGlobalPolicy = false;
-                }
-            }
         }
         finally
         {
-            DisposeCtsIfOwned(ref _aiGlobalPolicyCts, cts);
+            if (_aiPolicyUpdateGeneration == gen)
+            {
+                IsUpdatingAiGlobalPolicy = false;
+            }
+            DisposeCtsIfOwned(ref _aiPolicyUpdateCts, cts);
         }
     }
 
@@ -2434,16 +2449,16 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         _selectionGeneration++;
         _syncCoordinator?.CancelWatchLoop();
-        IsWatching = false;
         CancelSearchInFlight();
-        IsSearching = false;
-        SearchIsDegradedFallback = false;
-        SearchUsedModeLabel = null;
-        SearchNotice = null;
         CancelGraphLoad(resetSnapshot: false);
         ResetAiStatusState();
         _syncEndpointGeneration++;
         ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: true);
+        IsWatching = false;
+        IsSearching = false;
+        SearchIsDegradedFallback = false;
+        SearchUsedModeLabel = null;
+        SearchNotice = null;
 
         _bridge.LockVault();
         if (!VaultConfigured || !PinConfigured)
@@ -2863,9 +2878,12 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     private void ResetRemoteAiAndConfigInFlight(bool resetPolicyToDefault)
     {
-        CancelAndDisposeCts(ref _aiGlobalPolicyCts);
+        CancelAndDisposeCts(ref _aiPolicyRefreshCts);
+        CancelAndDisposeCts(ref _aiPolicyUpdateCts);
         CancelAndDisposeCts(ref _remoteConfigCts);
-        _aiGlobalPolicyGeneration++;
+        _aiPolicyRefreshGeneration++;
+        _aiPolicyUpdateGeneration++;
+        _aiPolicyMutationEpoch++;
         _remoteConfigGeneration++;
         IsLoadingAiGlobalPolicy = false;
         IsUpdatingAiGlobalPolicy = false;
@@ -2897,10 +2915,26 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
     }
 
-    private bool IsAiPolicyOpStale(CancellationToken token, ulong gen, ulong endpointGen)
+    private bool IsAiPolicyRefreshStale(
+        CancellationToken token,
+        ulong gen,
+        ulong endpointGen,
+        ulong updateGenAtStart,
+        ulong mutationEpochAtStart)
     {
         return token.IsCancellationRequested
-            || _aiGlobalPolicyGeneration != gen
+            || _aiPolicyRefreshGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _aiPolicyUpdateGeneration != updateGenAtStart
+            || _aiPolicyMutationEpoch != mutationEpochAtStart
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private bool IsAiPolicyUpdateStale(CancellationToken token, ulong gen, ulong endpointGen)
+    {
+        return token.IsCancellationRequested
+            || _aiPolicyUpdateGeneration != gen
             || _syncEndpointGeneration != endpointGen
             || _disposed
             || IsVaultLockedScreenActive;
@@ -2967,6 +3001,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             OutboxPendingCount = _bridge.OutboxPendingCount();
             if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
             {
+                _aiPolicyMutationEpoch++;
                 AiGlobalPolicyConflict = null;
                 AiGlobalPolicyError = null;
                 AiGlobalPolicyMessage = message;
@@ -2987,6 +3022,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             ConfigError = ex.Message;
             if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
             {
+                _aiPolicyMutationEpoch++;
                 AiGlobalPolicyConflict = conflict;
                 AiGlobalPolicyError = ex.Message;
                 LoadCachedAiGlobalPolicySafe();
