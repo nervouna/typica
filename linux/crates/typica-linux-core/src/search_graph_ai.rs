@@ -419,7 +419,7 @@ impl SearchState {
         }
     }
 
-    pub(crate) fn invalidate_scope(&mut self) {
+    pub fn invalidate_results(&mut self) {
         self.search_generation = self.search_generation.saturating_add(1);
         self.is_searching = false;
         self.query.clear();
@@ -430,6 +430,10 @@ impl SearchState {
         self.mode_used_label = None;
         self.notice = None;
         self.error_message = None;
+    }
+
+    pub(crate) fn invalidate_scope(&mut self) {
+        self.invalidate_results();
     }
 
     pub(crate) fn finish(

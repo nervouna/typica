@@ -20,7 +20,7 @@ use typica_linux_core::{
     ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket,
     TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, WorkspaceSearchHit,
 };
-use typica_model::{AiIndexStatus, ItemKind};
+use typica_model::{AiIndexStatus, EncryptionMode, ItemKind};
 
 use crate::auth_dialog::{
     SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
@@ -28,7 +28,8 @@ use crate::auth_dialog::{
 };
 use crate::editor::MarkdownLiveDecorator;
 use crate::knowledge_graph::{
-    GraphDialogSnapshot, GraphFolderChoice, GraphUiContext, present_knowledge_graph_dialog,
+    GraphDialogSnapshot, GraphFolderChoice, GraphUiContext, KnowledgeGraphHandle,
+    present_knowledge_graph_dialog,
 };
 use crate::libsecret_keyring::LibsecretKeyring;
 use crate::palette::{PaletteSelection, present_command_palette};
@@ -130,6 +131,7 @@ struct AppContext {
     graph_btn: gtk4::Button,
     share_btn: gtk4::Button,
     watch_btn: gtk4::Button,
+    active_graph_dialog: Option<KnowledgeGraphHandle>,
     watch_in_flight: bool,
     sync_in_flight: bool,
     sync_programmatic_edit: Rc<Cell<bool>>,
@@ -295,6 +297,7 @@ impl GraphUiContext for AppContext {
 
     fn close_graph_dialog_state(&mut self) {
         self.workspace.close_graph_dialog();
+        self.active_graph_dialog = None;
     }
 }
 
@@ -435,6 +438,7 @@ impl SecurityUiContext for AppContext {
 
     fn lock_app(&mut self) -> Result<(), String> {
         self.workspace.lock_app().map_err(|e| e.to_string())?;
+        self.close_knowledge_graph_dialog();
         clear_list_box(&self.item_list);
         {
             let _edit_guard = ProgrammaticEditGuard::new(self.sync_programmatic_edit.clone());
@@ -488,7 +492,9 @@ impl SecurityUiContext for AppContext {
     }
 
     fn lock_vault(&mut self) -> Result<(), String> {
-        self.workspace.lock_vault().map_err(|e| e.to_string())
+        self.workspace.lock_vault().map_err(|e| e.to_string())?;
+        self.close_knowledge_graph_dialog();
+        Ok(())
     }
 
     fn recover_vault(&mut self, recovery: &str, new_pass: &str) -> Result<String, String> {
@@ -796,7 +802,8 @@ impl AppContext {
                     .search(q, filter.kind, filter.folder_id.as_deref(), 100, 0)
             {
                 for hit in local_hits {
-                    let wrapped = WorkspaceSearchHit::from_local(hit, false);
+                    let is_vault = hit.encryption_mode == EncryptionMode::E2eeV1;
+                    let wrapped = WorkspaceSearchHit::from_local(hit, is_vault);
                     self.append_search_hit_row(&wrapped, selected_id);
                 }
             }
@@ -1148,6 +1155,42 @@ impl AppContext {
         );
     }
 
+    fn should_rerun_active_search(&self) -> bool {
+        if self.workspace.is_app_locked() {
+            return false;
+        }
+        let q = self.search_entry.text();
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let filter = self.workspace.filter();
+        let state = self.workspace.search_state();
+        !state.is_searching
+            && !state.matches_active_results(trimmed, filter.kind, filter.folder_id.as_deref())
+    }
+
+    fn refresh_item_list_and_rerun_search_if_stale(ctx: &Rc<RefCell<Self>>) {
+        let should_rerun = {
+            let guard = ctx.borrow();
+            guard.refresh_item_list(None);
+            guard.should_rerun_active_search()
+        };
+        if should_rerun {
+            Self::trigger_search(ctx);
+        }
+    }
+
+    fn close_knowledge_graph_dialog(&mut self) {
+        self.workspace.cancel_graph_load();
+        self.workspace.cancel_graph_resolve();
+        self.workspace.clear_graph_error();
+        self.workspace.close_graph_dialog();
+        if let Some(handle) = self.active_graph_dialog.take() {
+            handle.close_and_clear();
+        }
+    }
+
     fn open_security_dialog(ctx: &Rc<RefCell<Self>>) {
         let parent = ctx.borrow().window.clone();
         let ctx_refresh = ctx.clone();
@@ -1158,10 +1201,10 @@ impl AppContext {
                 {
                     let guard = ctx_refresh.borrow();
                     guard.refresh_sidebar();
-                    guard.refresh_item_list(None);
                     guard.update_security_badge();
                     guard.sync_lock_gate_view();
                 }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
                 Self::sync_editor_from_draft(&ctx_refresh);
             }),
         );
@@ -1185,11 +1228,8 @@ impl AppContext {
             &parent,
             ctx.clone(),
             Rc::new(move || {
-                {
-                    let guard = ctx_refresh.borrow();
-                    guard.refresh_item_list(None);
-                    guard.refresh_inspector();
-                }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
+                ctx_refresh.borrow().refresh_inspector();
                 Self::sync_editor_from_draft(&ctx_refresh);
             }),
         );
@@ -1201,23 +1241,25 @@ impl AppContext {
             if guard.workspace.is_app_locked() {
                 return;
             }
+            guard.close_knowledge_graph_dialog();
             guard.workspace.open_graph_dialog();
             guard.window.clone()
         };
         let ctx_refresh = ctx.clone();
-        present_knowledge_graph_dialog(
+        let handle = present_knowledge_graph_dialog(
             &parent,
             ctx.clone(),
             Rc::new(move || {
                 {
                     let guard = ctx_refresh.borrow();
                     guard.refresh_sidebar();
-                    guard.refresh_item_list(None);
                     guard.update_security_badge();
                 }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
                 Self::sync_editor_from_draft(&ctx_refresh);
             }),
         );
+        ctx.borrow_mut().active_graph_dialog = Some(handle);
     }
 
     fn trigger_search(ctx: &Rc<RefCell<Self>>) {
@@ -1326,6 +1368,7 @@ impl AppContext {
                 }
             };
             if opened {
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_done);
                 Self::sync_editor_from_draft(&ctx_done);
             }
         });
@@ -1461,6 +1504,9 @@ impl AppContext {
                         guard.refresh_item_list(None);
                     }
                 }
+                if ctx_done.borrow().should_rerun_active_search() {
+                    Self::trigger_search(&ctx_done);
+                }
                 Self::sync_editor_from_draft(&ctx_done);
             }
         });
@@ -1507,6 +1553,9 @@ impl AppContext {
                         guard.refresh_sidebar();
                         guard.refresh_item_list(None);
                     }
+                }
+                if ctx_done.borrow().should_rerun_active_search() {
+                    Self::trigger_search(&ctx_done);
                 }
                 Self::sync_editor_from_draft(&ctx_done);
             }
@@ -1625,28 +1674,36 @@ impl AppContext {
                         if should_sync_editor {
                             Self::sync_editor_from_draft(&ctx_rc);
                         }
+                        if ctx_rc.borrow().should_rerun_active_search() {
+                            Self::trigger_search(&ctx_rc);
+                        }
                     }
                 });
                 true
             }
             CommandId::ItemSave | CommandId::EmacsSaveBuffer => {
-                let mut guard = ctx.borrow_mut();
-                match guard.workspace.save_dirty_draft("owner") {
-                    Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {
-                        guard.clear_status();
+                {
+                    let mut guard = ctx.borrow_mut();
+                    match guard.workspace.save_dirty_draft("owner") {
+                        Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {
+                            guard.clear_status();
+                        }
+                        Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
+                            guard.set_error_status(&format!(
+                                "Save conflict on item {} (incoming rev {})",
+                                conflict.item_id, conflict.incoming_revision
+                            ));
+                        }
+                        Err(err) => {
+                            guard.set_error_status(&format!("Failed to save draft: {err}"));
+                        }
                     }
-                    Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
-                        guard.set_error_status(&format!(
-                            "Save conflict on item {} (incoming rev {})",
-                            conflict.item_id, conflict.incoming_revision
-                        ));
-                    }
-                    Err(err) => {
-                        guard.set_error_status(&format!("Failed to save draft: {err}"));
-                    }
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
                 }
-                guard.refresh_item_list(None);
-                guard.refresh_inspector();
+                if ctx.borrow().should_rerun_active_search() {
+                    Self::trigger_search(ctx);
+                }
                 true
             }
             CommandId::ItemShare => {
@@ -1661,11 +1718,14 @@ impl AppContext {
                 {
                     let mut guard = ctx.borrow_mut();
                     match guard.workspace.lock_vault() {
-                        Ok(()) => guard.clear_status(),
+                        Ok(()) => {
+                            guard.close_knowledge_graph_dialog();
+                            guard.clear_status();
+                        }
                         Err(err) => guard.set_error_status(&format!("Lock vault failed: {err}")),
                     }
-                    guard.refresh_item_list(None);
                 }
+                Self::refresh_item_list_and_rerun_search_if_stale(ctx);
                 Self::sync_editor_from_draft(ctx);
                 true
             }
@@ -2358,6 +2418,7 @@ pub fn build_application() -> adw::Application {
             graph_btn: graph_btn.clone(),
             share_btn: share_btn.clone(),
             watch_btn: watch_btn.clone(),
+            active_graph_dialog: None,
             watch_in_flight: false,
             sync_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
@@ -2608,8 +2669,7 @@ pub fn build_application() -> adw::Application {
                     return;
                 }
                 let mut theme_to_apply = None;
-                let mut filter_changed = false;
-                {
+                let filter_changed = {
                     let mut guard = ctx_ref.borrow_mut();
                     let prev_kind = guard.workspace.filter().kind;
                     let prev_folder_id = guard.workspace.filter().normalized_folder_id();
@@ -2637,10 +2697,11 @@ pub fn build_application() -> adw::Application {
                         }
                     }
                     let new_folder_id = guard.workspace.filter().normalized_folder_id();
-                    filter_changed = guard.workspace.filter().kind != prev_kind
+                    let changed = guard.workspace.filter().kind != prev_kind
                         || new_folder_id != prev_folder_id;
                     guard.refresh_item_list(None);
-                }
+                    changed
+                };
                 if filter_changed && !ctx_ref.borrow().search_entry.text().trim().is_empty() {
                     AppContext::trigger_search(&ctx_ref);
                 }
@@ -2692,6 +2753,9 @@ pub fn build_application() -> adw::Application {
                 if let Some(remote_id) = remote_to_resolve {
                     AppContext::resolve_and_open_remote_item(&ctx_ref, &remote_id);
                 } else if should_sync_editor {
+                    if ctx_ref.borrow().should_rerun_active_search() {
+                        AppContext::trigger_search(&ctx_ref);
+                    }
                     AppContext::sync_editor_from_draft(&ctx_ref);
                 }
             });
@@ -3086,10 +3150,8 @@ mod tests {
 
     #[test]
     fn ai_status_and_detail_formatters_isolate_vault_and_show_messages() {
-        let mut st = AiIndexState {
-            is_vault_blocked: true,
-            ..AiIndexState::default()
-        };
+        let mut st = AiIndexState::default();
+        st.is_vault_blocked = true;
         assert_eq!(format_ai_status_label(&st, true), "Vault Isolated");
         let (detail, is_err) = format_ai_detail(&st, true);
         assert!(!is_err);

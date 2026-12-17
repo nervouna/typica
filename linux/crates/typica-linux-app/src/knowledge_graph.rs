@@ -64,6 +64,28 @@ pub trait GraphUiContext {
     fn close_graph_dialog_state(&mut self);
 }
 
+type GraphEdgeTarget<'a> = (&'a GraphEdge, Option<&'a GraphNode>);
+type ConnectedGraphEdges<'a> = (Vec<GraphEdgeTarget<'a>>, Vec<GraphEdgeTarget<'a>>);
+type CanvasRenderData = (GraphSnapshot, String, Option<String>);
+type RefreshUiCallback = Rc<dyn Fn()>;
+type RefreshUiSlot = RefCell<Option<RefreshUiCallback>>;
+type ResolveItemCallback = Rc<dyn Fn(String)>;
+type ResolveItemSlot = RefCell<Option<ResolveItemCallback>>;
+
+#[derive(Clone, Default)]
+pub struct KnowledgeGraphHandle {
+    close_and_clear: Rc<RefreshUiSlot>,
+}
+
+impl KnowledgeGraphHandle {
+    pub fn close_and_clear(&self) {
+        let cb = self.close_and_clear.borrow_mut().take();
+        if let Some(func) = cb {
+            func();
+        }
+    }
+}
+
 pub(crate) fn visible_folder_choices(
     folders: &[GraphFolderChoice],
     source: GraphSource,
@@ -109,10 +131,7 @@ pub(crate) fn filter_graph_nodes<'a>(
 pub(crate) fn connected_edges<'a>(
     snapshot: &'a GraphSnapshot,
     node_id: &str,
-) -> (
-    Vec<(&'a GraphEdge, Option<&'a GraphNode>)>,
-    Vec<(&'a GraphEdge, Option<&'a GraphNode>)>,
-) {
+) -> ConnectedGraphEdges<'a> {
     let by_id: HashMap<&str, &GraphNode> = snapshot
         .nodes
         .iter()
@@ -188,7 +207,7 @@ fn clear_list_box(list: &gtk4::ListBox) {
     }
 }
 
-fn invoke_refresh_ui(refresh_weak: &Weak<RefCell<Option<Rc<dyn Fn()>>>>) {
+fn invoke_refresh_ui(refresh_weak: &Weak<RefreshUiSlot>) {
     let Some(cell) = refresh_weak.upgrade() else {
         return;
     };
@@ -202,7 +221,7 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
     parent: &impl IsA<gtk4::Widget>,
     ctx: Rc<RefCell<C>>,
     on_item_opened: Rc<dyn Fn()>,
-) {
+) -> KnowledgeGraphHandle {
     let dialog = adw::Dialog::builder()
         .title("Knowledge Graph")
         .content_width(920)
@@ -328,11 +347,13 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
     let visible_folders_state = Rc::new(RefCell::new(Vec::<GraphFolderChoice>::new()));
     let focused_node_id = Rc::new(RefCell::new(None::<String>));
     let sync_controls_guard = Rc::new(Cell::new(false));
-    let canvas_render_data: Rc<RefCell<(GraphSnapshot, String, Option<String>)>> = Rc::new(
-        RefCell::new((GraphSnapshot::default(), String::new(), None)),
-    );
-    let refresh_ui_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-    let resolve_item_cell: Rc<RefCell<Option<Rc<dyn Fn(String)>>>> = Rc::new(RefCell::new(None));
+    let canvas_render_data: Rc<RefCell<CanvasRenderData>> = Rc::new(RefCell::new((
+        GraphSnapshot::default(),
+        String::new(),
+        None,
+    )));
+    let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
+    let resolve_item_cell: Rc<ResolveItemSlot> = Rc::new(RefCell::new(None));
 
     {
         let render_ref = canvas_render_data.clone();
@@ -470,6 +491,11 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
             sync_guard.set(true);
             source_dropdown.set_selected(current_source.as_index());
             source_dropdown.set_sensitive(!snap.is_app_locked && !snap.is_loading);
+            source_dropdown.set_tooltip_text(Some(if snap.is_signed_in_or_configured {
+                "Select Local SQLite or Remote Server graph source"
+            } else {
+                "Sync is not configured; Remote Server falls back to Local SQLite"
+            }));
 
             let labels: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
             let model = gtk4::StringList::new(&labels);
@@ -500,15 +526,34 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
                 "Refresh"
             });
 
-            let source_tag = if snap.is_remote { "Remote" } else { "Local" };
+            let mut source_parts = vec![if snap.is_remote { "Remote" } else { "Local" }];
+            if snap.includes_vault {
+                source_parts.push("Vault");
+            }
+            if snap.degraded_fallback {
+                source_parts.push("Fallback");
+            }
             summary_label.set_text(&format!(
-                "{} nodes · {} edges ({source_tag})",
+                "{} nodes · {} edges ({})",
                 snap.snapshot.nodes.len(),
-                snap.snapshot.edges.len()
+                snap.snapshot.edges.len(),
+                source_parts.join(" · ")
             ));
 
+            let fallback_notice = if snap.notice.is_some() {
+                None
+            } else if snap.degraded_fallback {
+                Some("Showing degraded local fallback graph.")
+            } else if !snap.is_signed_in_or_configured && current_source.is_remote() {
+                Some("Sync is not configured — remote graph unavailable.")
+            } else {
+                None
+            };
             if let Some(ref notice) = snap.notice {
                 notice_label.set_text(notice);
+                notice_label.set_visible(true);
+            } else if let Some(msg) = fallback_notice {
+                notice_label.set_text(msg);
                 notice_label.set_visible(true);
             } else {
                 notice_label.set_text("");
@@ -852,16 +897,34 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
         });
     }
 
-    {
-        let ctx_ref = ctx.clone();
+    let clear_rendered_ui: Rc<dyn Fn()> = {
         let refresh_cell = refresh_ui_cell.clone();
         let resolve_cell = resolve_item_cell.clone();
+        let render_data = canvas_render_data.clone();
+        let focused_ref = focused_node_id.clone();
+        let visible_folders = visible_folders_state.clone();
+        let selected_folder = selected_folder_id.clone();
+        let canvas_weak = glib::object::ObjectExt::downgrade(&canvas);
         let node_list_weak = glib::object::ObjectExt::downgrade(&node_list);
         let outgoing_weak = glib::object::ObjectExt::downgrade(&outgoing_list);
         let incoming_weak = glib::object::ObjectExt::downgrade(&incoming_list);
-        dialog.connect_closed(move |_| {
+        let summary_weak = glib::object::ObjectExt::downgrade(&summary_label);
+        let notice_weak = glib::object::ObjectExt::downgrade(&notice_label);
+        let error_weak = glib::object::ObjectExt::downgrade(&error_label);
+        let focused_title_weak = glib::object::ObjectExt::downgrade(&focused_title_label);
+        let focused_meta_weak = glib::object::ObjectExt::downgrade(&focused_meta_label);
+        let open_btn_weak = glib::object::ObjectExt::downgrade(&open_node_btn);
+        let filter_weak = glib::object::ObjectExt::downgrade(&node_filter_entry);
+        Rc::new(move || {
             *refresh_cell.borrow_mut() = None;
             *resolve_cell.borrow_mut() = None;
+            *render_data.borrow_mut() = (GraphSnapshot::default(), String::new(), None);
+            *focused_ref.borrow_mut() = None;
+            visible_folders.borrow_mut().clear();
+            *selected_folder.borrow_mut() = None;
+            if let Some(area) = canvas_weak.upgrade() {
+                area.queue_draw();
+            }
             if let Some(list) = node_list_weak.upgrade() {
                 clear_list_box(&list);
             }
@@ -871,6 +934,53 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
             if let Some(list) = incoming_weak.upgrade() {
                 clear_list_box(&list);
             }
+            if let Some(lbl) = summary_weak.upgrade() {
+                lbl.set_text("0 nodes · 0 edges");
+            }
+            if let Some(lbl) = notice_weak.upgrade() {
+                lbl.set_text("");
+                lbl.set_visible(false);
+            }
+            if let Some(lbl) = error_weak.upgrade() {
+                lbl.set_text("");
+                lbl.set_visible(false);
+            }
+            if let Some(lbl) = focused_title_weak.upgrade() {
+                lbl.set_text("Select a node");
+            }
+            if let Some(lbl) = focused_meta_weak.upgrade() {
+                lbl.set_text("");
+            }
+            if let Some(btn) = open_btn_weak.upgrade() {
+                btn.set_sensitive(false);
+            }
+            if let Some(entry) = filter_weak.upgrade() {
+                entry.set_text("");
+            }
+        })
+    };
+
+    let handle = KnowledgeGraphHandle::default();
+    {
+        let dialog_weak = glib::object::ObjectExt::downgrade(&dialog);
+        let clear_ui = clear_rendered_ui.clone();
+        *handle.close_and_clear.borrow_mut() = Some(Rc::new(move || {
+            clear_ui();
+            if let Some(d) = dialog_weak.upgrade() {
+                d.close();
+            }
+        }));
+    }
+
+    {
+        let ctx_ref = ctx;
+        let handle_slot_weak = Rc::downgrade(&handle.close_and_clear);
+        let clear_ui = clear_rendered_ui;
+        dialog.connect_closed(move |_| {
+            if let Some(slot) = handle_slot_weak.upgrade() {
+                *slot.borrow_mut() = None;
+            }
+            clear_ui();
             if let Ok(mut guard) = ctx_ref.try_borrow_mut() {
                 guard.cancel_graph_load();
                 guard.cancel_graph_resolve();
@@ -883,6 +993,7 @@ pub fn present_knowledge_graph_dialog<C: GraphUiContext + 'static>(
     invoke_refresh_ui(&Rc::downgrade(&refresh_ui_cell));
     dialog.present(Some(parent));
     trigger_load();
+    handle
 }
 
 #[cfg(test)]
@@ -967,5 +1078,34 @@ mod tests {
         assert_eq!(node_badge_text(&nodes[0]), "markdown");
         assert_eq!(node_badge_text(&nodes[1]), "markdown · Vault");
         assert_eq!(truncate_graph_label("Alpha Beta Gamma", 8), "Alpha B…");
+    }
+
+    #[test]
+    fn knowledge_graph_handle_close_and_clear_is_one_shot_and_disarmable() {
+        let count = Rc::new(Cell::new(0usize));
+        let handle = KnowledgeGraphHandle::default();
+        {
+            let count_ref = count.clone();
+            *handle.close_and_clear.borrow_mut() = Some(Rc::new(move || {
+                count_ref.set(count_ref.get() + 1);
+            }));
+        }
+        handle.close_and_clear();
+        handle.close_and_clear();
+        assert_eq!(count.get(), 1);
+
+        let disarmed = KnowledgeGraphHandle::default();
+        {
+            let count_ref = count.clone();
+            *disarmed.close_and_clear.borrow_mut() = Some(Rc::new(move || {
+                count_ref.set(count_ref.get() + 1);
+            }));
+        }
+        let slot_weak = Rc::downgrade(&disarmed.close_and_clear);
+        if let Some(slot) = slot_weak.upgrade() {
+            *slot.borrow_mut() = None;
+        }
+        disarmed.close_and_clear();
+        assert_eq!(count.get(), 1);
     }
 }

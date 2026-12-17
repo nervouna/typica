@@ -1317,6 +1317,7 @@ impl LinuxWorkspaceState {
         self.enqueue_item_upsert(&detail, None, ts)?;
         let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
         let view = self.to_item_view_detail(reloaded)?;
+        self.search_state.invalidate_results();
         self.reload_filtered_items()?;
         Ok(view)
     }
@@ -1477,6 +1478,7 @@ impl LinuxWorkspaceState {
         }
         self.enqueue_item_upsert(&updated, Some(existing.item.revision), ts)?;
         let view = self.to_item_view_detail(updated)?;
+        self.search_state.invalidate_results();
         self.reload_filtered_items()?;
         Ok(view)
     }
@@ -1599,6 +1601,7 @@ impl LinuxWorkspaceState {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
         }
+        self.search_state.invalidate_results();
         self.reload_filtered_items()
     }
 
@@ -1708,6 +1711,7 @@ impl LinuxWorkspaceState {
             )?;
             self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
             let view = self.to_item_view_detail(restored)?;
+            self.search_state.invalidate_results();
             self.reload_filtered_items()?;
             return Ok(view);
         }
@@ -1737,6 +1741,7 @@ impl LinuxWorkspaceState {
         }
         self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
         let view = self.to_item_view_detail(restored)?;
+        self.search_state.invalidate_results();
         self.reload_filtered_items()?;
         Ok(view)
     }
@@ -1931,6 +1936,7 @@ impl LinuxWorkspaceState {
         self.install_vault_index(Some(bundle.vmk))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         Ok(VaultSetupOutput {
             vault_kdf_salt: bundle.vault_kdf_salt,
             vault_key_check: bundle.vault_key_check,
@@ -1971,6 +1977,7 @@ impl LinuxWorkspaceState {
         }
         self.install_vault_index(Some(vmk.clone()))?;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
         {
@@ -2060,6 +2067,7 @@ impl LinuxWorkspaceState {
         self.install_vault_index(Some(new_bundle.vmk.clone()))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&new_bundle.vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
         {
@@ -2100,6 +2108,7 @@ impl LinuxWorkspaceState {
         }
         self.install_vault_index(Some(vmk.clone()))?;
         self.vault_unlocked = true;
+        self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
         {
@@ -2541,6 +2550,9 @@ impl LinuxWorkspaceState {
                 return Err(err.into());
             }
         };
+        if Self::pull_mutated_items_or_tags(&rep) || rep.entries_applied > 0 {
+            self.search_state.invalidate_results();
+        }
         self.reload_filtered_items()?;
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
@@ -2603,8 +2615,12 @@ impl LinuxWorkspaceState {
         &mut self,
         outcome: Result<WatchRunOutcome, LinuxCoreError>,
     ) -> Result<WatchReport, LinuxCoreError> {
+        let prev_synced_seq = self.last_synced_seq;
         let res = outcome?;
         self.reload_filtered_items()?;
+        if res.report.last_synced_seq != prev_synced_seq || res.report.pulls_run > 0 {
+            self.search_state.invalidate_results();
+        }
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
@@ -2641,8 +2657,12 @@ impl LinuxWorkspaceState {
         &mut self,
         outcome: Result<SyncRunOutcome, LinuxCoreError>,
     ) -> Result<SyncReport, LinuxCoreError> {
+        let prev_synced_seq = self.last_synced_seq;
         let res = outcome?;
         self.reload_filtered_items()?;
+        if res.pulled_changes > 0 || self.last_synced_seq != prev_synced_seq {
+            self.search_state.invalidate_results();
+        }
         if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
@@ -4166,6 +4186,9 @@ impl LinuxWorkspaceState {
             return Err(err);
         }
 
+        if ticket.needs_pull {
+            self.search_state.invalidate_results();
+        }
         self.reload_filtered_items()?;
         if let Err(err) = self.select_item(Some(&ticket.item_id)) {
             let token = self.current_sync_token();

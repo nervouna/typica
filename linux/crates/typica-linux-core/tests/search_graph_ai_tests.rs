@@ -6,8 +6,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 use typica_linux_core::{
-    InMemoryKeyring, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState, SearchMode,
-    SecretKeyring,
+    AiIndexState, InMemoryKeyring, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState,
+    SaveDraftOutcome, SearchMode, SecretKeyring,
 };
 use typica_model::{AiIndexStatus, ItemKind};
 use typica_sync::{RemoteSearchMode, RemoteSearchRequest, SyncError};
@@ -1523,5 +1523,230 @@ fn selecting_local_item_cancels_inflight_remote_resolve() {
     assert_eq!(
         ws.layout().draft.selected_item_id.as_deref(),
         Some(local_b.item.id.as_str())
+    );
+}
+
+#[test]
+fn item_mutations_and_sync_pull_invalidate_search_cache_and_tickets() {
+    let (_temp, mut ws) = open_test_workspace();
+
+    let note_a = ws
+        .create_item(LinuxItemCreate {
+            title: "Quantum Initial".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("quantum mechanics baseline".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create note A");
+
+    let mut ai_st = AiIndexState::default();
+    ai_st.is_vault_blocked = true;
+    assert!(ai_st.is_vault_blocked);
+
+    let initial = ws
+        .search_with_mode("quantum", SearchMode::Local, None, None, 50, 0)
+        .expect("initial search");
+    assert_eq!(initial.hits.len(), 1);
+    assert!(
+        ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+
+    let server = MockServer::start(move |req| async move {
+        if req.path == "/v1/search" {
+            return MockHttpResponse::json(
+                200,
+                json!({
+                    "query": "quantum",
+                    "mode_requested": "hybrid",
+                    "mode_used": "hybrid",
+                    "degraded": false,
+                    "total": 1,
+                    "limit": 50,
+                    "offset": 0,
+                    "results": [{
+                        "item_id": "stale-hit",
+                        "title": "Stale Remote Result",
+                        "kind": "markdown",
+                        "mime_type": "text/markdown",
+                        "snippet": "stale quantum",
+                        "score": 0.9
+                    }]
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "GET" && req.path == "/v1/sync/delta" {
+            return MockHttpResponse::json(
+                200,
+                json!({
+                    "since_seq": 0,
+                    "latest_seq": 1,
+                    "has_more": false,
+                    "entries": [{
+                        "seq": 1,
+                        "entity_type": "item",
+                        "entity_id": "remote-quantum-99",
+                        "op": "upsert",
+                        "payload": null,
+                        "created_at": 2000
+                    }],
+                    "entities": {
+                        "items": [{
+                            "id": "remote-quantum-99",
+                            "kind": "markdown",
+                            "mime_type": "text/markdown",
+                            "title": "Quantum Pulled Note",
+                            "content_inline": "quantum pulled from sync",
+                            "blob_sha256": null,
+                            "folder_id": null,
+                            "encryption_mode": "none",
+                            "encryption_meta": null,
+                            "ai_index_status": "indexed",
+                            "byte_size": 24,
+                            "metadata": {},
+                            "pinned": false,
+                            "revision": 1,
+                            "created_at": 2000,
+                            "updated_at": 2000,
+                            "deleted_at": null,
+                            "tags": [],
+                            "backlinks": [],
+                            "outgoing_links": []
+                        }],
+                        "folders": [],
+                        "tags": [],
+                        "config": []
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if req.method == "POST" && req.path == "/v1/sync/push" {
+            return MockHttpResponse::json(
+                200,
+                json!({
+                    "applied": [],
+                    "conflicts": [],
+                    "errors": []
+                })
+                .to_string(),
+            );
+        }
+        MockHttpResponse::json(404, "{}".to_string())
+    });
+
+    ws.configure_sync(&server.base_url, Some("tok".to_string()))
+        .expect("configure sync");
+
+    let inflight_create = ws
+        .begin_search("quantum", SearchMode::Hybrid, None, None, 50, 0)
+        .expect("begin search before create");
+    let create_ticket = inflight_create.ticket().clone();
+    let create_res = ws.tokio_handle().block_on(inflight_create.run());
+
+    let note_b = ws
+        .create_item(LinuxItemCreate {
+            title: "Quantum Second".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("quantum entanglement".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create note B");
+    assert!(!ws.search_state().is_searching);
+    assert!(ws.search_state().hits.is_empty());
+    assert!(
+        !ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+    assert!(!ws.finish_search(&create_ticket, create_res));
+
+    let after_create = ws
+        .search_with_mode("quantum", SearchMode::Local, None, None, 50, 0)
+        .expect("search after create");
+    assert_eq!(after_create.hits.len(), 2);
+    assert!(
+        ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+
+    ws.select_item(Some(&note_a.item.id))
+        .expect("select note A");
+    ws.layout_mut().draft.title_draft = "Quantum Revised".to_string();
+    ws.layout_mut().draft.content_draft = "quantum revised snippet".to_string();
+    assert!(matches!(
+        ws.save_dirty_draft("owner").expect("save draft"),
+        SaveDraftOutcome::Saved(_)
+    ));
+    assert!(
+        !ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+    assert!(ws.search_state().hits.is_empty());
+
+    let after_save = ws
+        .search_with_mode("quantum", SearchMode::Local, None, None, 50, 0)
+        .expect("search after save");
+    assert!(
+        after_save
+            .hits
+            .iter()
+            .any(|h| h.item_id == note_a.item.id && h.title == "Quantum Revised")
+    );
+
+    ws.delete_item(&note_b.item.id, false, "owner")
+        .expect("soft delete note B");
+    assert!(
+        !ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+    let after_delete = ws
+        .search_with_mode("quantum", SearchMode::Local, None, None, 50, 0)
+        .expect("search after delete");
+    assert_eq!(after_delete.hits.len(), 1);
+    assert_eq!(after_delete.hits[0].item_id, note_a.item.id);
+
+    ws.restore_item_revision(&note_b.item.id, 1, "owner")
+        .expect("restore note B");
+    assert!(
+        !ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+    let after_restore = ws
+        .search_with_mode("quantum", SearchMode::Local, None, None, 50, 0)
+        .expect("search after restore");
+    assert_eq!(after_restore.hits.len(), 2);
+
+    let inflight_sync = ws
+        .begin_search("quantum", SearchMode::Hybrid, None, None, 50, 0)
+        .expect("begin search before sync");
+    let sync_ticket = inflight_sync.ticket().clone();
+    let sync_res = ws.tokio_handle().block_on(inflight_sync.run());
+
+    let report = ws.pull_now().expect("pull remote note");
+    assert_eq!(report.pulled_changes, 1);
+    assert!(!ws.search_state().is_searching);
+    assert!(ws.search_state().hits.is_empty());
+    assert!(
+        !ws.search_state()
+            .matches_active_results("quantum", None, None)
+    );
+    assert!(!ws.finish_search(&sync_ticket, sync_res));
+
+    let after_pull = ws
+        .search_with_mode("quantum", SearchMode::Local, None, None, 50, 0)
+        .expect("search after sync pull");
+    assert_eq!(after_pull.hits.len(), 3);
+    assert!(
+        after_pull
+            .hits
+            .iter()
+            .any(|h| h.item_id == "remote-quantum-99" && h.title == "Quantum Pulled Note")
     );
 }
