@@ -1,11 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
+use typica_crypto::VaultMasterKey;
 use typica_model::SyncEntityType;
 use typica_storage::Storage;
 use typica_sync::{
@@ -97,6 +98,10 @@ pub fn resolve_share_url(
     Ok(base.to_string())
 }
 
+pub fn current_share_epoch_ms() -> i64 {
+    current_epoch_ms()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShareExpiryPreset {
@@ -109,6 +114,16 @@ pub enum ShareExpiryPreset {
 }
 
 impl ShareExpiryPreset {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Never,
+            Self::OneHour,
+            Self::TwentyFourHours,
+            Self::SevenDays,
+            Self::ThirtyDays,
+        ]
+    }
+
     pub fn display_title(self) -> &'static str {
         match self {
             Self::Never => "Never",
@@ -153,6 +168,16 @@ impl PublicShareRecord {
 
     pub fn is_active_at(&self, now_ms: i64) -> bool {
         !self.is_revoked() && !self.is_expired_at(now_ms)
+    }
+
+    pub fn status_label(&self, now_ms: i64) -> &'static str {
+        if self.is_revoked() {
+            "Revoked"
+        } else if self.is_expired_at(now_ms) {
+            "Expired"
+        } else {
+            "Active"
+        }
     }
 
     pub fn resolved_url(&self, endpoint: &str) -> Result<String, LinuxCoreError> {
@@ -284,6 +309,8 @@ pub(crate) struct ShareSyncContext {
     pub(crate) storage: Arc<Storage>,
     pub(crate) blobs_dir: Option<PathBuf>,
     pub(crate) blob_max_bytes: u64,
+    pub(crate) sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
 }
 
 pub struct ShareCreateTicket {
@@ -442,6 +469,7 @@ impl ShareHttpClient {
         let Some(ref ctx) = ticket.sync_context else {
             return Ok(());
         };
+        let _sync_guard = ctx.sync_lock.lock().await;
         let storage = &ctx.storage;
         let pending = storage.peek_outbox(10_000, i64::MAX)?;
         let has_relevant_pending = pending.iter().any(|entry| {
@@ -461,6 +489,8 @@ impl ShareHttpClient {
             ..SyncEngineConfig::default()
         };
         let engine = SyncEngine::new(sync_client, storage.clone(), engine_cfg)?;
+        let vmk = ctx.vault_vmk.lock().expect("vmk lock").clone();
+        engine.set_vault_master_key(vmk);
         let report = engine.push_now().await.map_err(|err| match err {
             SyncError::Unauthorized { status, message }
             | SyncError::HttpStatus {
@@ -612,6 +642,7 @@ pub struct PublicShareState {
     pub active_item_id: Option<String>,
     pub is_vault_blocked: bool,
     pub active_shares: Vec<PublicShareRecord>,
+    pub all_shares: Vec<PublicShareRecord>,
     pub is_loading: bool,
     pub is_submitting: bool,
     pub revoking_slugs: BTreeSet<String>,
@@ -635,6 +666,7 @@ impl Default for PublicShareState {
             active_item_id: None,
             is_vault_blocked: false,
             active_shares: Vec::new(),
+            all_shares: Vec::new(),
             is_loading: false,
             is_submitting: false,
             revoking_slugs: BTreeSet::new(),
@@ -672,6 +704,7 @@ impl PublicShareState {
         self.active_endpoint = None;
         self.is_vault_blocked = false;
         self.active_shares.clear();
+        self.all_shares.clear();
         self.is_loading = false;
         self.is_submitting = false;
         self.revoking_slugs.clear();
@@ -694,6 +727,7 @@ impl PublicShareState {
                 self.active_endpoint = None;
                 self.is_vault_blocked = false;
                 self.active_shares.clear();
+                self.all_shares.clear();
                 self.is_loading = false;
                 self.is_submitting = false;
                 self.revoking_slugs.clear();
@@ -783,6 +817,7 @@ impl PublicShareState {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.is_vault_blocked = true;
         self.active_shares.clear();
+        self.all_shares.clear();
         self.is_loading = false;
         self.is_submitting = false;
         self.error_message = Some(LinuxCoreError::VaultItemNotShareable.to_string());
@@ -824,6 +859,7 @@ impl PublicShareState {
         match result {
             Ok(shares) => {
                 let now = current_epoch_ms();
+                self.all_shares = shares.clone();
                 self.active_shares = shares.into_iter().filter(|s| s.is_active_at(now)).collect();
                 self.active_endpoint = Some(ticket.endpoint.clone());
                 self.error_message = None;
@@ -879,6 +915,8 @@ impl PublicShareState {
                 self.invalidate_load();
                 self.active_shares.retain(|s| s.slug != created.slug);
                 self.active_shares.insert(0, created.clone());
+                self.all_shares.retain(|s| s.slug != created.slug);
+                self.all_shares.insert(0, created.clone());
                 self.active_endpoint = Some(ticket.endpoint.clone());
                 self.custom_slug.clear();
                 self.password.clear();
@@ -937,9 +975,14 @@ impl PublicShareState {
             return false;
         }
         match result {
-            Ok(_) => {
+            Ok(revoked) => {
                 self.invalidate_load();
                 self.active_shares.retain(|s| s.slug != ticket.slug);
+                for share in &mut self.all_shares {
+                    if share.slug == ticket.slug {
+                        share.revoked_at = Some(revoked.revoked_at);
+                    }
+                }
                 self.status_message = Some(format!("Revoked share link {}.", ticket.slug));
                 self.error_message = None;
                 true
