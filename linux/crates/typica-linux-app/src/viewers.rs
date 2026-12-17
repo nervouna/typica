@@ -541,21 +541,19 @@ impl MultiFormatViewerPane {
         }
         self.sync_guard.set(true);
         match detail.item.kind {
-            ItemKind::Image => {
-                if self.image_pane.active_sha256.borrow().as_deref() == Some(sha256) {
-                    self.apply_image_blob(Some(sha256), Some(bytes), is_cached);
-                }
+            ItemKind::Image
+                if self.image_pane.active_sha256.borrow().as_deref() == Some(sha256) =>
+            {
+                self.apply_image_blob(Some(sha256), Some(bytes), is_cached);
             }
-            ItemKind::Audio | ItemKind::Video => {
-                if self.media_pane.active_sha256.borrow().as_deref() == Some(sha256) {
-                    let model = self.media_pane.model.borrow();
-                    self.apply_media_blob(detail, &model, Some(bytes), is_cached);
-                }
+            ItemKind::Audio | ItemKind::Video
+                if self.media_pane.active_sha256.borrow().as_deref() == Some(sha256) =>
+            {
+                let model = self.media_pane.model.borrow();
+                self.apply_media_blob(detail, &model, Some(bytes), is_cached);
             }
-            ItemKind::File => {
-                if self.file_pane.active_sha256.borrow().as_deref() == Some(sha256) {
-                    self.apply_file_blob(detail, content_override, Some(bytes), is_cached, false);
-                }
+            ItemKind::File if self.file_pane.active_sha256.borrow().as_deref() == Some(sha256) => {
+                self.apply_file_blob(detail, content_override, Some(bytes), is_cached, false);
             }
             _ => {}
         }
