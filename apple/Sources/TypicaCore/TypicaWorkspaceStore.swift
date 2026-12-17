@@ -113,7 +113,9 @@ public final class TypicaWorkspaceStore {
     private var aiGlobalPolicyReadGeneration: UInt64 = 0
     private var aiGlobalPolicyWriteGeneration: UInt64 = 0
     private var aiGlobalPolicyWriteStateVersion: UInt64 = 0
-    private var configGeneration: UInt64 = 0
+    private var configReadGeneration: UInt64 = 0
+    private var configWriteGeneration: UInt64 = 0
+    private var configWriteStateVersion: UInt64 = 0
     private var syncEndpointGeneration: UInt64 = 0
     private var configuredSyncEndpoint: String?
     private var hasAuthenticatedPinGateThisSession: Bool = false
@@ -1209,19 +1211,23 @@ public final class TypicaWorkspaceStore {
             configError = "Config key must be between 1 and 128 characters."
             return nil
         }
-        configGeneration &+= 1
-        let gen = configGeneration
-        let writeStateAtStart = aiGlobalPolicyWriteStateVersion
+        configReadGeneration &+= 1
+        let readGen = configReadGeneration
+        let writeStateAtStart = configWriteStateVersion
+        let aiWriteStateAtStart = aiGlobalPolicyWriteStateVersion
         let endpointGen = syncEndpointGeneration
-        configError = nil
-        configConflict = nil
-        configStatusMessage = nil
+        if !isSavingConfig {
+            configError = nil
+            configConflict = nil
+            configStatusMessage = nil
+        }
 
         guard syncStatus.isConfigured else {
             return loadCachedConfigFallback(
                 key: trimmed,
                 noticePrefix: "Sync not configured",
-                generation: gen,
+                readGeneration: readGen,
+                writeStateAtStart: writeStateAtStart,
                 endpointGeneration: endpointGen
             )
         }
@@ -1229,12 +1235,16 @@ public final class TypicaWorkspaceStore {
         isLoadingConfig = true
         do {
             let entry = try await remoteConfigFetchExecutor(trimmed)
-            guard configGeneration == gen,
+            if configReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingConfig = false
+            }
+            guard configReadGeneration == readGen,
+                  configWriteStateVersion == writeStateAtStart,
+                  !isSavingConfig,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isLoadingConfig = false
             inspectedConfigEntry = entry
             inspectedConfigIsCachedFallback = false
             configStatusMessage = entry == nil
@@ -1242,23 +1252,27 @@ public final class TypicaWorkspaceStore {
                 : "Loaded '\(trimmed)' (rev \(entry!.revision))."
             refreshCachedConfigsQuietly()
             if trimmed == TypicaWorkspaceBridge.aiGlobalEnabledConfigKey,
-               aiGlobalPolicyWriteStateVersion == writeStateAtStart,
+               aiGlobalPolicyWriteStateVersion == aiWriteStateAtStart,
                !isUpdatingAiGlobalPolicy {
                 syncAiPolicyFromLocalCache(isCachedFallback: false)
             }
             return entry
         } catch is CancellationError {
-            if configGeneration == gen && syncEndpointGeneration == endpointGen {
+            if configReadGeneration == readGen && syncEndpointGeneration == endpointGen {
                 isLoadingConfig = false
             }
             return nil
         } catch let error as WorkspaceError {
-            guard configGeneration == gen,
+            if configReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingConfig = false
+            }
+            guard configReadGeneration == readGen,
+                  configWriteStateVersion == writeStateAtStart,
+                  !isSavingConfig,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isLoadingConfig = false
             switch error {
             case .auth(let message), .invalidInput(let message):
                 configError = message
@@ -1271,21 +1285,27 @@ public final class TypicaWorkspaceStore {
                 return loadCachedConfigFallback(
                     key: trimmed,
                     noticePrefix: "Remote config unavailable",
-                    generation: gen,
+                    readGeneration: readGen,
+                    writeStateAtStart: writeStateAtStart,
                     endpointGeneration: endpointGen
                 )
             }
         } catch {
-            guard configGeneration == gen,
+            if configReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingConfig = false
+            }
+            guard configReadGeneration == readGen,
+                  configWriteStateVersion == writeStateAtStart,
+                  !isSavingConfig,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isLoadingConfig = false
             return loadCachedConfigFallback(
                 key: trimmed,
                 noticePrefix: "Remote config unavailable",
-                generation: gen,
+                readGeneration: readGen,
+                writeStateAtStart: writeStateAtStart,
                 endpointGeneration: endpointGen
             )
         }
@@ -1305,14 +1325,16 @@ public final class TypicaWorkspaceStore {
             configError = "Config key must be between 1 and 128 characters."
             return nil
         }
-        configGeneration &+= 1
-        let gen = configGeneration
+        configWriteGeneration &+= 1
+        let writeGen = configWriteGeneration
+        configWriteStateVersion &+= 1
         let endpointGen = syncEndpointGeneration
         configError = nil
         configConflict = nil
         configStatusMessage = nil
 
         guard syncStatus.isConfigured else {
+            isSavingConfig = false
             configError = "Sync not configured — connect to a server to update remote config."
             return nil
         }
@@ -1320,12 +1342,15 @@ public final class TypicaWorkspaceStore {
         isSavingConfig = true
         do {
             let entry = try await remoteConfigPutExecutor(trimmed, valueJson, baseRevision)
-            guard configGeneration == gen,
+            if configWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingConfig = false
+            }
+            guard configWriteGeneration == writeGen,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isSavingConfig = false
+            configWriteStateVersion &+= 1
             inspectedConfigEntry = entry
             inspectedConfigIsCachedFallback = false
             configConflict = nil
@@ -1340,17 +1365,20 @@ public final class TypicaWorkspaceStore {
             }
             return entry
         } catch is CancellationError {
-            if configGeneration == gen && syncEndpointGeneration == endpointGen {
+            if configWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
                 isSavingConfig = false
             }
             return nil
         } catch let error as WorkspaceError {
-            guard configGeneration == gen,
+            if configWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingConfig = false
+            }
+            guard configWriteGeneration == writeGen,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isSavingConfig = false
+            configWriteStateVersion &+= 1
             if case .conflict(let message) = error {
                 configConflict = message
                 configError = message
@@ -1359,12 +1387,15 @@ public final class TypicaWorkspaceStore {
             }
             return nil
         } catch {
-            guard configGeneration == gen,
+            if configWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingConfig = false
+            }
+            guard configWriteGeneration == writeGen,
                   syncEndpointGeneration == endpointGen,
                   !isAppLocked else {
                 return nil
             }
-            isSavingConfig = false
+            configWriteStateVersion &+= 1
             configError = error.localizedDescription
             return nil
         }
@@ -2130,7 +2161,9 @@ public final class TypicaWorkspaceStore {
         aiGlobalPolicyReadGeneration &+= 1
         aiGlobalPolicyWriteGeneration &+= 1
         aiGlobalPolicyWriteStateVersion &+= 1
-        configGeneration &+= 1
+        configReadGeneration &+= 1
+        configWriteGeneration &+= 1
+        configWriteStateVersion &+= 1
         isLoadingAiGlobalPolicy = false
         isUpdatingAiGlobalPolicy = false
         aiGlobalPolicyMessage = nil
@@ -2210,10 +2243,16 @@ public final class TypicaWorkspaceStore {
     private func loadCachedConfigFallback(
         key: String,
         noticePrefix: String,
-        generation: UInt64,
+        readGeneration: UInt64,
+        writeStateAtStart: UInt64,
         endpointGeneration: UInt64
     ) -> WorkspaceConfigEntry? {
-        guard configGeneration == generation,
+        if configReadGeneration == readGeneration && syncEndpointGeneration == endpointGeneration {
+            isLoadingConfig = false
+        }
+        guard configReadGeneration == readGeneration,
+              configWriteStateVersion == writeStateAtStart,
+              !isSavingConfig,
               syncEndpointGeneration == endpointGeneration,
               !isAppLocked else {
             return nil
@@ -2226,7 +2265,6 @@ public final class TypicaWorkspaceStore {
         configStatusMessage = cached == nil
             ? "\(noticePrefix) — no cached config for '\(key)'."
             : "\(noticePrefix) — showing cached config for '\(key)'."
-        isLoadingConfig = false
         refreshCachedConfigsQuietly()
         return cached
     }
