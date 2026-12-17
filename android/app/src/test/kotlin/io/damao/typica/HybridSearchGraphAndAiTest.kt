@@ -13,6 +13,7 @@ import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.CompactRoute
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WindowGeometry
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -32,6 +33,7 @@ import uniffi.typica_ffi.FfiLinkType
 import uniffi.typica_ffi.FfiRemoteSearchMode
 import uniffi.typica_ffi.FfiWatchReport
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
@@ -1714,8 +1716,9 @@ class HybridSearchGraphAndAiTest {
                     val getGate = CountDownLatch(1)
                     serverA.configGetRequestStarted = getStarted
                     serverA.configGetGate = getGate
+                    var inFlightJob: Job? = null
                     try {
-                        val inFlightJob = state.refreshAiGlobalPolicy()
+                        inFlightJob = state.refreshAiGlobalPolicy()
                         assertNotNull(inFlightJob)
                         assertTrue(getStarted.await(2, TimeUnit.SECONDS))
                         assertTrue(state.uiState.value.isLoadingAiGlobalPolicy)
@@ -1732,6 +1735,7 @@ class HybridSearchGraphAndAiTest {
                         serverA.configGetRequestStarted = null
                         serverA.configGetGate = null
                     }
+                    withTimeout(2_000L) { inFlightJob?.join() }
                     delay(100L)
                     assertTrue(state.uiState.value.aiGlobalPolicy.enabled)
                     assertFalse(state.uiState.value.aiGlobalPolicy.configured)
@@ -1811,6 +1815,132 @@ class HybridSearchGraphAndAiTest {
                     assertNotNull(watchReport)
                     assertFalse(state.uiState.value.aiGlobalPolicy.enabled)
                     assertEquals(7uL, state.uiState.value.aiGlobalPolicy.revision)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun reopenedRepositoryIsolatesEndpointConfigCachesAcrossRestarts() = runBlocking {
+        val root = tempFolder.newFolder("reopen-endpoint-config-isolation")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { serverA ->
+            M13LoopbackMockServer().use { serverB ->
+                M13LoopbackMockServer().use { serverC ->
+                    serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, false, 5L)
+                    serverA.setConfig("theme.active", "dark", 2L)
+                    serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+
+                    val repo1 = TypicaRepository.open(dbPath, blobsDir)
+                    TypicaWorkspaceState(repo1).use { state1 ->
+                        state1.bootstrapColdStart()
+
+                        state1.configureSync(serverA.baseUrl, "pat_m15_a")
+                        assertTrue(state1.uiState.value.cachedConfigs.isEmpty())
+
+                        val policyA = state1.getAiGlobalEnabledNow()
+                        assertFalse(policyA.enabled)
+                        assertTrue(policyA.configured)
+                        assertEquals(5uL, policyA.revision)
+
+                        val themeA = state1.getRemoteConfigNow("theme.active")
+                        assertEquals("\"dark\"", themeA?.valueJson)
+                        assertEquals(2uL, themeA?.revision)
+
+                        state1.configureSync(serverB.baseUrl, "pat_m15_b")
+                        assertTrue(state1.uiState.value.cachedConfigs.isEmpty())
+                        assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                        assertFalse(state1.uiState.value.aiGlobalPolicy.configured)
+                        assertNull(state1.uiState.value.aiGlobalPolicy.revision)
+
+                        val policyB = state1.getAiGlobalEnabledNow()
+                        assertTrue(policyB.enabled)
+                        assertTrue(policyB.configured)
+                        assertEquals(1uL, policyB.revision)
+
+                        state1.configureSync(serverA.baseUrl, "pat_m15_a")
+                        assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                        assertTrue(state1.uiState.value.aiGlobalPolicy.configured)
+                        assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+                        assertFalse(repo1.getCachedAiGlobalEnabled().enabled)
+                        assertEquals(5uL, repo1.getCachedAiGlobalEnabled().revision)
+                        assertTrue(
+                            state1.uiState.value.cachedConfigs.any {
+                                it.key == "theme.active" && it.revision == 2uL
+                            }
+                        )
+                        assertFalse(
+                            state1.uiState.value.cachedConfigs.any {
+                                it.key == TypicaRepository.SYNC_ENDPOINT_CONFIG_KEY
+                            }
+                        )
+                    }
+
+                    serverA.failAllWithStatus = 500
+                    serverB.failAllWithStatus = 500
+                    serverC.failAllWithStatus = 500
+
+                    val repo2 = TypicaRepository.open(dbPath, blobsDir)
+                    TypicaWorkspaceState(repo2).use { state2 ->
+                        repo2.configureSync(serverA.baseUrl, "pat_m15_a")
+                        val cachedPolicyA = repo2.getCachedAiGlobalEnabled()
+                        assertFalse(cachedPolicyA.enabled)
+                        assertTrue(cachedPolicyA.configured)
+                        assertEquals(5uL, cachedPolicyA.revision)
+                        assertEquals("\"dark\"", repo2.getCachedConfig("theme.active")?.valueJson)
+                        assertNull(repo2.getCachedConfig(TypicaRepository.SYNC_ENDPOINT_CONFIG_KEY))
+                        assertEquals(serverA.baseUrl, repo2.getPersistedSyncEndpoint())
+                        val cachedListA = repo2.listCachedConfigs()
+                        assertTrue(
+                            cachedListA.any {
+                                it.key == TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY && it.revision == 5uL
+                            }
+                        )
+                        assertTrue(cachedListA.any { it.key == "theme.active" && it.revision == 2uL })
+                        assertFalse(cachedListA.any { it.key == TypicaRepository.SYNC_ENDPOINT_CONFIG_KEY })
+
+                        state2.bootstrapColdStart()
+                        state2.configureSync(serverA.baseUrl, "pat_m15_a")
+                        assertFalse(state2.uiState.value.aiGlobalPolicy.enabled)
+                        assertTrue(state2.uiState.value.aiGlobalPolicy.configured)
+                        assertEquals(5uL, state2.uiState.value.aiGlobalPolicy.revision)
+                        assertTrue(state2.uiState.value.cachedConfigs.any { it.key == "theme.active" })
+                        assertFalse(
+                            state2.uiState.value.cachedConfigs.any {
+                                it.key == TypicaRepository.SYNC_ENDPOINT_CONFIG_KEY
+                            }
+                        )
+
+                        state2.configureSync(serverB.baseUrl, "pat_m15_b")
+                        assertTrue(state2.uiState.value.aiGlobalPolicy.enabled)
+                        assertTrue(state2.uiState.value.aiGlobalPolicy.configured)
+                        assertEquals(1uL, state2.uiState.value.aiGlobalPolicy.revision)
+                        assertTrue(repo2.getCachedAiGlobalEnabled().enabled)
+                        assertEquals(1uL, repo2.getCachedAiGlobalEnabled().revision)
+                        assertFalse(state2.uiState.value.cachedConfigs.any { it.key == "theme.active" })
+
+                        state2.configureSync(serverC.baseUrl, "pat_m15_c")
+                        assertTrue(state2.uiState.value.aiGlobalPolicy.enabled)
+                        assertFalse(state2.uiState.value.aiGlobalPolicy.configured)
+                        assertNull(state2.uiState.value.aiGlobalPolicy.revision)
+                        assertTrue(state2.uiState.value.cachedConfigs.isEmpty())
+                        assertFalse(repo2.getCachedAiGlobalEnabled().configured)
+                    }
+
+                    val repo3 = TypicaRepository.open(dbPath, blobsDir)
+                    TypicaWorkspaceState(repo3).use { state3 ->
+                        state3.bootstrapColdStart()
+                        assertTrue(state3.uiState.value.cachedConfigs.isEmpty())
+                        assertFalse(state3.uiState.value.aiGlobalPolicy.configured)
+
+                        state3.configureSync(serverA.baseUrl, "pat_m15_a")
+                        assertFalse(state3.uiState.value.aiGlobalPolicy.enabled)
+                        assertTrue(state3.uiState.value.aiGlobalPolicy.configured)
+                        assertEquals(5uL, state3.uiState.value.aiGlobalPolicy.revision)
+                        assertTrue(state3.uiState.value.cachedConfigs.any { it.key == "theme.active" })
+                    }
                 }
             }
         }

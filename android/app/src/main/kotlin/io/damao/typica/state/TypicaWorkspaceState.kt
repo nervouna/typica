@@ -3265,7 +3265,9 @@ class TypicaWorkspaceState(
             ?.toString()
             ?.trimEnd('/')
             ?.lowercase()
-        val previousEndpoint = configuredSyncEndpointKey ?: lastConfiguredSyncEndpointKey
+        val previousEndpoint = configuredSyncEndpointKey
+            ?: lastConfiguredSyncEndpointKey
+            ?: repository.currentActiveEndpointKey()
         val isEndpointSwitch = previousEndpoint != null &&
             normalizedEndpoint != null &&
             previousEndpoint != normalizedEndpoint
@@ -3306,7 +3308,7 @@ class TypicaWorkspaceState(
                 )
             }
         }
-        if (isEndpointSwitch && !_uiState.value.isAppLocked) {
+        if (!_uiState.value.isAppLocked) {
             reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured = false)
         }
     }
@@ -4708,10 +4710,11 @@ class TypicaWorkspaceState(
             if (isClosed.get() || current.isAppLocked) {
                 return@update current
             }
+            val nextPolicy = if (current.isUpdatingAiGlobalPolicy) current.aiGlobalPolicy else policy
             current.copy(
-                aiGlobalPolicy = policy,
+                aiGlobalPolicy = nextPolicy,
                 aiGlobalPolicyIsCachedFallback = if (markCachedFallbackIfConfigured) {
-                    policy.configured
+                    nextPolicy.configured
                 } else {
                     current.aiGlobalPolicyIsCachedFallback
                 },

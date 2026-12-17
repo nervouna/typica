@@ -76,6 +76,13 @@ class TypicaRepository(
     private val endpointConfigCaches = linkedMapOf<String, MutableMap<String, FfiConfigEntry>>()
     private val configEndpointGeneration = AtomicLong(0L)
     private val staleConfigMutationEpoch = AtomicLong(0L)
+    private val endpointConfigCacheFile: File? = resolveEndpointConfigCacheFile(workspaceIdentifier)
+
+    init {
+        synchronized(configCacheLock) {
+            loadPersistedEndpointConfigCachesLocked()
+        }
+    }
 
     companion object {
         const val SYNC_ENDPOINT_CONFIG_KEY = "sync.endpoint"
@@ -849,12 +856,16 @@ class TypicaRepository(
     }
 
     fun getConfig(key: String): String? {
+        val trimmed = key.trim()
+        if (isInternalLocalConfigKey(trimmed)) {
+            return null
+        }
         synchronized(configCacheLock) {
             val endpointKey = activeEndpointKey
             if (endpointKey != null) {
                 val cache = endpointConfigCaches[endpointKey]
                 if (cache != null) {
-                    return cache[key.trim()]?.valueJson
+                    return cache[trimmed]?.valueJson
                 }
             }
         }
@@ -867,10 +878,12 @@ class TypicaRepository(
         baseRevision: ULong? = null,
     ): ULong {
         synchronized(configCacheLock) {
+            val trimmed = key.trim()
             val revision = workspace.setConfig(key, valueJson, baseRevision)
             val endpointKey = activeEndpointKey
-            if (endpointKey != null) {
-                commitConfigKeyFromStorageLocked(endpointKey, key.trim())
+            if (endpointKey != null && !isInternalLocalConfigKey(trimmed)) {
+                commitConfigKeyFromStorageLocked(endpointKey, trimmed)
+                persistEndpointConfigCachesLocked()
             }
             return revision
         }
@@ -878,6 +891,9 @@ class TypicaRepository(
 
     fun getCachedConfig(key: String): FfiConfigEntry? {
         val trimmed = validateConfigKey(key)
+        if (isInternalLocalConfigKey(trimmed)) {
+            return null
+        }
         synchronized(configCacheLock) {
             val endpointKey = activeEndpointKey
             if (endpointKey != null) {
@@ -896,16 +912,15 @@ class TypicaRepository(
             if (endpointKey != null) {
                 val cache = endpointConfigCaches[endpointKey]
                 if (cache != null) {
-                    val values = if (prefix.isNullOrEmpty()) {
-                        cache.values
-                    } else {
-                        cache.values.filter { it.key.startsWith(prefix) }
+                    val values = cache.values.filter { entry ->
+                        !isInternalLocalConfigKey(entry.key) &&
+                            (prefix.isNullOrEmpty() || entry.key.startsWith(prefix))
                     }
                     return values.sortedBy { it.key }
                 }
             }
         }
-        return workspace.listCachedConfigs(prefix)
+        return workspace.listCachedConfigs(prefix).filter { !isInternalLocalConfigKey(it.key) }
     }
 
     fun getCachedAiGlobalEnabled(): FfiAiGlobalPolicy {
@@ -938,6 +953,7 @@ class TypicaRepository(
             val endpointKey = activeEndpointKey
             if (endpointKey != null) {
                 commitConfigKeyFromStorageLocked(endpointKey, AI_GLOBAL_ENABLED_CONFIG_KEY)
+                persistEndpointConfigCachesLocked()
             }
             return policy
         }
@@ -1191,11 +1207,29 @@ class TypicaRepository(
         synchronized(configCacheLock) {
             val previousKey = activeEndpointKey
             if (previousKey == null) {
-                val seeded = linkedMapOf<String, FfiConfigEntry>()
-                for (entry in workspace.listCachedConfigs(null)) {
-                    seeded[entry.key] = entry
+                if (endpointConfigCaches.isEmpty()) {
+                    val storageEntries = workspace.listCachedConfigs(null)
+                        .filter { !isInternalLocalConfigKey(it.key) }
+                    val legacyEndpoint = getPersistedSyncEndpoint()
+                        ?.trimEnd('/')
+                        ?.lowercase()
+                    if (legacyEndpoint == null || legacyEndpoint == normalizedKey) {
+                        val seeded = linkedMapOf<String, FfiConfigEntry>()
+                        for (entry in storageEntries) {
+                            seeded[entry.key] = entry
+                        }
+                        endpointConfigCaches[normalizedKey] = seeded
+                    } else {
+                        val legacyCache = linkedMapOf<String, FfiConfigEntry>()
+                        for (entry in storageEntries) {
+                            legacyCache[entry.key] = entry
+                        }
+                        endpointConfigCaches[legacyEndpoint] = legacyCache
+                        endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
+                    }
+                } else {
+                    endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
                 }
-                endpointConfigCaches[normalizedKey] = seeded
                 activeEndpointKey = normalizedKey
             } else if (!previousKey.equals(normalizedKey, ignoreCase = true)) {
                 configEndpointGeneration.incrementAndGet()
@@ -1212,8 +1246,8 @@ class TypicaRepository(
             )
             if (getPersistedSyncEndpoint() != normalizedStr) {
                 workspace.setConfig(SYNC_ENDPOINT_CONFIG_KEY, encodeJsonString(normalizedStr), null)
-                commitConfigKeyFromStorageLocked(normalizedKey, SYNC_ENDPOINT_CONFIG_KEY)
             }
+            persistEndpointConfigCachesLocked()
         }
     }
 
@@ -1298,7 +1332,114 @@ class TypicaRepository(
         }
     }
 
+    private fun isInternalLocalConfigKey(key: String): Boolean {
+        return key.trim() == SYNC_ENDPOINT_CONFIG_KEY
+    }
+
+    private fun resolveEndpointConfigCacheFile(workspaceId: String): File? {
+        val trimmed = workspaceId.trim()
+        if (trimmed.isEmpty() || trimmed == "in-memory" || trimmed.startsWith("in-memory:")) {
+            return null
+        }
+        val dbFile = runCatching { File(trimmed).canonicalFile }.getOrElse { File(trimmed).absoluteFile }
+        val parent = dbFile.parentFile ?: return null
+        return File(parent, "${dbFile.name}.endpoint-config-cache.json")
+    }
+
+    private fun loadPersistedEndpointConfigCachesLocked() {
+        val file = endpointConfigCacheFile ?: return
+        if (!file.isFile) {
+            return
+        }
+        val parsed = runCatching {
+            TypicaJsonCodec.parse(file.readText(Charsets.UTF_8)) as? JsonValue.Object
+        }.getOrNull() ?: return
+        val endpointsObj = parsed.entries["endpoints"] as? JsonValue.Object
+        if (endpointsObj != null) {
+            for ((endpointKey, rawMap) in endpointsObj.entries) {
+                val normalizedEndpoint = endpointKey.trim().trimEnd('/').lowercase()
+                if (normalizedEndpoint.isEmpty()) {
+                    continue
+                }
+                val mapObj = rawMap as? JsonValue.Object ?: continue
+                val restored = linkedMapOf<String, FfiConfigEntry>()
+                for ((configKey, rawEntry) in mapObj.entries) {
+                    if (isInternalLocalConfigKey(configKey)) {
+                        continue
+                    }
+                    val entryObj = rawEntry as? JsonValue.Object ?: continue
+                    val key = TypicaJsonCodec.asString(entryObj.entries["key"]) ?: configKey
+                    if (isInternalLocalConfigKey(key)) {
+                        continue
+                    }
+                    val valueJson = TypicaJsonCodec.asString(entryObj.entries["value_json"]) ?: continue
+                    val revision = (entryObj.entries["revision"] as? JsonValue.Num)?.raw?.toULongOrNull() ?: continue
+                    val updatedAt = TypicaJsonCodec.asLong(entryObj.entries["updated_at"]) ?: continue
+                    restored[key] = FfiConfigEntry(
+                        key = key,
+                        valueJson = valueJson,
+                        revision = revision,
+                        updatedAt = updatedAt,
+                    )
+                }
+                endpointConfigCaches[normalizedEndpoint] = restored
+            }
+        }
+        val savedActive = TypicaJsonCodec.asString(parsed.entries["active_endpoint"])
+            ?.trim()
+            ?.trimEnd('/')
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+        if (savedActive != null) {
+            endpointConfigCaches.getOrPut(savedActive) { linkedMapOf() }
+            activeEndpointKey = savedActive
+        }
+    }
+
+    private fun persistEndpointConfigCachesLocked() {
+        val file = endpointConfigCacheFile ?: return
+        val endpointsObj = linkedMapOf<String, JsonValue>()
+        for ((endpointKey, entries) in endpointConfigCaches) {
+            val entriesObj = linkedMapOf<String, JsonValue>()
+            for ((key, entry) in entries) {
+                if (isInternalLocalConfigKey(key)) {
+                    continue
+                }
+                entriesObj[key] = JsonValue.Object(
+                    linkedMapOf(
+                        "key" to JsonValue.Str(entry.key),
+                        "value_json" to JsonValue.Str(entry.valueJson),
+                        "revision" to JsonValue.Num(entry.revision.toString()),
+                        "updated_at" to JsonValue.Num(entry.updatedAt.toString()),
+                    )
+                )
+            }
+            endpointsObj[endpointKey] = JsonValue.Object(entriesObj)
+        }
+        val rootObj = linkedMapOf<String, JsonValue>(
+            "version" to JsonValue.Num("1"),
+            "active_endpoint" to (activeEndpointKey?.let { JsonValue.Str(it) } ?: JsonValue.Null),
+            "endpoints" to JsonValue.Object(endpointsObj),
+        )
+        val payload = TypicaJsonCodec.encode(JsonValue.Object(rootObj), pretty = false)
+        runCatching {
+            val parent = file.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            val tmp = File(parent, "${file.name}.tmp")
+            tmp.writeText(payload, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(payload, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
     private fun commitConfigKeyFromStorageLocked(endpointKey: String, trimmedKey: String) {
+        if (isInternalLocalConfigKey(trimmedKey)) {
+            return
+        }
         val cache = endpointConfigCaches.getOrPut(endpointKey) { linkedMapOf() }
         val stored = workspace.getCachedConfig(trimmedKey)
         if (stored != null) {
@@ -1319,9 +1460,13 @@ class TypicaRepository(
                 staleConfigMutationEpoch.incrementAndGet()
                 return
             }
+            if (isInternalLocalConfigKey(trimmedKey)) {
+                return
+            }
             val cache = endpointConfigCaches.getOrPut(ctx.endpointKey) { linkedMapOf() }
             if (!trustReturnedEntryDirectly && ctx.staleEpochBefore == staleConfigMutationEpoch.get()) {
                 commitConfigKeyFromStorageLocked(ctx.endpointKey, trimmedKey)
+                persistEndpointConfigCachesLocked()
                 return
             }
             if (directEntry != null) {
@@ -1329,6 +1474,7 @@ class TypicaRepository(
             } else {
                 cache.remove(trimmedKey)
             }
+            persistEndpointConfigCachesLocked()
         }
     }
 
@@ -1339,7 +1485,9 @@ class TypicaRepository(
                 endpointKey = activeEndpointKey,
                 staleEpochBefore = staleConfigMutationEpoch.get(),
             )
-            val before = workspace.listCachedConfigs(null).associateBy { it.key }
+            val before = workspace.listCachedConfigs(null)
+                .filter { !isInternalLocalConfigKey(it.key) }
+                .associateBy { it.key }
             return ctx to before
         }
     }
@@ -1356,17 +1504,26 @@ class TypicaRepository(
                 return
             }
             val cache = endpointConfigCaches.getOrPut(ctx.endpointKey) { linkedMapOf() }
-            val afterByKey = workspace.listCachedConfigs(null).associateBy { it.key }
+            val afterByKey = workspace.listCachedConfigs(null)
+                .filter { !isInternalLocalConfigKey(it.key) }
+                .associateBy { it.key }
+            var changed = false
             for ((key, afterEntry) in afterByKey) {
                 val prev = beforeByKey[key]
                 if (prev == null || prev != afterEntry) {
                     cache[key] = afterEntry
+                    changed = true
                 }
             }
             for (prevKey in beforeByKey.keys) {
                 if (!afterByKey.containsKey(prevKey)) {
-                    cache.remove(prevKey)
+                    if (cache.remove(prevKey) != null) {
+                        changed = true
+                    }
                 }
+            }
+            if (changed) {
+                persistEndpointConfigCachesLocked()
             }
         }
     }
