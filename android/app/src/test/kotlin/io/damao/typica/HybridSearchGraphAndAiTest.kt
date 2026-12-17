@@ -6,6 +6,9 @@ import io.damao.typica.data.SearchMode
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.data.VaultIsolationException
+import io.damao.typica.data.canSaveRemoteConfig
+import io.damao.typica.data.validateConfigBaseRevisionInput
+import io.damao.typica.data.ConfigBaseRevisionValidation
 import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.CompactRoute
 import io.damao.typica.state.TypicaWorkspaceState
@@ -27,12 +30,14 @@ import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiLinkType
 import uniffi.typica_ffi.FfiRemoteSearchMode
+import uniffi.typica_ffi.FfiWatchReport
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -54,7 +59,9 @@ private class M13LoopbackMockServer : AutoCloseable {
     var remoteGraphEdges: List<Map<String, Any?>> = emptyList()
     val aiStatuses = ConcurrentHashMap<String, Map<String, Any?>>()
     val aiReindexResponses = ConcurrentHashMap<String, Map<String, Any?>>()
+    val configs = ConcurrentHashMap<String, MutableMap<String, Any?>>()
     val seededSyncItems = CopyOnWriteArrayList<Map<String, Any?>>()
+    val seededSyncConfigs = CopyOnWriteArrayList<Map<String, Any?>>()
     private val syncSeq = AtomicInteger(0)
     var failAllWithStatus: Int? = null
     @Volatile
@@ -73,6 +80,38 @@ private class M13LoopbackMockServer : AutoCloseable {
     var searchRequestStarted: CountDownLatch? = null
     @Volatile
     var searchGate: CountDownLatch? = null
+    @Volatile
+    var configGetRequestStarted: CountDownLatch? = null
+    @Volatile
+    var configGetGate: CountDownLatch? = null
+    @Volatile
+    var configPutRequestStarted: CountDownLatch? = null
+    @Volatile
+    var configPutGate: CountDownLatch? = null
+
+    fun setConfig(key: String, value: Any?, revision: Long, updatedAt: Long = 1_700_000_000_000L + revision) {
+        val entry = linkedMapOf<String, Any?>(
+            "key" to key,
+            "value" to value,
+            "revision" to revision,
+            "updated_at" to updatedAt,
+        )
+        configs[key] = entry
+    }
+
+    fun seedSyncConfig(key: String, value: Any?, revision: Long, updatedAt: Long = 1_700_000_000_000L + revision) {
+        val seq = syncSeq.incrementAndGet()
+        setConfig(key, value, revision, updatedAt)
+        seededSyncConfigs.add(
+            linkedMapOf(
+                "key" to key,
+                "value" to value,
+                "revision" to revision,
+                "updated_at" to updatedAt,
+                "seq" to seq,
+            )
+        )
+    }
 
     fun seedSyncItem(
         id: String,
@@ -235,12 +274,80 @@ private class M13LoopbackMockServer : AutoCloseable {
                     }
                 }
 
+                parsed.method == "GET" && pathOnly.startsWith("/v1/config/") -> {
+                    val rawKey = pathOnly.removePrefix("/v1/config/")
+                    val key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name())
+                    configGetRequestStarted?.countDown()
+                    configGetGate?.await(5, TimeUnit.SECONDS)
+                    val entry = configs[key]
+                    if (entry == null) {
+                        writeJson(output, 404, "{\"error\":\"Config entry not found\"}")
+                    } else {
+                        writeJson(output, 200, encodeConfigEntryJson(entry))
+                    }
+                }
+
+                parsed.method == "PUT" && pathOnly.startsWith("/v1/config/") -> {
+                    val rawKey = pathOnly.removePrefix("/v1/config/")
+                    val key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name())
+                    configPutRequestStarted?.countDown()
+                    configPutGate?.await(5, TimeUnit.SECONDS)
+                    val reqObj = TypicaJsonCodec.parseObjectOrNull(bodyText)
+                    if (reqObj == null || !reqObj.containsKey("value")) {
+                        writeJson(output, 400, "{\"error\":\"Config value is required\"}")
+                    } else {
+                        val incomingValue = reqObj["value"]
+                        val baseRev = TypicaJsonCodec.asLong(reqObj["base_revision"])
+                        val existing = configs[key]
+                        if (existing == null) {
+                            if (baseRev != null) {
+                                writeJson(output, 409, "{\"error\":\"Config entry not found for base_revision\"}")
+                            } else {
+                                val updatedAt = 1_700_000_000_001L
+                                val created = linkedMapOf<String, Any?>(
+                                    "key" to key,
+                                    "value" to incomingValue,
+                                    "revision" to 1L,
+                                    "updated_at" to updatedAt,
+                                )
+                                configs[key] = created
+                                writeJson(output, 200, encodeConfigEntryJson(created))
+                            }
+                        } else {
+                            val currentRev = (existing["revision"] as Number).toLong()
+                            if (baseRev != null && baseRev != currentRev) {
+                                val conflictPayload = TypicaJsonCodec.encodeObject(
+                                    mapOf(
+                                        "error" to "Config revision conflict",
+                                        "current_revision" to currentRev,
+                                        "base_revision" to baseRev,
+                                    ),
+                                    pretty = false,
+                                )
+                                writeJson(output, 409, conflictPayload)
+                            } else {
+                                val nextRev = currentRev + 1L
+                                val updatedAt = 1_700_000_000_000L + nextRev
+                                val updated = linkedMapOf<String, Any?>(
+                                    "key" to key,
+                                    "value" to incomingValue,
+                                    "revision" to nextRev,
+                                    "updated_at" to updatedAt,
+                                )
+                                configs[key] = updated
+                                writeJson(output, 200, encodeConfigEntryJson(updated))
+                            }
+                        }
+                    }
+                }
+
                 parsed.method == "GET" && pathOnly == "/v1/sync/delta" -> {
                     syncDeltaRequestStarted?.countDown()
                     syncDeltaGate?.await(5, TimeUnit.SECONDS)
                     val sinceSeq = parsed.target.substringAfter("since_seq=", "0").substringBefore('&').toIntOrNull() ?: 0
                     val deltaItems = seededSyncItems.filter { (it["seq"] as Int) > sinceSeq }
-                    val entries = deltaItems.map { item ->
+                    val deltaConfigs = seededSyncConfigs.filter { (it["seq"] as Int) > sinceSeq }
+                    val itemEntries = deltaItems.map { item ->
                         mapOf(
                             "seq" to item["seq"],
                             "entity_type" to "item",
@@ -249,6 +356,16 @@ private class M13LoopbackMockServer : AutoCloseable {
                             "created_at" to item["created_at"],
                         )
                     }
+                    val configEntries = deltaConfigs.map { cfg ->
+                        mapOf(
+                            "seq" to cfg["seq"],
+                            "entity_type" to "config",
+                            "entity_id" to cfg["key"],
+                            "op" to "upsert",
+                            "created_at" to cfg["updated_at"],
+                        )
+                    }
+                    val entries = (itemEntries + configEntries).sortedBy { (it["seq"] as Int) }
                     val entitiesItems = deltaItems.map { item ->
                         val flat = linkedMapOf<String, Any?>()
                         for ((k, v) in item) {
@@ -261,6 +378,16 @@ private class M13LoopbackMockServer : AutoCloseable {
                         flat["outgoing_links"] = emptyList<Any>()
                         flat
                     }
+                    val entitiesConfigs = deltaConfigs.map { cfg ->
+                        JsonValue.Object(
+                            linkedMapOf(
+                                "key" to JsonValue.Str(cfg["key"] as String),
+                                "value" to TypicaJsonCodec.toJsonValue(cfg["value"]),
+                                "revision" to JsonValue.Num(cfg["revision"].toString()),
+                                "updated_at" to JsonValue.Num(cfg["updated_at"].toString()),
+                            )
+                        )
+                    }
                     val json = TypicaJsonCodec.encodeObject(
                         mapOf(
                             "since_seq" to sinceSeq,
@@ -271,7 +398,7 @@ private class M13LoopbackMockServer : AutoCloseable {
                                 "items" to entitiesItems,
                                 "folders" to emptyList<Any>(),
                                 "tags" to emptyList<Any>(),
-                                "config" to emptyList<Any>(),
+                                "config" to entitiesConfigs,
                             ),
                         ),
                         pretty = false,
@@ -363,11 +490,27 @@ private class M13LoopbackMockServer : AutoCloseable {
         return ParsedHttpRequest(reqParts[0], reqParts[1], headers, body.copyOf(read))
     }
 
+    private fun encodeConfigEntryJson(entry: Map<String, Any?>): String {
+        val obj = JsonValue.Object(
+            linkedMapOf(
+                "key" to JsonValue.Str(entry["key"] as String),
+                "value" to TypicaJsonCodec.toJsonValue(entry["value"]),
+                "revision" to JsonValue.Num(entry["revision"].toString()),
+                "updated_at" to JsonValue.Num(entry["updated_at"].toString()),
+            )
+        )
+        return TypicaJsonCodec.encode(obj, pretty = false)
+    }
+
     private fun writeJson(output: OutputStream, status: Int, json: String) {
         val bytes = json.toByteArray(StandardCharsets.UTF_8)
         val statusText = when (status) {
             200 -> "OK"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            403 -> "Forbidden"
             404 -> "Not Found"
+            409 -> "Conflict"
             503 -> "Service Unavailable"
             else -> "Error"
         }
@@ -1405,5 +1548,481 @@ class HybridSearchGraphAndAiTest {
                 assertFalse(state.uiState.value.editorDraft.isDirty)
             }
         }
+    }
+
+    @Test
+    fun workspaceConfigAndGlobalAiToggleSupportOnlineMutation409ConflictAndOfflineFallback() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-config-ai-policy").absolutePath
+        M13LoopbackMockServer().use { server ->
+            TypicaRepository.openInMemory(blobsDir).use { repo ->
+                val state = TypicaWorkspaceState(repo)
+                state.bootstrapColdStart()
+                state.setupVault("vault-config-pass")
+
+                val work = state.createFolder("Work")
+                val vaultFolder = state.createFolder("Private", isVault = true)
+                requireNotNull(work)
+                requireNotNull(vaultFolder)
+
+                val publicNote = state.createNote(
+                    title = "Public Policy Note",
+                    content = "Indexable body",
+                    folderId = work.id,
+                )
+                val vaultNote = state.createNote(
+                    title = "Vault Policy Note",
+                    content = "Secret vault body",
+                    folderId = vaultFolder.id,
+                    encrypt = true,
+                )
+                requireNotNull(publicNote)
+                requireNotNull(vaultNote)
+
+                val offlineDefault = state.getAiGlobalEnabledNow()
+                assertTrue(offlineDefault.enabled)
+                assertFalse(offlineDefault.configured)
+                assertTrue(state.uiState.value.aiGlobalPolicyIsCachedFallback)
+                assertNull(state.uiState.value.aiGlobalPolicyError)
+
+                val offlineDisabled = state.setAiGlobalEnabledNow(false)
+                assertNotNull(offlineDisabled)
+                assertEquals(false, offlineDisabled?.enabled)
+                assertFalse(state.uiState.value.aiGlobalPolicy.enabled)
+                assertTrue(state.uiState.value.aiGlobalPolicyIsCachedFallback)
+                assertTrue(state.uiState.value.outboxPending >= 1uL)
+
+                server.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+                server.setConfig("theme.active", "dark", 1L)
+                state.configureSync(server.baseUrl, "pat_m15_config")
+
+                val remotePolicy = state.getAiGlobalEnabledNow()
+                assertTrue(remotePolicy.enabled)
+                assertTrue(remotePolicy.configured)
+                assertEquals(1uL, remotePolicy.revision)
+                assertFalse(state.uiState.value.aiGlobalPolicyIsCachedFallback)
+                assertNull(state.uiState.value.aiGlobalPolicyError)
+                assertNull(state.uiState.value.aiGlobalPolicyConflict)
+
+                val toggledOff = state.setAiGlobalEnabledNow(false)
+                assertEquals(false, toggledOff?.enabled)
+                assertEquals(2uL, toggledOff?.revision)
+                assertFalse(state.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(2uL, state.uiState.value.aiGlobalPolicy.revision)
+                assertNull(state.uiState.value.aiGlobalPolicyConflict)
+
+                server.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 3L)
+                val conflictResult = state.setAiGlobalEnabledNow(false, baseRevision = 2uL)
+                assertNull(conflictResult)
+                assertNotNull(state.uiState.value.aiGlobalPolicyConflict)
+                assertNotNull(state.uiState.value.aiGlobalPolicyError)
+                assertEquals(2uL, state.uiState.value.aiGlobalPolicy.revision)
+                assertFalse(state.uiState.value.isUpdatingAiGlobalPolicy)
+
+                val reloadedPolicy = state.getAiGlobalEnabledNow()
+                assertTrue(reloadedPolicy.enabled)
+                assertEquals(3uL, reloadedPolicy.revision)
+                assertNull(state.uiState.value.aiGlobalPolicyConflict)
+                assertNull(state.uiState.value.aiGlobalPolicyError)
+
+                val toggledOffAfterReload = state.setAiGlobalEnabledNow(false)
+                assertEquals(false, toggledOffAfterReload?.enabled)
+                assertEquals(4uL, toggledOffAfterReload?.revision)
+
+                val fetchedTheme = state.getRemoteConfigNow("theme.active")
+                assertEquals("\"dark\"", fetchedTheme?.valueJson)
+                assertEquals(1uL, fetchedTheme?.revision)
+                assertFalse(state.uiState.value.inspectedConfigIsCachedFallback)
+
+                val themeConflict = state.putRemoteConfigNow(
+                    key = "theme.active",
+                    valueJson = "\"light\"",
+                    baseRevision = 99uL,
+                )
+                assertNull(themeConflict)
+                assertNotNull(state.uiState.value.configConflict)
+                assertNotNull(state.uiState.value.configError)
+                assertFalse(state.uiState.value.isSavingConfig)
+
+                val savedTheme = state.putRemoteConfigNow(
+                    key = "theme.active",
+                    valueJson = "\"light\"",
+                    baseRevision = 1uL,
+                )
+                assertEquals(2uL, savedTheme?.revision)
+                assertEquals("\"light\"", savedTheme?.valueJson)
+                assertNull(state.uiState.value.configConflict)
+                assertNull(state.uiState.value.configError)
+
+                val requestsBeforeVault = server.requests.size
+                state.selectItem(vaultNote.item.id)
+                val vaultStatus = state.refreshAiIndexStatusNow()
+                assertTrue(vaultStatus?.excludedByVault == true)
+                assertTrue(state.uiState.value.aiExcludedByVault)
+                val vaultReindex = state.triggerAiReindexNow()
+                assertTrue(vaultReindex?.excludedByVault == true)
+                assertNull(vaultReindex?.result)
+                assertEquals(requestsBeforeVault, server.requests.size)
+
+                server.close()
+
+                val cachedFallbackPolicy = state.getAiGlobalEnabledNow()
+                assertFalse(cachedFallbackPolicy.enabled)
+                assertTrue(cachedFallbackPolicy.configured)
+                assertEquals(4uL, cachedFallbackPolicy.revision)
+                assertTrue(state.uiState.value.aiGlobalPolicyIsCachedFallback)
+                assertNotNull(state.uiState.value.aiGlobalPolicyMessage)
+                assertNull(state.uiState.value.aiGlobalPolicyError)
+
+                val cachedFallbackConfig = state.getRemoteConfigNow("theme.active")
+                assertEquals("\"light\"", cachedFallbackConfig?.valueJson)
+                assertEquals(2uL, cachedFallbackConfig?.revision)
+                assertTrue(state.uiState.value.inspectedConfigIsCachedFallback)
+                assertNotNull(state.uiState.value.configStatusMessage)
+                assertNull(state.uiState.value.configError)
+            }
+        }
+    }
+
+    @Test
+    fun configAndAiPolicyEnforceAppLockEndpointSwitchAndSyncReloadIsolation() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-config-lock-switch").absolutePath
+        M13LoopbackMockServer().use { serverA ->
+            M13LoopbackMockServer().use { serverB ->
+                serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, false, 5L)
+                serverA.setConfig("theme.active", "dark", 2L)
+                serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+
+                TypicaRepository.openInMemory(blobsDir).use { repo ->
+                    val state = TypicaWorkspaceState(
+                        repository = repo,
+                        watchExecutor = { _, _, _ ->
+                            val pulled = repo.pullNow()
+                            FfiWatchReport(
+                                eventsReceived = 1uL,
+                                pullsRun = 1uL,
+                                pushesRun = 0uL,
+                                reconnects = 0uL,
+                                lastSyncedSeq = pulled.lastSyncedSeq,
+                                stopReason = "max_events",
+                            )
+                        },
+                    )
+                    state.bootstrapColdStart()
+                    state.configureSync(serverA.baseUrl, "pat_m15_a")
+
+                    val getStarted = CountDownLatch(1)
+                    val getGate = CountDownLatch(1)
+                    serverA.configGetRequestStarted = getStarted
+                    serverA.configGetGate = getGate
+                    try {
+                        val inFlightJob = state.refreshAiGlobalPolicy()
+                        assertNotNull(inFlightJob)
+                        assertTrue(getStarted.await(2, TimeUnit.SECONDS))
+                        assertTrue(state.uiState.value.isLoadingAiGlobalPolicy)
+
+                        state.configureSync(serverB.baseUrl, "pat_m15_b")
+                        assertFalse(state.uiState.value.isLoadingAiGlobalPolicy)
+                        assertTrue(state.uiState.value.aiGlobalPolicy.enabled)
+                        assertFalse(state.uiState.value.aiGlobalPolicy.configured)
+                        assertNull(state.uiState.value.aiGlobalPolicy.revision)
+                        assertNull(state.uiState.value.inspectedConfigEntry)
+                        assertTrue(state.uiState.value.cachedConfigs.isEmpty())
+                    } finally {
+                        getGate.countDown()
+                        serverA.configGetRequestStarted = null
+                        serverA.configGetGate = null
+                    }
+                    delay(100L)
+                    assertTrue(state.uiState.value.aiGlobalPolicy.enabled)
+                    assertFalse(state.uiState.value.aiGlobalPolicy.configured)
+                    assertNull(state.uiState.value.aiGlobalPolicy.revision)
+                    assertFalse(repo.getCachedAiGlobalEnabled().configured)
+
+                    val policyB = state.getAiGlobalEnabledNow()
+                    assertTrue(policyB.enabled)
+                    assertEquals(1uL, policyB.revision)
+
+                    state.configureSync(serverA.baseUrl, "pat_m15_a")
+                    val policyA = state.getAiGlobalEnabledNow()
+                    assertFalse(policyA.enabled)
+                    assertEquals(5uL, policyA.revision)
+                    val configA = state.getRemoteConfigNow("theme.active")
+                    assertEquals("theme.active", configA?.key)
+                    assertFalse(state.uiState.value.cachedConfigs.isEmpty())
+
+                    state.setLocalPin("246810")
+                    state.lockApp()
+                    assertTrue(state.uiState.value.isAppLocked)
+                    assertTrue(state.uiState.value.cachedConfigs.isEmpty())
+                    assertNull(state.uiState.value.inspectedConfigEntry)
+                    assertTrue(state.uiState.value.aiGlobalPolicy.enabled)
+                    assertFalse(state.uiState.value.aiGlobalPolicy.configured)
+                    assertNull(state.uiState.value.aiGlobalPolicy.revision)
+
+                    try {
+                        state.getCachedConfig("theme.active")
+                        fail("Expected getCachedConfig to fail while locked")
+                    } catch (_: IllegalStateException) {
+                    }
+                    try {
+                        state.listCachedConfigs()
+                        fail("Expected listCachedConfigs to fail while locked")
+                    } catch (_: IllegalStateException) {
+                    }
+                    try {
+                        state.getCachedAiGlobalEnabled()
+                        fail("Expected getCachedAiGlobalEnabled to fail while locked")
+                    } catch (_: IllegalStateException) {
+                    }
+                    try {
+                        state.setLocalAiGlobalEnabled(true)
+                        fail("Expected setLocalAiGlobalEnabled to fail while locked")
+                    } catch (_: IllegalStateException) {
+                    }
+
+                    val reqCountBeforeLockedCalls = serverA.requests.size
+                    assertNull(state.getRemoteConfigNow("theme.active"))
+                    assertNull(state.putRemoteConfigNow("theme.active", "\"light\"", null))
+                    assertNull(state.setAiGlobalEnabledNow(true))
+                    val lockedPolicy = state.getAiGlobalEnabledNow()
+                    assertTrue(lockedPolicy.enabled)
+                    assertFalse(lockedPolicy.configured)
+                    assertEquals(reqCountBeforeLockedCalls, serverA.requests.size)
+
+                    assertTrue(state.unlockAppWithPin("246810"))
+                    assertFalse(state.uiState.value.isAppLocked)
+                    assertFalse(state.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(5uL, state.uiState.value.aiGlobalPolicy.revision)
+                    assertTrue(state.uiState.value.cachedConfigs.any { it.key == "theme.active" })
+
+                    serverA.seedSyncConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 6L)
+                    val syncReport = state.triggerSyncBlocking()
+                    assertNotNull(syncReport)
+                    assertTrue(state.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(6uL, state.uiState.value.aiGlobalPolicy.revision)
+                    assertTrue(
+                        state.uiState.value.cachedConfigs.any {
+                            it.key == TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY && it.revision == 6uL
+                        }
+                    )
+
+                    serverA.seedSyncConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, false, 7L)
+                    val watchReport = state.watchSyncOnce(maxEvents = 1uL, timeoutSecs = 1uL, pullOnly = true)
+                    assertNotNull(watchReport)
+                    assertFalse(state.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(7uL, state.uiState.value.aiGlobalPolicy.revision)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aiGlobalPolicyReadAndWriteOverlapDoesNotStrandBusyFlagsOrClobberState() = runBlocking {
+        M13LoopbackMockServer().use { server ->
+            val blobsDir1 = tempFolder.newFolder("blobs-overlap-1").absolutePath
+            server.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+            TypicaRepository.openInMemory(blobsDir1).use { repo1 ->
+                val state1 = TypicaWorkspaceState(repo1)
+                state1.bootstrapColdStart()
+                state1.configureSync(server.baseUrl, "pat_m15_overlap_1")
+
+                val writeStarted = CountDownLatch(1)
+                val writeGate = CountDownLatch(1)
+                val readStarted = CountDownLatch(1)
+                val readGate = CountDownLatch(1)
+                server.configPutRequestStarted = writeStarted
+                server.configPutGate = writeGate
+                server.configGetRequestStarted = readStarted
+                server.configGetGate = readGate
+                try {
+                    val writeJob = state1.setAiGlobalEnabled(false, baseRevision = 1uL)
+                    assertNotNull(writeJob)
+                    assertTrue(writeStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state1.uiState.value.isUpdatingAiGlobalPolicy)
+
+                    val readJob = state1.refreshAiGlobalPolicy()
+                    assertNotNull(readJob)
+                    assertTrue(readStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state1.uiState.value.isUpdatingAiGlobalPolicy)
+                    assertTrue(state1.uiState.value.isLoadingAiGlobalPolicy)
+
+                    writeGate.countDown()
+                    withTimeout(2_000L) { writeJob?.join() }
+                    assertFalse(state1.uiState.value.isUpdatingAiGlobalPolicy)
+                    assertTrue(state1.uiState.value.isLoadingAiGlobalPolicy)
+                    assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(2uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    readGate.countDown()
+                    withTimeout(2_000L) { readJob?.join() }
+                    assertFalse(state1.uiState.value.isUpdatingAiGlobalPolicy)
+                    assertFalse(state1.uiState.value.isLoadingAiGlobalPolicy)
+                    assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(2uL, state1.uiState.value.aiGlobalPolicy.revision)
+                } finally {
+                    writeGate.countDown()
+                    readGate.countDown()
+                    server.configPutRequestStarted = null
+                    server.configPutGate = null
+                    server.configGetRequestStarted = null
+                    server.configGetGate = null
+                }
+            }
+
+            val blobsDir2 = tempFolder.newFolder("blobs-overlap-2").absolutePath
+            server.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+            TypicaRepository.openInMemory(blobsDir2).use { repo2 ->
+                val state2 = TypicaWorkspaceState(repo2)
+                state2.bootstrapColdStart()
+                state2.configureSync(server.baseUrl, "pat_m15_overlap_2")
+
+                val readStarted = CountDownLatch(1)
+                val readGate = CountDownLatch(1)
+                val writeStarted = CountDownLatch(1)
+                val writeGate = CountDownLatch(1)
+                server.configGetRequestStarted = readStarted
+                server.configGetGate = readGate
+                server.configPutRequestStarted = writeStarted
+                server.configPutGate = writeGate
+                try {
+                    val readJob = state2.refreshAiGlobalPolicy()
+                    assertNotNull(readJob)
+                    assertTrue(readStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state2.uiState.value.isLoadingAiGlobalPolicy)
+
+                    val writeJob = state2.setAiGlobalEnabled(false, baseRevision = 1uL)
+                    assertNotNull(writeJob)
+                    assertTrue(writeStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state2.uiState.value.isUpdatingAiGlobalPolicy)
+
+                    readGate.countDown()
+                    withTimeout(2_000L) { readJob?.join() }
+                    assertFalse(state2.uiState.value.isLoadingAiGlobalPolicy)
+                    assertTrue(state2.uiState.value.isUpdatingAiGlobalPolicy)
+
+                    writeGate.countDown()
+                    withTimeout(2_000L) { writeJob?.join() }
+                    assertFalse(state2.uiState.value.isUpdatingAiGlobalPolicy)
+                    assertFalse(state2.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(2uL, state2.uiState.value.aiGlobalPolicy.revision)
+                } finally {
+                    readGate.countDown()
+                    writeGate.countDown()
+                    server.configGetRequestStarted = null
+                    server.configGetGate = null
+                    server.configPutRequestStarted = null
+                    server.configPutGate = null
+                }
+            }
+
+            val blobsDir3 = tempFolder.newFolder("blobs-overlap-3").absolutePath
+            server.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+            TypicaRepository.openInMemory(blobsDir3).use { repo3 ->
+                val state3 = TypicaWorkspaceState(repo3)
+                state3.bootstrapColdStart()
+                state3.configureSync(server.baseUrl, "pat_m15_overlap_3")
+
+                val writeStarted = CountDownLatch(1)
+                val writeGate = CountDownLatch(1)
+                val readStarted = CountDownLatch(1)
+                val readGate = CountDownLatch(1)
+                server.configPutRequestStarted = writeStarted
+                server.configPutGate = writeGate
+                server.configGetRequestStarted = readStarted
+                server.configGetGate = readGate
+                try {
+                    val writeJob = state3.setAiGlobalEnabled(false, baseRevision = 1uL)
+                    assertNotNull(writeJob)
+                    assertTrue(writeStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state3.uiState.value.isUpdatingAiGlobalPolicy)
+
+                    val readJob = state3.refreshAiGlobalPolicy()
+                    assertNotNull(readJob)
+                    assertTrue(readStarted.await(2, TimeUnit.SECONDS))
+                    assertTrue(state3.uiState.value.isLoadingAiGlobalPolicy)
+
+                    readGate.countDown()
+                    withTimeout(2_000L) { readJob?.join() }
+                    assertFalse(state3.uiState.value.isLoadingAiGlobalPolicy)
+                    assertTrue(state3.uiState.value.isUpdatingAiGlobalPolicy)
+
+                    writeGate.countDown()
+                    withTimeout(2_000L) { writeJob?.join() }
+                    assertFalse(state3.uiState.value.isUpdatingAiGlobalPolicy)
+                    assertFalse(state3.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(2uL, state3.uiState.value.aiGlobalPolicy.revision)
+                } finally {
+                    readGate.countDown()
+                    writeGate.countDown()
+                    server.configPutRequestStarted = null
+                    server.configPutGate = null
+                    server.configGetRequestStarted = null
+                    server.configGetGate = null
+                }
+            }
+        }
+    }
+
+    @Test
+    fun remoteConfigBaseRevisionValidationBlocksMalformedInput() {
+        assertEquals(ConfigBaseRevisionValidation.Empty, validateConfigBaseRevisionInput(""))
+        assertEquals(ConfigBaseRevisionValidation.Empty, validateConfigBaseRevisionInput("   \n "))
+        assertNull(validateConfigBaseRevisionInput("").parsedRevision)
+        assertTrue(validateConfigBaseRevisionInput("").isValid)
+        assertNull(validateConfigBaseRevisionInput("").errorOrNull)
+
+        assertEquals(ConfigBaseRevisionValidation.Valid(1uL), validateConfigBaseRevisionInput("1"))
+        assertEquals(ConfigBaseRevisionValidation.Valid(42uL), validateConfigBaseRevisionInput(" 42 "))
+        assertEquals(
+            ConfigBaseRevisionValidation.Valid(ULong.MAX_VALUE),
+            validateConfigBaseRevisionInput(ULong.MAX_VALUE.toString()),
+        )
+
+        val malformedInputs = listOf(
+            "3x",
+            "0",
+            "-1",
+            "+1",
+            "1_000",
+            "99999999999999999999999999",
+            "١٢",
+        )
+        for (malformed in malformedInputs) {
+            val result = validateConfigBaseRevisionInput(malformed)
+            assertFalse("Expected malformed revision '$malformed' to be invalid", result.isValid)
+            assertNotNull("Expected error message for '$malformed'", result.errorOrNull)
+            assertNull(result.parsedRevision)
+            assertFalse(
+                canSaveRemoteConfig(
+                    isAppLocked = false,
+                    syncConfigured = true,
+                    isLoadingConfig = false,
+                    isSavingConfig = false,
+                    keyInput = "theme.active",
+                    baseRevisionInput = malformed,
+                )
+            )
+        }
+
+        assertTrue(
+            canSaveRemoteConfig(
+                isAppLocked = false,
+                syncConfigured = true,
+                isLoadingConfig = false,
+                isSavingConfig = false,
+                keyInput = "theme.active",
+                baseRevisionInput = "",
+            )
+        )
+        assertTrue(
+            canSaveRemoteConfig(
+                isAppLocked = false,
+                syncConfigured = true,
+                isLoadingConfig = false,
+                isSavingConfig = false,
+                keyInput = "theme.active",
+                baseRevisionInput = "3",
+            )
+        )
     }
 }

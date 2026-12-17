@@ -4,8 +4,10 @@ import io.damao.typica.auth.InMemoryPinRateLimitStore
 import io.damao.typica.auth.LocalPinGate
 import io.damao.typica.auth.PinRateLimitStore
 import io.damao.typica.share.EndpointValidator
+import uniffi.typica_ffi.FfiAiGlobalPolicy
 import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
+import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiFolder
 import uniffi.typica_ffi.FfiGraphSnapshot
@@ -32,6 +34,7 @@ import uniffi.typica_ffi.listKeymapCommands
 import uniffi.typica_ffi.resolveCustomThemeJson
 import uniffi.typica_ffi.resolveTheme
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 data class ColdStartLoadResult(
     val snapshot: FfiColdStartSnapshot,
@@ -68,12 +71,19 @@ class TypicaRepository(
         rateLimitStore = pinRateLimitStore,
         nowMs = nowMs,
     )
+    private val configCacheLock = Any()
+    private var activeEndpointKey: String? = null
+    private val endpointConfigCaches = linkedMapOf<String, MutableMap<String, FfiConfigEntry>>()
+    private val configEndpointGeneration = AtomicLong(0L)
+    private val staleConfigMutationEpoch = AtomicLong(0L)
 
     companion object {
         const val SYNC_ENDPOINT_CONFIG_KEY = "sync.endpoint"
         const val ACTIVE_THEME_CONFIG_KEY = "theme.active"
         const val CUSTOM_THEME_INDEX_CONFIG_KEY = "theme.custom.index"
         const val KEYMAP_MODE_CONFIG_KEY = "editor.keymap_mode"
+        const val AI_GLOBAL_ENABLED_CONFIG_KEY = "ai.global_enabled"
+        const val MAX_CONFIG_KEY_LENGTH = 128
         val BUILTIN_THEME_IDS = setOf("light", "dark", "high-contrast")
         val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
 
@@ -826,7 +836,28 @@ class TypicaRepository(
         return workspace.outboxPendingCount()
     }
 
+    fun currentConfigEndpointGeneration(): Long = configEndpointGeneration.get()
+
+    fun currentConfigMutationEpoch(): Long = staleConfigMutationEpoch.get()
+
+    fun currentActiveEndpointKey(): String? = synchronized(configCacheLock) { activeEndpointKey }
+
+    fun invalidateInFlightConfigOperations() {
+        synchronized(configCacheLock) {
+            configEndpointGeneration.incrementAndGet()
+        }
+    }
+
     fun getConfig(key: String): String? {
+        synchronized(configCacheLock) {
+            val endpointKey = activeEndpointKey
+            if (endpointKey != null) {
+                val cache = endpointConfigCaches[endpointKey]
+                if (cache != null) {
+                    return cache[key.trim()]?.valueJson
+                }
+            }
+        }
         return workspace.getConfig(key)
     }
 
@@ -835,7 +866,154 @@ class TypicaRepository(
         valueJson: String,
         baseRevision: ULong? = null,
     ): ULong {
-        return workspace.setConfig(key, valueJson, baseRevision)
+        synchronized(configCacheLock) {
+            val revision = workspace.setConfig(key, valueJson, baseRevision)
+            val endpointKey = activeEndpointKey
+            if (endpointKey != null) {
+                commitConfigKeyFromStorageLocked(endpointKey, key.trim())
+            }
+            return revision
+        }
+    }
+
+    fun getCachedConfig(key: String): FfiConfigEntry? {
+        val trimmed = validateConfigKey(key)
+        synchronized(configCacheLock) {
+            val endpointKey = activeEndpointKey
+            if (endpointKey != null) {
+                val cache = endpointConfigCaches[endpointKey]
+                if (cache != null) {
+                    return cache[trimmed]
+                }
+            }
+        }
+        return workspace.getCachedConfig(trimmed)
+    }
+
+    fun listCachedConfigs(prefix: String? = null): List<FfiConfigEntry> {
+        synchronized(configCacheLock) {
+            val endpointKey = activeEndpointKey
+            if (endpointKey != null) {
+                val cache = endpointConfigCaches[endpointKey]
+                if (cache != null) {
+                    val values = if (prefix.isNullOrEmpty()) {
+                        cache.values
+                    } else {
+                        cache.values.filter { it.key.startsWith(prefix) }
+                    }
+                    return values.sortedBy { it.key }
+                }
+            }
+        }
+        return workspace.listCachedConfigs(prefix)
+    }
+
+    fun getCachedAiGlobalEnabled(): FfiAiGlobalPolicy {
+        synchronized(configCacheLock) {
+            val endpointKey = activeEndpointKey
+            if (endpointKey != null) {
+                val cache = endpointConfigCaches[endpointKey]
+                if (cache != null) {
+                    return parseAiGlobalPolicyFromEntry(cache[AI_GLOBAL_ENABLED_CONFIG_KEY])
+                }
+            }
+        }
+        return workspace.getCachedAiGlobalEnabled()
+    }
+
+    fun setLocalAiGlobalEnabled(
+        enabled: Boolean,
+        baseRevision: ULong? = null,
+        expectedEndpointGeneration: Long? = null,
+        expectedMutationEpoch: Long? = null,
+    ): FfiAiGlobalPolicy {
+        synchronized(configCacheLock) {
+            if (expectedEndpointGeneration != null && expectedEndpointGeneration != configEndpointGeneration.get()) {
+                throw IllegalStateException("Stale endpoint generation for local AI policy write")
+            }
+            if (expectedMutationEpoch != null && expectedMutationEpoch != staleConfigMutationEpoch.get()) {
+                throw IllegalStateException("Stale mutation epoch for local AI policy write")
+            }
+            val policy = workspace.setLocalAiGlobalEnabled(enabled, baseRevision)
+            val endpointKey = activeEndpointKey
+            if (endpointKey != null) {
+                commitConfigKeyFromStorageLocked(endpointKey, AI_GLOBAL_ENABLED_CONFIG_KEY)
+            }
+            return policy
+        }
+    }
+
+    fun getRemoteConfig(key: String): FfiConfigEntry? {
+        val trimmed = validateConfigKey(key)
+        val ctx = captureConfigOpContext()
+        val entry = workspace.getRemoteConfig(trimmed)
+        commitRemoteConfigEntryIfCurrent(
+            ctx = ctx,
+            trimmedKey = trimmed,
+            directEntry = entry,
+            trustReturnedEntryDirectly = false,
+        )
+        return entry
+    }
+
+    fun putRemoteConfig(
+        key: String,
+        valueJson: String,
+        baseRevision: ULong? = null,
+    ): FfiConfigEntry {
+        val trimmed = validateConfigKey(key)
+        val ctx = captureConfigOpContext()
+        val entry = workspace.putRemoteConfig(trimmed, valueJson, baseRevision)
+        commitRemoteConfigEntryIfCurrent(
+            ctx = ctx,
+            trimmedKey = entry.key,
+            directEntry = entry,
+            trustReturnedEntryDirectly = true,
+        )
+        return entry
+    }
+
+    fun getAiGlobalEnabled(): FfiAiGlobalPolicy {
+        val ctx = captureConfigOpContext()
+        val policy = workspace.getAiGlobalEnabled()
+        val fallbackEntry = if (policy.configured) {
+            FfiConfigEntry(
+                key = policy.key,
+                valueJson = if (policy.enabled) "true" else "false",
+                revision = policy.revision ?: 0uL,
+                updatedAt = policy.updatedAt ?: 0L,
+            )
+        } else {
+            null
+        }
+        commitRemoteConfigEntryIfCurrent(
+            ctx = ctx,
+            trimmedKey = AI_GLOBAL_ENABLED_CONFIG_KEY,
+            directEntry = fallbackEntry,
+            trustReturnedEntryDirectly = false,
+        )
+        return policy
+    }
+
+    fun setAiGlobalEnabled(
+        enabled: Boolean,
+        baseRevision: ULong? = null,
+    ): FfiAiGlobalPolicy {
+        val ctx = captureConfigOpContext()
+        val policy = workspace.setAiGlobalEnabled(enabled, baseRevision)
+        val entry = FfiConfigEntry(
+            key = policy.key,
+            valueJson = if (policy.enabled) "true" else "false",
+            revision = policy.revision ?: 0uL,
+            updatedAt = policy.updatedAt ?: 0L,
+        )
+        commitRemoteConfigEntryIfCurrent(
+            ctx = ctx,
+            trimmedKey = AI_GLOBAL_ENABLED_CONFIG_KEY,
+            directEntry = entry,
+            trustReturnedEntryDirectly = true,
+        )
+        return policy
     }
 
     fun listThemePresets(): List<FfiResolvedTheme> {
@@ -851,13 +1029,13 @@ class TypicaRepository(
     }
 
     fun listCustomThemeIds(): List<String> {
-        val raw = workspace.getConfig(CUSTOM_THEME_INDEX_CONFIG_KEY) ?: return emptyList()
+        val raw = getConfig(CUSTOM_THEME_INDEX_CONFIG_KEY) ?: return emptyList()
         val parsed = runCatching { TypicaJsonCodec.parse(raw) }.getOrNull() as? JsonValue.Array ?: return emptyList()
         return parsed.elements.mapNotNull { TypicaJsonCodec.asString(it) }
     }
 
     fun loadCustomThemeJson(id: String): String? {
-        return workspace.getConfig(customThemeConfigKey(id))
+        return getConfig(customThemeConfigKey(id))
     }
 
     fun loadCustomThemes(): List<FfiResolvedTheme> {
@@ -871,7 +1049,7 @@ class TypicaRepository(
     }
 
     fun resolveConfiguredActiveTheme(fallback: FfiResolvedTheme): FfiResolvedTheme {
-        val rawActive = workspace.getConfig(ACTIVE_THEME_CONFIG_KEY) ?: return fallback
+        val rawActive = getConfig(ACTIVE_THEME_CONFIG_KEY) ?: return fallback
         val parsed = runCatching { TypicaJsonCodec.parse(rawActive) }.getOrNull()
         val activeId = TypicaJsonCodec.asString(parsed) ?: return fallback
         if (activeId in BUILTIN_THEME_IDS) {
@@ -894,7 +1072,7 @@ class TypicaRepository(
         val canonicalId = resolved.id
         require(canonicalId == id) { "Custom theme id mismatch: expected $id, got $canonicalId" }
         require(canonicalId !in BUILTIN_THEME_IDS) { "Cannot overwrite built-in theme preset $canonicalId" }
-        workspace.setConfig(customThemeConfigKey(canonicalId), json, null)
+        setConfig(customThemeConfigKey(canonicalId), json, null)
         val ids = listCustomThemeIds().toMutableList()
         if (!ids.contains(canonicalId)) {
             ids.add(canonicalId)
@@ -902,10 +1080,10 @@ class TypicaRepository(
                 JsonValue.Array(ids.map { JsonValue.Str(it) }),
                 pretty = false,
             )
-            workspace.setConfig(CUSTOM_THEME_INDEX_CONFIG_KEY, indexJson, null)
+            setConfig(CUSTOM_THEME_INDEX_CONFIG_KEY, indexJson, null)
         }
         if (activate) {
-            workspace.setConfig(ACTIVE_THEME_CONFIG_KEY, encodeJsonString(canonicalId), null)
+            setConfig(ACTIVE_THEME_CONFIG_KEY, encodeJsonString(canonicalId), null)
         }
         return resolved
     }
@@ -921,7 +1099,7 @@ class TypicaRepository(
                 resolveTheme(id)
             }
         }
-        workspace.setConfig(ACTIVE_THEME_CONFIG_KEY, encodeJsonString(resolved.id), null)
+        setConfig(ACTIVE_THEME_CONFIG_KEY, encodeJsonString(resolved.id), null)
         return resolved
     }
 
@@ -935,7 +1113,7 @@ class TypicaRepository(
             FfiKeymapMode.VIM -> "\"vim\""
             FfiKeymapMode.EMACS -> "\"emacs\""
         }
-        workspace.setConfig(KEYMAP_MODE_CONFIG_KEY, raw, null)
+        setConfig(KEYMAP_MODE_CONFIG_KEY, raw, null)
         return mode
     }
 
@@ -1009,26 +1187,48 @@ class TypicaRepository(
         val normalized = EndpointValidator.normalizedEndpointUrl(baseUrl)
             ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are not permitted for sync")
         val normalizedStr = normalized.toString()
-        workspace.configureSync(
-            FfiSyncConfig(
-                baseUrl = normalizedStr,
-                bearerToken = bearerToken,
-                deviceId = deviceId,
+        val normalizedKey = normalizedStr.trimEnd('/').lowercase()
+        synchronized(configCacheLock) {
+            val previousKey = activeEndpointKey
+            if (previousKey == null) {
+                val seeded = linkedMapOf<String, FfiConfigEntry>()
+                for (entry in workspace.listCachedConfigs(null)) {
+                    seeded[entry.key] = entry
+                }
+                endpointConfigCaches[normalizedKey] = seeded
+                activeEndpointKey = normalizedKey
+            } else if (!previousKey.equals(normalizedKey, ignoreCase = true)) {
+                configEndpointGeneration.incrementAndGet()
+                staleConfigMutationEpoch.incrementAndGet()
+                activeEndpointKey = normalizedKey
+                endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
+            }
+            workspace.configureSync(
+                FfiSyncConfig(
+                    baseUrl = normalizedStr,
+                    bearerToken = bearerToken,
+                    deviceId = deviceId,
+                )
             )
-        )
-        if (getPersistedSyncEndpoint() != normalizedStr) {
-            workspace.setConfig(SYNC_ENDPOINT_CONFIG_KEY, encodeJsonString(normalizedStr), null)
+            if (getPersistedSyncEndpoint() != normalizedStr) {
+                workspace.setConfig(SYNC_ENDPOINT_CONFIG_KEY, encodeJsonString(normalizedStr), null)
+                commitConfigKeyFromStorageLocked(normalizedKey, SYNC_ENDPOINT_CONFIG_KEY)
+            }
         }
     }
 
     fun clearSyncConfiguration() {
-        workspace.configureSync(
-            FfiSyncConfig(
-                baseUrl = "http://127.0.0.1:9",
-                bearerToken = null,
-                deviceId = null,
+        synchronized(configCacheLock) {
+            configEndpointGeneration.incrementAndGet()
+            staleConfigMutationEpoch.incrementAndGet()
+            workspace.configureSync(
+                FfiSyncConfig(
+                    baseUrl = "http://127.0.0.1:9",
+                    bearerToken = null,
+                    deviceId = null,
+                )
             )
-        )
+        }
     }
 
     private fun encodeJsonString(value: String): String {
@@ -1046,7 +1246,10 @@ class TypicaRepository(
     }
 
     fun syncNow(): FfiSyncReport {
-        return workspace.syncNow()
+        val (ctx, beforeByKey) = captureSyncConfigDiffContext()
+        val report = workspace.syncNow()
+        reconcileConfigDiffAfterSync(ctx, beforeByKey)
+        return report
     }
 
     fun pushNow(): FfiSyncReport {
@@ -1054,7 +1257,10 @@ class TypicaRepository(
     }
 
     fun pullNow(): FfiSyncReport {
-        return workspace.pullNow()
+        val (ctx, beforeByKey) = captureSyncConfigDiffContext()
+        val report = workspace.pullNow()
+        reconcileConfigDiffAfterSync(ctx, beforeByKey)
+        return report
     }
 
     fun watchSyncOnce(
@@ -1062,7 +1268,126 @@ class TypicaRepository(
         timeoutSecs: ULong? = null,
         pullOnly: Boolean = false,
     ): FfiWatchReport {
-        return workspace.watchSyncOnce(maxEvents, timeoutSecs, pullOnly)
+        val (ctx, beforeByKey) = captureSyncConfigDiffContext()
+        val report = workspace.watchSyncOnce(maxEvents, timeoutSecs, pullOnly)
+        reconcileConfigDiffAfterSync(ctx, beforeByKey)
+        return report
+    }
+
+    private data class ConfigOpContext(
+        val endpointGen: Long,
+        val endpointKey: String?,
+        val staleEpochBefore: Long,
+    )
+
+    private fun validateConfigKey(key: String): String {
+        val trimmed = key.trim()
+        require(trimmed.isNotEmpty() && trimmed.length <= MAX_CONFIG_KEY_LENGTH) {
+            "Config key must be between 1 and $MAX_CONFIG_KEY_LENGTH characters"
+        }
+        return trimmed
+    }
+
+    private fun captureConfigOpContext(): ConfigOpContext {
+        synchronized(configCacheLock) {
+            return ConfigOpContext(
+                endpointGen = configEndpointGeneration.get(),
+                endpointKey = activeEndpointKey,
+                staleEpochBefore = staleConfigMutationEpoch.get(),
+            )
+        }
+    }
+
+    private fun commitConfigKeyFromStorageLocked(endpointKey: String, trimmedKey: String) {
+        val cache = endpointConfigCaches.getOrPut(endpointKey) { linkedMapOf() }
+        val stored = workspace.getCachedConfig(trimmedKey)
+        if (stored != null) {
+            cache[trimmedKey] = stored
+        } else {
+            cache.remove(trimmedKey)
+        }
+    }
+
+    private fun commitRemoteConfigEntryIfCurrent(
+        ctx: ConfigOpContext,
+        trimmedKey: String,
+        directEntry: FfiConfigEntry?,
+        trustReturnedEntryDirectly: Boolean,
+    ) {
+        synchronized(configCacheLock) {
+            if (ctx.endpointGen != configEndpointGeneration.get() || ctx.endpointKey == null) {
+                staleConfigMutationEpoch.incrementAndGet()
+                return
+            }
+            val cache = endpointConfigCaches.getOrPut(ctx.endpointKey) { linkedMapOf() }
+            if (!trustReturnedEntryDirectly && ctx.staleEpochBefore == staleConfigMutationEpoch.get()) {
+                commitConfigKeyFromStorageLocked(ctx.endpointKey, trimmedKey)
+                return
+            }
+            if (directEntry != null) {
+                cache[trimmedKey] = directEntry
+            } else {
+                cache.remove(trimmedKey)
+            }
+        }
+    }
+
+    private fun captureSyncConfigDiffContext(): Pair<ConfigOpContext, Map<String, FfiConfigEntry>> {
+        synchronized(configCacheLock) {
+            val ctx = ConfigOpContext(
+                endpointGen = configEndpointGeneration.get(),
+                endpointKey = activeEndpointKey,
+                staleEpochBefore = staleConfigMutationEpoch.get(),
+            )
+            val before = workspace.listCachedConfigs(null).associateBy { it.key }
+            return ctx to before
+        }
+    }
+
+    private fun reconcileConfigDiffAfterSync(
+        ctx: ConfigOpContext,
+        beforeByKey: Map<String, FfiConfigEntry>,
+    ) {
+        synchronized(configCacheLock) {
+            if (ctx.endpointGen != configEndpointGeneration.get() ||
+                ctx.endpointKey == null ||
+                ctx.staleEpochBefore != staleConfigMutationEpoch.get()
+            ) {
+                return
+            }
+            val cache = endpointConfigCaches.getOrPut(ctx.endpointKey) { linkedMapOf() }
+            val afterByKey = workspace.listCachedConfigs(null).associateBy { it.key }
+            for ((key, afterEntry) in afterByKey) {
+                val prev = beforeByKey[key]
+                if (prev == null || prev != afterEntry) {
+                    cache[key] = afterEntry
+                }
+            }
+            for (prevKey in beforeByKey.keys) {
+                if (!afterByKey.containsKey(prevKey)) {
+                    cache.remove(prevKey)
+                }
+            }
+        }
+    }
+
+    private fun parseAiGlobalPolicyFromEntry(entry: FfiConfigEntry?): FfiAiGlobalPolicy {
+        if (entry == null) {
+            return defaultAiGlobalPolicy()
+        }
+        val parsed = runCatching { TypicaJsonCodec.parse(entry.valueJson) }.getOrNull()
+        val enabled = when (parsed) {
+            is JsonValue.Bool -> parsed.value
+            is JsonValue.Object -> TypicaJsonCodec.asBoolean(parsed.entries["enabled"]) ?: true
+            else -> true
+        }
+        return FfiAiGlobalPolicy(
+            key = AI_GLOBAL_ENABLED_CONFIG_KEY,
+            enabled = enabled,
+            configured = true,
+            revision = entry.revision,
+            updatedAt = entry.updatedAt,
+        )
     }
 
     override fun close() {
