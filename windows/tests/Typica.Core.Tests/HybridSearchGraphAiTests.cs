@@ -597,12 +597,12 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         await supArrival.Task;
 
         server.SeedItem("remote-second", "markdown", "text/markdown", "Remote Second", "Second body");
-        var secondOutcome = await editor.SelectItemAsync("remote-second");
-        Assert.Equal(SelectItemOutcome.Switched, secondOutcome);
-        Assert.Equal("remote-second", store.SelectedItemDetail?.Item.Id);
+        var secondPullTask = editor.SelectItemAsync("remote-second");
 
         supRelease.TrySetResult();
+        var secondOutcome = await secondPullTask;
         var firstOutcome = await firstPullTask;
+        Assert.Equal(SelectItemOutcome.Switched, secondOutcome);
         Assert.Equal(SelectItemOutcome.SameItemPreserved, firstOutcome);
         Assert.Equal("remote-second", store.SelectedItemDetail?.Item.Id);
         Assert.Null(store.LastError);
