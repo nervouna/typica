@@ -1409,3 +1409,306 @@ fn copy_share_link_uses_active_sync_endpoint_after_logout_from_previous_endpoint
             .any(|r| r.method == "POST" && r.target == "/v1/shares")
     );
 }
+
+#[test]
+fn configure_pat_endpoint_switch_resets_share_state_and_invalidates_inflight_tickets() {
+    let (_dir, mut ws) = make_workspace();
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "PAT Switch Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+
+    let item_id = note.item.id.clone();
+    let sync_seq_a = Arc::new(AtomicU64::new(0));
+    let id_a = item_id.clone();
+    let seq_a = sync_seq_a.clone();
+    let server_a = MockServer::start(move |req| {
+        let iid = id_a.clone();
+        let seq = seq_a.clone();
+        async move {
+            if req.method == "POST" && req.target == "/v1/sync/push" {
+                return mock_sync_push_applied(&req.body, &seq);
+            }
+            if req.method == "GET" && req.target == format!("/v1/shares?item_id={iid}") {
+                return MockHttpResponse::json(
+                    200,
+                    format!(
+                        r#"{{"shares":[{{"slug":"slug-a-1","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603200000,"revoked_at":null,"share_url":"/s/slug-a-1"}}]}}"#
+                    ),
+                );
+            }
+            if req.method == "POST" && req.target == "/v1/shares" {
+                return MockHttpResponse::json(
+                    201,
+                    format!(
+                        r#"{{"slug":"created-a-2","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603300000,"revoked_at":null,"share_url":"/s/created-a-2"}}"#
+                    ),
+                );
+            }
+            if req.method == "DELETE" && req.target == "/v1/shares/slug-a-1" {
+                return MockHttpResponse::json(
+                    200,
+                    r#"{"ok":true,"slug":"slug-a-1","revoked_at":1735603400000}"#,
+                );
+            }
+            MockHttpResponse::json(404, "{}")
+        }
+    });
+
+    let id_b = item_id.clone();
+    let server_b = MockServer::start(move |req| {
+        let iid = id_b.clone();
+        async move {
+            if req.method == "GET" && req.target == format!("/v1/shares?item_id={iid}") {
+                return MockHttpResponse::json(
+                    200,
+                    format!(
+                        r#"{{"shares":[{{"slug":"slug-b-1","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603500000,"revoked_at":null,"share_url":"/s/slug-b-1"}}]}}"#
+                    ),
+                );
+            }
+            MockHttpResponse::json(404, "{}")
+        }
+    });
+
+    ws.configure_pat(&server_a.base_url, "pat_a")
+        .expect("configure pat A");
+    ws.select_item(Some(&note.item.id)).expect("select note");
+    ws.open_share_sheet().expect("open share sheet");
+    let loaded_a = ws.load_shares_for_item(&note.item.id).expect("load A");
+    assert_eq!(loaded_a.len(), 1);
+    assert_eq!(loaded_a[0].slug, "slug-a-1");
+
+    let copied_a = ws.copy_share_link(&loaded_a[0]).expect("copy link A");
+    assert_eq!(copied_a, format!("{}/s/slug-a-1", server_a.base_url));
+
+    ws.share_state_mut().custom_slug = "draft-slug".to_string();
+    ws.share_state_mut().password = "draft-pw".to_string();
+    ws.share_state_mut().expiry_preset = ShareExpiryPreset::SevenDays;
+    ws.share_state_mut().allow_download = false;
+
+    let t_load_a = ws.begin_load_shares(&note.item.id).expect("begin load A");
+    let t_create_a = ws
+        .begin_create_share(
+            &note.item.id,
+            CreatePublicShareRequest::new(note.item.id.clone()),
+        )
+        .expect("begin create A");
+    let t_revoke_a = ws.begin_revoke_share("slug-a-1").expect("begin revoke A");
+    assert!(ws.share_state().is_loading);
+    assert!(ws.share_state().is_submitting);
+    assert!(ws.share_state().revoking_slugs.contains("slug-a-1"));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let client = ShareHttpClient::new();
+    let (res_load_a, res_create_a, res_revoke_a) = rt.block_on(async {
+        tokio::join!(
+            client.execute_load(&t_load_a),
+            client.execute_create(&t_create_a),
+            client.execute_revoke(&t_revoke_a),
+        )
+    });
+
+    ws.configure_pat(&server_b.base_url, "pat_b")
+        .expect("configure pat B");
+
+    assert!(!ws.layout().is_share_sheet_open);
+    assert!(ws.share_state().active_item_id.is_none());
+    assert!(ws.share_state().active_shares.is_empty());
+    assert!(!ws.share_state().is_loading);
+    assert!(!ws.share_state().is_submitting);
+    assert!(ws.share_state().revoking_slugs.is_empty());
+    assert!(ws.share_state().last_copied_share_url.is_none());
+    assert!(ws.share_state().custom_slug.is_empty());
+    assert!(ws.share_state().password.is_empty());
+    assert_eq!(ws.share_state().expiry_preset, ShareExpiryPreset::Never);
+    assert!(ws.share_state().allow_download);
+
+    assert!(!ws.finish_load_shares(t_load_a, res_load_a));
+    assert!(ws.finish_create_share(t_create_a, res_create_a).is_none());
+    assert!(!ws.finish_revoke_share(t_revoke_a, res_revoke_a));
+    assert!(ws.share_state().active_shares.is_empty());
+    assert!(ws.share_state().error_message.is_none());
+
+    let loaded_b = ws.load_shares_for_item(&note.item.id).expect("load B");
+    assert_eq!(loaded_b.len(), 1);
+    assert_eq!(loaded_b[0].slug, "slug-b-1");
+    assert_eq!(
+        ws.resolve_share_url_for_record(&loaded_b[0])
+            .expect("resolve url on B"),
+        format!("{}/s/slug-b-1", server_b.base_url)
+    );
+
+    ws.configure_pat(&format!("{}/", server_b.base_url), "pat_b_rotated")
+        .expect("rotate pat on same endpoint B");
+    assert_eq!(ws.share_state().active_shares.len(), 1);
+    assert_eq!(ws.share_state().active_shares[0].slug, "slug-b-1");
+}
+
+#[test]
+fn begin_revoke_share_and_inflight_guards_reject_endpoint_mismatch_on_sync_reconfig() {
+    let (_dir, mut ws) = make_workspace();
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "Sync Reconfig Guard Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+
+    let item_id = note.item.id.clone();
+    let sync_seq_a = Arc::new(AtomicU64::new(0));
+    let return_two_a = Arc::new(Mutex::new(false));
+    let id_a = item_id.clone();
+    let seq_a = sync_seq_a.clone();
+    let two_a = return_two_a.clone();
+    let server_a = MockServer::start(move |req| {
+        let iid = id_a.clone();
+        let seq = seq_a.clone();
+        let include_second = *two_a.lock().expect("two_a lock");
+        async move {
+            if req.method == "POST" && req.target == "/v1/sync/push" {
+                return mock_sync_push_applied(&req.body, &seq);
+            }
+            if req.method == "GET" && req.target == format!("/v1/shares?item_id={iid}") {
+                let body = if include_second {
+                    format!(
+                        r#"{{"shares":[{{"slug":"slug-a","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603200000,"revoked_at":null,"share_url":"/s/slug-a"}},{{"slug":"slug-a-extra","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603250000,"revoked_at":null,"share_url":"/s/slug-a-extra"}}]}}"#
+                    )
+                } else {
+                    format!(
+                        r#"{{"shares":[{{"slug":"slug-a","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603200000,"revoked_at":null,"share_url":"/s/slug-a"}}]}}"#
+                    )
+                };
+                return MockHttpResponse::json(200, body);
+            }
+            if req.method == "POST" && req.target == "/v1/shares" {
+                return MockHttpResponse::json(
+                    201,
+                    format!(
+                        r#"{{"slug":"created-a","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603300000,"revoked_at":null,"share_url":"/s/created-a"}}"#
+                    ),
+                );
+            }
+            if req.method == "DELETE" && req.target == "/v1/shares/slug-a" {
+                return MockHttpResponse::json(
+                    200,
+                    r#"{"ok":true,"slug":"slug-a","revoked_at":1735603400000}"#,
+                );
+            }
+            MockHttpResponse::json(404, "{}")
+        }
+    });
+
+    let id_b = item_id.clone();
+    let server_b = MockServer::start(move |req| {
+        let iid = id_b.clone();
+        async move {
+            if req.method == "GET" && req.target == format!("/v1/shares?item_id={iid}") {
+                return MockHttpResponse::json(
+                    200,
+                    format!(
+                        r#"{{"shares":[{{"slug":"slug-b","item_id":"{iid}","has_password":false,"expires_at":null,"allow_download":true,"created_at":1735603500000,"revoked_at":null,"share_url":"/s/slug-b"}}]}}"#
+                    ),
+                );
+            }
+            if req.method == "DELETE" && req.target == "/v1/shares/slug-b" {
+                return MockHttpResponse::json(
+                    200,
+                    r#"{"ok":true,"slug":"slug-b","revoked_at":1735603600000}"#,
+                );
+            }
+            MockHttpResponse::json(500, r#"{"error":"Unexpected request to B"}"#)
+        }
+    });
+
+    ws.configure_sync(&server_a.base_url, Some("sync_tok_a".to_string()))
+        .expect("configure sync A");
+    ws.load_shares_for_item(&note.item.id).expect("load A");
+    assert_eq!(ws.share_state().active_shares.len(), 1);
+    assert_eq!(ws.share_state().active_shares[0].slug, "slug-a");
+
+    ws.configure_sync(&server_b.base_url, Some("sync_tok_b".to_string()))
+        .expect("configure sync B");
+
+    let begin_err = ws.begin_revoke_share("slug-a");
+    assert!(matches!(begin_err, Err(LinuxCoreError::Conflict(_))));
+    assert!(ws.share_state().error_message.is_some());
+    assert!(ws.share_state().revoking_slugs.is_empty());
+
+    let revoke_err = ws.revoke_share("slug-a");
+    assert!(matches!(revoke_err, Err(LinuxCoreError::Conflict(_))));
+    assert!(server_b.requests().iter().all(|r| r.method != "DELETE"));
+
+    ws.configure_sync(&server_a.base_url, Some("sync_tok_a".to_string()))
+        .expect("restore sync A");
+    ws.load_shares_for_item(&note.item.id).expect("reload A");
+    *return_two_a.lock().expect("two_a lock") = true;
+
+    let inflight_load = ws.begin_load_shares(&note.item.id).expect("begin load A");
+    let inflight_create = ws
+        .begin_create_share(
+            &note.item.id,
+            CreatePublicShareRequest::new(note.item.id.clone()),
+        )
+        .expect("begin create A");
+    let inflight_revoke = ws.begin_revoke_share("slug-a").expect("begin revoke A");
+    assert!(ws.share_state().is_loading);
+    assert!(ws.share_state().is_submitting);
+    assert!(ws.share_state().revoking_slugs.contains("slug-a"));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let client = ShareHttpClient::new();
+    let (res_load, res_create, res_revoke) = rt.block_on(async {
+        tokio::join!(
+            client.execute_load(&inflight_load),
+            client.execute_create(&inflight_create),
+            client.execute_revoke(&inflight_revoke),
+        )
+    });
+
+    ws.configure_sync(&server_b.base_url, Some("sync_tok_b".to_string()))
+        .expect("switch sync B while in-flight");
+
+    assert!(!ws.finish_load_shares(inflight_load, res_load));
+    assert!(!ws.share_state().is_loading);
+    assert!(
+        ws.finish_create_share(inflight_create, res_create)
+            .is_none()
+    );
+    assert!(!ws.share_state().is_submitting);
+    assert!(!ws.finish_revoke_share(inflight_revoke, res_revoke));
+    assert!(!ws.share_state().revoking_slugs.contains("slug-a"));
+    assert_eq!(
+        ws.share_state()
+            .active_shares
+            .iter()
+            .map(|s| s.slug.as_str())
+            .collect::<Vec<_>>(),
+        vec!["slug-a"]
+    );
+
+    let loaded_b = ws.load_shares_for_item(&note.item.id).expect("load B");
+    assert_eq!(loaded_b.len(), 1);
+    assert_eq!(loaded_b[0].slug, "slug-b");
+    let revoked_b = ws.revoke_share("slug-b").expect("revoke B");
+    assert!(revoked_b.ok);
+    assert!(ws.share_state().active_shares.is_empty());
+}
