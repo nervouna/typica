@@ -17,6 +17,36 @@ function thumbR2Key(sha256: string): string {
   return `thumbs/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}.webp`;
 }
 
+const STAGED_UPLOAD_ID_REGEX = /^stg\.([0-9a-f]{32})\.(.+)$/;
+
+function multipartStagingKey(sha256: string, tokenId: string, sessionId: string): string {
+  return `blobs-staging/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}/${tokenId}/${sessionId}`;
+}
+
+function encodeStagedUploadId(sessionId: string, r2UploadId: string): string {
+  return `stg.${sessionId}.${r2UploadId}`;
+}
+
+function resolveMultipartUploadTarget(
+  sha256: string,
+  auth: AuthContext,
+  uploadId: string,
+): { staged: boolean; uploadKey: string; r2UploadId: string } {
+  const match = STAGED_UPLOAD_ID_REGEX.exec(uploadId);
+  if (match && auth.folderScope !== null) {
+    return {
+      staged: true,
+      uploadKey: multipartStagingKey(sha256, auth.tokenId, match[1]),
+      r2UploadId: match[2],
+    };
+  }
+  return {
+    staged: false,
+    uploadKey: blobR2Key(sha256),
+    r2UploadId: uploadId,
+  };
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -274,7 +304,10 @@ blobRoutes.post(
       .first<BlobRow>();
 
     const existingHead = await c.env.BLOBS.head(existing?.r2_key ?? r2Key);
-    if (existingHead && (await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
+    const hasExistingTarget = Boolean(existingHead || existing);
+    const hasAccess = hasExistingTarget ? await isBlobAccessibleForAuth(c.env.DB, auth, sha256) : false;
+
+    if (existingHead && hasAccess) {
       return c.json({
         deduplicated: true,
         exists: true,
@@ -286,7 +319,14 @@ blobRoutes.post(
       });
     }
 
-    const upload = await c.env.BLOBS.createMultipartUpload(r2Key, {
+    const useStaging = hasExistingTarget && !hasAccess;
+    const sessionId = useStaging ? crypto.randomUUID().replace(/-/g, "") : null;
+    const uploadR2Key =
+      useStaging && sessionId
+        ? multipartStagingKey(sha256, auth.tokenId, sessionId)
+        : r2Key;
+
+    const upload = await c.env.BLOBS.createMultipartUpload(uploadR2Key, {
       httpMetadata: { contentType: mime_type },
       customMetadata: {
         sha256,
@@ -295,13 +335,18 @@ blobRoutes.post(
       },
     });
 
+    const returnedUploadId =
+      useStaging && sessionId
+        ? encodeStagedUploadId(sessionId, upload.uploadId)
+        : upload.uploadId;
+
     return c.json(
       {
         deduplicated: false,
         exists: false,
-        upload_id: upload.uploadId,
-        key: upload.key,
-        r2_key: upload.key,
+        upload_id: returnedUploadId,
+        key: r2Key,
+        r2_key: r2Key,
         sha256,
       },
       201,
@@ -315,6 +360,7 @@ blobRoutes.put(
   requireScopes("items:write"),
   requireFolderAccess({ allowUnscoped: true }),
   async (c) => {
+    const auth = c.get("auth");
     const uploadId = c.req.param("uploadId").trim();
     if (!uploadId) {
       return c.json({ error: "uploadId is required" }, 400);
@@ -335,10 +381,10 @@ blobRoutes.put(
     }
 
     const payloadBuffer = await c.req.arrayBuffer();
-    const r2Key = blobR2Key(sha256);
+    const target = resolveMultipartUploadTarget(sha256, auth, uploadId);
 
     try {
-      const upload = c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId);
+      const upload = c.env.BLOBS.resumeMultipartUpload(target.uploadKey, target.r2UploadId);
       const uploadedPart = await upload.uploadPart(partNumber, payloadBuffer);
       return c.json({
         part_number: uploadedPart.partNumber,
@@ -384,56 +430,61 @@ blobRoutes.post(
     }
 
     const r2Key = blobR2Key(sha256);
+    const target = resolveMultipartUploadTarget(sha256, auth, uploadId);
     const existingBlob = await c.env.DB.prepare(
       "SELECT sha256, r2_key, mime_type, byte_size, is_encrypted, thumb_r2_key, created_at FROM blobs WHERE sha256 = ?",
     )
       .bind(sha256)
       .first<BlobRow>();
     const existingHead = await c.env.BLOBS.head(existingBlob?.r2_key ?? r2Key);
+    const hasExistingTarget = Boolean(existingHead || existingBlob);
+    const hasAccess = hasExistingTarget ? await isBlobAccessibleForAuth(c.env.DB, auth, sha256) : false;
 
-    if (existingHead || existingBlob) {
-      if (!(await isBlobAccessibleForAuth(c.env.DB, auth, sha256))) {
-        try {
-          await c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId).abort();
-        } catch {
-        }
-        return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+    if (existingHead && hasAccess) {
+      try {
+        await c.env.BLOBS.resumeMultipartUpload(target.uploadKey, target.r2UploadId).abort();
+      } catch {
       }
-      if (existingHead) {
-        if (byte_size !== undefined && existingHead.size !== byte_size) {
-          return c.json(
-            {
-              error: "Blob byte_size mismatch",
-              expected: byte_size,
-              actual: existingHead.size,
-            },
-            422,
-          );
-        }
-        try {
-          await c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId).abort();
-        } catch {
-        }
-        await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
-        return c.json({
-          sha256,
-          r2_key: existingHead.key,
-          byte_size: existingHead.size,
-          mime_type:
-            mime_type ??
-            existingBlob?.mime_type ??
-            existingHead.httpMetadata?.contentType ??
-            "application/octet-stream",
-        });
+      if (byte_size !== undefined && existingHead.size !== byte_size) {
+        return c.json(
+          {
+            error: "Blob byte_size mismatch",
+            expected: byte_size,
+            actual: existingHead.size,
+          },
+          422,
+        );
       }
+      await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
+      return c.json({
+        sha256,
+        r2_key: existingHead.key,
+        byte_size: existingHead.size,
+        mime_type:
+          mime_type ??
+          existingBlob?.mime_type ??
+          existingHead.httpMetadata?.contentType ??
+          "application/octet-stream",
+      });
     }
+
+    if (hasExistingTarget && !hasAccess && !target.staged) {
+      try {
+        await c.env.BLOBS.resumeMultipartUpload(r2Key, target.r2UploadId).abort();
+      } catch {
+      }
+      return c.json({ error: "Multipart upload not found" }, 404);
+    }
+
+    const useStaging = target.staged;
+    const uploadKey = target.uploadKey;
 
     const sortedParts = [...parts]
       .sort((a, b) => a.part_number - b.part_number)
       .map((part) => ({ partNumber: part.part_number, etag: part.etag }));
 
     try {
-      const upload = c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId);
+      const upload = c.env.BLOBS.resumeMultipartUpload(uploadKey, target.r2UploadId);
       await upload.complete(sortedParts);
     } catch (error) {
       const message = errorMessage(error);
@@ -443,91 +494,125 @@ blobRoutes.post(
       return c.json({ error: "Failed to complete multipart upload", message }, 400);
     }
 
-    const r2Head = await c.env.BLOBS.head(r2Key);
-    if (!r2Head) {
-      return c.json({ error: "Uploaded blob object not found in R2" }, 404);
+    let shouldDeleteUploadKey = useStaging;
+    try {
+      const r2Head = await c.env.BLOBS.head(uploadKey);
+      if (!r2Head) {
+        return c.json({ error: "Uploaded blob object not found in R2" }, 404);
+      }
+
+      if (r2Head.customMetadata?.sha256 && r2Head.customMetadata.sha256 !== sha256) {
+        shouldDeleteUploadKey = true;
+        return c.json({ error: "SHA-256 mismatch" }, 422);
+      }
+
+      if (
+        auth.folderScope !== null &&
+        r2Head.customMetadata?.uploader_token_id &&
+        r2Head.customMetadata.uploader_token_id !== auth.tokenId
+      ) {
+        shouldDeleteUploadKey = true;
+        return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
+      }
+
+      const metaExpectedSizeRaw = r2Head.customMetadata?.expected_byte_size;
+      const metaExpectedSize =
+        metaExpectedSizeRaw !== undefined ? Number(metaExpectedSizeRaw) : undefined;
+
+      if (byte_size !== undefined && r2Head.size !== byte_size) {
+        shouldDeleteUploadKey = true;
+        return c.json(
+          {
+            error: "Blob byte_size mismatch",
+            expected: byte_size,
+            actual: r2Head.size,
+          },
+          422,
+        );
+      }
+
+      if (
+        metaExpectedSize !== undefined &&
+        Number.isSafeInteger(metaExpectedSize) &&
+        r2Head.size !== metaExpectedSize
+      ) {
+        shouldDeleteUploadKey = true;
+        return c.json(
+          {
+            error: "Blob byte_size mismatch",
+            expected: metaExpectedSize,
+            actual: r2Head.size,
+          },
+          422,
+        );
+      }
+
+      const completedObj = await c.env.BLOBS.get(uploadKey);
+      if (!completedObj) {
+        return c.json({ error: "Uploaded blob object not found in R2" }, 404);
+      }
+
+      const digestStream = new crypto.DigestStream("SHA-256");
+      await completedObj.body.pipeTo(digestStream);
+      const actualSha256 = bytesToHex(new Uint8Array(await digestStream.digest));
+      if (actualSha256 !== sha256) {
+        shouldDeleteUploadKey = true;
+        return c.json(
+          {
+            error: "SHA-256 mismatch",
+            expected: sha256,
+            actual: actualSha256,
+          },
+          422,
+        );
+      }
+
+      if (existingHead && r2Head.size !== existingHead.size) {
+        shouldDeleteUploadKey = true;
+        return c.json(
+          {
+            error: "Blob byte_size mismatch",
+            expected: existingHead.size,
+            actual: r2Head.size,
+          },
+          422,
+        );
+      }
+
+      const resolvedMimeType =
+        mime_type ??
+        existingBlob?.mime_type ??
+        existingHead?.httpMetadata?.contentType ??
+        r2Head.httpMetadata?.contentType ??
+        "application/octet-stream";
+
+      if (useStaging && !existingHead) {
+        const stagedObj = await c.env.BLOBS.get(uploadKey);
+        if (!stagedObj) {
+          return c.json({ error: "Uploaded blob object not found in R2" }, 404);
+        }
+        await c.env.BLOBS.put(r2Key, stagedObj.body, {
+          httpMetadata: { contentType: resolvedMimeType },
+          customMetadata: { sha256 },
+        });
+      }
+
+      await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
+
+      return c.json({
+        sha256,
+        r2_key: existingHead?.key ?? r2Key,
+        byte_size: existingHead?.size ?? r2Head.size,
+        mime_type: resolvedMimeType,
+      });
+    } finally {
+      if (shouldDeleteUploadKey) {
+        try {
+          await c.env.BLOBS.delete(uploadKey);
+        } catch {
+        }
+      }
     }
-
-    if (r2Head.customMetadata?.sha256 && r2Head.customMetadata.sha256 !== sha256) {
-      await c.env.BLOBS.delete(r2Key);
-      return c.json({ error: "SHA-256 mismatch" }, 422);
-    }
-
-    if (
-      auth.folderScope !== null &&
-      r2Head.customMetadata?.uploader_token_id &&
-      r2Head.customMetadata.uploader_token_id !== auth.tokenId
-    ) {
-      await c.env.BLOBS.delete(r2Key);
-      return c.json({ error: "Forbidden", message: "Blob access denied" }, 403);
-    }
-
-    const metaExpectedSizeRaw = r2Head.customMetadata?.expected_byte_size;
-    const metaExpectedSize =
-      metaExpectedSizeRaw !== undefined ? Number(metaExpectedSizeRaw) : undefined;
-
-    if (byte_size !== undefined && r2Head.size !== byte_size) {
-      await c.env.BLOBS.delete(r2Key);
-      return c.json(
-        {
-          error: "Blob byte_size mismatch",
-          expected: byte_size,
-          actual: r2Head.size,
-        },
-        422,
-      );
-    }
-
-    if (
-      metaExpectedSize !== undefined &&
-      Number.isSafeInteger(metaExpectedSize) &&
-      r2Head.size !== metaExpectedSize
-    ) {
-      await c.env.BLOBS.delete(r2Key);
-      return c.json(
-        {
-          error: "Blob byte_size mismatch",
-          expected: metaExpectedSize,
-          actual: r2Head.size,
-        },
-        422,
-      );
-    }
-
-    const completedObj = await c.env.BLOBS.get(r2Key);
-    if (!completedObj) {
-      return c.json({ error: "Uploaded blob object not found in R2" }, 404);
-    }
-
-    const digestStream = new crypto.DigestStream("SHA-256");
-    await completedObj.body.pipeTo(digestStream);
-    const actualSha256 = bytesToHex(new Uint8Array(await digestStream.digest));
-    if (actualSha256 !== sha256) {
-      await c.env.BLOBS.delete(r2Key);
-      return c.json(
-        {
-          error: "SHA-256 mismatch",
-          expected: sha256,
-          actual: actualSha256,
-        },
-        422,
-      );
-    }
-
-    await grantBlobAccess(c.env.DB, sha256, auth.tokenId);
-
-    const resolvedMimeType =
-      mime_type ??
-      existingBlob?.mime_type ??
-      r2Head.httpMetadata?.contentType ??
-      "application/octet-stream";
-
-    return c.json({
-      sha256,
-      r2_key: r2Key,
-      byte_size: r2Head.size,
-      mime_type: resolvedMimeType,
-    });
   },
 );
 
@@ -537,6 +622,7 @@ blobRoutes.delete(
   requireScopes("items:write"),
   requireFolderAccess({ allowUnscoped: true }),
   async (c) => {
+    const auth = c.get("auth");
     const uploadId = c.req.param("uploadId").trim();
     if (!uploadId) {
       return c.json({ error: "uploadId is required" }, 400);
@@ -548,8 +634,9 @@ blobRoutes.delete(
     }
 
     const r2Key = blobR2Key(sha256);
+    const target = resolveMultipartUploadTarget(sha256, auth, uploadId);
     try {
-      await c.env.BLOBS.resumeMultipartUpload(r2Key, uploadId).abort();
+      await c.env.BLOBS.resumeMultipartUpload(target.uploadKey, target.r2UploadId).abort();
     } catch (error) {
       const message = errorMessage(error);
       if (isR2UploadNotFound(message)) {
