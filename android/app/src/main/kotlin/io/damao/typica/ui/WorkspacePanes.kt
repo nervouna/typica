@@ -34,11 +34,13 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -89,6 +91,7 @@ fun SidebarPane(
     onSelectTheme: (String) -> Unit,
     onOpenGraph: () -> Unit = {},
     onOpenThemeStudio: () -> Unit = {},
+    onOpenConfigSheet: () -> Unit = {},
     onOpenAuthSheet: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -227,6 +230,34 @@ fun SidebarPane(
                 text = "Theme Studio",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.fgPrimary,
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.bgSecondary)
+                .clickable(onClick = onOpenConfigSheet)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Default.Tune, contentDescription = null, tint = colors.accent)
+                Text(
+                    text = "Workspace Config & AI",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.fgPrimary,
+                )
+            }
+            Text(
+                text = if (state.aiGlobalPolicy.enabled) "AI On" else "AI Off",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = if (state.aiGlobalPolicy.enabled) colors.success else colors.warning,
             )
         }
         Row(
@@ -757,6 +788,8 @@ fun InspectorPane(
     onSelectLinkedItem: (String) -> Unit,
     onRefreshAiStatus: () -> Unit = {},
     onTriggerAiReindex: () -> Unit = {},
+    onToggleGlobalAi: (Boolean) -> Unit = {},
+    onOpenConfigSheet: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -824,6 +857,72 @@ fun InspectorPane(
                 }
             }
         } else {
+            if (!state.aiGlobalPolicy.enabled) {
+                Surface(
+                    color = colors.bgPrimary,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PauseCircle,
+                            contentDescription = null,
+                            tint = colors.warning,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "AI indexing is disabled by workspace policy (ai.global_enabled = false).",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.warning,
+                            )
+                            if (state.aiGlobalPolicyIsCachedFallback) {
+                                Text(
+                                    text = "Using cached offline workspace policy.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.fgMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Global AI Indexing",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgSecondary,
+                )
+                Switch(
+                    checked = state.aiGlobalPolicy.enabled,
+                    onCheckedChange = onToggleGlobalAi,
+                    enabled = !state.isAppLocked &&
+                        !state.isLoadingAiGlobalPolicy &&
+                        !state.isUpdatingAiGlobalPolicy,
+                )
+            }
+            (state.aiGlobalPolicyConflict ?: state.aiGlobalPolicyError)?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.error,
+                )
+            } ?: state.aiGlobalPolicyMessage?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.fgMuted,
+                )
+            }
             val statusLabel = when {
                 state.isAiStatusLoading -> "Checking status..."
                 state.aiStatusOfflineFallback -> "Offline / Unavailable"
@@ -891,11 +990,18 @@ fun InspectorPane(
                 }
                 Button(
                     onClick = onTriggerAiReindex,
-                    enabled = !state.isAiReindexing && !state.isAiStatusLoading,
+                    enabled = state.syncConfigured &&
+                        state.aiGlobalPolicy.enabled &&
+                        !state.isAiReindexing &&
+                        !state.isAiStatusLoading &&
+                        !detail.item.decryptionLocked,
                     modifier = Modifier.weight(1f),
                 ) {
                     Text(if (state.isAiReindexing) "Queuing..." else "Reindex")
                 }
+            }
+            TextButton(onClick = onOpenConfigSheet) {
+                Text("Workspace Config & AI")
             }
         }
 

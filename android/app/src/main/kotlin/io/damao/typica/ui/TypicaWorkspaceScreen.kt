@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -63,6 +64,7 @@ import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.ui.auth.DeviceLockGateScreen
 import io.damao.typica.ui.auth.TypicaAuthDialog
 import io.damao.typica.ui.settings.ThemeStudioDialog
+import io.damao.typica.ui.settings.WorkspaceConfigDialog
 import io.damao.typica.ui.share.PublicShareDialog
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.TypicaAppTheme
@@ -307,6 +309,9 @@ fun TypicaWorkspaceScreen(
                         IconButton(onClick = workspaceState::openThemeStudio) {
                             Icon(Icons.Default.Palette, contentDescription = "Theme Studio")
                         }
+                        IconButton(onClick = workspaceState::openConfigSheet) {
+                            Icon(Icons.Default.Tune, contentDescription = "Workspace Config & AI")
+                        }
                         IconButton(onClick = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) }) {
                             Icon(Icons.Default.Security, contentDescription = "Auth & Privacy Vault")
                         }
@@ -350,6 +355,7 @@ fun TypicaWorkspaceScreen(
                                 onSelectTheme = workspaceState::selectTheme,
                                 onOpenGraph = workspaceState::openGraphView,
                                 onOpenThemeStudio = workspaceState::openThemeStudio,
+                                onOpenConfigSheet = workspaceState::openConfigSheet,
                                 onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -388,6 +394,7 @@ fun TypicaWorkspaceScreen(
                                     onSelectTheme = workspaceState::selectTheme,
                                     onOpenGraph = workspaceState::openGraphView,
                                     onOpenThemeStudio = workspaceState::openThemeStudio,
+                                    onOpenConfigSheet = workspaceState::openConfigSheet,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                     modifier = Modifier.weight(0.35f),
                                 )
@@ -429,6 +436,7 @@ fun TypicaWorkspaceScreen(
                                     onSelectTheme = workspaceState::selectTheme,
                                     onOpenGraph = workspaceState::openGraphView,
                                     onOpenThemeStudio = workspaceState::openThemeStudio,
+                                    onOpenConfigSheet = workspaceState::openConfigSheet,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                     modifier = Modifier.width(240.dp),
                                 )
@@ -455,8 +463,15 @@ fun TypicaWorkspaceScreen(
                                 InspectorPane(
                                     state = state,
                                     onSelectLinkedItem = workspaceState::selectItem,
-                                    onRefreshAiStatus = workspaceState::refreshAiIndexStatus,
+                                    onRefreshAiStatus = {
+                                        workspaceState.refreshAiGlobalPolicy()
+                                        workspaceState.refreshAiIndexStatus()
+                                    },
                                     onTriggerAiReindex = workspaceState::triggerAiReindex,
+                                    onToggleGlobalAi = { enabled ->
+                                        workspaceState.setAiGlobalEnabled(enabled)
+                                    },
+                                    onOpenConfigSheet = workspaceState::openConfigSheet,
                                     modifier = Modifier.width(260.dp),
                                 )
                             }
@@ -480,6 +495,13 @@ fun TypicaWorkspaceScreen(
             ThemeStudioDialog(
                 workspaceState = workspaceState,
                 onDismiss = workspaceState::closeThemeStudio,
+            )
+        }
+
+        if (state.isConfigSheetVisible) {
+            WorkspaceConfigDialog(
+                workspaceState = workspaceState,
+                onDismiss = workspaceState::closeConfigSheet,
             )
         }
 
