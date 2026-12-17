@@ -1963,4 +1963,133 @@ interface TypicaWorkspace {
             "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_trigger_ai_reindex\""
         ));
     }
+
+    #[test]
+    fn generates_m15_config_and_ai_global_policy_bindings_from_udl() {
+        let udl = r#"
+namespace typica_ffi {};
+
+[Error]
+enum FfiError {
+    "InvalidInput",
+    "Sync",
+    "Auth",
+    "NotFound",
+    "Conflict",
+};
+
+dictionary FfiConfigEntry {
+    string key;
+    string value_json;
+    u64 revision;
+    i64 updated_at;
+};
+
+dictionary FfiAiGlobalPolicy {
+    string key;
+    boolean enabled;
+    boolean configured;
+    u64? revision;
+    i64? updated_at;
+};
+
+interface TypicaWorkspace {
+    [Throws=FfiError]
+    FfiConfigEntry? get_cached_config(string key);
+    [Throws=FfiError]
+    sequence<FfiConfigEntry> list_cached_configs(string? prefix);
+    [Throws=FfiError]
+    FfiAiGlobalPolicy get_cached_ai_global_enabled();
+    [Throws=FfiError]
+    FfiAiGlobalPolicy set_local_ai_global_enabled(boolean enabled, u64? base_revision);
+    [Throws=FfiError]
+    FfiConfigEntry? get_remote_config(string key);
+    [Throws=FfiError]
+    FfiConfigEntry put_remote_config(string key, string value_json, u64? base_revision);
+    [Throws=FfiError]
+    FfiAiGlobalPolicy get_ai_global_enabled();
+    [Throws=FfiError]
+    FfiAiGlobalPolicy set_ai_global_enabled(boolean enabled, u64? base_revision);
+};
+"#;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let crate_dir = std::env::temp_dir().join(format!("typica_cs_bindgen_m15_{nanos}"));
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"typica_ffi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let udl_path = src_dir.join("typica_ffi.udl");
+        fs::write(&udl_path, udl).unwrap();
+        let utf8_path = Utf8PathBuf::from_path_buf(udl_path).unwrap();
+
+        let loader = BindgenLoader::new(BindgenPaths::default(), GlobalConfig::default());
+        let metadata = loader.load_metadata(&utf8_path).unwrap();
+        let initial_root = loader
+            .load_pipeline_initial_root(&utf8_path, metadata)
+            .unwrap();
+        let root = general::pipeline("cs").execute(initial_root).unwrap();
+        let _ = fs::remove_dir_all(&crate_dir);
+
+        let cs = generate_cs(&root, Some("typica_ffi"));
+        assert!(cs.contains("public sealed class Conflict : FfiException"));
+        assert!(cs.contains(
+            "public sealed record FfiConfigEntry(string Key, string ValueJson, ulong Revision, long UpdatedAt);"
+        ));
+        assert!(cs.contains(
+            "public sealed record FfiAiGlobalPolicy(string Key, bool Enabled, bool Configured, ulong? Revision, long? UpdatedAt);"
+        ));
+        assert!(cs.contains("public FfiConfigEntry? GetCachedConfig(string key)"));
+        assert!(
+            cs.contains("public IReadOnlyList<FfiConfigEntry> ListCachedConfigs(string? prefix)")
+        );
+        assert!(cs.contains("public FfiAiGlobalPolicy GetCachedAiGlobalEnabled()"));
+        assert!(cs.contains(
+            "public FfiAiGlobalPolicy SetLocalAiGlobalEnabled(bool enabled, ulong? baseRevision)"
+        ));
+        assert!(cs.contains("public FfiConfigEntry? GetRemoteConfig(string key)"));
+        assert!(cs.contains(
+            "public FfiConfigEntry PutRemoteConfig(string key, string valueJson, ulong? baseRevision)"
+        ));
+        assert!(cs.contains("public FfiAiGlobalPolicy GetAiGlobalEnabled()"));
+        assert!(cs.contains(
+            "public FfiAiGlobalPolicy SetAiGlobalEnabled(bool enabled, ulong? baseRevision)"
+        ));
+        assert!(cs.contains("internal static class FfiConverterOptionalString"));
+        assert!(cs.contains("internal static class FfiConverterOptionalUInt64"));
+        assert!(cs.contains("internal static class FfiConverterOptionalInt64"));
+        assert!(cs.contains("internal static class FfiConverterOptionalTypeFfiConfigEntry"));
+        assert!(cs.contains("internal static class FfiConverterSequenceTypeFfiConfigEntry"));
+        assert!(cs.contains("internal static class FfiConverterTypeFfiConfigEntry"));
+        assert!(cs.contains("internal static class FfiConverterTypeFfiAiGlobalPolicy"));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_get_cached_config\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_list_cached_configs\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_get_cached_ai_global_enabled\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_set_local_ai_global_enabled\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_get_remote_config\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_put_remote_config\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_get_ai_global_enabled\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_set_ai_global_enabled\""
+        ));
+    }
 }

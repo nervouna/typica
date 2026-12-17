@@ -54,6 +54,8 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
     public sealed record RecordedAiCall(string Method, string ItemId);
 
+    public sealed record RecordedConfigCall(string Method, string Key);
+
     private sealed class MultipartSession
     {
         public required string UploadId { get; init; }
@@ -85,13 +87,18 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private readonly List<RecordedAiCall> _recordedAiCalls = [];
     private readonly Dictionary<string, (string Status, bool AiEnabled, string? PolicyReason, long Revision, long UpdatedAt)> _aiStatuses = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (bool Queued, string Status, string? Reason)> _aiReindexOverrides = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string ValueJson, long Revision, long UpdatedAt)> _configs = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _folderScopedTokens = new(StringComparer.Ordinal);
+    private readonly List<RecordedConfigCall> _recordedConfigCalls = [];
     private string? _remoteSearchModeUsedOverride;
     private bool _remoteSearchDegraded;
-    private int _aiReindexDelayMs;
+    private long _configClock = 1700000000000L;
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _syncDeltaGate;
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _graphGate;
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiStatusGate;
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiReindexGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _configGetGate;
+    private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _configPutGate;
     private long _latestSeq;
     private bool _disposed;
 
@@ -185,11 +192,51 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         }
     }
 
-    public void SetAiReindexDelayMs(int delayMs)
+    public void AddFolderScopedToken(string token)
     {
         lock (_syncGate)
         {
-            _aiReindexDelayMs = Math.Max(0, delayMs);
+            _folderScopedTokens.Add(token);
+        }
+    }
+
+    public void SetConfigEntry(string key, string valueJson, long revision = 1, long updatedAt = 1700000000000L)
+    {
+        lock (_syncGate)
+        {
+            _configs[key] = (valueJson, revision, updatedAt);
+        }
+    }
+
+    public void RemoveConfigEntry(string key)
+    {
+        lock (_syncGate)
+        {
+            _configs.Remove(key);
+        }
+    }
+
+    public void SetConfigGetGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _configGetGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public void SetConfigPutGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
+    {
+        lock (_syncGate)
+        {
+            _configPutGate = arrival is not null && release is not null ? (arrival, release) : null;
+        }
+    }
+
+    public IReadOnlyList<RecordedConfigCall> RecordedConfigRequests()
+    {
+        lock (_syncGate)
+        {
+            return _recordedConfigCalls.ToList();
         }
     }
 
@@ -934,15 +981,168 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             return;
         }
 
+        if (path.StartsWith("/v1/config/", StringComparison.Ordinal))
+        {
+            var key = Uri.UnescapeDataString(path["/v1/config/".Length..]).Trim();
+            if (string.IsNullOrEmpty(key) || key.Length > 128)
+            {
+                await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Invalid config key\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            if (IsFolderScopedToken(headers))
+            {
+                await WriteJsonResponseAsync(
+                    stream,
+                    403,
+                    "{\"error\":\"Forbidden\",\"message\":\"Folder-scoped tokens cannot access global config\"}",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            (TaskCompletionSource Arrival, TaskCompletionSource Release)? configGate;
+            lock (_syncGate)
+            {
+                _recordedConfigCalls.Add(new RecordedConfigCall(method, key));
+                if (method == "GET")
+                {
+                    configGate = _configGetGate;
+                    _configGetGate = null;
+                }
+                else if (method == "PUT")
+                {
+                    configGate = _configPutGate;
+                    _configPutGate = null;
+                }
+                else
+                {
+                    configGate = null;
+                }
+            }
+            if (configGate is { } cg)
+            {
+                cg.Arrival.TrySetResult();
+                await cg.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+
+            if (method == "GET")
+            {
+                string? foundJson = null;
+                lock (_syncGate)
+                {
+                    if (_configs.TryGetValue(key, out var entry))
+                    {
+                        using var valDoc = JsonDocument.Parse(entry.ValueJson);
+                        foundJson = JsonSerializer.Serialize(new
+                        {
+                            key,
+                            value = valDoc.RootElement.Clone(),
+                            revision = entry.Revision,
+                            updated_at = entry.UpdatedAt
+                        });
+                    }
+                }
+                if (foundJson is null)
+                {
+                    await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Config entry not found\"}", ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteJsonResponseAsync(stream, 200, foundJson, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "PUT")
+            {
+                JsonElement valueEl;
+                ulong? baseRevision = null;
+                try
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (!doc.RootElement.TryGetProperty("value", out var rawVal))
+                    {
+                        await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Config value is required\"}", ct).ConfigureAwait(false);
+                        return;
+                    }
+                    valueEl = rawVal.Clone();
+                    if (doc.RootElement.TryGetProperty("base_revision", out var baseRevEl)
+                        && baseRevEl.ValueKind == JsonValueKind.Number
+                        && baseRevEl.TryGetUInt64(out var parsedRev))
+                    {
+                        baseRevision = parsedRev;
+                    }
+                }
+                catch (JsonException)
+                {
+                    await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Invalid JSON body\"}", ct).ConfigureAwait(false);
+                    return;
+                }
+
+                var normalizedValueJson = JsonSerializer.Serialize(valueEl);
+                int statusCode;
+                string respJson;
+                lock (_syncGate)
+                {
+                    _configClock++;
+                    var updatedAt = _configClock;
+                    if (!_configs.TryGetValue(key, out var existing))
+                    {
+                        if (baseRevision.HasValue)
+                        {
+                            statusCode = 409;
+                            respJson = JsonSerializer.Serialize(new
+                            {
+                                error = "Config entry not found for base_revision",
+                                base_revision = baseRevision.Value
+                            });
+                        }
+                        else
+                        {
+                            _configs[key] = (normalizedValueJson, 1L, updatedAt);
+                            statusCode = 200;
+                            respJson = JsonSerializer.Serialize(new
+                            {
+                                key,
+                                value = valueEl,
+                                revision = 1L,
+                                updated_at = updatedAt
+                            });
+                        }
+                    }
+                    else if (baseRevision.HasValue && (ulong)existing.Revision != baseRevision.Value)
+                    {
+                        statusCode = 409;
+                        respJson = JsonSerializer.Serialize(new
+                        {
+                            error = "Config revision conflict",
+                            current_revision = existing.Revision,
+                            base_revision = baseRevision.Value
+                        });
+                    }
+                    else
+                    {
+                        var nextRev = existing.Revision + 1L;
+                        _configs[key] = (normalizedValueJson, nextRev, updatedAt);
+                        statusCode = 200;
+                        respJson = JsonSerializer.Serialize(new
+                        {
+                            key,
+                            value = valueEl,
+                            revision = nextRev,
+                            updated_at = updatedAt
+                        });
+                    }
+                }
+                await WriteJsonResponseAsync(stream, statusCode, respJson, ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
         if (path.StartsWith("/v1/ai/reindex/", StringComparison.Ordinal))
         {
             var itemId = Uri.UnescapeDataString(path["/v1/ai/reindex/".Length..]);
-            int delayMs;
             (TaskCompletionSource Arrival, TaskCompletionSource Release)? aiGate;
             lock (_syncGate)
             {
                 _recordedAiCalls.Add(new RecordedAiCall(method, itemId));
-                delayMs = method == "POST" ? _aiReindexDelayMs : 0;
                 if (method == "GET")
                 {
                     aiGate = _aiStatusGate;
@@ -963,10 +1163,6 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 g.Arrival.TrySetResult();
                 await g.Release.Task.WaitAsync(ct).ConfigureAwait(false);
             }
-            if (delayMs > 0)
-            {
-                await Task.Delay(delayMs, ct).ConfigureAwait(false);
-            }
 
             if (method == "GET")
             {
@@ -975,24 +1171,26 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 {
                     if (_aiStatuses.TryGetValue(itemId, out var st))
                     {
+                        var globalDisabled = IsGlobalAiDisabledLocked();
                         statusJson = JsonSerializer.Serialize(new
                         {
                             item_id = itemId,
                             ai_index_status = st.Status,
-                            ai_enabled = st.AiEnabled,
-                            policy_reason = st.PolicyReason,
+                            ai_enabled = globalDisabled ? false : st.AiEnabled,
+                            policy_reason = globalDisabled ? "global_disabled" : st.PolicyReason,
                             revision = st.Revision,
                             updated_at = st.UpdatedAt
                         });
                     }
                     else
                     {
+                        var globalDisabled = IsGlobalAiDisabledLocked();
                         statusJson = JsonSerializer.Serialize(new
                         {
                             item_id = itemId,
-                            ai_index_status = "pending",
-                            ai_enabled = true,
-                            policy_reason = (string?)null,
+                            ai_index_status = globalDisabled ? "disabled" : "pending",
+                            ai_enabled = !globalDisabled,
+                            policy_reason = globalDisabled ? "global_disabled" : (string?)null,
                             revision = 1L,
                             updated_at = 1700000000000L
                         });
@@ -1004,17 +1202,31 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
             if (method == "POST")
             {
+                int reindexStatus = 202;
                 string reindexJson;
                 lock (_syncGate)
                 {
                     if (_aiReindexOverrides.TryGetValue(itemId, out var ov))
                     {
+                        reindexStatus = ov.Queued ? 202 : 200;
                         reindexJson = JsonSerializer.Serialize(new
                         {
                             item_id = itemId,
                             queued = ov.Queued,
                             ai_index_status = ov.Status,
                             reason = ov.Reason
+                        });
+                    }
+                    else if (IsGlobalAiDisabledLocked())
+                    {
+                        reindexStatus = 200;
+                        _aiStatuses[itemId] = ("disabled", false, "global_disabled", 1, 1700000000001L);
+                        reindexJson = JsonSerializer.Serialize(new
+                        {
+                            item_id = itemId,
+                            queued = false,
+                            ai_index_status = "disabled",
+                            reason = "global_disabled"
                         });
                     }
                     else
@@ -1029,7 +1241,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                         });
                     }
                 }
-                await WriteJsonResponseAsync(stream, 202, reindexJson, ct).ConfigureAwait(false);
+                await WriteJsonResponseAsync(stream, reindexStatus, reindexJson, ct).ConfigureAwait(false);
                 return;
             }
         }
@@ -1055,7 +1267,52 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         {
             return false;
         }
-        return string.Equals(auth, $"Bearer {_expectedToken}", StringComparison.Ordinal);
+        if (string.Equals(auth, $"Bearer {_expectedToken}", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        lock (_syncGate)
+        {
+            return _folderScopedTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal));
+        }
+    }
+
+    private bool IsFolderScopedToken(Dictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue("authorization", out var auth))
+        {
+            return false;
+        }
+        lock (_syncGate)
+        {
+            return _folderScopedTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal));
+        }
+    }
+
+    private bool IsGlobalAiDisabledLocked()
+    {
+        if (!_configs.TryGetValue("ai.global_enabled", out var cfg))
+        {
+            return false;
+        }
+        try
+        {
+            using var doc = JsonDocument.Parse(cfg.ValueJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.False)
+            {
+                return true;
+            }
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("enabled", out var en)
+                && en.ValueKind == JsonValueKind.False)
+            {
+                return true;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        return false;
     }
 
     private static async Task<(string Method, string Target, Dictionary<string, string> Headers, byte[] Body)?> ReadHttpRequestAsync(
@@ -1209,7 +1466,9 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             202 => "Accepted",
             400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
+            409 => "Conflict",
             422 => "Unprocessable Entity",
             _ => "Error"
         };

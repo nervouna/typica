@@ -268,6 +268,30 @@
                         <TextBlock x:Name="InspectorBacklinksText" Text="Backlinks: 0" />
                         <TextBlock x:Name="InspectorOutboxText" Text="Outbox pending: 0" />
                         <TextBlock
+                            Text="WORKSPACE AI"
+                            Margin="0,8,0,0"
+                            FontSize="11"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ToggleSwitch
+                            x:Name="GlobalAiIndexingToggle"
+                            Header="Global AI Indexing (ai.global_enabled)"
+                            OnContent="Enabled"
+                            OffContent="Disabled"
+                            Toggled="OnGlobalAiIndexingToggled" />
+                        <TextBlock
+                            x:Name="GlobalAiPolicyStatusText"
+                            FontSize="12"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
+                        <TextBlock
+                            x:Name="GlobalAiPolicyErrorText"
+                            FontSize="12"
+                            Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
+                        <TextBlock
                             Text="AI INDEX"
                             Margin="0,8,0,0"
                             FontSize="11"
@@ -276,6 +300,12 @@
                         <TextBlock
                             x:Name="InspectorAiVaultBlockedText"
                             Text="AI indexing is disabled for Privacy Vault (e2ee_v1) items."
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
+                        <TextBlock
+                            x:Name="InspectorAiGlobalDisabledText"
+                            Text="AI indexing is disabled by workspace policy (ai.global_enabled = false)."
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                             TextWrapping="Wrap"
                             Visibility="Collapsed" />
                         <TextBlock x:Name="InspectorAiStatusText" Text="Status: --" TextWrapping="Wrap" />

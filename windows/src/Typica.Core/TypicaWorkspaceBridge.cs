@@ -457,6 +457,85 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return _workspace.SetConfig(key, valueJson, baseRevision);
     }
 
+    public FfiConfigEntry? GetCachedConfig(string key)
+    {
+        ThrowIfDisposed();
+        return _workspace.GetCachedConfig(key);
+    }
+
+    public IReadOnlyList<FfiConfigEntry> ListCachedConfigs(string? prefix = null)
+    {
+        ThrowIfDisposed();
+        return _workspace.ListCachedConfigs(prefix);
+    }
+
+    public FfiAiGlobalPolicy GetCachedAiGlobalEnabled()
+    {
+        ThrowIfDisposed();
+        return _workspace.GetCachedAiGlobalEnabled();
+    }
+
+    public FfiAiGlobalPolicy SetLocalAiGlobalEnabled(bool enabled, ulong? baseRevision = null)
+    {
+        ThrowIfDisposed();
+        return _workspace.SetLocalAiGlobalEnabled(enabled, baseRevision);
+    }
+
+    public FfiConfigEntry? GetRemoteConfig(string key)
+    {
+        ThrowIfDisposed();
+        return _workspace.GetRemoteConfig(key);
+    }
+
+    public Task<FfiConfigEntry?> GetRemoteConfigAsync(string key, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => GetRemoteConfig(key), cancellationToken);
+    }
+
+    public FfiConfigEntry PutRemoteConfig(string key, string valueJson, ulong? baseRevision = null)
+    {
+        ThrowIfDisposed();
+        return _workspace.PutRemoteConfig(key, valueJson, baseRevision);
+    }
+
+    public Task<FfiConfigEntry> PutRemoteConfigAsync(
+        string key,
+        string valueJson,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => PutRemoteConfig(key, valueJson, baseRevision), cancellationToken);
+    }
+
+    public FfiAiGlobalPolicy GetAiGlobalEnabled()
+    {
+        ThrowIfDisposed();
+        return _workspace.GetAiGlobalEnabled();
+    }
+
+    public Task<FfiAiGlobalPolicy> GetAiGlobalEnabledAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(GetAiGlobalEnabled, cancellationToken);
+    }
+
+    public FfiAiGlobalPolicy SetAiGlobalEnabled(bool enabled, ulong? baseRevision = null)
+    {
+        ThrowIfDisposed();
+        return _workspace.SetAiGlobalEnabled(enabled, baseRevision);
+    }
+
+    public Task<FfiAiGlobalPolicy> SetAiGlobalEnabledAsync(
+        bool enabled,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() => SetAiGlobalEnabled(enabled, baseRevision), cancellationToken);
+    }
+
     public void SetLastOpenItemId(string? itemId)
     {
         ThrowIfDisposed();

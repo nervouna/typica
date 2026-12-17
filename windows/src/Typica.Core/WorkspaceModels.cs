@@ -51,6 +51,14 @@ public sealed record ConflictNotice(
     DateTimeOffset DetectedAt
 );
 
+public sealed record ConfigConflictNotice(
+    string Key,
+    ulong? LocalBaseRevision,
+    ulong? ServerRevision,
+    string Message,
+    DateTimeOffset DetectedAt
+);
+
 public sealed record PaletteCommandEntry(
     string Id,
     string Title,
