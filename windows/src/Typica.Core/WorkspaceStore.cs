@@ -659,10 +659,19 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         return PerformSearchAsync(SearchQuery, mode, cancellationToken);
     }
 
-    public async Task PerformSearchAsync(
+    public Task PerformSearchAsync(
         string query,
         WorkspaceSearchMode? mode = null,
         CancellationToken cancellationToken = default)
+    {
+        return PerformSearchCoreAsync(query, mode, clearLastError: true, cancellationToken);
+    }
+
+    private async Task PerformSearchCoreAsync(
+        string query,
+        WorkspaceSearchMode? mode,
+        bool clearLastError,
+        CancellationToken cancellationToken)
     {
         if (_disposed || IsVaultLockedScreenActive)
         {
@@ -713,7 +722,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     SearchIsDegradedFallback = false;
                     SearchUsedModeLabel = "local_fts";
                     SearchNotice = null;
-                    LastError = null;
+                    if (clearLastError)
+                    {
+                        LastError = null;
+                    }
                     ReplaceCollection(SearchHits, localHits);
                     OnPropertyChanged(nameof(SearchHits));
                 }
@@ -745,7 +757,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     targetKind,
                     targetFolder,
                     "Privacy Vault folder selected — showing Local FTS5 results.",
-                    gen);
+                    gen,
+                    clearLastError);
                 return;
             }
 
@@ -756,7 +769,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     targetKind,
                     targetFolder,
                     "Sync not configured — showing Local FTS5 results.",
-                    gen);
+                    gen,
+                    clearLastError);
                 return;
             }
 
@@ -796,7 +810,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     ? $"Semantic index unavailable on server — showing {remoteResult.ModeUsed} results."
                     : null;
                 IsSearching = false;
-                LastError = null;
+                if (clearLastError)
+                {
+                    LastError = null;
+                }
                 OnPropertyChanged(nameof(SearchHits));
             }
             catch (OperationCanceledException)
@@ -822,7 +839,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     targetKind,
                     targetFolder,
                     $"Remote {effectiveMode.ToString().ToLowerInvariant()} search unavailable — showing Local FTS5 results.",
-                    gen);
+                    gen,
+                    clearLastError);
             }
         }
         finally
@@ -2425,6 +2443,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             }
 
             ReloadMetadataAndItems();
+            ReloadCachedAiGlobalPolicyFromStorageRefresh();
             if (SelectedItemDetail is not null && !HasUnsavedChanges)
             {
                 var refreshed = _bridge.GetItem(SelectedItemDetail.Item.Id);
@@ -2750,7 +2769,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             return;
         }
 
-        _ = PerformSearchAsync(SearchQuery, _searchMode);
+        _ = PerformSearchCoreAsync(SearchQuery, _searchMode, clearLastError: false, CancellationToken.None);
     }
 
     private void CancelSearchInFlight()
@@ -2764,7 +2783,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         FfiItemKind? kind,
         string? folderId,
         string notice,
-        ulong generation)
+        ulong generation,
+        bool clearLastError = true)
     {
         try
         {
@@ -2784,7 +2804,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             SearchUsedModeLabel = "local_fts";
             SearchNotice = notice;
             IsSearching = false;
-            LastError = null;
+            if (clearLastError)
+            {
+                LastError = null;
+            }
             OnPropertyChanged(nameof(SearchHits));
         }
         catch (Exception ex)
@@ -2909,6 +2932,32 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         try
         {
             AiGlobalPolicy = _bridge.GetCachedAiGlobalEnabled();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ReloadCachedAiGlobalPolicyFromStorageRefresh()
+    {
+        if (_disposed || IsVaultLockedScreenActive || IsUpdatingAiGlobalPolicy)
+        {
+            return;
+        }
+        try
+        {
+            var previous = _aiGlobalPolicy;
+            var cached = _bridge.GetCachedAiGlobalEnabled();
+            if (!Equals(previous, cached))
+            {
+                _aiPolicyMutationEpoch++;
+                AiGlobalPolicy = cached;
+                AiGlobalPolicyConflict = null;
+                AiGlobalPolicyError = null;
+                AiGlobalPolicyMessage = cached.Configured && cached.Revision is { } rev
+                    ? $"Synced policy (rev {rev})."
+                    : null;
+            }
         }
         catch
         {

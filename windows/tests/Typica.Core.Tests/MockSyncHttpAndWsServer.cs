@@ -20,6 +20,13 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         long Revision,
         long Seq);
 
+    public sealed record SeededConfigDelta(
+        string Key,
+        string ValueJson,
+        long Revision,
+        long UpdatedAt,
+        long Seq);
+
     public sealed record MockGraphNode(
         string Id,
         string Title,
@@ -88,6 +95,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private readonly Dictionary<string, (string Status, bool AiEnabled, string? PolicyReason, long Revision, long UpdatedAt)> _aiStatuses = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (bool Queued, string Status, string? Reason)> _aiReindexOverrides = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (string ValueJson, long Revision, long UpdatedAt)> _configs = new(StringComparer.Ordinal);
+    private readonly List<SeededConfigDelta> _configDeltas = [];
     private readonly HashSet<string> _folderScopedTokens = new(StringComparer.Ordinal);
     private readonly List<RecordedConfigCall> _recordedConfigCalls = [];
     private string? _remoteSearchModeUsedOverride;
@@ -216,6 +224,23 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         }
     }
 
+    public SeededConfigDelta SeedConfigDelta(
+        string key,
+        string valueJson,
+        long revision = 1,
+        long updatedAt = 1700000000000L)
+    {
+        SeededConfigDelta delta;
+        lock (_syncGate)
+        {
+            _latestSeq++;
+            _configs[key] = (valueJson, revision, updatedAt);
+            delta = new SeededConfigDelta(key, valueJson, revision, updatedAt, _latestSeq);
+            _configDeltas.Add(delta);
+        }
+        return delta;
+    }
+
     public void SetConfigGetGate(TaskCompletionSource? arrival, TaskCompletionSource? release)
     {
         lock (_syncGate)
@@ -340,6 +365,18 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             seq = item.Seq,
             entity_type = "item",
             entity_id = item.Id,
+            op = "upsert"
+        });
+        BroadcastWebSocketText(json);
+    }
+
+    public void BroadcastConfigEvent(SeededConfigDelta delta)
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            seq = delta.Seq,
+            entity_type = "config",
+            entity_id = delta.Key,
             op = "upsert"
         });
         BroadcastWebSocketText(json);
@@ -492,6 +529,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             }
             List<object> entries;
             List<object> items;
+            List<object> configs;
             long latestSeq;
             lock (_syncGate)
             {
@@ -500,8 +538,12 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                     .Where(i => i.Seq > sinceSeq)
                     .OrderBy(i => i.Seq)
                     .ToList();
+                var deltaConfigs = _configDeltas
+                    .Where(c => c.Seq > sinceSeq)
+                    .OrderBy(c => c.Seq)
+                    .ToList();
                 entries = deltaItems
-                    .Select(i => (object)new
+                    .Select(i => (Seq: i.Seq, Entry: (object)new
                     {
                         seq = i.Seq,
                         entity_type = "item",
@@ -509,7 +551,18 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                         op = "upsert",
                         payload = (object?)null,
                         created_at = 1700000000000L + i.Seq
-                    })
+                    }))
+                    .Concat(deltaConfigs.Select(c => (Seq: c.Seq, Entry: (object)new
+                    {
+                        seq = c.Seq,
+                        entity_type = "config",
+                        entity_id = c.Key,
+                        op = "upsert",
+                        payload = (object?)null,
+                        created_at = c.UpdatedAt
+                    })))
+                    .OrderBy(x => x.Seq)
+                    .Select(x => x.Entry)
                     .ToList();
                 items = deltaItems
                     .Select(i => (object)new
@@ -540,6 +593,21 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                         outgoing_links = Array.Empty<object>()
                     })
                     .ToList();
+                configs = deltaConfigs
+                    .GroupBy(c => c.Key, StringComparer.Ordinal)
+                    .Select(g => g.Last())
+                    .Select(c =>
+                    {
+                        using var valDoc = JsonDocument.Parse(c.ValueJson);
+                        return (object)new
+                        {
+                            key = c.Key,
+                            value = valDoc.RootElement.Clone(),
+                            revision = c.Revision,
+                            updated_at = c.UpdatedAt
+                        };
+                    })
+                    .ToList();
             }
             var json = JsonSerializer.Serialize(new
             {
@@ -552,7 +620,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                     items,
                     folders = Array.Empty<object>(),
                     tags = Array.Empty<object>(),
-                    config = Array.Empty<object>()
+                    config = configs
                 }
             });
             await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
