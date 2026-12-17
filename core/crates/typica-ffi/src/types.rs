@@ -376,6 +376,16 @@ pub struct FfiSyncReport {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWatchReport {
+    pub events_received: u64,
+    pub pulls_run: u64,
+    pub pushes_run: u64,
+    pub reconnects: u64,
+    pub last_synced_seq: u64,
+    pub stop_reason: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiVaultSetupResult {
     pub vault_kdf_salt: String,
     pub vault_key_check: String,

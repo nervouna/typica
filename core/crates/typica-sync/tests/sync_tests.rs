@@ -27,9 +27,9 @@ use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
     ByteRange, ContentRange, DeltaPullConfig, OutboxPushConfig, PushOutcomeKind, SyncClientConfig,
     SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent,
-    SyncWsMessage, WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page,
-    apply_delta_page_with_vmk, pull_delta_all, pull_delta_once, push_outbox_all, push_outbox_once,
-    sha256_hex,
+    SyncWsMessage, UploadThumbnailResponse, WatchOptions, WatchStopReason, WsListenerConfig,
+    apply_delta_page, apply_delta_page_with_vmk, pull_delta_all, pull_delta_once, push_outbox_all,
+    push_outbox_once, sha256_hex,
 };
 
 struct PrefixedStream {
@@ -123,6 +123,7 @@ struct MockState {
     tags: HashMap<String, Tag>,
     configs: HashMap<String, ConfigEntry>,
     blobs: HashMap<String, (Vec<u8>, String)>,
+    thumbs: HashMap<String, (Vec<u8>, String, String)>,
     staged_r2: HashMap<String, (Vec<u8>, String)>,
     multipart_uploads: HashMap<String, MockMultipartUpload>,
     aborted_multipart_uploads: Vec<String>,
@@ -156,6 +157,7 @@ impl MockState {
             tags: HashMap::new(),
             configs: HashMap::new(),
             blobs: HashMap::new(),
+            thumbs: HashMap::new(),
             staged_r2: HashMap::new(),
             multipart_uploads: HashMap::new(),
             aborted_multipart_uploads: Vec::new(),
@@ -494,9 +496,19 @@ fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) ->
             handle_multipart_abort(&mut guard, path, &req.query)
         }
         ("POST", "/v1/blobs/commit") => handle_blob_commit(&mut guard, &req.body),
+        ("PUT", path) if path.starts_with("/v1/blobs/thumb/") => {
+            let sha = path.trim_start_matches("/v1/blobs/thumb/");
+            handle_thumb_put(&mut guard, sha, &req.headers, &req.body)
+        }
         ("PUT", path) if path.starts_with("/v1/blobs/upload/") => {
             let sha = path.trim_start_matches("/v1/blobs/upload/");
             handle_blob_upload(&mut guard, sha, &req.headers, &req.body)
+        }
+        ("GET", path) if path.starts_with("/v1/blobs/") && path.ends_with("/thumb") => {
+            let sha = path
+                .trim_start_matches("/v1/blobs/")
+                .trim_end_matches("/thumb");
+            handle_thumb_get(&guard, sha)
         }
         ("GET", path) if path.starts_with("/v1/blobs/") => {
             let sha = path.trim_start_matches("/v1/blobs/");
@@ -1546,6 +1558,55 @@ fn handle_blob_commit(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
             "deduplicated": dedup
         }),
     )
+}
+
+fn handle_thumb_put(
+    state: &mut MockState,
+    sha: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> MockHttpResponse {
+    if !BlobMeta::is_valid_sha256(sha) {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid sha256" }));
+    }
+    if body.is_empty() {
+        return MockHttpResponse::json(
+            400,
+            &json!({ "error": "Thumbnail payload must not be empty" }),
+        );
+    }
+    let mime = headers
+        .get("content-type")
+        .cloned()
+        .unwrap_or_else(|| "image/webp".to_owned());
+    let r2_key = format!("thumbs/{}/{}/{sha}.webp", &sha[0..2], &sha[2..4]);
+    let etag = format!("\"thumb-{}\"", sha256_hex(body));
+    let existed = state.thumbs.contains_key(sha);
+    state
+        .thumbs
+        .insert(sha.to_owned(), (body.to_vec(), mime.clone(), etag.clone()));
+    MockHttpResponse::json(
+        if existed { 200 } else { 201 },
+        &json!({
+            "sha256": sha,
+            "thumb_r2_key": r2_key,
+            "byte_size": body.len(),
+            "mime_type": mime,
+            "etag": etag
+        }),
+    )
+}
+
+fn handle_thumb_get(state: &MockState, sha: &str) -> MockHttpResponse {
+    if !BlobMeta::is_valid_sha256(sha) {
+        return MockHttpResponse::json(400, &json!({ "error": "Invalid sha256" }));
+    }
+    let Some((bytes, mime, etag)) = state.thumbs.get(sha) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Thumbnail not found" }));
+    };
+    let mut resp = MockHttpResponse::bytes(200, mime, bytes.clone());
+    resp.headers.push(("ETag".to_owned(), etag.clone()));
+    resp
 }
 
 fn handle_blob_get(state: &MockState, sha: &str, range_header: Option<&str>) -> MockHttpResponse {
@@ -5588,6 +5649,94 @@ async fn watch_uploads_externally_queued_blob_before_pushing_item() {
     let watch_report = watch_handle.await.unwrap().unwrap();
     assert_eq!(watch_report.stop_reason, WatchStopReason::Shutdown);
     assert_eq!(watch_report.pushed_acked, 1);
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn blob_thumbnail_upload_and_fetch_handles_201_200_and_404() {
+    let server = MockServer::start("test-token").await;
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    let parent_sha = sha256_hex(b"parent-image-bytes");
+
+    let missing = client.fetch_blob_thumbnail(&parent_sha).await.unwrap();
+    assert!(missing.is_none());
+
+    let thumb_v1 = b"fake-webp-thumb-v1";
+    let created: UploadThumbnailResponse = client
+        .upload_blob_thumbnail(&parent_sha, thumb_v1, "image/webp")
+        .await
+        .unwrap();
+    let expected_key = format!(
+        "thumbs/{}/{}/{parent_sha}.webp",
+        &parent_sha[0..2],
+        &parent_sha[2..4]
+    );
+    assert_eq!(created.sha256, parent_sha);
+    assert_eq!(created.thumb_r2_key, expected_key);
+    assert_eq!(created.byte_size, thumb_v1.len() as u64);
+    assert_eq!(created.mime_type, "image/webp");
+    assert!(created.etag.is_some());
+
+    let fetched_v1 = client
+        .fetch_blob_thumbnail(&parent_sha)
+        .await
+        .unwrap()
+        .expect("thumbnail should exist after 201 upload");
+    assert_eq!(fetched_v1.sha256, parent_sha);
+    assert_eq!(fetched_v1.bytes, thumb_v1);
+    assert_eq!(fetched_v1.content_type, "image/webp");
+    assert!(fetched_v1.etag.is_some());
+
+    let thumb_v2 = b"updated-png-thumb-v2-payload";
+    let updated = client
+        .upload_blob_thumbnail(&parent_sha, thumb_v2, "image/png")
+        .await
+        .unwrap();
+    assert_eq!(updated.sha256, parent_sha);
+    assert_eq!(updated.byte_size, thumb_v2.len() as u64);
+    assert_eq!(updated.mime_type, "image/png");
+
+    let fetched_v2 = client
+        .fetch_blob_thumbnail(&parent_sha)
+        .await
+        .unwrap()
+        .expect("thumbnail should exist after 200 overwrite");
+    assert_eq!(fetched_v2.bytes, thumb_v2);
+    assert_eq!(fetched_v2.content_type, "image/png");
+
+    assert!(
+        client
+            .upload_blob_thumbnail("bad-sha", thumb_v1, "image/webp")
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .upload_blob_thumbnail(&parent_sha, b"", "image/webp")
+            .await
+            .is_err()
+    );
+    assert!(client.fetch_blob_thumbnail("bad-sha").await.is_err());
+
+    let unauth_client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("wrong-token"),
+    )
+    .unwrap();
+    assert!(matches!(
+        unauth_client.fetch_blob_thumbnail(&parent_sha).await,
+        Err(SyncError::Unauthorized { status: 401, .. })
+    ));
+    assert!(matches!(
+        unauth_client
+            .upload_blob_thumbnail(&parent_sha, thumb_v1, "image/webp")
+            .await,
+        Err(SyncError::Unauthorized { status: 401, .. })
+    ));
 
     server.shutdown();
 }
