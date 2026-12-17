@@ -324,6 +324,11 @@ impl LinuxBlobService {
                 "thumbnail payload must not be empty".to_string(),
             ));
         }
+        if self.storage.is_blob_encrypted(sha256)? {
+            return Err(LinuxCoreError::InvalidInput(
+                "cannot upload unencrypted thumbnail for encrypted (e2ee_v1) blob".to_string(),
+            ));
+        }
         let uploaded = self
             .client
             .upload_blob_thumbnail(sha256, bytes, mime_type)
