@@ -17,44 +17,34 @@ function thumbR2Key(sha256: string): string {
   return `thumbs/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}.webp`;
 }
 
-function multipartStagingKey(sha256: string, tokenId: string): string {
-  return `blobs-staging/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}/${tokenId}`;
+const STAGED_UPLOAD_ID_REGEX = /^stg\.([0-9a-f]{32})\.(.+)$/;
+
+function multipartStagingKey(sha256: string, tokenId: string, sessionId: string): string {
+  return `blobs-staging/${sha256.slice(0, 2)}/${sha256.slice(2, 4)}/${sha256}/${tokenId}/${sessionId}`;
 }
 
-function multipartCandidateKeys(sha256: string, auth: AuthContext): string[] {
-  const r2Key = blobR2Key(sha256);
-  return auth.folderScope !== null ? [r2Key, multipartStagingKey(sha256, auth.tokenId)] : [r2Key];
+function encodeStagedUploadId(sessionId: string, r2UploadId: string): string {
+  return `stg.${sessionId}.${r2UploadId}`;
 }
 
-async function abortMultipartOnCandidates(
-  bucket: R2Bucket,
-  keys: string[],
+function resolveMultipartUploadTarget(
+  sha256: string,
+  auth: AuthContext,
   uploadId: string,
-): Promise<void> {
-  let lastError: unknown;
-  for (const key of keys) {
-    try {
-      await bucket.resumeMultipartUpload(key, uploadId).abort();
-      return;
-    } catch (error) {
-      if (!isR2UploadNotFound(errorMessage(error))) {
-        throw error;
-      }
-      lastError = error;
-    }
+): { staged: boolean; uploadKey: string; r2UploadId: string } {
+  const match = STAGED_UPLOAD_ID_REGEX.exec(uploadId);
+  if (match && auth.folderScope !== null) {
+    return {
+      staged: true,
+      uploadKey: multipartStagingKey(sha256, auth.tokenId, match[1]),
+      r2UploadId: match[2],
+    };
   }
-  throw lastError ?? new Error("NoSuchUpload");
-}
-
-async function tryAbortMultipartOnCandidates(
-  bucket: R2Bucket,
-  keys: string[],
-  uploadId: string,
-): Promise<void> {
-  try {
-    await abortMultipartOnCandidates(bucket, keys, uploadId);
-  } catch {
-  }
+  return {
+    staged: false,
+    uploadKey: blobR2Key(sha256),
+    r2UploadId: uploadId,
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -329,8 +319,12 @@ blobRoutes.post(
       });
     }
 
+    const useStaging = hasExistingTarget && !hasAccess;
+    const sessionId = useStaging ? crypto.randomUUID().replace(/-/g, "") : null;
     const uploadR2Key =
-      hasExistingTarget && !hasAccess ? multipartStagingKey(sha256, auth.tokenId) : r2Key;
+      useStaging && sessionId
+        ? multipartStagingKey(sha256, auth.tokenId, sessionId)
+        : r2Key;
 
     const upload = await c.env.BLOBS.createMultipartUpload(uploadR2Key, {
       httpMetadata: { contentType: mime_type },
@@ -341,11 +335,16 @@ blobRoutes.post(
       },
     });
 
+    const returnedUploadId =
+      useStaging && sessionId
+        ? encodeStagedUploadId(sessionId, upload.uploadId)
+        : upload.uploadId;
+
     return c.json(
       {
         deduplicated: false,
         exists: false,
-        upload_id: upload.uploadId,
+        upload_id: returnedUploadId,
         key: r2Key,
         r2_key: r2Key,
         sha256,
@@ -382,30 +381,22 @@ blobRoutes.put(
     }
 
     const payloadBuffer = await c.req.arrayBuffer();
-    const candidateKeys = multipartCandidateKeys(sha256, auth);
-    let lastNotFoundError: unknown;
+    const target = resolveMultipartUploadTarget(sha256, auth, uploadId);
 
-    for (const key of candidateKeys) {
-      try {
-        const upload = c.env.BLOBS.resumeMultipartUpload(key, uploadId);
-        const uploadedPart = await upload.uploadPart(partNumber, payloadBuffer);
-        return c.json({
-          part_number: uploadedPart.partNumber,
-          etag: uploadedPart.etag,
-        });
-      } catch (error) {
-        const message = errorMessage(error);
-        if (!isR2UploadNotFound(message)) {
-          return c.json({ error: "Failed to upload multipart part", message }, 400);
-        }
-        lastNotFoundError = error;
+    try {
+      const upload = c.env.BLOBS.resumeMultipartUpload(target.uploadKey, target.r2UploadId);
+      const uploadedPart = await upload.uploadPart(partNumber, payloadBuffer);
+      return c.json({
+        part_number: uploadedPart.partNumber,
+        etag: uploadedPart.etag,
+      });
+    } catch (error) {
+      const message = errorMessage(error);
+      if (isR2UploadNotFound(message)) {
+        return c.json({ error: "Multipart upload not found", message }, 404);
       }
+      return c.json({ error: "Failed to upload multipart part", message }, 400);
     }
-
-    return c.json(
-      { error: "Multipart upload not found", message: errorMessage(lastNotFoundError) },
-      404,
-    );
   },
 );
 
@@ -439,7 +430,7 @@ blobRoutes.post(
     }
 
     const r2Key = blobR2Key(sha256);
-    const stagingKey = multipartStagingKey(sha256, auth.tokenId);
+    const target = resolveMultipartUploadTarget(sha256, auth, uploadId);
     const existingBlob = await c.env.DB.prepare(
       "SELECT sha256, r2_key, mime_type, byte_size, is_encrypted, thumb_r2_key, created_at FROM blobs WHERE sha256 = ?",
     )
@@ -450,11 +441,10 @@ blobRoutes.post(
     const hasAccess = hasExistingTarget ? await isBlobAccessibleForAuth(c.env.DB, auth, sha256) : false;
 
     if (existingHead && hasAccess) {
-      await tryAbortMultipartOnCandidates(
-        c.env.BLOBS,
-        multipartCandidateKeys(sha256, auth),
-        uploadId,
-      );
+      try {
+        await c.env.BLOBS.resumeMultipartUpload(target.uploadKey, target.r2UploadId).abort();
+      } catch {
+      }
       if (byte_size !== undefined && existingHead.size !== byte_size) {
         return c.json(
           {
@@ -478,22 +468,27 @@ blobRoutes.post(
       });
     }
 
-    const useStaging = hasExistingTarget && !hasAccess;
-    const uploadKey = useStaging ? stagingKey : r2Key;
+    if (hasExistingTarget && !hasAccess && !target.staged) {
+      try {
+        await c.env.BLOBS.resumeMultipartUpload(r2Key, target.r2UploadId).abort();
+      } catch {
+      }
+      return c.json({ error: "Multipart upload not found" }, 404);
+    }
+
+    const useStaging = target.staged;
+    const uploadKey = target.uploadKey;
 
     const sortedParts = [...parts]
       .sort((a, b) => a.part_number - b.part_number)
       .map((part) => ({ partNumber: part.part_number, etag: part.etag }));
 
     try {
-      const upload = c.env.BLOBS.resumeMultipartUpload(uploadKey, uploadId);
+      const upload = c.env.BLOBS.resumeMultipartUpload(uploadKey, target.r2UploadId);
       await upload.complete(sortedParts);
     } catch (error) {
       const message = errorMessage(error);
       if (isR2UploadNotFound(message)) {
-        if (useStaging) {
-          await tryAbortMultipartOnCandidates(c.env.BLOBS, [r2Key], uploadId);
-        }
         return c.json({ error: "Multipart upload not found", message }, 404);
       }
       return c.json({ error: "Failed to complete multipart upload", message }, 400);
@@ -639,12 +634,9 @@ blobRoutes.delete(
     }
 
     const r2Key = blobR2Key(sha256);
+    const target = resolveMultipartUploadTarget(sha256, auth, uploadId);
     try {
-      await abortMultipartOnCandidates(
-        c.env.BLOBS,
-        multipartCandidateKeys(sha256, auth),
-        uploadId,
-      );
+      await c.env.BLOBS.resumeMultipartUpload(target.uploadKey, target.r2UploadId).abort();
     } catch (error) {
       const message = errorMessage(error);
       if (isR2UploadNotFound(message)) {
