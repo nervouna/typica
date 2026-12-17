@@ -10,6 +10,9 @@ import io.damao.typica.data.GraphSource
 import io.damao.typica.data.SearchMode
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.data.WorkspaceSearchResult
+import io.damao.typica.data.defaultAiGlobalPolicy
+import io.damao.typica.data.unwrapFfiErrorMessage
+import io.damao.typica.share.EndpointValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -26,11 +29,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uniffi.typica_ffi.FfiAiGlobalPolicy
 import uniffi.typica_ffi.FfiAiIndexStatusResult
 import uniffi.typica_ffi.FfiAiReindexResult
 import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
+import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
+import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiFolder
 import uniffi.typica_ffi.FfiGraphSnapshot
 import uniffi.typica_ffi.FfiItem
@@ -119,6 +125,22 @@ data class WorkspaceUiState(
     val aiExcludedByVault: Boolean = false,
     val aiStatusOfflineFallback: Boolean = false,
     val aiStatusMessage: String? = null,
+    val aiGlobalPolicy: FfiAiGlobalPolicy = defaultAiGlobalPolicy(),
+    val aiGlobalPolicyIsCachedFallback: Boolean = false,
+    val isLoadingAiGlobalPolicy: Boolean = false,
+    val isUpdatingAiGlobalPolicy: Boolean = false,
+    val aiGlobalPolicyMessage: String? = null,
+    val aiGlobalPolicyError: String? = null,
+    val aiGlobalPolicyConflict: String? = null,
+    val cachedConfigs: List<FfiConfigEntry> = emptyList(),
+    val inspectedConfigEntry: FfiConfigEntry? = null,
+    val inspectedConfigIsCachedFallback: Boolean = false,
+    val isLoadingConfig: Boolean = false,
+    val isSavingConfig: Boolean = false,
+    val configStatusMessage: String? = null,
+    val configError: String? = null,
+    val configConflict: String? = null,
+    val isConfigSheetVisible: Boolean = false,
     val activeTheme: FfiResolvedTheme? = null,
     val themePresets: List<FfiResolvedTheme> = emptyList(),
     val customThemes: List<FfiResolvedTheme> = emptyList(),
@@ -158,6 +180,10 @@ class TypicaWorkspaceState(
     private val repository: TypicaRepository,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val watchExecutor: (suspend (ULong?, ULong?, Boolean) -> FfiWatchReport)? = null,
+    private val aiGlobalPolicyFetchExecutor: (suspend () -> FfiAiGlobalPolicy)? = null,
+    private val aiGlobalPolicyUpdateExecutor: (suspend (Boolean, ULong?) -> FfiAiGlobalPolicy)? = null,
+    private val remoteConfigFetchExecutor: (suspend (String) -> FfiConfigEntry?)? = null,
+    private val remoteConfigPutExecutor: (suspend (String, String, ULong?) -> FfiConfigEntry)? = null,
 ) : AutoCloseable {
 
     private val _uiState = MutableStateFlow(WorkspaceUiState())
@@ -172,15 +198,29 @@ class TypicaWorkspaceState(
     private val activeItemResolutionJob = AtomicReference<Job?>(null)
     private val activeAiStatusJob = AtomicReference<Job?>(null)
     private val activeAiReindexJob = AtomicReference<Job?>(null)
+    private val activeAiGlobalPolicyReadJob = AtomicReference<Job?>(null)
+    private val activeAiGlobalPolicyWriteJob = AtomicReference<Job?>(null)
+    private val activeConfigReadJob = AtomicReference<Job?>(null)
+    private val activeConfigWriteJob = AtomicReference<Job?>(null)
     private val searchGeneration = AtomicLong(0L)
     private val graphGeneration = AtomicLong(0L)
     private val itemSelectionGeneration = AtomicLong(0L)
     private val aiStatusGeneration = AtomicLong(0L)
     private val aiReindexGeneration = AtomicLong(0L)
+    private val aiGlobalPolicyReadGeneration = AtomicLong(0L)
+    private val aiGlobalPolicyWriteGeneration = AtomicLong(0L)
+    private val aiGlobalPolicyWriteStateVersion = AtomicLong(0L)
+    private val configReadGeneration = AtomicLong(0L)
+    private val configWriteGeneration = AtomicLong(0L)
+    private val configWriteStateVersion = AtomicLong(0L)
+    private val syncEndpointEpoch = AtomicLong(0L)
+    private val appLockEpoch = AtomicLong(0L)
     private val watchCycleMutex = Mutex()
     private val syncExecutionLock = Any()
     private val editorDraftLock = Any()
     private val detailSyncCounter = AtomicLong(0L)
+    private var configuredSyncEndpointKey: String? = null
+    private var lastConfiguredSyncEndpointKey: String? = null
     private var hasAuthenticatedPinGateThisSession: Boolean = false
     private var lockedSnapshot: FfiColdStartSnapshot? = null
     private var pendingUnsavedDraftBeforeLock: EditorDraftState? = null
@@ -225,8 +265,11 @@ class TypicaWorkspaceState(
             val lockoutRemaining = repository.pinLockoutRemainingSeconds()
 
             if (shouldLock) {
+                appLockEpoch.incrementAndGet()
+                repository.invalidateInFlightConfigOperations()
                 cancelRemoteItemResolution()
                 cancelAiOperations()
+                cancelConfigAndAiPolicyOperations(resetPolicyToDefault = true)
                 lockedSnapshot = snap
                 val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
                 _uiState.update { current ->
@@ -267,6 +310,22 @@ class TypicaWorkspaceState(
                         aiExcludedByVault = false,
                         aiStatusOfflineFallback = false,
                         aiStatusMessage = null,
+                        aiGlobalPolicy = defaultAiGlobalPolicy(),
+                        aiGlobalPolicyIsCachedFallback = false,
+                        isLoadingAiGlobalPolicy = false,
+                        isUpdatingAiGlobalPolicy = false,
+                        aiGlobalPolicyMessage = null,
+                        aiGlobalPolicyError = null,
+                        aiGlobalPolicyConflict = null,
+                        cachedConfigs = emptyList(),
+                        inspectedConfigEntry = null,
+                        inspectedConfigIsCachedFallback = false,
+                        isLoadingConfig = false,
+                        isSavingConfig = false,
+                        configStatusMessage = null,
+                        configError = null,
+                        configConflict = null,
+                        isConfigSheetVisible = false,
                         activeTheme = resolvedActiveTheme,
                         themePresets = presets,
                         customThemes = customThemes,
@@ -295,6 +354,8 @@ class TypicaWorkspaceState(
             lockedSnapshot = null
             val lastDetail = snap.lastOpenItem
             val initialDraft = draftFromDetail(lastDetail)
+            val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
+            val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
             _uiState.update { current ->
                 val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
                     CompactRoute.EDITOR
@@ -313,6 +374,9 @@ class TypicaWorkspaceState(
                     selectedItemId = snap.lastOpenItemId,
                     selectedItemDetail = lastDetail,
                     editorDraft = initialDraft,
+                    aiGlobalPolicy = cachedPolicy,
+                    aiGlobalPolicyIsCachedFallback = false,
+                    cachedConfigs = cachedConfigs,
                     activeTheme = resolvedActiveTheme,
                     themePresets = presets,
                     customThemes = customThemes,
@@ -2307,6 +2371,405 @@ class TypicaWorkspaceState(
         _uiState.update { it.copy(isShareSheetVisible = false) }
     }
 
+    fun openConfigSheet() {
+        if (_uiState.value.isAppLocked) {
+            return
+        }
+        _uiState.update { it.copy(isConfigSheetVisible = true, isCommandPaletteVisible = false) }
+    }
+
+    fun closeConfigSheet() {
+        _uiState.update { it.copy(isConfigSheetVisible = false) }
+    }
+
+    fun clearAiGlobalPolicyError() {
+        _uiState.update {
+            it.copy(
+                aiGlobalPolicyError = null,
+                aiGlobalPolicyConflict = null,
+            )
+        }
+    }
+
+    fun clearConfigError() {
+        _uiState.update {
+            it.copy(
+                configError = null,
+                configConflict = null,
+            )
+        }
+    }
+
+    fun getCachedConfig(key: String): FfiConfigEntry? {
+        check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+        return repository.getCachedConfig(key)
+    }
+
+    fun listCachedConfigs(prefix: String? = null): List<FfiConfigEntry> {
+        check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+        val entries = repository.listCachedConfigs(prefix)
+        if (prefix == null && !isClosed.get() && !_uiState.value.isAppLocked) {
+            _uiState.update { it.copy(cachedConfigs = entries) }
+        }
+        return entries
+    }
+
+    fun getCachedAiGlobalEnabled(): FfiAiGlobalPolicy {
+        check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+        val policy = repository.getCachedAiGlobalEnabled()
+        val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+        if (!isClosed.get() && !_uiState.value.isAppLocked) {
+            _uiState.update {
+                it.copy(
+                    aiGlobalPolicy = policy,
+                    aiGlobalPolicyIsCachedFallback = policy.configured,
+                    cachedConfigs = entries,
+                )
+            }
+        }
+        return policy
+    }
+
+    fun setLocalAiGlobalEnabled(
+        enabled: Boolean,
+        baseRevision: ULong? = null,
+    ): FfiAiGlobalPolicy {
+        check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+        if (baseRevision == 0uL) {
+            val err = IllegalArgumentException("Base revision must be at least 1.")
+            _uiState.update { it.copy(aiGlobalPolicyError = err.message) }
+            throw err
+        }
+        activeAiGlobalPolicyWriteJob.getAndSet(null)?.cancel()
+        aiGlobalPolicyWriteGeneration.incrementAndGet()
+        aiGlobalPolicyWriteStateVersion.incrementAndGet()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val repoEndpointGen = repository.currentConfigEndpointGeneration()
+        val repoMutationEpoch = repository.currentConfigMutationEpoch()
+        _uiState.update {
+            it.copy(
+                isUpdatingAiGlobalPolicy = false,
+                aiGlobalPolicyConflict = null,
+                aiGlobalPolicyError = null,
+                aiGlobalPolicyMessage = null,
+            )
+        }
+        return try {
+            val policy = repository.setLocalAiGlobalEnabled(
+                enabled = enabled,
+                baseRevision = baseRevision,
+                expectedEndpointGeneration = repoEndpointGen,
+                expectedMutationEpoch = repoMutationEpoch,
+            )
+            if (!isClosed.get() && !_uiState.value.isAppLocked && syncEndpointEpoch.get() == endpointEpoch && appLockEpoch.get() == lockEpoch) {
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+                val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+                _uiState.update {
+                    it.copy(
+                        aiGlobalPolicy = policy,
+                        aiGlobalPolicyIsCachedFallback = true,
+                        aiGlobalPolicyConflict = null,
+                        aiGlobalPolicyError = null,
+                        aiGlobalPolicyMessage = "Saved AI policy locally (pending sync).",
+                        cachedConfigs = entries,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+            }
+            policy
+        } catch (err: FfiException.Conflict) {
+            val msg = unwrapFfiErrorMessage(err)
+            if (!isClosed.get() && !_uiState.value.isAppLocked && syncEndpointEpoch.get() == endpointEpoch && appLockEpoch.get() == lockEpoch) {
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        aiGlobalPolicyConflict = msg,
+                        aiGlobalPolicyError = msg,
+                    )
+                }
+            }
+            throw err
+        } catch (err: Throwable) {
+            val msg = unwrapFfiErrorMessage(err)
+            if (!isClosed.get() && !_uiState.value.isAppLocked && syncEndpointEpoch.get() == endpointEpoch && appLockEpoch.get() == lockEpoch) {
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                _uiState.update { it.copy(aiGlobalPolicyError = msg) }
+            }
+            throw err
+        }
+    }
+
+    fun refreshAiGlobalPolicy(): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        val prep = prepareAiGlobalPolicyRead() ?: return null
+        if (!prep.syncConfigured) {
+            loadCachedAiPolicyFallback(
+                notice = "Sync not configured — using cached AI policy.",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+            return null
+        }
+        val job = stateScope.launch {
+            executeGetAiGlobalEnabled(prep)
+        }
+        job.invokeOnCompletion {
+            activeAiGlobalPolicyReadJob.compareAndSet(job, null)
+            if (aiGlobalPolicyReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingAiGlobalPolicy = false) }
+            }
+        }
+        if (!activeAiGlobalPolicyReadJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || aiGlobalPolicyReadGeneration.get() != prep.readGen) {
+            activeAiGlobalPolicyReadJob.compareAndSet(job, null)
+            if (aiGlobalPolicyReadGeneration.get() != prep.readGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun getAiGlobalEnabledNow(): FfiAiGlobalPolicy {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return defaultAiGlobalPolicy()
+        }
+        val prep = prepareAiGlobalPolicyRead() ?: return defaultAiGlobalPolicy()
+        if (!prep.syncConfigured) {
+            return loadCachedAiPolicyFallback(
+                notice = "Sync not configured — using cached AI policy.",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+        }
+        return try {
+            executeGetAiGlobalEnabled(prep)
+        } finally {
+            if (aiGlobalPolicyReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingAiGlobalPolicy = false) }
+            }
+        }
+    }
+
+    fun setAiGlobalEnabled(
+        enabled: Boolean,
+        baseRevision: ULong? = null,
+    ): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(aiGlobalPolicyError = "Base revision must be at least 1.") }
+            return null
+        }
+        val prep = prepareAiGlobalPolicyWrite(baseRevision) ?: return null
+        val job = stateScope.launch {
+            executeSetAiGlobalEnabled(enabled, prep)
+        }
+        job.invokeOnCompletion {
+            activeAiGlobalPolicyWriteJob.compareAndSet(job, null)
+            if (aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isUpdatingAiGlobalPolicy = false) }
+            }
+        }
+        if (!activeAiGlobalPolicyWriteJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || aiGlobalPolicyWriteGeneration.get() != prep.writeGen) {
+            activeAiGlobalPolicyWriteJob.compareAndSet(job, null)
+            if (aiGlobalPolicyWriteGeneration.get() != prep.writeGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun setAiGlobalEnabledNow(
+        enabled: Boolean,
+        baseRevision: ULong? = null,
+    ): FfiAiGlobalPolicy? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(aiGlobalPolicyError = "Base revision must be at least 1.") }
+            return null
+        }
+        val prep = prepareAiGlobalPolicyWrite(baseRevision) ?: return null
+        return try {
+            executeSetAiGlobalEnabled(enabled, prep)
+        } finally {
+            if (aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isUpdatingAiGlobalPolicy = false) }
+            }
+        }
+    }
+
+    fun refreshRemoteConfig(key: String): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        val prep = prepareConfigRead(key) ?: return null
+        if (!prep.syncConfigured) {
+            loadCachedConfigFallback(
+                key = prep.trimmedKey,
+                noticePrefix = "Sync not configured",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+            return null
+        }
+        val job = stateScope.launch {
+            executeGetRemoteConfig(prep)
+        }
+        job.invokeOnCompletion {
+            activeConfigReadJob.compareAndSet(job, null)
+            if (configReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingConfig = false) }
+            }
+        }
+        if (!activeConfigReadJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || configReadGeneration.get() != prep.readGen) {
+            activeConfigReadJob.compareAndSet(job, null)
+            if (configReadGeneration.get() != prep.readGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun getRemoteConfigNow(key: String): FfiConfigEntry? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        val prep = prepareConfigRead(key) ?: return null
+        if (!prep.syncConfigured) {
+            return loadCachedConfigFallback(
+                key = prep.trimmedKey,
+                noticePrefix = "Sync not configured",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+        }
+        return try {
+            executeGetRemoteConfig(prep)
+        } finally {
+            if (configReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingConfig = false) }
+            }
+        }
+    }
+
+    fun saveRemoteConfig(
+        key: String,
+        valueJson: String,
+        baseRevision: ULong? = null,
+    ): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(configError = "Base revision must be at least 1.") }
+            return null
+        }
+        val prep = prepareConfigWrite(key, baseRevision) ?: return null
+        if (!prep.syncConfigured) {
+            _uiState.update {
+                it.copy(
+                    isSavingConfig = false,
+                    configError = "Sync not configured — connect to a server to update remote config.",
+                )
+            }
+            return null
+        }
+        val job = stateScope.launch {
+            executePutRemoteConfig(valueJson, prep)
+        }
+        job.invokeOnCompletion {
+            activeConfigWriteJob.compareAndSet(job, null)
+            if (configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingConfig = false) }
+            }
+        }
+        if (!activeConfigWriteJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || configWriteGeneration.get() != prep.writeGen) {
+            activeConfigWriteJob.compareAndSet(job, null)
+            if (configWriteGeneration.get() != prep.writeGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun putRemoteConfigNow(
+        key: String,
+        valueJson: String,
+        baseRevision: ULong? = null,
+    ): FfiConfigEntry? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(configError = "Base revision must be at least 1.") }
+            return null
+        }
+        val prep = prepareConfigWrite(key, baseRevision) ?: return null
+        if (!prep.syncConfigured) {
+            _uiState.update {
+                it.copy(
+                    isSavingConfig = false,
+                    configError = "Sync not configured — connect to a server to update remote config.",
+                )
+            }
+            return null
+        }
+        return try {
+            executePutRemoteConfig(valueJson, prep)
+        } finally {
+            if (configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingConfig = false) }
+            }
+        }
+    }
+
     fun filteredCommands(): List<FfiCommandDescriptor> {
         val state = _uiState.value
         val trimmed = state.commandPaletteQuery.trim().lowercase()
@@ -2542,8 +3005,11 @@ class TypicaWorkspaceState(
             activeGraphJob.getAndSet(null)?.cancel()
             searchGeneration.incrementAndGet()
             graphGeneration.incrementAndGet()
+            appLockEpoch.incrementAndGet()
+            repository.invalidateInFlightConfigOperations()
             cancelRemoteItemResolution()
             cancelAiOperations()
+            cancelConfigAndAiPolicyOperations(resetPolicyToDefault = true)
             hasAuthenticatedPinGateThisSession = false
             lockedSnapshot = null
             val redactedDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken())
@@ -2585,6 +3051,22 @@ class TypicaWorkspaceState(
                     aiExcludedByVault = false,
                     aiStatusOfflineFallback = false,
                     aiStatusMessage = null,
+                    aiGlobalPolicy = defaultAiGlobalPolicy(),
+                    aiGlobalPolicyIsCachedFallback = false,
+                    isLoadingAiGlobalPolicy = false,
+                    isUpdatingAiGlobalPolicy = false,
+                    aiGlobalPolicyMessage = null,
+                    aiGlobalPolicyError = null,
+                    aiGlobalPolicyConflict = null,
+                    cachedConfigs = emptyList(),
+                    inspectedConfigEntry = null,
+                    inspectedConfigIsCachedFallback = false,
+                    isLoadingConfig = false,
+                    isSavingConfig = false,
+                    configStatusMessage = null,
+                    configError = null,
+                    configConflict = null,
+                    isConfigSheetVisible = false,
                     isCommandPaletteVisible = false,
                     isThemeStudioVisible = false,
                     isAuthVisible = false,
@@ -2779,25 +3261,89 @@ class TypicaWorkspaceState(
         bearerToken: String?,
         deviceId: String? = "android",
     ) {
+        val normalizedEndpoint = EndpointValidator.normalizedEndpointUrl(baseUrl)
+            ?.toString()
+            ?.trimEnd('/')
+            ?.lowercase()
+        val previousEndpoint = configuredSyncEndpointKey
+            ?: lastConfiguredSyncEndpointKey
+            ?: repository.currentActiveEndpointKey()
+        val isEndpointSwitch = previousEndpoint != null &&
+            normalizedEndpoint != null &&
+            previousEndpoint != normalizedEndpoint
         repository.configureSync(baseUrl = baseUrl, bearerToken = bearerToken, deviceId = deviceId)
+        configuredSyncEndpointKey = normalizedEndpoint
+        if (normalizedEndpoint != null) {
+            lastConfiguredSyncEndpointKey = normalizedEndpoint
+        }
+        if (isEndpointSwitch) {
+            syncEndpointEpoch.incrementAndGet()
+            cancelConfigAndAiPolicyOperations(resetPolicyToDefault = true)
+        }
         _uiState.update {
-            it.copy(
-                syncConfigured = true,
-                syncError = null,
-            )
+            if (isEndpointSwitch) {
+                it.copy(
+                    syncConfigured = true,
+                    syncError = null,
+                    aiGlobalPolicy = defaultAiGlobalPolicy(),
+                    aiGlobalPolicyIsCachedFallback = false,
+                    isLoadingAiGlobalPolicy = false,
+                    isUpdatingAiGlobalPolicy = false,
+                    aiGlobalPolicyMessage = null,
+                    aiGlobalPolicyError = null,
+                    aiGlobalPolicyConflict = null,
+                    cachedConfigs = emptyList(),
+                    inspectedConfigEntry = null,
+                    inspectedConfigIsCachedFallback = false,
+                    isLoadingConfig = false,
+                    isSavingConfig = false,
+                    configStatusMessage = null,
+                    configError = null,
+                    configConflict = null,
+                )
+            } else {
+                it.copy(
+                    syncConfigured = true,
+                    syncError = null,
+                )
+            }
+        }
+        if (!_uiState.value.isAppLocked) {
+            reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured = false)
         }
     }
 
     fun clearSyncConfiguration() {
         stopBackgroundWatchLoop()
+        syncEndpointEpoch.incrementAndGet()
+        configuredSyncEndpointKey = null
         repository.clearSyncConfiguration()
+        cancelConfigAndAiPolicyOperations(resetPolicyToDefault = true)
         _uiState.update {
             it.copy(
                 syncConfigured = false,
                 isWatching = false,
                 lastWatchReport = null,
                 syncError = null,
+                aiGlobalPolicy = defaultAiGlobalPolicy(),
+                aiGlobalPolicyIsCachedFallback = false,
+                isLoadingAiGlobalPolicy = false,
+                isUpdatingAiGlobalPolicy = false,
+                aiGlobalPolicyMessage = null,
+                aiGlobalPolicyError = null,
+                aiGlobalPolicyConflict = null,
+                cachedConfigs = emptyList(),
+                inspectedConfigEntry = null,
+                inspectedConfigIsCachedFallback = false,
+                isLoadingConfig = false,
+                isSavingConfig = false,
+                configStatusMessage = null,
+                configError = null,
+                configConflict = null,
             )
+        }
+        if (!_uiState.value.isAppLocked) {
+            reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured = true)
         }
     }
 
@@ -3040,6 +3586,8 @@ class TypicaWorkspaceState(
             val snap = repository.loadColdStartSnapshot().snapshot
             val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
             val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
+            val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
+            val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrNull()
             _uiState.update { latest ->
                 if (isClosed.get() || latest.isAppLocked) {
                     return@update if (clearSyncing) latest.copy(isSyncing = false) else latest
@@ -3068,6 +3616,17 @@ class TypicaWorkspaceState(
                     selectedItemId = if (canApplyRefreshedNote) refreshedDetail?.item?.id else latest.selectedItemId,
                     selectedItemDetail = if (canApplyRefreshedNote) refreshedDetail else latest.selectedItemDetail,
                     editorDraft = if (canApplyRefreshedNote) refreshedDraft else latest.editorDraft,
+                    aiGlobalPolicy = if (!latest.isUpdatingAiGlobalPolicy && cachedPolicy != null) {
+                        cachedPolicy
+                    } else {
+                        latest.aiGlobalPolicy
+                    },
+                    aiGlobalPolicyIsCachedFallback = if (!latest.isUpdatingAiGlobalPolicy && cachedPolicy != null) {
+                        false
+                    } else {
+                        latest.aiGlobalPolicyIsCachedFallback
+                    },
+                    cachedConfigs = cachedConfigs,
                     activeTheme = resolvedTheme,
                     customThemes = customThemes,
                     keymapMode = snap.keymapMode,
@@ -3146,6 +3705,8 @@ class TypicaWorkspaceState(
             lockedSnapshot = null
             val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
             val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
+            val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
+            val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
             val lastDetail = snap.lastOpenItemId?.let { repository.getItem(it) } ?: snap.lastOpenItem
             val savedPendingDraft = pendingUnsavedDraftBeforeLock
             val savedPendingError = pendingLockSaveError
@@ -3178,6 +3739,9 @@ class TypicaWorkspaceState(
                     selectedItemId = snap.lastOpenItemId,
                     selectedItemDetail = lastDetail,
                     editorDraft = initialDraft,
+                    aiGlobalPolicy = cachedPolicy,
+                    aiGlobalPolicyIsCachedFallback = false,
+                    cachedConfigs = cachedConfigs,
                     activeTheme = resolvedTheme,
                     customThemes = customThemes,
                     keymapMode = snap.keymapMode,
@@ -3392,8 +3956,804 @@ class TypicaWorkspaceState(
         activeItemResolutionJob.getAndSet(null)?.cancel()
         activeAiStatusJob.getAndSet(null)?.cancel()
         activeAiReindexJob.getAndSet(null)?.cancel()
+        activeAiGlobalPolicyReadJob.getAndSet(null)?.cancel()
+        activeAiGlobalPolicyWriteJob.getAndSet(null)?.cancel()
+        activeConfigReadJob.getAndSet(null)?.cancel()
+        activeConfigWriteJob.getAndSet(null)?.cancel()
         pendingUnsavedDraftBeforeLock = null
         pendingLockSaveError = null
         repository.close()
+    }
+
+    private data class PreparedAiPolicyRead(
+        val readGen: Long,
+        val writeStateAtStart: Long,
+        val endpointEpoch: Long,
+        val lockEpoch: Long,
+        val syncConfigured: Boolean,
+    )
+
+    private data class PreparedAiPolicyWrite(
+        val writeGen: Long,
+        val endpointEpoch: Long,
+        val lockEpoch: Long,
+        val repoEndpointGen: Long,
+        val repoMutationEpoch: Long,
+        val syncConfigured: Boolean,
+        val effectiveBaseRevision: ULong?,
+    )
+
+    private data class PreparedConfigRead(
+        val trimmedKey: String,
+        val readGen: Long,
+        val writeStateAtStart: Long,
+        val endpointEpoch: Long,
+        val lockEpoch: Long,
+        val syncConfigured: Boolean,
+    )
+
+    private data class PreparedConfigWrite(
+        val trimmedKey: String,
+        val writeGen: Long,
+        val endpointEpoch: Long,
+        val lockEpoch: Long,
+        val syncConfigured: Boolean,
+        val baseRevision: ULong?,
+    )
+
+    private fun prepareAiGlobalPolicyRead(): PreparedAiPolicyRead? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        activeAiGlobalPolicyReadJob.getAndSet(null)?.cancel()
+        val readGen = aiGlobalPolicyReadGeneration.incrementAndGet()
+        val writeStateAtStart = aiGlobalPolicyWriteStateVersion.get()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val syncConfigured = _uiState.value.syncConfigured
+        _uiState.update { current ->
+            if (isClosed.get() || current.isAppLocked) {
+                return@update current
+            }
+            val cleared = if (!current.isUpdatingAiGlobalPolicy) {
+                current.copy(
+                    aiGlobalPolicyError = null,
+                    aiGlobalPolicyConflict = null,
+                    aiGlobalPolicyMessage = null,
+                )
+            } else {
+                current
+            }
+            if (syncConfigured) cleared.copy(isLoadingAiGlobalPolicy = true) else cleared
+        }
+        return PreparedAiPolicyRead(
+            readGen = readGen,
+            writeStateAtStart = writeStateAtStart,
+            endpointEpoch = endpointEpoch,
+            lockEpoch = lockEpoch,
+            syncConfigured = syncConfigured,
+        )
+    }
+
+    private suspend fun executeGetAiGlobalEnabled(prep: PreparedAiPolicyRead): FfiAiGlobalPolicy {
+        return try {
+            val policy = withContext(ioDispatcher) {
+                aiGlobalPolicyFetchExecutor?.invoke() ?: repository.getAiGlobalEnabled()
+            }
+            if (aiGlobalPolicyReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingAiGlobalPolicy = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                aiGlobalPolicyReadGeneration.get() != prep.readGen ||
+                aiGlobalPolicyWriteStateVersion.get() != prep.writeStateAtStart ||
+                _uiState.value.isUpdatingAiGlobalPolicy ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return if (_uiState.value.isAppLocked) defaultAiGlobalPolicy() else _uiState.value.aiGlobalPolicy
+            }
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            _uiState.update {
+                it.copy(
+                    aiGlobalPolicy = policy,
+                    aiGlobalPolicyIsCachedFallback = false,
+                    isLoadingAiGlobalPolicy = false,
+                    aiGlobalPolicyError = null,
+                    aiGlobalPolicyConflict = null,
+                    aiGlobalPolicyMessage = null,
+                    cachedConfigs = entries,
+                )
+            }
+            policy
+        } catch (err: CancellationException) {
+            if (aiGlobalPolicyReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingAiGlobalPolicy = false) }
+            }
+            throw err
+        } catch (err: FfiException.Auth) {
+            handleAiPolicyReadError(prep, unwrapFfiErrorMessage(err), isConflict = false)
+        } catch (err: FfiException.InvalidInput) {
+            handleAiPolicyReadError(prep, unwrapFfiErrorMessage(err), isConflict = false)
+        } catch (err: FfiException.Conflict) {
+            handleAiPolicyReadError(prep, unwrapFfiErrorMessage(err), isConflict = true)
+        } catch (_: Throwable) {
+            loadCachedAiPolicyFallback(
+                notice = "Remote AI policy unavailable — using cached local policy.",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+        }
+    }
+
+    private fun handleAiPolicyReadError(
+        prep: PreparedAiPolicyRead,
+        message: String,
+        isConflict: Boolean,
+    ): FfiAiGlobalPolicy {
+        if (aiGlobalPolicyReadGeneration.get() == prep.readGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            _uiState.update { it.copy(isLoadingAiGlobalPolicy = false) }
+        }
+        if (isClosed.get() ||
+            _uiState.value.isAppLocked ||
+            aiGlobalPolicyReadGeneration.get() != prep.readGen ||
+            aiGlobalPolicyWriteStateVersion.get() != prep.writeStateAtStart ||
+            _uiState.value.isUpdatingAiGlobalPolicy ||
+            syncEndpointEpoch.get() != prep.endpointEpoch ||
+            appLockEpoch.get() != prep.lockEpoch
+        ) {
+            return if (_uiState.value.isAppLocked) defaultAiGlobalPolicy() else _uiState.value.aiGlobalPolicy
+        }
+        _uiState.update {
+            it.copy(
+                aiGlobalPolicyConflict = if (isConflict) message else it.aiGlobalPolicyConflict,
+                aiGlobalPolicyError = message,
+            )
+        }
+        return _uiState.value.aiGlobalPolicy
+    }
+
+    private fun prepareAiGlobalPolicyWrite(baseRevision: ULong?): PreparedAiPolicyWrite? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        activeAiGlobalPolicyWriteJob.getAndSet(null)?.cancel()
+        val writeGen = aiGlobalPolicyWriteGeneration.incrementAndGet()
+        aiGlobalPolicyWriteStateVersion.incrementAndGet()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val repoEndpointGen = repository.currentConfigEndpointGeneration()
+        val repoMutationEpoch = repository.currentConfigMutationEpoch()
+        val current = _uiState.value
+        val syncConfigured = current.syncConfigured
+        val effectiveBaseRevision = baseRevision ?: current.aiGlobalPolicy.revision
+        _uiState.update { state ->
+            if (isClosed.get() || state.isAppLocked) {
+                return@update state
+            }
+            state.copy(
+                isUpdatingAiGlobalPolicy = syncConfigured,
+                aiGlobalPolicyError = null,
+                aiGlobalPolicyConflict = null,
+                aiGlobalPolicyMessage = null,
+            )
+        }
+        return PreparedAiPolicyWrite(
+            writeGen = writeGen,
+            endpointEpoch = endpointEpoch,
+            lockEpoch = lockEpoch,
+            repoEndpointGen = repoEndpointGen,
+            repoMutationEpoch = repoMutationEpoch,
+            syncConfigured = syncConfigured,
+            effectiveBaseRevision = effectiveBaseRevision,
+        )
+    }
+
+    private suspend fun executeSetAiGlobalEnabled(
+        enabled: Boolean,
+        prep: PreparedAiPolicyWrite,
+    ): FfiAiGlobalPolicy? {
+        if (!prep.syncConfigured) {
+            return try {
+                val policy = withContext(ioDispatcher) {
+                    repository.setLocalAiGlobalEnabled(
+                        enabled = enabled,
+                        baseRevision = prep.effectiveBaseRevision,
+                        expectedEndpointGeneration = prep.repoEndpointGen,
+                        expectedMutationEpoch = prep.repoMutationEpoch,
+                    )
+                }
+                if (isClosed.get() ||
+                    _uiState.value.isAppLocked ||
+                    aiGlobalPolicyWriteGeneration.get() != prep.writeGen ||
+                    syncEndpointEpoch.get() != prep.endpointEpoch ||
+                    appLockEpoch.get() != prep.lockEpoch
+                ) {
+                    return null
+                }
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+                val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+                _uiState.update {
+                    it.copy(
+                        aiGlobalPolicy = policy,
+                        aiGlobalPolicyIsCachedFallback = true,
+                        isUpdatingAiGlobalPolicy = false,
+                        aiGlobalPolicyConflict = null,
+                        aiGlobalPolicyError = null,
+                        aiGlobalPolicyMessage = "Saved AI policy locally (pending sync).",
+                        cachedConfigs = entries,
+                        outboxPending = outbox,
+                    )
+                }
+                policy
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: FfiException.Conflict) {
+                if (!isClosed.get() &&
+                    !_uiState.value.isAppLocked &&
+                    aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                    syncEndpointEpoch.get() == prep.endpointEpoch &&
+                    appLockEpoch.get() == prep.lockEpoch
+                ) {
+                    aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                    val msg = unwrapFfiErrorMessage(err)
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingAiGlobalPolicy = false,
+                            aiGlobalPolicyConflict = msg,
+                            aiGlobalPolicyError = msg,
+                        )
+                    }
+                }
+                null
+            } catch (err: Throwable) {
+                if (!isClosed.get() &&
+                    !_uiState.value.isAppLocked &&
+                    aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                    syncEndpointEpoch.get() == prep.endpointEpoch &&
+                    appLockEpoch.get() == prep.lockEpoch
+                ) {
+                    aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                    _uiState.update {
+                        it.copy(
+                            isUpdatingAiGlobalPolicy = false,
+                            aiGlobalPolicyError = unwrapFfiErrorMessage(err),
+                        )
+                    }
+                }
+                null
+            }
+        }
+
+        return try {
+            val policy = withContext(ioDispatcher) {
+                aiGlobalPolicyUpdateExecutor?.invoke(enabled, prep.effectiveBaseRevision)
+                    ?: repository.setAiGlobalEnabled(enabled, prep.effectiveBaseRevision)
+            }
+            if (aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isUpdatingAiGlobalPolicy = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                aiGlobalPolicyWriteGeneration.get() != prep.writeGen ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return null
+            }
+            aiGlobalPolicyWriteStateVersion.incrementAndGet()
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            _uiState.update {
+                it.copy(
+                    aiGlobalPolicy = policy,
+                    aiGlobalPolicyIsCachedFallback = false,
+                    isUpdatingAiGlobalPolicy = false,
+                    aiGlobalPolicyConflict = null,
+                    aiGlobalPolicyError = null,
+                    aiGlobalPolicyMessage = if (policy.enabled) {
+                        "Global AI indexing enabled."
+                    } else {
+                        "Global AI indexing disabled by workspace policy."
+                    },
+                    cachedConfigs = entries,
+                )
+            }
+            policy
+        } catch (err: CancellationException) {
+            if (aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isUpdatingAiGlobalPolicy = false) }
+            }
+            throw err
+        } catch (err: FfiException.Conflict) {
+            if (aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isUpdatingAiGlobalPolicy = false) }
+            }
+            if (!isClosed.get() &&
+                !_uiState.value.isAppLocked &&
+                aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                val msg = unwrapFfiErrorMessage(err)
+                _uiState.update {
+                    it.copy(
+                        aiGlobalPolicyConflict = msg,
+                        aiGlobalPolicyError = msg,
+                    )
+                }
+            }
+            null
+        } catch (err: Throwable) {
+            if (aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isUpdatingAiGlobalPolicy = false) }
+            }
+            if (!isClosed.get() &&
+                !_uiState.value.isAppLocked &&
+                aiGlobalPolicyWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                _uiState.update {
+                    it.copy(aiGlobalPolicyError = unwrapFfiErrorMessage(err))
+                }
+            }
+            null
+        }
+    }
+
+    private fun prepareConfigRead(key: String): PreparedConfigRead? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        val trimmed = key.trim()
+        if (trimmed.isEmpty() || trimmed.length > TypicaRepository.MAX_CONFIG_KEY_LENGTH) {
+            _uiState.update {
+                it.copy(configError = "Config key must be between 1 and ${TypicaRepository.MAX_CONFIG_KEY_LENGTH} characters.")
+            }
+            return null
+        }
+        activeConfigReadJob.getAndSet(null)?.cancel()
+        val readGen = configReadGeneration.incrementAndGet()
+        val writeStateAtStart = configWriteStateVersion.get()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val syncConfigured = _uiState.value.syncConfigured
+        _uiState.update { current ->
+            if (isClosed.get() || current.isAppLocked) {
+                return@update current
+            }
+            val cleared = if (!current.isSavingConfig) {
+                current.copy(
+                    configError = null,
+                    configConflict = null,
+                    configStatusMessage = null,
+                )
+            } else {
+                current
+            }
+            if (syncConfigured) cleared.copy(isLoadingConfig = true) else cleared
+        }
+        return PreparedConfigRead(
+            trimmedKey = trimmed,
+            readGen = readGen,
+            writeStateAtStart = writeStateAtStart,
+            endpointEpoch = endpointEpoch,
+            lockEpoch = lockEpoch,
+            syncConfigured = syncConfigured,
+        )
+    }
+
+    private suspend fun executeGetRemoteConfig(prep: PreparedConfigRead): FfiConfigEntry? {
+        val aiWriteStateAtStart = aiGlobalPolicyWriteStateVersion.get()
+        return try {
+            val entry = withContext(ioDispatcher) {
+                remoteConfigFetchExecutor?.invoke(prep.trimmedKey)
+                    ?: repository.getRemoteConfig(prep.trimmedKey)
+            }
+            if (configReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingConfig = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                configReadGeneration.get() != prep.readGen ||
+                configWriteStateVersion.get() != prep.writeStateAtStart ||
+                _uiState.value.isSavingConfig ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return null
+            }
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            val syncPolicy = prep.trimmedKey == TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY &&
+                aiGlobalPolicyWriteStateVersion.get() == aiWriteStateAtStart &&
+                !_uiState.value.isUpdatingAiGlobalPolicy
+            val nextPolicy = if (syncPolicy) {
+                runCatching { repository.getCachedAiGlobalEnabled() }.getOrNull()
+            } else {
+                null
+            }
+            _uiState.update { current ->
+                current.copy(
+                    isLoadingConfig = false,
+                    inspectedConfigEntry = entry,
+                    inspectedConfigIsCachedFallback = false,
+                    configError = null,
+                    configConflict = null,
+                    configStatusMessage = if (entry == null) {
+                        "Config key '${prep.trimmedKey}' is not set on server."
+                    } else {
+                        "Loaded '${prep.trimmedKey}' (rev ${entry.revision})."
+                    },
+                    cachedConfigs = entries,
+                    aiGlobalPolicy = nextPolicy ?: current.aiGlobalPolicy,
+                    aiGlobalPolicyIsCachedFallback = if (nextPolicy != null) false else current.aiGlobalPolicyIsCachedFallback,
+                )
+            }
+            entry
+        } catch (err: CancellationException) {
+            if (configReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingConfig = false) }
+            }
+            throw err
+        } catch (err: FfiException.Auth) {
+            handleConfigReadError(prep, unwrapFfiErrorMessage(err), isConflict = false)
+        } catch (err: FfiException.InvalidInput) {
+            handleConfigReadError(prep, unwrapFfiErrorMessage(err), isConflict = false)
+        } catch (err: FfiException.Conflict) {
+            handleConfigReadError(prep, unwrapFfiErrorMessage(err), isConflict = true)
+        } catch (_: Throwable) {
+            loadCachedConfigFallback(
+                key = prep.trimmedKey,
+                noticePrefix = "Remote config unavailable",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+        }
+    }
+
+    private fun handleConfigReadError(
+        prep: PreparedConfigRead,
+        message: String,
+        isConflict: Boolean,
+    ): FfiConfigEntry? {
+        if (configReadGeneration.get() == prep.readGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            _uiState.update { it.copy(isLoadingConfig = false) }
+        }
+        if (isClosed.get() ||
+            _uiState.value.isAppLocked ||
+            configReadGeneration.get() != prep.readGen ||
+            configWriteStateVersion.get() != prep.writeStateAtStart ||
+            _uiState.value.isSavingConfig ||
+            syncEndpointEpoch.get() != prep.endpointEpoch ||
+            appLockEpoch.get() != prep.lockEpoch
+        ) {
+            return null
+        }
+        _uiState.update {
+            it.copy(
+                configConflict = if (isConflict) message else it.configConflict,
+                configError = message,
+            )
+        }
+        return null
+    }
+
+    private fun prepareConfigWrite(
+        key: String,
+        baseRevision: ULong?,
+    ): PreparedConfigWrite? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        val trimmed = key.trim()
+        if (trimmed.isEmpty() || trimmed.length > TypicaRepository.MAX_CONFIG_KEY_LENGTH) {
+            _uiState.update {
+                it.copy(configError = "Config key must be between 1 and ${TypicaRepository.MAX_CONFIG_KEY_LENGTH} characters.")
+            }
+            return null
+        }
+        activeConfigWriteJob.getAndSet(null)?.cancel()
+        val writeGen = configWriteGeneration.incrementAndGet()
+        configWriteStateVersion.incrementAndGet()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val syncConfigured = _uiState.value.syncConfigured
+        _uiState.update { current ->
+            if (isClosed.get() || current.isAppLocked) {
+                return@update current
+            }
+            current.copy(
+                isSavingConfig = syncConfigured,
+                configError = null,
+                configConflict = null,
+                configStatusMessage = null,
+            )
+        }
+        return PreparedConfigWrite(
+            trimmedKey = trimmed,
+            writeGen = writeGen,
+            endpointEpoch = endpointEpoch,
+            lockEpoch = lockEpoch,
+            syncConfigured = syncConfigured,
+            baseRevision = baseRevision,
+        )
+    }
+
+    private suspend fun executePutRemoteConfig(
+        valueJson: String,
+        prep: PreparedConfigWrite,
+    ): FfiConfigEntry? {
+        return try {
+            val entry = withContext(ioDispatcher) {
+                remoteConfigPutExecutor?.invoke(prep.trimmedKey, valueJson, prep.baseRevision)
+                    ?: repository.putRemoteConfig(prep.trimmedKey, valueJson, prep.baseRevision)
+            }
+            if (configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingConfig = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                configWriteGeneration.get() != prep.writeGen ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return null
+            }
+            configWriteStateVersion.incrementAndGet()
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            val isPolicyKey = entry.key == TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY
+            val updatedPolicy = if (isPolicyKey) {
+                aiGlobalPolicyWriteStateVersion.incrementAndGet()
+                runCatching { repository.getCachedAiGlobalEnabled() }.getOrNull()
+            } else {
+                null
+            }
+            _uiState.update { current ->
+                current.copy(
+                    isSavingConfig = false,
+                    inspectedConfigEntry = entry,
+                    inspectedConfigIsCachedFallback = false,
+                    configConflict = null,
+                    configError = null,
+                    configStatusMessage = "Saved '${entry.key}' (rev ${entry.revision}).",
+                    cachedConfigs = entries,
+                    aiGlobalPolicy = updatedPolicy ?: current.aiGlobalPolicy,
+                    aiGlobalPolicyIsCachedFallback = if (isPolicyKey) false else current.aiGlobalPolicyIsCachedFallback,
+                    aiGlobalPolicyConflict = if (isPolicyKey) null else current.aiGlobalPolicyConflict,
+                    aiGlobalPolicyError = if (isPolicyKey) null else current.aiGlobalPolicyError,
+                )
+            }
+            entry
+        } catch (err: CancellationException) {
+            if (configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingConfig = false) }
+            }
+            throw err
+        } catch (err: FfiException.Conflict) {
+            if (configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingConfig = false) }
+            }
+            if (!isClosed.get() &&
+                !_uiState.value.isAppLocked &&
+                configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                configWriteStateVersion.incrementAndGet()
+                val msg = unwrapFfiErrorMessage(err)
+                _uiState.update {
+                    it.copy(
+                        configConflict = msg,
+                        configError = msg,
+                    )
+                }
+            }
+            null
+        } catch (err: Throwable) {
+            if (configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingConfig = false) }
+            }
+            if (!isClosed.get() &&
+                !_uiState.value.isAppLocked &&
+                configWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                configWriteStateVersion.incrementAndGet()
+                _uiState.update {
+                    it.copy(configError = unwrapFfiErrorMessage(err))
+                }
+            }
+            null
+        }
+    }
+
+    private fun loadCachedAiPolicyFallback(
+        notice: String,
+        readGeneration: Long,
+        writeStateAtStart: Long,
+        endpointEpoch: Long,
+        lockEpoch: Long,
+    ): FfiAiGlobalPolicy {
+        if (aiGlobalPolicyReadGeneration.get() == readGeneration &&
+            syncEndpointEpoch.get() == endpointEpoch &&
+            appLockEpoch.get() == lockEpoch
+        ) {
+            _uiState.update { it.copy(isLoadingAiGlobalPolicy = false) }
+        }
+        if (isClosed.get() ||
+            _uiState.value.isAppLocked ||
+            aiGlobalPolicyReadGeneration.get() != readGeneration ||
+            aiGlobalPolicyWriteStateVersion.get() != writeStateAtStart ||
+            _uiState.value.isUpdatingAiGlobalPolicy ||
+            syncEndpointEpoch.get() != endpointEpoch ||
+            appLockEpoch.get() != lockEpoch
+        ) {
+            return if (_uiState.value.isAppLocked) defaultAiGlobalPolicy() else _uiState.value.aiGlobalPolicy
+        }
+        val cached = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+        val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+        _uiState.update {
+            it.copy(
+                aiGlobalPolicy = cached,
+                aiGlobalPolicyIsCachedFallback = true,
+                isLoadingAiGlobalPolicy = false,
+                aiGlobalPolicyError = null,
+                aiGlobalPolicyConflict = null,
+                aiGlobalPolicyMessage = notice,
+                cachedConfigs = entries,
+            )
+        }
+        return cached
+    }
+
+    private fun loadCachedConfigFallback(
+        key: String,
+        noticePrefix: String,
+        readGeneration: Long,
+        writeStateAtStart: Long,
+        endpointEpoch: Long,
+        lockEpoch: Long,
+    ): FfiConfigEntry? {
+        if (configReadGeneration.get() == readGeneration &&
+            syncEndpointEpoch.get() == endpointEpoch &&
+            appLockEpoch.get() == lockEpoch
+        ) {
+            _uiState.update { it.copy(isLoadingConfig = false) }
+        }
+        if (isClosed.get() ||
+            _uiState.value.isAppLocked ||
+            configReadGeneration.get() != readGeneration ||
+            configWriteStateVersion.get() != writeStateAtStart ||
+            _uiState.value.isSavingConfig ||
+            syncEndpointEpoch.get() != endpointEpoch ||
+            appLockEpoch.get() != lockEpoch
+        ) {
+            return null
+        }
+        val cached = runCatching { repository.getCachedConfig(key) }.getOrNull()
+        val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+        _uiState.update {
+            it.copy(
+                isLoadingConfig = false,
+                inspectedConfigEntry = cached,
+                inspectedConfigIsCachedFallback = true,
+                configError = null,
+                configConflict = null,
+                configStatusMessage = if (cached == null) {
+                    "$noticePrefix — no cached config for '$key'."
+                } else {
+                    "$noticePrefix — showing cached config for '$key'."
+                },
+                cachedConfigs = entries,
+            )
+        }
+        return cached
+    }
+
+    private fun reloadCachedConfigAndAiPolicy(markCachedFallbackIfConfigured: Boolean) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return
+        }
+        val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
+        val policy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+        _uiState.update { current ->
+            if (isClosed.get() || current.isAppLocked) {
+                return@update current
+            }
+            val nextPolicy = if (current.isUpdatingAiGlobalPolicy) current.aiGlobalPolicy else policy
+            current.copy(
+                aiGlobalPolicy = nextPolicy,
+                aiGlobalPolicyIsCachedFallback = if (markCachedFallbackIfConfigured) {
+                    nextPolicy.configured
+                } else {
+                    current.aiGlobalPolicyIsCachedFallback
+                },
+                cachedConfigs = entries,
+            )
+        }
+    }
+
+    private fun cancelConfigAndAiPolicyOperations(resetPolicyToDefault: Boolean) {
+        aiGlobalPolicyReadGeneration.incrementAndGet()
+        aiGlobalPolicyWriteGeneration.incrementAndGet()
+        aiGlobalPolicyWriteStateVersion.incrementAndGet()
+        configReadGeneration.incrementAndGet()
+        configWriteGeneration.incrementAndGet()
+        configWriteStateVersion.incrementAndGet()
+        activeAiGlobalPolicyReadJob.getAndSet(null)?.cancel()
+        activeAiGlobalPolicyWriteJob.getAndSet(null)?.cancel()
+        activeConfigReadJob.getAndSet(null)?.cancel()
+        activeConfigWriteJob.getAndSet(null)?.cancel()
+        if (resetPolicyToDefault) {
+            _uiState.update {
+                it.copy(
+                    aiGlobalPolicy = defaultAiGlobalPolicy(),
+                    aiGlobalPolicyIsCachedFallback = false,
+                    isLoadingAiGlobalPolicy = false,
+                    isUpdatingAiGlobalPolicy = false,
+                    aiGlobalPolicyMessage = null,
+                    aiGlobalPolicyError = null,
+                    aiGlobalPolicyConflict = null,
+                    cachedConfigs = emptyList(),
+                    inspectedConfigEntry = null,
+                    inspectedConfigIsCachedFallback = false,
+                    isLoadingConfig = false,
+                    isSavingConfig = false,
+                    configStatusMessage = null,
+                    configError = null,
+                    configConflict = null,
+                )
+            }
+        }
     }
 }
