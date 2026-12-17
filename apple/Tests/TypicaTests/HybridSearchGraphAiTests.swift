@@ -1456,6 +1456,199 @@ final class HybridSearchGraphAiTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testRemoteConfigReadAndWriteOverlapDoesNotStrandBusyStateOrClobberWrite() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m15_config_overlap")
+        defer { server.stop() }
+        server.setConfig(key: "theme.active", value: "dark", revision: 1)
+
+        let writeGate = GraphLoadTestGate()
+        let readGate = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            remoteConfigFetchExecutor: { key in
+                await readGate.signalArrivalAndWaitForRelease()
+                return WorkspaceConfigEntry(
+                    key: key,
+                    valueJson: "\"dark\"",
+                    revision: 1,
+                    updatedAt: 100
+                )
+            },
+            remoteConfigPutExecutor: { key, valueJson, baseRevision in
+                await writeGate.signalArrivalAndWaitForRelease()
+                return try await bridge.putRemoteConfigAsync(
+                    key: key,
+                    valueJson: valueJson,
+                    baseRevision: baseRevision
+                )
+            }
+        )
+        try store.bootstrapColdStart()
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_config_overlap",
+                deviceId: "apple-config-overlap-1"
+            )
+        )
+
+        let writeTask = Task { @MainActor in
+            await store.putRemoteConfig(key: "theme.active", valueJson: "\"light\"", baseRevision: 1)
+        }
+        await writeGate.waitForArrival()
+        XCTAssertTrue(store.isSavingConfig)
+
+        let overlappingReadTask = Task { @MainActor in
+            await store.getRemoteConfig(key: "theme.active")
+        }
+        await readGate.waitForArrival()
+        XCTAssertTrue(store.isSavingConfig)
+        XCTAssertTrue(store.isLoadingConfig)
+
+        await writeGate.release()
+        let saved = await writeTask.value
+        XCTAssertEqual(saved?.valueJson, "\"light\"")
+        XCTAssertEqual(saved?.revision, 2)
+        XCTAssertFalse(store.isSavingConfig)
+        XCTAssertTrue(store.isLoadingConfig)
+        XCTAssertEqual(store.inspectedConfigEntry?.valueJson, "\"light\"")
+        XCTAssertEqual(store.inspectedConfigEntry?.revision, 2)
+
+        await readGate.release()
+        _ = await overlappingReadTask.value
+        XCTAssertFalse(store.isSavingConfig)
+        XCTAssertFalse(store.isLoadingConfig)
+        XCTAssertEqual(store.inspectedConfigEntry?.valueJson, "\"light\"")
+        XCTAssertEqual(store.inspectedConfigEntry?.revision, 2)
+
+        let bridge2 = try TypicaWorkspaceBridge(
+            databaseURL: tempRoot.appendingPathComponent("workspace2.db"),
+            blobsDirectoryURL: tempRoot.appendingPathComponent("blobs2", isDirectory: true)
+        )
+        let writeFirstGate2 = GraphLoadTestGate()
+        let readFinishesFirstGate2 = GraphLoadTestGate()
+        let store2 = TypicaWorkspaceStore(
+            bridge: bridge2,
+            remoteConfigFetchExecutor: { key in
+                await readFinishesFirstGate2.signalArrivalAndWaitForRelease()
+                return WorkspaceConfigEntry(
+                    key: key,
+                    valueJson: "\"dark\"",
+                    revision: 1,
+                    updatedAt: 100
+                )
+            },
+            remoteConfigPutExecutor: { key, valueJson, baseRevision in
+                await writeFirstGate2.signalArrivalAndWaitForRelease()
+                return try await bridge2.putRemoteConfigAsync(
+                    key: key,
+                    valueJson: valueJson,
+                    baseRevision: baseRevision
+                )
+            }
+        )
+        try store2.bootstrapColdStart()
+        try store2.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_config_overlap",
+                deviceId: "apple-config-overlap-2"
+            )
+        )
+
+        server.setConfig(key: "theme.active", value: "dark", revision: 1)
+        let writeTask2 = Task { @MainActor in
+            await store2.putRemoteConfig(key: "theme.active", valueJson: "\"light\"", baseRevision: 1)
+        }
+        await writeFirstGate2.waitForArrival()
+        XCTAssertTrue(store2.isSavingConfig)
+
+        let readTask2 = Task { @MainActor in
+            await store2.getRemoteConfig(key: "theme.active")
+        }
+        await readFinishesFirstGate2.waitForArrival()
+        XCTAssertTrue(store2.isSavingConfig)
+        XCTAssertTrue(store2.isLoadingConfig)
+
+        await readFinishesFirstGate2.release()
+        _ = await readTask2.value
+        XCTAssertFalse(store2.isLoadingConfig)
+        XCTAssertTrue(store2.isSavingConfig)
+
+        await writeFirstGate2.release()
+        let saved2 = await writeTask2.value
+        XCTAssertEqual(saved2?.valueJson, "\"light\"")
+        XCTAssertEqual(saved2?.revision, 2)
+        XCTAssertFalse(store2.isSavingConfig)
+        XCTAssertFalse(store2.isLoadingConfig)
+        XCTAssertEqual(store2.inspectedConfigEntry?.valueJson, "\"light\"")
+        XCTAssertEqual(store2.inspectedConfigEntry?.revision, 2)
+
+        let bridge3 = try TypicaWorkspaceBridge(
+            databaseURL: tempRoot.appendingPathComponent("workspace3.db"),
+            blobsDirectoryURL: tempRoot.appendingPathComponent("blobs3", isDirectory: true)
+        )
+        let earlyReadGate3 = GraphLoadTestGate()
+        let secondWriteGate3 = GraphLoadTestGate()
+        let store3 = TypicaWorkspaceStore(
+            bridge: bridge3,
+            remoteConfigFetchExecutor: { key in
+                await earlyReadGate3.signalArrivalAndWaitForRelease()
+                return WorkspaceConfigEntry(
+                    key: key,
+                    valueJson: "\"dark\"",
+                    revision: 1,
+                    updatedAt: 100
+                )
+            },
+            remoteConfigPutExecutor: { key, valueJson, baseRevision in
+                await secondWriteGate3.signalArrivalAndWaitForRelease()
+                return try await bridge3.putRemoteConfigAsync(
+                    key: key,
+                    valueJson: valueJson,
+                    baseRevision: baseRevision
+                )
+            }
+        )
+        try store3.bootstrapColdStart()
+        try store3.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m15_config_overlap",
+                deviceId: "apple-config-overlap-3"
+            )
+        )
+
+        server.setConfig(key: "theme.active", value: "dark", revision: 1)
+        let earlyReadTask3 = Task { @MainActor in
+            await store3.getRemoteConfig(key: "theme.active")
+        }
+        await earlyReadGate3.waitForArrival()
+        XCTAssertTrue(store3.isLoadingConfig)
+
+        let supersedingWriteTask3 = Task { @MainActor in
+            await store3.putRemoteConfig(key: "theme.active", valueJson: "\"light\"", baseRevision: 1)
+        }
+        await secondWriteGate3.waitForArrival()
+        XCTAssertTrue(store3.isSavingConfig)
+
+        await earlyReadGate3.release()
+        _ = await earlyReadTask3.value
+        XCTAssertFalse(store3.isLoadingConfig)
+        XCTAssertTrue(store3.isSavingConfig)
+
+        await secondWriteGate3.release()
+        let saved3 = await supersedingWriteTask3.value
+        XCTAssertEqual(saved3?.valueJson, "\"light\"")
+        XCTAssertEqual(saved3?.revision, 2)
+        XCTAssertFalse(store3.isSavingConfig)
+        XCTAssertFalse(store3.isLoadingConfig)
+        XCTAssertEqual(store3.inspectedConfigEntry?.valueJson, "\"light\"")
+        XCTAssertEqual(store3.inspectedConfigEntry?.revision, 2)
+    }
 }
 
 private actor GraphLoadTestGate {
