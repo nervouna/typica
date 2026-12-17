@@ -44,7 +44,7 @@ use crate::search_graph_ai::{
     DirectAiReindexRunner, DirectAiStatusRunner, GraphLoadRunner, GraphLoadTicket, GraphOutcome,
     GraphResolveRunner, GraphResolveTicket, GraphState, RemoteGraphRunner, RemoteSearchRunner,
     SearchBeginParams, SearchMode, SearchOutcome, SearchRunner, SearchState, SearchTicket,
-    sanitize_error,
+    normalize_folder_id, sanitize_error,
 };
 use crate::shares::{
     CreatePublicShareRequest, PublicShareRecord, PublicShareState, RevokePublicShareResponse,
@@ -157,6 +157,12 @@ pub struct FilterCriteria {
     pub tag_name: Option<String>,
     pub pinned_only: bool,
     pub kind: Option<ItemKind>,
+}
+
+impl FilterCriteria {
+    pub fn normalized_folder_id(&self) -> Option<String> {
+        normalize_folder_id(self.folder_id.as_deref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -976,34 +982,59 @@ impl LinuxWorkspaceState {
         Ok(())
     }
 
+    fn invalidate_search_if_scope_changed(
+        &mut self,
+        prev_kind: Option<ItemKind>,
+        prev_folder_id: Option<&str>,
+    ) {
+        if self.filter.kind != prev_kind
+            || normalize_folder_id(self.filter.folder_id.as_deref())
+                != normalize_folder_id(prev_folder_id)
+        {
+            self.search_state.invalidate_scope();
+        }
+    }
+
     pub fn select_folder(&mut self, folder_id: Option<String>) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.folder_id = folder_id.clone();
         self.filter.tag_name = None;
         self.filter.pinned_only = false;
         self.layout.selected_folder_id = folder_id;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
     pub fn select_tag(&mut self, tag_name: Option<String>) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.tag_name = tag_name;
         self.filter.folder_id = None;
         self.filter.pinned_only = false;
         self.layout.selected_folder_id = None;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
     pub fn set_pinned_only(&mut self, pinned_only: bool) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.pinned_only = pinned_only;
         if pinned_only {
             self.filter.folder_id = None;
             self.filter.tag_name = None;
             self.layout.selected_folder_id = None;
         }
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
     pub fn set_kind_filter(&mut self, kind: Option<ItemKind>) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
         self.filter.kind = kind;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
     }
 
@@ -1043,6 +1074,7 @@ impl LinuxWorkspaceState {
         actor: &str,
     ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
         if self.layout.draft.selected_item_id.as_deref() == item_id {
+            self.graph_state.cancel_resolve();
             return match item_id {
                 Some(id) => self.get_item_snapshot(id),
                 None => Ok(None),
@@ -1058,6 +1090,8 @@ impl LinuxWorkspaceState {
                 )));
             }
         }
+
+        self.graph_state.cancel_resolve();
 
         let Some(id) = item_id else {
             self.layout.draft.select_none();

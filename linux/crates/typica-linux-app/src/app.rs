@@ -786,17 +786,15 @@ impl AppContext {
 
         if !q.is_empty() {
             let state = self.workspace.search_state();
-            if state.query.trim() == q {
+            let filter = self.workspace.filter();
+            if state.matches_active_results(q, filter.kind, filter.folder_id.as_deref()) {
                 for hit in &state.hits {
                     self.append_search_hit_row(hit, selected_id);
                 }
-            } else if let Ok(local_hits) = self.workspace.search(
-                q,
-                self.workspace.filter().kind,
-                self.workspace.filter().folder_id.as_deref(),
-                100,
-                0,
-            ) {
+            } else if let Ok(local_hits) =
+                self.workspace
+                    .search(q, filter.kind, filter.folder_id.as_deref(), 100, 0)
+            {
                 for hit in local_hits {
                     let wrapped = WorkspaceSearchHit::from_local(hit, false);
                     self.append_search_hit_row(&wrapped, selected_id);
@@ -2610,8 +2608,11 @@ pub fn build_application() -> adw::Application {
                     return;
                 }
                 let mut theme_to_apply = None;
+                let mut filter_changed = false;
                 {
                     let mut guard = ctx_ref.borrow_mut();
+                    let prev_kind = guard.workspace.filter().kind;
+                    let prev_folder_id = guard.workspace.filter().normalized_folder_id();
                     if name == "all" {
                         let _ = guard.workspace.select_folder(None);
                     } else if name == "pinned" {
@@ -2635,7 +2636,13 @@ pub fn build_application() -> adw::Application {
                             guard.update_mode_badge();
                         }
                     }
+                    let new_folder_id = guard.workspace.filter().normalized_folder_id();
+                    filter_changed = guard.workspace.filter().kind != prev_kind
+                        || new_folder_id != prev_folder_id;
                     guard.refresh_item_list(None);
+                }
+                if filter_changed && !ctx_ref.borrow().search_entry.text().trim().is_empty() {
+                    AppContext::trigger_search(&ctx_ref);
                 }
                 if let Some(resolved) = theme_to_apply {
                     AppContext::apply_theme_and_decorate(&ctx_ref, resolved);
@@ -2652,6 +2659,10 @@ pub fn build_application() -> adw::Application {
                     if guard.workspace.layout().draft.selected_item_id.as_deref()
                         == Some(id.as_str())
                     {
+                        if guard.workspace.graph_state().resolving_item_id.is_some() {
+                            guard.workspace.cancel_graph_resolve();
+                            guard.clear_status();
+                        }
                         (false, None)
                     } else if guard
                         .workspace

@@ -583,9 +583,13 @@ fn search_mode_fallback_ranks_and_overlapping_ticket_isolation() {
         let bid = beta_id.clone();
         async move {
             if req.path == "/v1/search" {
-                let maybe_rx = gates_ref.lock().expect("gates lock").pop_front();
-                if let Some(rx) = maybe_rx {
-                    let _ = rx.await;
+                let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+                let q = parsed["query"].as_str().unwrap_or("");
+                if q == "slow-alpha" {
+                    let maybe_rx = gates_ref.lock().expect("gates lock").pop_front();
+                    if let Some(rx) = maybe_rx {
+                        let _ = rx.await;
+                    }
                 }
                 if *fail_ref.lock().expect("fail lock") {
                     return MockHttpResponse::json(
@@ -593,8 +597,6 @@ fn search_mode_fallback_ranks_and_overlapping_ticket_isolation() {
                         json!({ "error": "vector down" }).to_string(),
                     );
                 }
-                let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
-                let q = parsed["query"].as_str().unwrap_or("");
                 if q == "slow-alpha" {
                     return MockHttpResponse::json(
                         200,
@@ -1207,4 +1209,319 @@ fn ai_index_independent_status_vs_reindex_generations_and_resets() {
     assert!(ws.ai_state().status.is_none());
     assert!(!ws.ai_state().is_reindexing);
     assert!(!ws.finish_trigger_ai_reindex(&before_logout_ticket, before_logout_res));
+}
+
+#[test]
+fn filter_change_invalidates_inflight_and_cached_search_scope() {
+    let (_temp, mut ws) = open_test_workspace();
+    let folder_a = ws
+        .create_folder("Folder A", None, false)
+        .expect("create folder A");
+    let folder_b = ws
+        .create_folder("Folder B", None, false)
+        .expect("create folder B");
+
+    let item_a = ws
+        .create_item(LinuxItemCreate {
+            title: "Shared Query Note A".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("alpha inside folder A".to_string()),
+            folder_id: Some(folder_a.id.clone()),
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create item A");
+
+    let item_b = ws
+        .create_item(LinuxItemCreate {
+            title: "Shared Query Note B".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("alpha inside folder B".to_string()),
+            folder_id: Some(folder_b.id.clone()),
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create item B");
+
+    let gates: Arc<Mutex<VecDeque<oneshot::Receiver<()>>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let gates_srv = gates.clone();
+    let a_id = item_a.item.id.clone();
+    let b_id = item_b.item.id.clone();
+    let fa_id = folder_a.id.clone();
+    let fb_id = folder_b.id.clone();
+
+    let server = MockServer::start(move |req| {
+        let gates_ref = gates_srv.clone();
+        let aid = a_id.clone();
+        let bid = b_id.clone();
+        let faid = fa_id.clone();
+        let fbid = fb_id.clone();
+        async move {
+            if req.path == "/v1/search" {
+                let maybe_rx = gates_ref.lock().expect("gates").pop_front();
+                if let Some(rx) = maybe_rx {
+                    let _ = rx.await;
+                }
+                let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+                let folder = parsed["folder_id"].as_str();
+                let (hit_id, title, hit_folder) = if folder == Some(fbid.as_str()) {
+                    (bid, "Shared Query Note B", Some(fbid))
+                } else {
+                    (aid, "Shared Query Note A", Some(faid))
+                };
+                return MockHttpResponse::json(
+                    200,
+                    json!({
+                        "query": "alpha",
+                        "mode_requested": "hybrid",
+                        "mode_used": "hybrid",
+                        "degraded": false,
+                        "total": 1,
+                        "limit": 100,
+                        "offset": 0,
+                        "results": [{
+                            "item_id": hit_id,
+                            "title": title,
+                            "kind": "markdown",
+                            "mime_type": "text/markdown",
+                            "folder_id": hit_folder,
+                            "snippet": "alpha snippet",
+                            "score": 0.9
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            MockHttpResponse::json(404, "{}".to_string())
+        }
+    });
+
+    ws.configure_sync(&server.base_url, Some("tok".to_string()))
+        .expect("configure sync");
+    ws.select_folder(Some(folder_a.id.clone()))
+        .expect("select folder A");
+
+    let initial = ws
+        .search_with_mode(
+            "alpha",
+            SearchMode::Hybrid,
+            None,
+            Some(&folder_a.id),
+            100,
+            0,
+        )
+        .expect("search in folder A");
+    assert_eq!(initial.hits.len(), 1);
+    assert_eq!(initial.hits[0].item_id, item_a.item.id);
+    assert!(
+        ws.search_state()
+            .matches_active_results("alpha", None, Some(&folder_a.id))
+    );
+    assert!(
+        !ws.search_state()
+            .matches_active_results("alpha", None, Some(&folder_b.id))
+    );
+
+    let (tx_inflight, rx_inflight) = oneshot::channel::<()>();
+    gates.lock().expect("gates").push_back(rx_inflight);
+    let inflight_runner = ws
+        .begin_search(
+            "alpha",
+            SearchMode::Hybrid,
+            None,
+            Some(&folder_a.id),
+            100,
+            0,
+        )
+        .expect("begin search in folder A");
+    let inflight_ticket = inflight_runner.ticket().clone();
+    let inflight_handle = ws.tokio_handle().spawn(inflight_runner.run());
+
+    ws.select_folder(Some(folder_b.id.clone()))
+        .expect("switch to folder B");
+    assert!(!ws.search_state().is_searching);
+    assert!(ws.search_state().hits.is_empty());
+    assert!(ws.search_state().folder_id.is_none());
+
+    let _ = tx_inflight.send(());
+    let inflight_res = ws
+        .tokio_handle()
+        .block_on(inflight_handle)
+        .expect("join inflight");
+    assert!(
+        !ws.finish_search(&inflight_ticket, inflight_res),
+        "in-flight search from folder A must be rejected after folder switch"
+    );
+
+    let after_switch = ws
+        .search_with_mode(
+            "alpha",
+            SearchMode::Hybrid,
+            None,
+            Some(&folder_b.id),
+            100,
+            0,
+        )
+        .expect("search in folder B");
+    assert_eq!(after_switch.hits.len(), 1);
+    assert_eq!(after_switch.hits[0].item_id, item_b.item.id);
+    assert!(
+        ws.search_state()
+            .matches_active_results("alpha", None, Some(&folder_b.id))
+    );
+
+    ws.set_kind_filter(Some(ItemKind::Plaintext))
+        .expect("change kind filter");
+    assert!(ws.search_state().hits.is_empty());
+    assert!(!ws.search_state().matches_active_results(
+        "alpha",
+        Some(ItemKind::Plaintext),
+        Some(&folder_b.id)
+    ));
+}
+
+#[test]
+fn selecting_local_item_cancels_inflight_remote_resolve() {
+    let (_temp, mut ws) = open_test_workspace();
+    let local_a = ws
+        .create_item(LinuxItemCreate {
+            title: "Local A".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body A".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create local A");
+    let local_b = ws
+        .create_item(LinuxItemCreate {
+            title: "Local B".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Body B".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: Vec::new(),
+            encrypt: false,
+        })
+        .expect("create local B");
+
+    let remote_id = "remote-only-pending-99".to_string();
+    let remote_id_srv = remote_id.clone();
+    let pull_gates: Arc<Mutex<VecDeque<oneshot::Receiver<()>>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let pull_gates_srv = pull_gates.clone();
+
+    let server = MockServer::start(move |req| {
+        let rid = remote_id_srv.clone();
+        let gates_ref = pull_gates_srv.clone();
+        async move {
+            if req.method == "GET" && req.path == "/v1/sync/delta" {
+                let maybe_rx = gates_ref.lock().expect("gates").pop_front();
+                if let Some(rx) = maybe_rx {
+                    let _ = rx.await;
+                }
+                return MockHttpResponse::json(
+                    200,
+                    json!({
+                        "since_seq": 0,
+                        "latest_seq": 1,
+                        "has_more": false,
+                        "entries": [{
+                            "seq": 1,
+                            "entity_type": "item",
+                            "entity_id": rid,
+                            "op": "upsert",
+                            "payload": null,
+                            "created_at": 1500
+                        }],
+                        "entities": {
+                            "items": [{
+                                "id": rid,
+                                "kind": "markdown",
+                                "mime_type": "text/markdown",
+                                "title": "Remote Pending Note",
+                                "content_inline": "Pulled remote body",
+                                "blob_sha256": null,
+                                "folder_id": null,
+                                "encryption_mode": "none",
+                                "encryption_meta": null,
+                                "ai_index_status": "indexed",
+                                "byte_size": 18,
+                                "metadata": {},
+                                "pinned": false,
+                                "revision": 1,
+                                "created_at": 1500,
+                                "updated_at": 1500,
+                                "deleted_at": null,
+                                "tags": [],
+                                "backlinks": [],
+                                "outgoing_links": []
+                            }],
+                            "folders": [],
+                            "tags": [],
+                            "config": []
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            MockHttpResponse::json(404, "{}".to_string())
+        }
+    });
+
+    ws.configure_sync(&server.base_url, Some("tok".to_string()))
+        .expect("configure sync");
+    ws.select_item(Some(&local_a.item.id))
+        .expect("select local A");
+
+    let (tx_pull, rx_pull) = oneshot::channel::<()>();
+    pull_gates.lock().expect("gates").push_back(rx_pull);
+    let resolve_runner = ws
+        .begin_resolve_graph_item(&remote_id)
+        .expect("begin remote resolve");
+    let resolve_ticket = resolve_runner.ticket().clone();
+    let resolve_handle = ws.tokio_handle().spawn(resolve_runner.run());
+    assert_eq!(
+        ws.graph_state().resolving_item_id.as_deref(),
+        Some(remote_id.as_str())
+    );
+
+    ws.select_item(Some(&local_b.item.id))
+        .expect("select local B while remote resolve is pending");
+    assert!(ws.graph_state().resolving_item_id.is_none());
+
+    let _ = tx_pull.send(());
+    let resolve_res = ws
+        .tokio_handle()
+        .block_on(resolve_handle)
+        .expect("join resolve handle");
+    assert!(
+        !ws.finish_resolve_graph_item(&resolve_ticket, resolve_res)
+            .expect("stale resolve must return false"),
+        "selecting local item must cancel pending remote resolve"
+    );
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(local_b.item.id.as_str())
+    );
+    assert_eq!(ws.layout().draft.content_draft, "Body B");
+
+    let reselect_runner = ws
+        .begin_resolve_graph_item(&remote_id)
+        .expect("begin second resolve");
+    let reselect_ticket = reselect_runner.ticket().clone();
+    let reselect_res = ws.tokio_handle().block_on(reselect_runner.run());
+    ws.select_item(Some(&local_b.item.id))
+        .expect("re-selecting current local item cancels pending resolve");
+    assert!(
+        !ws.finish_resolve_graph_item(&reselect_ticket, reselect_res)
+            .expect("re-selection must keep current local item")
+    );
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(local_b.item.id.as_str())
+    );
 }

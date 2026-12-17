@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::f64::consts::TAU;
 use std::rc::{Rc, Weak};
 
+use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;

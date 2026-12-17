@@ -337,6 +337,8 @@ pub struct SearchState {
     pub is_searching: bool,
     pub query: String,
     pub mode: SearchMode,
+    pub kind: Option<ItemKind>,
+    pub folder_id: Option<String>,
     pub hits: Vec<WorkspaceSearchHit>,
     pub degraded_fallback: bool,
     pub mode_used_label: Option<String>,
@@ -345,6 +347,13 @@ pub struct SearchState {
     state_epoch: u64,
     search_generation: u64,
     active_endpoint: Option<String>,
+}
+
+pub(crate) fn normalize_folder_id(folder_id: Option<&str>) -> Option<String> {
+    folder_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub(crate) struct SearchBeginParams<'a> {
@@ -358,6 +367,18 @@ pub(crate) struct SearchBeginParams<'a> {
 }
 
 impl SearchState {
+    pub fn matches_active_results(
+        &self,
+        query: &str,
+        kind: Option<ItemKind>,
+        folder_id: Option<&str>,
+    ) -> bool {
+        !self.is_searching
+            && self.query.trim() == query.trim()
+            && self.kind == kind
+            && self.folder_id == normalize_folder_id(folder_id)
+    }
+
     pub(crate) fn sync_endpoint(&mut self, endpoint: Option<String>) {
         if self.active_endpoint != endpoint {
             self.state_epoch = self.state_epoch.saturating_add(1);
@@ -365,6 +386,8 @@ impl SearchState {
             self.active_endpoint = endpoint;
             self.is_searching = false;
             self.query.clear();
+            self.kind = None;
+            self.folder_id = None;
             self.hits.clear();
             self.degraded_fallback = false;
             self.mode_used_label = None;
@@ -376,8 +399,11 @@ impl SearchState {
     pub(crate) fn begin(&mut self, params: SearchBeginParams<'_>) -> SearchTicket {
         self.sync_endpoint(params.endpoint.clone());
         self.search_generation = self.search_generation.saturating_add(1);
+        let folder_id = normalize_folder_id(params.folder_id);
         self.query = params.query.to_string();
         self.mode = params.mode;
+        self.kind = params.kind;
+        self.folder_id = folder_id.clone();
         self.is_searching = true;
         self.error_message = None;
         SearchTicket {
@@ -387,14 +413,23 @@ impl SearchState {
             query: params.query.to_string(),
             mode: params.mode,
             kind: params.kind,
-            folder_id: params
-                .folder_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string),
+            folder_id,
             limit: params.limit.max(1),
             offset: params.offset,
         }
+    }
+
+    pub(crate) fn invalidate_scope(&mut self) {
+        self.search_generation = self.search_generation.saturating_add(1);
+        self.is_searching = false;
+        self.query.clear();
+        self.kind = None;
+        self.folder_id = None;
+        self.hits.clear();
+        self.degraded_fallback = false;
+        self.mode_used_label = None;
+        self.notice = None;
+        self.error_message = None;
     }
 
     pub(crate) fn finish(
@@ -442,6 +477,8 @@ impl SearchState {
         self.active_endpoint = None;
         self.is_searching = false;
         self.query.clear();
+        self.kind = None;
+        self.folder_id = None;
         self.hits.clear();
         self.degraded_fallback = false;
         self.mode_used_label = None;
