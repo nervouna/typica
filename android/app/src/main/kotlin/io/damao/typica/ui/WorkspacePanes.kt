@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -23,19 +24,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -61,10 +67,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.damao.typica.data.BlobThumbnailLoadResult
+import io.damao.typica.data.SearchMode
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.viewers.TypicaViewerRouter
 import kotlinx.coroutines.flow.distinctUntilChanged
+import uniffi.typica_ffi.FfiAiIndexStatus
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiItemKind
@@ -79,6 +87,7 @@ fun SidebarPane(
     onSelectTag: (String) -> Unit,
     onCreateFolder: (String, Boolean) -> Unit,
     onSelectTheme: (String) -> Unit,
+    onOpenGraph: () -> Unit = {},
     onOpenThemeStudio: () -> Unit = {},
     onOpenAuthSheet: () -> Unit = {},
     modifier: Modifier = Modifier,
@@ -114,14 +123,39 @@ fun SidebarPane(
 
         SidebarRow(
             label = "All Items",
-            selected = state.selectedFolderId == null && state.selectedTagName == null && !state.pinnedOnly,
+            selected = !state.isGraphVisible && state.selectedFolderId == null && state.selectedTagName == null && !state.pinnedOnly,
             onClick = onSelectAll,
         )
         SidebarRow(
             label = "Pinned",
-            selected = state.pinnedOnly,
+            selected = !state.isGraphVisible && state.pinnedOnly,
             onClick = onSelectPinned,
         )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (state.isGraphVisible) colors.bgSelection else colors.bgSecondary)
+                .clickable(onClick = onOpenGraph)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Hub,
+                contentDescription = null,
+                tint = if (state.isGraphVisible) colors.accent else colors.fgPrimary,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Knowledge Graph",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (state.isGraphVisible) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (state.isGraphVisible) colors.accent else colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
 
         HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
         Text(
@@ -299,6 +333,7 @@ private fun SidebarRow(
 fun ItemListPane(
     state: WorkspaceUiState,
     onSearchQueryChange: (String) -> Unit,
+    onSelectSearchMode: (SearchMode) -> Unit = {},
     onSelectKindFilter: (FfiItemKind?) -> Unit,
     onSelectItem: (String) -> Unit,
     onCreateNote: () -> Unit,
@@ -363,6 +398,66 @@ fun ItemListPane(
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SearchMode.entries.forEach { mode ->
+                FilterChip(
+                    selected = state.searchMode == mode,
+                    onClick = { onSelectSearchMode(mode) },
+                    label = { Text(mode.label) },
+                )
+            }
+            if (state.isSearchingRemote) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                )
+            }
+        }
+
+        if (state.searchQuery.isNotBlank() &&
+            (state.searchFellBackToLocal || state.searchDegraded || state.searchModeUsed != null)
+        ) {
+            Surface(
+                color = colors.bgSecondary,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (state.searchFellBackToLocal) {
+                        Icon(
+                            imageVector = Icons.Default.CloudOff,
+                            contentDescription = null,
+                            tint = colors.warning,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    val statusText = when {
+                        state.searchFellBackToLocal -> state.searchStatusMessage
+                            ?: "Offline fallback: local FTS5 (${state.searchTotal} hits)"
+                        state.searchDegraded -> "Degraded (${state.searchModeUsed ?: "fts5"}) · ${state.searchTotal} hits"
+                        else -> "${state.searchMode.label} (${state.searchModeUsed ?: ""}) · ${state.searchTotal} hits"
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.fgSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             FilterChip(
                 selected = state.selectedKindFilter == null,
@@ -388,10 +483,20 @@ fun ItemListPane(
             if (state.searchQuery.isNotBlank()) {
                 items(state.searchHits, key = { it.itemId }) { hit ->
                     val selected = state.selectedItemId == hit.itemId
+                    val remoteMeta = state.remoteSearchHits[hit.itemId]
+                    val rankSummary = buildString {
+                        append(hit.kind.name.lowercase())
+                        remoteMeta?.ftsRank?.let { append(" · fts #$it") }
+                        remoteMeta?.vectorRank?.let { append(" · vec #$it") }
+                        remoteMeta?.tags?.takeIf { it.isNotEmpty() }?.let { tags ->
+                            append(" · ")
+                            append(tags.take(3).joinToString(" ") { "#$it" })
+                        }
+                    }
                     ItemRowCard(
                         title = hit.title.ifBlank { "Untitled" },
                         subtitle = hit.snippet,
-                        kindLabel = hit.kind.name.lowercase(),
+                        kindLabel = rankSummary,
                         isPinned = false,
                         isLocked = hit.fromVault && !state.vaultUnlocked,
                         selected = selected,
@@ -640,6 +745,8 @@ fun EditorPane(
 fun InspectorPane(
     state: WorkspaceUiState,
     onSelectLinkedItem: (String) -> Unit,
+    onRefreshAiStatus: () -> Unit = {},
+    onTriggerAiReindex: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -670,6 +777,117 @@ fun InspectorPane(
             color = colors.fgSecondary,
         )
         Text("Revision: ${detail.item.revision}", style = MaterialTheme.typography.bodySmall, color = colors.fgSecondary)
+
+        HorizontalDivider(color = colors.border)
+        Text("AI Indexing", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+        if (detail.item.encryptionMode == FfiEncryptionMode.E2EE_V1 || state.aiExcludedByVault) {
+            Surface(
+                color = colors.bgPrimary,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "Excluded (Privacy Vault e2ee_v1)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.fgPrimary,
+                        )
+                        Text(
+                            text = state.aiStatusMessage
+                                ?: "Client-side E2EE vault items are never sent to cloud AI or Vectorize.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.fgMuted,
+                        )
+                    }
+                }
+            }
+        } else {
+            val statusLabel = when {
+                state.isAiStatusLoading -> "Checking status..."
+                state.aiStatusOfflineFallback -> "Offline / Unavailable"
+                state.aiIndexStatus != null -> when (state.aiIndexStatus.aiIndexStatus) {
+                    FfiAiIndexStatus.INDEXED -> "Indexed"
+                    FfiAiIndexStatus.PENDING -> "Pending"
+                    FfiAiIndexStatus.DISABLED -> "Disabled"
+                    FfiAiIndexStatus.FAILED -> "Failed"
+                }
+                else -> "Not loaded"
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = if (state.aiStatusOfflineFallback) Icons.Default.CloudOff else Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (state.aiStatusOfflineFallback) colors.warning else colors.accent,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = "Status: $statusLabel",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.fgPrimary,
+                )
+            }
+            state.aiIndexStatus?.let { status ->
+                Text(
+                    text = if (status.aiEnabled) "Policy: AI enabled" else "Policy: AI disabled",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.fgSecondary,
+                )
+                status.policyReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                    Text(
+                        text = reason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.fgMuted,
+                    )
+                }
+            }
+            state.aiStatusMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (state.aiStatusOfflineFallback) colors.warning else colors.fgMuted,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onRefreshAiStatus,
+                    enabled = !state.isAiStatusLoading && !state.isAiReindexing,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(" Status")
+                }
+                Button(
+                    onClick = onTriggerAiReindex,
+                    enabled = !state.isAiReindexing && !state.isAiStatusLoading,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(if (state.isAiReindexing) "Queuing..." else "Reindex")
+                }
+            }
+        }
 
         if (detail.tags.isNotEmpty()) {
             HorizontalDivider(color = colors.border)
