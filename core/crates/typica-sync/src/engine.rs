@@ -4,11 +4,13 @@ use crate::delta::{current_epoch_ms, pull_delta_all_with_vmk};
 use crate::error::SyncError;
 use crate::outbox::push_outbox_all_with_vmk_and_blobs;
 use crate::types::{
-    DeltaPullReport, OutboxPushReport, PushOutcomeKind, SyncCycleReport, SyncNotification,
-    SyncWsMessage, UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
+    AiIndexStatusResponse, AiReindexResponse, DeltaPullReport, OutboxPushReport, PushOutcomeKind,
+    RemoteSearchRequest, RemoteSearchResponse, SyncCycleReport, SyncNotification, SyncWsMessage,
+    UploadBlobResult, WatchOptions, WatchReport, WatchStopReason,
 };
 use crate::ws::connect_sync_ws;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use typica_crypto::VaultMasterKey;
-use typica_storage::{BlobCache, Storage, exponential_backoff_ms};
+use typica_storage::{BlobCache, GraphSnapshot, Storage, exponential_backoff_ms};
 
 const MAX_RETRY_SLEEP_MS: u64 = 3_600_000;
 const IN_FLIGHT_POLL_MS: u64 = 200;
@@ -177,6 +179,138 @@ impl SyncEngine {
         self.client
             .download_blob_cached(&self.storage, cache, sha256, pinned, current_epoch_ms())
             .await
+    }
+
+    pub async fn fetch_remote_graph(
+        &self,
+        folder_id: Option<&str>,
+    ) -> Result<GraphSnapshot, SyncError> {
+        let raw = self.client.fetch_remote_graph(folder_id).await?;
+        let mut nodes = Vec::with_capacity(raw.nodes.len());
+        let mut allowed_ids = HashSet::new();
+        for node in raw.nodes {
+            if node.from_vault || self.is_vault_scoped_local(&node.id, node.folder_id.as_deref())? {
+                continue;
+            }
+            allowed_ids.insert(node.id.clone());
+            nodes.push(node);
+        }
+        let edges = raw
+            .edges
+            .into_iter()
+            .filter(|e| allowed_ids.contains(&e.source) && allowed_ids.contains(&e.target))
+            .collect();
+        Ok(GraphSnapshot { nodes, edges })
+    }
+
+    pub async fn remote_search(
+        &self,
+        request: &RemoteSearchRequest,
+    ) -> Result<RemoteSearchResponse, SyncError> {
+        if !self.storage.has_any_vault_scope()? {
+            return self.client.remote_search(request).await;
+        }
+
+        const PAGE_SIZE: usize = 100;
+        const MAX_PAGES: usize = 100;
+        let requested_limit = request.limit.clamp(1, PAGE_SIZE);
+        let mut offset = 0usize;
+        let mut fetched = 0usize;
+        let mut eligible = Vec::new();
+        let mut seen_ids = HashSet::new();
+        let mut template: Option<RemoteSearchResponse> = None;
+
+        for _ in 0..MAX_PAGES {
+            let page_req = RemoteSearchRequest {
+                query: request.query.clone(),
+                mode: request.mode,
+                folder_id: request.folder_id.clone(),
+                kind: request.kind,
+                tags: request.tags.clone(),
+                limit: PAGE_SIZE,
+                offset,
+            };
+            let page = self.client.remote_search(&page_req).await?;
+            let page_len = page.results.len();
+            let server_total = page.total;
+            if template.is_none() {
+                template = Some(RemoteSearchResponse {
+                    query: page.query,
+                    mode_requested: page.mode_requested,
+                    mode_used: page.mode_used,
+                    degraded: page.degraded,
+                    total: 0,
+                    limit: requested_limit,
+                    offset: request.offset,
+                    results: Vec::new(),
+                });
+            }
+            let mut any_new = false;
+            for hit in page.results {
+                if !seen_ids.insert(hit.item_id.clone()) {
+                    continue;
+                }
+                any_new = true;
+                if !self.is_vault_scoped_local(&hit.item_id, hit.folder_id.as_deref())? {
+                    eligible.push(hit);
+                }
+            }
+            fetched = fetched.saturating_add(page_len);
+            if page_len == 0 || !any_new || fetched >= server_total {
+                break;
+            }
+            offset = offset.saturating_add(page_len);
+        }
+
+        let mut resp = template.ok_or_else(|| {
+            SyncError::InvalidResponse("remote search returned no pages".to_owned())
+        })?;
+        resp.total = eligible.len();
+        resp.limit = requested_limit;
+        resp.offset = request.offset;
+        resp.results = eligible
+            .into_iter()
+            .skip(request.offset)
+            .take(requested_limit)
+            .collect();
+        Ok(resp)
+    }
+
+    pub async fn get_ai_index_status(
+        &self,
+        item_id: &str,
+    ) -> Result<AiIndexStatusResponse, SyncError> {
+        self.ensure_item_not_vault_local(item_id)?;
+        self.client.get_ai_index_status(item_id).await
+    }
+
+    pub async fn trigger_ai_reindex(&self, item_id: &str) -> Result<AiReindexResponse, SyncError> {
+        self.ensure_item_not_vault_local(item_id)?;
+        self.client.trigger_ai_reindex(item_id).await
+    }
+
+    fn is_vault_scoped_local(
+        &self,
+        item_id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<bool, SyncError> {
+        Ok(self.storage.is_vault_folder(folder_id)?
+            || self.storage.is_item_vault_scoped(item_id)?)
+    }
+
+    fn ensure_item_not_vault_local(&self, item_id: &str) -> Result<(), SyncError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Err(SyncError::InvalidRequest(
+                "item_id must not be empty".to_owned(),
+            ));
+        }
+        if self.storage.is_item_vault_scoped(trimmed)? {
+            return Err(SyncError::VaultForbidden(format!(
+                "encrypted or vault-scoped item {trimmed} is excluded from remote AI indexing"
+            )));
+        }
+        Ok(())
     }
 
     pub fn start_background(self: &Arc<Self>) -> SyncWorkerHandle {

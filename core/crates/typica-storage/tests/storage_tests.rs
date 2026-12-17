@@ -12,9 +12,10 @@ use typica_model::{
     MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
-    BlobCache, CURRENT_SCHEMA_VERSION, DateFilterField, ItemFilter, LocalSearchQuery, OutboxStatus,
-    Storage, StorageError, VaultSearchIndex, augment_text_for_fts, augment_text_with_cjk_bigrams,
-    build_fts_match_query, exponential_backoff_ms, extract_cjk_bigrams, extract_cjk_fts_tokens,
+    BlobCache, CURRENT_SCHEMA_VERSION, DateFilterField, GraphSnapshot, ItemFilter,
+    LocalSearchQuery, OutboxStatus, Storage, StorageError, VaultSearchIndex, augment_text_for_fts,
+    augment_text_with_cjk_bigrams, build_fts_match_query, exponential_backoff_ms,
+    extract_cjk_bigrams, extract_cjk_fts_tokens,
 };
 
 #[test]
@@ -2538,4 +2539,328 @@ fn verify_vault_rekeyable_and_rotate_reject_unwrappable_items() {
         storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
         Some(bundle_a.vault_kdf_salt.as_str())
     );
+}
+
+#[test]
+fn query_graph_filters_folders_soft_deletes_and_isolates_vault_items() {
+    let storage = Storage::open_in_memory().unwrap();
+    let salt = generate_vault_salt_with_params(KdfParams::new(1024, 1, 1).unwrap()).unwrap();
+    let vmk = derive_vault_master_key("graph-vault-pass", &salt).unwrap();
+
+    let work = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-work".to_owned()),
+                parent_id: None,
+                name: "Work".to_owned(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let personal = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-personal".to_owned()),
+                parent_id: None,
+                name: "Personal".to_owned(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let vault_root = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-vault-root".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: Some(2),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let vault_child = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-vault-child".to_owned()),
+                parent_id: Some(Some(vault_root.id.clone())),
+                name: "Vault Sub".to_owned(),
+                icon: None,
+                sort_order: Some(3),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    assert!(!storage.is_vault_folder(None).unwrap());
+    assert!(!storage.is_vault_folder(Some(&work.id)).unwrap());
+    assert!(storage.is_vault_folder(Some(&vault_root.id)).unwrap());
+    assert!(storage.is_vault_folder(Some(&vault_child.id)).unwrap());
+
+    for (id, folder_id, title, updated_at) in [
+        ("node-a", Some(work.id.as_str()), "Alpha", 200),
+        ("node-b", Some(work.id.as_str()), "Beta", 210),
+        ("node-c", Some(personal.id.as_str()), "Gamma", 220),
+        ("node-deleted", Some(work.id.as_str()), "Deleted", 230),
+        (
+            "node-vault-child",
+            Some(vault_child.id.as_str()),
+            "VaultChildPlain",
+            240,
+        ),
+    ] {
+        storage
+            .create_item(
+                ItemCreate {
+                    id: Some(id.to_owned()),
+                    folder_id: folder_id.map(str::to_owned),
+                    kind: ItemKind::Markdown,
+                    mime_type: None,
+                    title: Some(title.to_owned()),
+                    content_inline: Some("body".to_owned()),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: None,
+                    encryption_mode: EncryptionMode::None,
+                    encryption_meta: None,
+                    ai_index_status: None,
+                    pinned: Some(id == "node-a"),
+                    tags: None,
+                    tag_ids: None,
+                },
+                "owner",
+                updated_at,
+            )
+            .unwrap();
+    }
+    storage
+        .delete_item("node-deleted", false, "owner", 250)
+        .unwrap();
+
+    let enc_vault = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        "node-vault-e2ee",
+        "Vault Secret",
+        Some("Secret body"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("node-vault-e2ee".to_owned()),
+                folder_id: Some(vault_root.id.clone()),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: enc_vault.content_inline,
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc_vault.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            260,
+        )
+        .unwrap();
+
+    storage
+        .upsert_item_link(&ItemLink {
+            source_item_id: "node-a".to_owned(),
+            target_item_id: "node-b".to_owned(),
+            link_type: LinkType::Reference,
+            context_snippet: Some("See [[node-b]]".to_owned()),
+        })
+        .unwrap();
+    storage
+        .upsert_item_link(&ItemLink {
+            source_item_id: "node-a".to_owned(),
+            target_item_id: "node-c".to_owned(),
+            link_type: LinkType::Embed,
+            context_snippet: Some("![[node-c]]".to_owned()),
+        })
+        .unwrap();
+    storage
+        .upsert_item_link(&ItemLink {
+            source_item_id: "node-a".to_owned(),
+            target_item_id: "node-deleted".to_owned(),
+            link_type: LinkType::Reference,
+            context_snippet: None,
+        })
+        .unwrap();
+    storage
+        .upsert_item_link(&ItemLink {
+            source_item_id: "node-b".to_owned(),
+            target_item_id: "node-vault-e2ee".to_owned(),
+            link_type: LinkType::Reference,
+            context_snippet: None,
+        })
+        .unwrap();
+    storage
+        .upsert_item_link(&ItemLink {
+            source_item_id: "node-b".to_owned(),
+            target_item_id: "node-vault-child".to_owned(),
+            link_type: LinkType::Reference,
+            context_snippet: None,
+        })
+        .unwrap();
+
+    let public_all: GraphSnapshot = storage.query_graph(None, false).unwrap();
+    let public_ids: HashSet<&str> = public_all.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(public_ids, HashSet::from(["node-a", "node-b", "node-c"]));
+    assert!(public_all.nodes.iter().all(|n| !n.from_vault));
+    assert_eq!(public_all.edges.len(), 2);
+    assert!(
+        public_all
+            .edges
+            .iter()
+            .all(|e| public_ids.contains(e.source.as_str())
+                && public_ids.contains(e.target.as_str()))
+    );
+
+    let work_only = storage.query_graph(Some(&work.id), false).unwrap();
+    let work_ids: HashSet<&str> = work_only.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(work_ids, HashSet::from(["node-a", "node-b"]));
+    assert_eq!(work_only.edges.len(), 1);
+    assert_eq!(work_only.edges[0].source, "node-a");
+    assert_eq!(work_only.edges[0].target, "node-b");
+    assert_eq!(work_only.edges[0].link_type, LinkType::Reference);
+
+    let vault_child_excluded = storage.query_graph(Some(&vault_child.id), false).unwrap();
+    assert!(vault_child_excluded.nodes.is_empty());
+    assert!(vault_child_excluded.edges.is_empty());
+
+    let with_vault = storage.query_graph(None, true).unwrap();
+    let all_ids: HashSet<&str> = with_vault.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        all_ids,
+        HashSet::from([
+            "node-a",
+            "node-b",
+            "node-c",
+            "node-vault-child",
+            "node-vault-e2ee"
+        ])
+    );
+    assert!(
+        with_vault
+            .nodes
+            .iter()
+            .find(|n| n.id == "node-vault-e2ee")
+            .unwrap()
+            .from_vault
+    );
+    assert!(
+        with_vault
+            .nodes
+            .iter()
+            .find(|n| n.id == "node-vault-child")
+            .unwrap()
+            .from_vault
+    );
+}
+
+#[test]
+fn has_any_vault_scope_tracks_vault_folders_and_encrypted_items() {
+    let storage = Storage::open_in_memory().unwrap();
+    assert!(!storage.has_any_vault_scope().unwrap());
+
+    let public_folder = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-public".to_owned()),
+                parent_id: None,
+                name: "Public".to_owned(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-public".to_owned()),
+                folder_id: Some(public_folder.id),
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Public Note".to_owned()),
+                content_inline: Some("Plain body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+    assert!(!storage.has_any_vault_scope().unwrap());
+
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-vault".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    assert!(storage.has_any_vault_scope().unwrap());
+
+    let enc_only_storage = Storage::open_in_memory().unwrap();
+    assert!(!enc_only_storage.has_any_vault_scope().unwrap());
+    enc_only_storage
+        .create_item(
+            ItemCreate {
+                id: Some("item-e2ee".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some("cipher".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(json!({ "nonce": "n", "wrapped_dek": "d", "key_id": "k" })),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+    assert!(enc_only_storage.has_any_vault_scope().unwrap());
 }

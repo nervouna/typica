@@ -165,7 +165,11 @@ function buildFilterSql(
   auth: AuthContext,
   filters: NormalizedFilters,
 ): { empty: boolean; whereSql: string; bindings: Array<string | number> } {
-  const conditions: string[] = ["i.deleted_at IS NULL", "i.encryption_mode = 'none'"];
+  const conditions: string[] = [
+    "i.deleted_at IS NULL",
+    "i.encryption_mode = 'none'",
+    "(i.folder_id IS NULL OR NOT EXISTS (WITH RECURSIVE vault_folders(id) AS (SELECT id FROM folders WHERE is_vault = 1 UNION SELECT f.id FROM folders f JOIN vault_folders vf ON f.parent_id = vf.id) SELECT 1 FROM vault_folders vf WHERE vf.id = i.folder_id))",
+  ];
   const bindings: Array<string | number> = [];
 
   if (filters.folderId !== null) {

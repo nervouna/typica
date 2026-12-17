@@ -25,11 +25,12 @@ use typica_model::{
 };
 use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
-    ByteRange, ContentRange, DeltaPullConfig, OutboxPushConfig, PushOutcomeKind, SyncClientConfig,
-    SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent,
-    SyncWsMessage, UploadThumbnailResponse, WatchOptions, WatchStopReason, WsListenerConfig,
-    apply_delta_page, apply_delta_page_with_vmk, pull_delta_all, pull_delta_once, push_outbox_all,
-    push_outbox_once, sha256_hex,
+    AiIndexStatusResponse, AiReindexResponse, ByteRange, ContentRange, DeltaPullConfig,
+    GraphSnapshot, OutboxPushConfig, PushOutcomeKind, RemoteSearchMode, RemoteSearchRequest,
+    RemoteSearchResponse, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError,
+    SyncHttpClient, SyncNotification, SyncWsEvent, SyncWsMessage, UploadThumbnailResponse,
+    WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page, apply_delta_page_with_vmk,
+    pull_delta_all, pull_delta_once, push_outbox_all, push_outbox_once, sha256_hex,
 };
 
 struct PrefixedStream {
@@ -144,6 +145,11 @@ struct MockState {
     drop_next_ws: bool,
     force_http_409: bool,
     reject_ws_status: Option<u16>,
+    graph_override: Option<Value>,
+    search_override: Option<Value>,
+    search_results_override: Option<Vec<Value>>,
+    ai_status_overrides: HashMap<String, MockHttpResponse>,
+    ai_reindex_overrides: HashMap<String, MockHttpResponse>,
 }
 
 impl MockState {
@@ -178,6 +184,11 @@ impl MockState {
             drop_next_ws: false,
             force_http_409: false,
             reject_ws_status: None,
+            graph_override: None,
+            search_override: None,
+            search_results_override: None,
+            ai_status_overrides: HashMap::new(),
+            ai_reindex_overrides: HashMap::new(),
         }
     }
 
@@ -430,9 +441,11 @@ async fn handle_connection(
     let reason = match response.status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         416 => "Range Not Satisfiable",
@@ -513,6 +526,16 @@ fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) ->
         ("GET", path) if path.starts_with("/v1/blobs/") => {
             let sha = path.trim_start_matches("/v1/blobs/");
             handle_blob_get(&guard, sha, req.headers.get("range").map(String::as_str))
+        }
+        ("GET", "/v1/graph") => handle_graph(&guard, &req.query),
+        ("POST", "/v1/search") => handle_remote_search(&guard, &req.body),
+        ("GET", path) if path.starts_with("/v1/ai/reindex/") => {
+            let item_id = path.trim_start_matches("/v1/ai/reindex/");
+            handle_ai_status(&guard, item_id)
+        }
+        ("POST", path) if path.starts_with("/v1/ai/reindex/") => {
+            let item_id = path.trim_start_matches("/v1/ai/reindex/");
+            handle_ai_reindex(&guard, item_id)
         }
         _ => MockHttpResponse::json(404, &json!({ "error": "Not found" })),
     }
@@ -1720,6 +1743,211 @@ fn make_item(
         backlinks: Vec::new(),
         outgoing_links: Vec::new(),
     }
+}
+
+fn handle_graph(state: &MockState, query: &str) -> MockHttpResponse {
+    let params = parse_query_params(query);
+    if let Some(ref raw) = state.graph_override {
+        return MockHttpResponse::json(200, raw);
+    }
+    let folder_filter = params.get("folder_id").map(String::as_str);
+    if folder_filter == Some("forbidden-folder") {
+        return MockHttpResponse::json(
+            403,
+            &json!({ "error": "Forbidden", "message": "Folder access denied" }),
+        );
+    }
+    let mut nodes = Vec::new();
+    let mut node_ids = std::collections::HashSet::new();
+    for detail in state.items.values() {
+        if detail.item.deleted_at.is_some() {
+            continue;
+        }
+        if let Some(fid) = folder_filter
+            && detail.item.folder_id.as_deref() != Some(fid)
+        {
+            continue;
+        }
+        node_ids.insert(detail.item.id.clone());
+        nodes.push(json!({
+            "id": detail.item.id,
+            "title": detail.item.title,
+            "kind": detail.item.kind,
+            "folder_id": detail.item.folder_id,
+            "pinned": detail.item.pinned,
+            "updated_at": detail.item.updated_at
+        }));
+    }
+    let mut edges = Vec::new();
+    for detail in state.items.values() {
+        if !node_ids.contains(&detail.item.id) {
+            continue;
+        }
+        for edge in &detail.outgoing_links {
+            if node_ids.contains(&edge.target_item_id) {
+                edges.push(json!({
+                    "source": edge.source_item_id,
+                    "target": edge.target_item_id,
+                    "link_type": edge.link_type,
+                    "context_snippet": edge.context_snippet
+                }));
+            }
+        }
+    }
+    MockHttpResponse::json(200, &json!({ "nodes": nodes, "edges": edges }))
+}
+
+fn handle_remote_search(state: &MockState, body: &[u8]) -> MockHttpResponse {
+    if let Some(ref raw) = state.search_override {
+        return MockHttpResponse::json(200, raw);
+    }
+    let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+    let query = parsed["query"].as_str().unwrap_or("").trim().to_owned();
+    let mode = parsed["mode"].as_str().unwrap_or("hybrid");
+    if !matches!(mode, "hybrid" | "keyword" | "semantic") {
+        return MockHttpResponse::json(400, &json!({ "error": format!("invalid mode: {mode}") }));
+    }
+    let mode_used = match mode {
+        "keyword" => "fts5_only",
+        "semantic" => "semantic_only",
+        _ => "hybrid",
+    };
+    let folder_filter = parsed["folder_id"].as_str();
+    let kind_filter = parsed["kind"].as_str();
+    let limit = parsed["limit"].as_u64().unwrap_or(20) as usize;
+    let offset = parsed["offset"].as_u64().unwrap_or(0) as usize;
+    if let Some(ref all_hits) = state.search_results_override {
+        let total = all_hits.len();
+        let page: Vec<Value> = all_hits.iter().skip(offset).take(limit).cloned().collect();
+        return MockHttpResponse::json(
+            200,
+            &json!({
+                "query": query,
+                "mode_requested": mode,
+                "mode_used": mode_used,
+                "degraded": false,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "results": page
+            }),
+        );
+    }
+    let mut hits = Vec::new();
+    for detail in state.items.values() {
+        if detail.item.deleted_at.is_some() || detail.item.encryption_mode != EncryptionMode::None {
+            continue;
+        }
+        if let Some(fid) = folder_filter
+            && detail.item.folder_id.as_deref() != Some(fid)
+        {
+            continue;
+        }
+        if let Some(k) = kind_filter
+            && detail.item.kind.as_str() != k
+        {
+            continue;
+        }
+        let hay = format!(
+            "{} {}",
+            detail.item.title,
+            detail.item.content_inline.as_deref().unwrap_or("")
+        );
+        if mode == "semantic" || hay.to_lowercase().contains(&query.to_lowercase()) {
+            let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+            hits.push(json!({
+                "item_id": detail.item.id,
+                "title": detail.item.title,
+                "kind": detail.item.kind,
+                "mime_type": detail.item.mime_type,
+                "folder_id": detail.item.folder_id,
+                "snippet": detail.item.content_inline.clone().unwrap_or_default(),
+                "score": 0.91,
+                "fts_rank": if mode == "semantic" { Value::Null } else { json!(1) },
+                "vector_rank": if mode == "keyword" { Value::Null } else { json!(1) },
+                "vector_score": if mode == "keyword" { Value::Null } else { json!(0.88) },
+                "tags": tag_names,
+                "created_at": detail.item.created_at,
+                "updated_at": detail.item.updated_at
+            }));
+        }
+    }
+    let total = hits.len();
+    let page: Vec<Value> = hits.into_iter().skip(offset).take(limit).collect();
+    MockHttpResponse::json(
+        200,
+        &json!({
+            "query": query,
+            "mode_requested": mode,
+            "mode_used": mode_used,
+            "degraded": false,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "results": page
+        }),
+    )
+}
+
+fn handle_ai_status(state: &MockState, item_id: &str) -> MockHttpResponse {
+    if let Some(override_resp) = state.ai_status_overrides.get(item_id) {
+        return override_resp.clone();
+    }
+    let Some(detail) = state.items.get(item_id) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Item not found" }));
+    };
+    if detail.item.deleted_at.is_some() {
+        return MockHttpResponse::json(404, &json!({ "error": "Item not found" }));
+    }
+    if detail.item.encryption_mode != EncryptionMode::None {
+        return MockHttpResponse::json(
+            403,
+            &json!({
+                "error": "Forbidden",
+                "message": "Encrypted vault items are excluded from AI indexing"
+            }),
+        );
+    }
+    MockHttpResponse::json(
+        200,
+        &json!({
+            "item_id": detail.item.id,
+            "ai_index_status": detail.item.ai_index_status,
+            "ai_enabled": true,
+            "policy_reason": null,
+            "revision": detail.item.revision,
+            "updated_at": detail.item.updated_at
+        }),
+    )
+}
+
+fn handle_ai_reindex(state: &MockState, item_id: &str) -> MockHttpResponse {
+    if let Some(override_resp) = state.ai_reindex_overrides.get(item_id) {
+        return override_resp.clone();
+    }
+    let Some(detail) = state.items.get(item_id) else {
+        return MockHttpResponse::json(404, &json!({ "error": "Item not found" }));
+    };
+    if detail.item.deleted_at.is_some() {
+        return MockHttpResponse::json(404, &json!({ "error": "Item not found" }));
+    }
+    if detail.item.encryption_mode != EncryptionMode::None {
+        return MockHttpResponse::json(
+            403,
+            &json!({
+                "error": "Forbidden",
+                "message": "Encrypted vault items cannot be AI indexed"
+            }),
+        );
+    }
+    MockHttpResponse::json(
+        202,
+        &json!({
+            "item_id": detail.item.id,
+            "queued": true,
+            "ai_index_status": "pending"
+        }),
+    )
 }
 
 #[tokio::test]
@@ -5737,6 +5965,646 @@ async fn blob_thumbnail_upload_and_fetch_handles_201_200_and_404() {
             .await,
         Err(SyncError::Unauthorized { status: 401, .. })
     ));
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn remote_graph_hybrid_search_and_ai_reindex_with_vault_isolation() {
+    let server = MockServer::start("test-token").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+
+    let folder_a = Folder {
+        id: "folder-a".to_owned(),
+        parent_id: None,
+        name: "Alpha".to_owned(),
+        icon: None,
+        sort_order: 0,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    let folder_b = Folder {
+        id: "folder-b".to_owned(),
+        parent_id: None,
+        name: "Beta".to_owned(),
+        icon: None,
+        sort_order: 1,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    let vault_folder = Folder {
+        id: "folder-vault".to_owned(),
+        parent_id: None,
+        name: "Vault".to_owned(),
+        icon: None,
+        sort_order: 2,
+        is_vault: true,
+        ai_index_policy: AiIndexPolicy::Disabled,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    let vault_child = Folder {
+        id: "folder-vault-child".to_owned(),
+        parent_id: Some(vault_folder.id.clone()),
+        name: "Vault Child".to_owned(),
+        icon: None,
+        sort_order: 3,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    for f in [&folder_a, &folder_b, &vault_folder, &vault_child] {
+        storage.upsert_folder(f).unwrap();
+    }
+
+    let mut note_a = make_item(
+        "item-a",
+        Some("folder-a"),
+        "Coffee Brew",
+        "Typica pour over",
+        1,
+        None,
+    );
+    note_a.item.ai_index_status = AiIndexStatus::Indexed;
+    note_a.tags.push(TagSummary {
+        id: "tag-1".to_owned(),
+        name: "roast".to_owned(),
+        color: None,
+    });
+    let note_b = make_item("item-b", Some("folder-b"), "Espresso", "Pull shot", 1, None);
+    note_a.outgoing_links.push(ItemLinkNeighbor {
+        source_item_id: "item-a".to_owned(),
+        target_item_id: "item-b".to_owned(),
+        link_type: LinkType::Reference,
+        context_snippet: Some("[[item-b]]".to_owned()),
+        item: LinkedItemSummary {
+            id: "item-b".to_owned(),
+            title: "Espresso".to_owned(),
+            kind: ItemKind::Markdown,
+            folder_id: Some("folder-b".to_owned()),
+            updated_at: 1_001,
+        },
+    });
+
+    let mut vault_item = make_item(
+        "item-vault",
+        Some("folder-vault"),
+        ENCRYPTED_TITLE_PLACEHOLDER,
+        "ciphertext",
+        1,
+        None,
+    );
+    vault_item.item.encryption_mode = EncryptionMode::E2eeV1;
+    vault_item.item.ai_index_status = AiIndexStatus::Disabled;
+
+    let vault_child_item = make_item(
+        "item-vault-child",
+        Some("folder-vault-child"),
+        "Scoped Vault Child",
+        "secret",
+        1,
+        None,
+    );
+
+    storage.upsert_item(&note_a.item, &[], &[]).unwrap();
+    storage.upsert_item(&vault_item.item, &[], &[]).unwrap();
+    storage
+        .upsert_item(&vault_child_item.item, &[], &[])
+        .unwrap();
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.items.insert(note_a.item.id.clone(), note_a.clone());
+        g.items.insert(note_b.item.id.clone(), note_b.clone());
+        g.items
+            .insert(vault_item.item.id.clone(), vault_item.clone());
+        g.items
+            .insert(vault_child_item.item.id.clone(), vault_child_item.clone());
+    }
+
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client.clone(),
+        Arc::clone(&storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+
+    let raw_graph: GraphSnapshot = client.fetch_remote_graph(None).await.unwrap();
+    assert_eq!(raw_graph.nodes.len(), 4);
+    assert_eq!(raw_graph.edges.len(), 1);
+
+    let filtered_graph = engine.fetch_remote_graph(None).await.unwrap();
+    let filtered_ids: std::collections::HashSet<&str> =
+        filtered_graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        filtered_ids,
+        std::collections::HashSet::from(["item-a", "item-b"])
+    );
+    assert_eq!(filtered_graph.edges.len(), 1);
+
+    let folder_graph = engine.fetch_remote_graph(Some("folder-a")).await.unwrap();
+    assert_eq!(folder_graph.nodes.len(), 1);
+    assert_eq!(folder_graph.nodes[0].id, "item-a");
+    assert!(folder_graph.edges.is_empty());
+
+    assert!(matches!(
+        engine.fetch_remote_graph(Some("forbidden-folder")).await,
+        Err(SyncError::HttpStatus { status: 403, .. })
+    ));
+
+    let fts_res: RemoteSearchResponse = engine
+        .remote_search(&RemoteSearchRequest {
+            query: "Typica".to_owned(),
+            mode: RemoteSearchMode::Fts,
+            folder_id: Some("folder-a".to_owned()),
+            kind: Some(ItemKind::Markdown),
+            tags: Vec::new(),
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fts_res.mode_requested, "keyword");
+    assert_eq!(fts_res.mode_used, "fts5_only");
+    assert_eq!(fts_res.total, 1);
+    assert_eq!(fts_res.results[0].item_id, "item-a");
+    assert_eq!(fts_res.results[0].fts_rank, Some(1));
+    assert!(fts_res.results[0].vector_rank.is_none());
+
+    let sem_res = engine
+        .remote_search(&RemoteSearchRequest {
+            query: "anything".to_owned(),
+            mode: RemoteSearchMode::Semantic,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sem_res.mode_requested, "semantic");
+    assert_eq!(sem_res.mode_used, "semantic_only");
+    assert!(
+        sem_res
+            .results
+            .iter()
+            .all(|h| h.item_id != "item-vault" && h.item_id != "item-vault-child")
+    );
+
+    let hyb_res = engine
+        .remote_search(&RemoteSearchRequest {
+            query: "Typica".to_owned(),
+            mode: RemoteSearchMode::Hybrid,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 20,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hyb_res.mode_requested, "hybrid");
+    assert_eq!(hyb_res.mode_used, "hybrid");
+    assert_eq!(hyb_res.results[0].tags, vec!["roast".to_owned()]);
+
+    let status: AiIndexStatusResponse = engine.get_ai_index_status("item-a").await.unwrap();
+    assert_eq!(status.item_id, "item-a");
+    assert_eq!(status.ai_index_status, AiIndexStatus::Indexed);
+    assert!(status.ai_enabled);
+
+    let reindex: AiReindexResponse = engine.trigger_ai_reindex("item-a").await.unwrap();
+    assert_eq!(reindex.item_id, "item-a");
+    assert!(reindex.queued);
+    assert_eq!(reindex.ai_index_status, AiIndexStatus::Pending);
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.ai_reindex_overrides.insert(
+            "item-b".to_owned(),
+            MockHttpResponse::json(
+                200,
+                &json!({
+                    "item_id": "item-b",
+                    "queued": false,
+                    "ai_index_status": "disabled",
+                    "reason": "folder_disabled"
+                }),
+            ),
+        );
+    }
+    let disabled_reindex = engine.trigger_ai_reindex("item-b").await.unwrap();
+    assert!(!disabled_reindex.queued);
+    assert_eq!(disabled_reindex.ai_index_status, AiIndexStatus::Disabled);
+    assert_eq!(disabled_reindex.reason.as_deref(), Some("folder_disabled"));
+
+    let vault_status_err = engine.get_ai_index_status("item-vault").await.unwrap_err();
+    assert!(matches!(vault_status_err, SyncError::VaultForbidden(_)));
+    let vault_reindex_err = engine.trigger_ai_reindex("item-vault").await.unwrap_err();
+    assert!(matches!(vault_reindex_err, SyncError::VaultForbidden(_)));
+    let vault_child_err = engine
+        .trigger_ai_reindex("item-vault-child")
+        .await
+        .unwrap_err();
+    assert!(matches!(vault_child_err, SyncError::VaultForbidden(_)));
+
+    assert!(matches!(
+        engine.get_ai_index_status("missing-item").await,
+        Err(SyncError::HttpStatus { status: 404, .. })
+    ));
+
+    let unauth_client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("wrong-token"),
+    )
+    .unwrap();
+    assert!(matches!(
+        unauth_client.fetch_remote_graph(None).await,
+        Err(SyncError::Unauthorized { status: 401, .. })
+    ));
+
+    let g = server.state.lock().unwrap();
+    assert!(
+        !g.requests
+            .iter()
+            .any(|r| r.path.contains("item-vault") || r.path.contains("item-vault-child"))
+    );
+    let search_req = g
+        .requests
+        .iter()
+        .find(|r| r.path == "/v1/search")
+        .expect("search request recorded");
+    let search_body: Value = serde_json::from_slice(&search_req.body).unwrap();
+    assert_eq!(search_body["mode"], "keyword");
+
+    drop(g);
+    server.shutdown();
+}
+
+fn make_search_hit_json(item_id: &str, folder_id: Option<&str>, title: &str) -> Value {
+    json!({
+        "item_id": item_id,
+        "title": title,
+        "kind": "markdown",
+        "mime_type": "text/markdown",
+        "folder_id": folder_id,
+        "snippet": title,
+        "score": 0.9,
+        "fts_rank": 1,
+        "vector_rank": null,
+        "vector_score": null,
+        "tags": [],
+        "created_at": 1_000,
+        "updated_at": 1_000
+    })
+}
+
+#[tokio::test]
+async fn remote_search_filters_vault_items_before_pagination_and_passes_through_without_vault() {
+    let server = MockServer::start("test-token").await;
+    let vault_storage = Arc::new(Storage::open_in_memory().unwrap());
+
+    let public_folder = Folder {
+        id: "folder-public".to_owned(),
+        parent_id: None,
+        name: "Public".to_owned(),
+        icon: None,
+        sort_order: 0,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    let vault_folder = Folder {
+        id: "folder-vault".to_owned(),
+        parent_id: None,
+        name: "Vault".to_owned(),
+        icon: None,
+        sort_order: 1,
+        is_vault: true,
+        ai_index_policy: AiIndexPolicy::Disabled,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    let vault_child = Folder {
+        id: "folder-vault-child".to_owned(),
+        parent_id: Some(vault_folder.id.clone()),
+        name: "Vault Child".to_owned(),
+        icon: None,
+        sort_order: 2,
+        is_vault: false,
+        ai_index_policy: AiIndexPolicy::Inherit,
+        created_at: 1_000,
+        updated_at: 1_000,
+        deleted_at: None,
+    };
+    for f in [&public_folder, &vault_folder, &vault_child] {
+        vault_storage.upsert_folder(f).unwrap();
+    }
+
+    let vault_item = make_item(
+        "item-vault",
+        Some("folder-vault-child"),
+        "Vault Secret",
+        "secret",
+        1,
+        None,
+    );
+    let public_item = make_item(
+        "item-public",
+        Some("folder-public"),
+        "Public Match",
+        "public",
+        1,
+        None,
+    );
+    vault_storage
+        .upsert_item(&vault_item.item, &[], &[])
+        .unwrap();
+    vault_storage
+        .upsert_item(&public_item.item, &[], &[])
+        .unwrap();
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.search_results_override = Some(vec![
+            make_search_hit_json("item-vault", Some("folder-vault-child"), "Vault Secret"),
+            make_search_hit_json("item-public", Some("folder-public"), "Public Match"),
+        ]);
+    }
+
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let vault_engine = SyncEngine::new(
+        client.clone(),
+        Arc::clone(&vault_storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+
+    let page0 = vault_engine
+        .remote_search(&RemoteSearchRequest {
+            query: "match".to_owned(),
+            mode: RemoteSearchMode::Hybrid,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 1,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page0.total, 1);
+    assert_eq!(page0.limit, 1);
+    assert_eq!(page0.offset, 0);
+    assert_eq!(page0.results.len(), 1);
+    assert_eq!(page0.results[0].item_id, "item-public");
+
+    let page1 = vault_engine
+        .remote_search(&RemoteSearchRequest {
+            query: "match".to_owned(),
+            mode: RemoteSearchMode::Hybrid,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 1,
+            offset: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page1.total, 1);
+    assert_eq!(page1.limit, 1);
+    assert_eq!(page1.offset, 1);
+    assert!(page1.results.is_empty());
+
+    {
+        let mut g = server.state.lock().unwrap();
+        let mut multi_page = vec![make_search_hit_json(
+            "item-vault",
+            Some("folder-vault-child"),
+            "Vault Secret",
+        )];
+        for idx in 0..105 {
+            multi_page.push(make_search_hit_json(
+                &format!("item-public-{idx}"),
+                Some("folder-public"),
+                &format!("Public Match {idx}"),
+            ));
+        }
+        g.search_results_override = Some(multi_page);
+        g.requests.clear();
+    }
+
+    let tail_page = vault_engine
+        .remote_search(&RemoteSearchRequest {
+            query: "match".to_owned(),
+            mode: RemoteSearchMode::Fts,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 2,
+            offset: 103,
+        })
+        .await
+        .unwrap();
+    assert_eq!(tail_page.total, 105);
+    assert_eq!(tail_page.limit, 2);
+    assert_eq!(tail_page.offset, 103);
+    assert_eq!(
+        tail_page
+            .results
+            .iter()
+            .map(|h| h.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["item-public-103", "item-public-104"]
+    );
+    {
+        let g = server.state.lock().unwrap();
+        let offsets: Vec<u64> = g
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/search")
+            .map(|r| {
+                serde_json::from_slice::<Value>(&r.body).unwrap()["offset"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(offsets, vec![0, 100]);
+    }
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.search_results_override = None;
+        g.search_override = Some(json!({
+            "query": "match",
+            "mode_requested": "hybrid",
+            "mode_used": "hybrid",
+            "degraded": false,
+            "total": 999,
+            "limit": 100,
+            "offset": 0,
+            "results": [
+                make_search_hit_json("item-vault", Some("folder-vault-child"), "Vault Secret"),
+                make_search_hit_json("item-public", Some("folder-public"), "Public Match")
+            ]
+        }));
+        g.requests.clear();
+    }
+
+    let bounded = vault_engine
+        .remote_search(&RemoteSearchRequest {
+            query: "match".to_owned(),
+            mode: RemoteSearchMode::Hybrid,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 10,
+            offset: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bounded.total, 1);
+    assert_eq!(bounded.results.len(), 1);
+    assert_eq!(bounded.results[0].item_id, "item-public");
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/search")
+            .count(),
+        2
+    );
+
+    let public_only_storage = Arc::new(Storage::open_in_memory().unwrap());
+    public_only_storage.upsert_folder(&public_folder).unwrap();
+    public_only_storage
+        .upsert_item(&public_item.item, &[], &[])
+        .unwrap();
+    assert!(!public_only_storage.has_any_vault_scope().unwrap());
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.search_override = None;
+        g.search_results_override = Some(vec![
+            make_search_hit_json("item-public-0", Some("folder-public"), "Public 0"),
+            make_search_hit_json("item-public-1", Some("folder-public"), "Public 1"),
+        ]);
+        g.requests.clear();
+    }
+
+    let public_engine = SyncEngine::new(
+        client,
+        Arc::clone(&public_only_storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+    let passthrough = public_engine
+        .remote_search(&RemoteSearchRequest {
+            query: "public".to_owned(),
+            mode: RemoteSearchMode::Hybrid,
+            folder_id: None,
+            kind: None,
+            tags: Vec::new(),
+            limit: 1,
+            offset: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(passthrough.total, 2);
+    assert_eq!(passthrough.limit, 1);
+    assert_eq!(passthrough.offset, 1);
+    assert_eq!(passthrough.results.len(), 1);
+    assert_eq!(passthrough.results[0].item_id, "item-public-1");
+    {
+        let g = server.state.lock().unwrap();
+        let search_reqs: Vec<&RecordedRequest> = g
+            .requests
+            .iter()
+            .filter(|r| r.path == "/v1/search")
+            .collect();
+        assert_eq!(search_reqs.len(), 1);
+        let body: Value = serde_json::from_slice(&search_reqs[0].body).unwrap();
+        assert_eq!(body["limit"], 1);
+        assert_eq!(body["offset"], 1);
+    }
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn fetch_remote_graph_excludes_from_vault_nodes_without_local_cache_and_allows_omitted_field()
+{
+    let server = MockServer::start("test-token").await;
+    {
+        let mut g = server.state.lock().unwrap();
+        g.graph_override = Some(json!({
+            "nodes": [
+                {
+                    "id": "remote-vault-only",
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "folder_id": "remote-vault-folder",
+                    "pinned": false,
+                    "updated_at": 1_000,
+                    "from_vault": true
+                },
+                {
+                    "id": "remote-public-legacy",
+                    "title": "Public Legacy Node",
+                    "kind": "markdown",
+                    "folder_id": null,
+                    "pinned": false,
+                    "updated_at": 1_001
+                }
+            ],
+            "edges": [
+                {
+                    "source": "remote-public-legacy",
+                    "target": "remote-vault-only",
+                    "link_type": "reference",
+                    "context_snippet": null
+                }
+            ]
+        }));
+    }
+
+    let unsynced_storage = Arc::new(Storage::open_in_memory().unwrap());
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&unsynced_storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+
+    let graph = engine.fetch_remote_graph(None).await.unwrap();
+    assert_eq!(graph.nodes.len(), 1);
+    assert_eq!(graph.nodes[0].id, "remote-public-legacy");
+    assert!(!graph.nodes[0].from_vault);
+    assert!(graph.edges.is_empty());
 
     server.shutdown();
 }

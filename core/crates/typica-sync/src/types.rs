@@ -1,7 +1,10 @@
 use crate::error::SyncError;
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 use std::time::Duration;
-use typica_model::{BlobMeta, ConfigEntry, Folder, ItemDetail, SyncEntityType, SyncOp, Tag};
+use typica_model::{
+    AiIndexStatus, BlobMeta, ConfigEntry, Folder, ItemDetail, ItemKind, SyncEntityType, SyncOp, Tag,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresignBlobRequest {
@@ -490,4 +493,121 @@ pub struct WatchReport {
     pub reconnect_count: u32,
     pub final_seq: u64,
     pub stop_reason: WatchStopReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RemoteSearchMode {
+    #[serde(rename = "keyword", alias = "fts", alias = "fts5", alias = "fts5_only")]
+    Fts,
+    #[serde(rename = "semantic", alias = "semantic_only")]
+    Semantic,
+    #[default]
+    #[serde(rename = "hybrid")]
+    Hybrid,
+}
+
+impl RemoteSearchMode {
+    pub fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Fts => "keyword",
+            Self::Semantic => "semantic",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+impl FromStr for RemoteSearchMode {
+    type Err = SyncError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fts" | "fts5" | "keyword" => Ok(Self::Fts),
+            "semantic" => Ok(Self::Semantic),
+            "hybrid" => Ok(Self::Hybrid),
+            other => Err(SyncError::InvalidRequest(format!(
+                "unsupported search mode: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSearchRequest {
+    pub query: String,
+    #[serde(default)]
+    pub mode: RemoteSearchMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSearchHit {
+    pub item_id: String,
+    pub title: String,
+    pub kind: ItemKind,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub fts_rank: Option<u32>,
+    #[serde(default)]
+    pub vector_rank: Option<u32>,
+    #[serde(default)]
+    pub vector_score: Option<f64>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSearchResponse {
+    pub query: String,
+    #[serde(default, alias = "mode")]
+    pub mode_requested: String,
+    #[serde(default)]
+    pub mode_used: String,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub results: Vec<RemoteSearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiIndexStatusResponse {
+    pub item_id: String,
+    pub ai_index_status: AiIndexStatus,
+    pub ai_enabled: bool,
+    #[serde(default)]
+    pub policy_reason: Option<String>,
+    pub revision: u64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiReindexResponse {
+    pub item_id: String,
+    pub queued: bool,
+    pub ai_index_status: AiIndexStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
 }

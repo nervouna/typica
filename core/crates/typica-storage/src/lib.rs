@@ -14,8 +14,9 @@ pub use fts::{
     build_search_snippet, extract_cjk_bigrams, extract_cjk_fts_tokens, is_cjk_char,
 };
 pub use models::{
-    BlobCacheEntry, BlobCacheStats, DateFilterField, EvictionReport, ItemFilter, LocalSearchHit,
-    LocalSearchQuery, LocalSearchResult, OutboxEntry, OutboxStatus,
+    BlobCacheEntry, BlobCacheStats, DateFilterField, EvictionReport, GraphEdge, GraphNode,
+    GraphSnapshot, ItemFilter, LocalSearchHit, LocalSearchQuery, LocalSearchResult, OutboxEntry,
+    OutboxStatus,
 };
 pub use outbox::exponential_backoff_ms;
 pub use schema::CURRENT_SCHEMA_VERSION;

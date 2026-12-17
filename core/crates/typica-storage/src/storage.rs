@@ -1,7 +1,8 @@
 use crate::error::StorageError;
 use crate::fts::{augment_text_for_fts, build_fts_match_query, build_search_snippet};
 use crate::models::{
-    DateFilterField, ItemFilter, LocalSearchHit, LocalSearchQuery, LocalSearchResult,
+    DateFilterField, GraphEdge, GraphNode, GraphSnapshot, ItemFilter, LocalSearchHit,
+    LocalSearchQuery, LocalSearchResult,
 };
 use crate::outbox::{enqueue_outbox_tx_with_retry, has_pending_or_newer_item_outbox_tx};
 use crate::schema::{apply_migrations, configure_connection, current_epoch_ms};
@@ -1274,6 +1275,200 @@ impl Storage {
     ) -> Result<Vec<ItemLinkNeighbor>, StorageError> {
         let conn = self.lock_conn()?;
         fetch_outgoing_links_conn(&conn, source_item_id)
+    }
+
+    pub fn has_any_vault_scope(&self) -> Result<bool, StorageError> {
+        let conn = self.lock_conn()?;
+        let has_vault: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE is_vault != 0)
+                 OR EXISTS(SELECT 1 FROM items WHERE encryption_mode != 'none')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(has_vault != 0)
+    }
+
+    pub fn is_vault_folder(&self, folder_id: Option<&str>) -> Result<bool, StorageError> {
+        let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let conn = self.lock_conn()?;
+        let vault_folders = collect_vault_folder_ids_conn(&conn)?;
+        Ok(vault_folders.contains(fid))
+    }
+
+    pub fn is_item_vault_scoped(&self, item_id: &str) -> Result<bool, StorageError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Some(item) = self.get_item(trimmed)? else {
+            return Ok(false);
+        };
+        if item.encryption_mode == EncryptionMode::E2eeV1 {
+            return Ok(true);
+        }
+        self.is_vault_folder(item.folder_id.as_deref())
+    }
+
+    pub fn query_graph_decrypted(
+        &self,
+        folder_id: Option<&str>,
+        vmk: Option<&VaultMasterKey>,
+    ) -> Result<GraphSnapshot, StorageError> {
+        let Some(master_key) = vmk else {
+            return self.query_graph(folder_id, false);
+        };
+        let mut snapshot = self.query_graph(folder_id, true)?;
+        let mut nodes = Vec::with_capacity(snapshot.nodes.len());
+        let mut kept_ids = HashSet::with_capacity(snapshot.nodes.len());
+        for mut node in snapshot.nodes {
+            if node.from_vault
+                && let Some(item) = self.get_item(&node.id)?
+                && item.encryption_mode == EncryptionMode::E2eeV1
+            {
+                match self.decrypt_e2ee_inline_item(master_key, &item, None) {
+                    Ok(dec) => node.title = dec.title,
+                    Err(StorageError::Unauthorized(_)) => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            kept_ids.insert(node.id.clone());
+            nodes.push(node);
+        }
+        snapshot.nodes = nodes;
+        snapshot
+            .edges
+            .retain(|e| kept_ids.contains(&e.source) && kept_ids.contains(&e.target));
+        Ok(snapshot)
+    }
+
+    pub fn query_graph(
+        &self,
+        folder_id: Option<&str>,
+        include_vault: bool,
+    ) -> Result<GraphSnapshot, StorageError> {
+        let normalized_folder = folder_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.lock_conn()?;
+        let vault_folders = collect_vault_folder_ids_conn(&conn)?;
+
+        let (sql, values): (String, Vec<SqlValue>) = match normalized_folder {
+            Some(fid) => (
+                "SELECT id, title, kind, folder_id, pinned, updated_at, encryption_mode
+                 FROM items
+                 WHERE deleted_at IS NULL AND folder_id = ?1
+                 ORDER BY updated_at DESC, id ASC"
+                    .to_owned(),
+                vec![SqlValue::Text(fid.to_owned())],
+            ),
+            None => (
+                "SELECT id, title, kind, folder_id, pinned, updated_at, encryption_mode
+                 FROM items
+                 WHERE deleted_at IS NULL
+                 ORDER BY updated_at DESC, id ASC"
+                    .to_owned(),
+                Vec::new(),
+            ),
+        };
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), |row| {
+            let id: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let kind_str: String = row.get(2)?;
+            let kind = ItemKind::from_str(&kind_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let folder_id: Option<String> = row.get(3)?;
+            let pinned = row.get::<_, i64>(4)? != 0;
+            let updated_at: i64 = row.get(5)?;
+            let mode_str: String = row.get(6)?;
+            let encryption_mode = EncryptionMode::from_str(&mode_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok((
+                id,
+                title,
+                kind,
+                folder_id,
+                pinned,
+                updated_at,
+                encryption_mode,
+            ))
+        })?;
+
+        let mut nodes = Vec::new();
+        let mut node_ids = HashSet::new();
+        for row in rows {
+            let (id, title, kind, item_folder_id, pinned, updated_at, encryption_mode) = row?;
+            let in_vault_folder = item_folder_id
+                .as_deref()
+                .is_some_and(|fid| vault_folders.contains(fid));
+            let from_vault = encryption_mode == EncryptionMode::E2eeV1 || in_vault_folder;
+            if !include_vault && from_vault {
+                continue;
+            }
+            node_ids.insert(id.clone());
+            nodes.push(GraphNode {
+                id,
+                title,
+                kind,
+                folder_id: item_folder_id,
+                pinned,
+                updated_at,
+                from_vault,
+            });
+        }
+
+        if node_ids.is_empty() {
+            return Ok(GraphSnapshot {
+                nodes,
+                edges: Vec::new(),
+            });
+        }
+
+        let mut edge_stmt = conn.prepare(
+            "SELECT source_item_id, target_item_id, link_type, context_snippet
+             FROM item_links
+             ORDER BY source_item_id ASC, target_item_id ASC, link_type ASC",
+        )?;
+        let edge_rows = edge_stmt.query_map([], |row| {
+            let source: String = row.get(0)?;
+            let target: String = row.get(1)?;
+            let link_type_str: String = row.get(2)?;
+            let link_type = LinkType::from_str(&link_type_str).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let context_snippet: Option<String> = row.get(3)?;
+            Ok(GraphEdge {
+                source,
+                target,
+                link_type,
+                context_snippet,
+            })
+        })?;
+
+        let mut edges = Vec::new();
+        for edge_row in edge_rows {
+            let edge = edge_row?;
+            if node_ids.contains(&edge.source) && node_ids.contains(&edge.target) {
+                edges.push(edge);
+            }
+        }
+
+        Ok(GraphSnapshot { nodes, edges })
     }
 
     pub fn get_config(&self, key: &str) -> Result<Option<ConfigEntry>, StorageError> {
@@ -2983,6 +3178,45 @@ fn fetch_item_tag_names_map_conn(
         .into_iter()
         .map(|(item_id, tags)| (item_id, tags.into_iter().map(|t| t.name).collect()))
         .collect())
+}
+
+fn collect_vault_folder_ids_conn(conn: &Connection) -> Result<HashSet<String>, StorageError> {
+    let mut stmt = conn.prepare("SELECT id, parent_id, is_vault FROM folders")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, i64>(2)? != 0,
+        ))
+    })?;
+    let mut parent_map: HashMap<String, Option<String>> = HashMap::new();
+    let mut vault_ids: HashSet<String> = HashSet::new();
+    for row in rows {
+        let (id, parent_id, is_vault) = row?;
+        if is_vault {
+            vault_ids.insert(id.clone());
+        }
+        parent_map.insert(id, parent_id);
+    }
+    for id in parent_map.keys() {
+        if vault_ids.contains(id) {
+            continue;
+        }
+        let mut cur = parent_map.get(id).and_then(|p| p.as_deref());
+        let mut seen = HashSet::new();
+        seen.insert(id.as_str());
+        while let Some(pid) = cur {
+            if vault_ids.contains(pid) {
+                vault_ids.insert(id.clone());
+                break;
+            }
+            if !seen.insert(pid) {
+                break;
+            }
+            cur = parent_map.get(pid).and_then(|p| p.as_deref());
+        }
+    }
+    Ok(vault_ids)
 }
 
 fn fetch_backlinks_conn(

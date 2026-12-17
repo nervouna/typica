@@ -25,15 +25,18 @@ pub use outbox::{
     push_outbox_all, push_outbox_all_with_vmk, push_outbox_once, push_outbox_once_with_vmk,
 };
 pub use types::{
-    BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DeltaPageStats,
-    DeltaPullReport, DownloadedBlob, MultipartAbortResponse, MultipartCompletePart,
-    MultipartCompleteRequest, MultipartCompleteResponse, MultipartCreateRequest,
-    MultipartCreateResponse, MultipartPartResponse, MultipartPresignInfo, OutboxPushReport,
-    PresignBlobRequest, PresignBlobResponse, PushConflictDetail, PushMutationOutcome,
-    PushMutationResult, PushMutationStatus, PushOutcomeKind, SyncCycleReport, SyncNotification,
-    SyncWsEvent, SyncWsMessage, SyncWsPong, UploadBlobResponse, UploadBlobResult,
-    UploadThumbnailResponse, WatchOptions, WatchReport, WatchStopReason,
+    AiIndexStatusResponse, AiReindexResponse, BlobRangeChunk, ByteRange, CommitBlobRequest,
+    CommitBlobResponse, ContentRange, DeltaPageStats, DeltaPullReport, DownloadedBlob,
+    MultipartAbortResponse, MultipartCompletePart, MultipartCompleteRequest,
+    MultipartCompleteResponse, MultipartCreateRequest, MultipartCreateResponse,
+    MultipartPartResponse, MultipartPresignInfo, OutboxPushReport, PresignBlobRequest,
+    PresignBlobResponse, PushConflictDetail, PushMutationOutcome, PushMutationResult,
+    PushMutationStatus, PushOutcomeKind, RemoteSearchHit, RemoteSearchMode, RemoteSearchRequest,
+    RemoteSearchResponse, SyncCycleReport, SyncNotification, SyncWsEvent, SyncWsMessage,
+    SyncWsPong, UploadBlobResponse, UploadBlobResult, UploadThumbnailResponse, WatchOptions,
+    WatchReport, WatchStopReason,
 };
+pub use typica_storage::{GraphEdge, GraphNode, GraphSnapshot};
 pub use ws::connect_sync_ws;
 
 pub const CRATE_NAME: &str = "typica-sync";

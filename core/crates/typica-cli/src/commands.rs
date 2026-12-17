@@ -1,6 +1,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -19,7 +20,8 @@ use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
 use typica_sync::{
-    SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient, SyncNotification, WatchOptions,
+    RemoteSearchMode, RemoteSearchRequest, SyncClientConfig, SyncEngine, SyncEngineConfig,
+    SyncHttpClient, SyncNotification, WatchOptions,
 };
 
 use crate::config::{
@@ -63,6 +65,8 @@ pub enum Command {
     Edit(EditArgs),
     Ls(LsArgs),
     Search(SearchArgs),
+    Graph(GraphArgs),
+    Ai(AiArgs),
     Sync(SyncArgs),
     Push(PushArgs),
     Export(ExportArgs),
@@ -239,6 +243,34 @@ pub struct SearchArgs {
     pub recovery_key: Option<String>,
     #[arg(long)]
     pub remote: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct GraphArgs {
+    #[arg(long)]
+    pub folder: Option<String>,
+    #[arg(long)]
+    pub remote: bool,
+    #[arg(long)]
+    pub include_vault: bool,
+    #[arg(long)]
+    pub unlock_vault: bool,
+    #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
+    pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AiArgs {
+    #[command(subcommand)]
+    pub command: AiCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AiCommand {
+    Status { item_id: String },
+    Reindex { item_id: String },
 }
 
 #[derive(Debug, Args)]
@@ -523,9 +555,34 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
             print_output(cli.json, &out)
         }
         Command::Search(args) => {
-            let storage = Storage::open(&paths.db_path)?;
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
             let out = cmd_search(
-                &storage,
+                storage,
+                &paths.blobs_dir,
+                args,
+                server_override.as_deref(),
+                token_override.as_deref(),
+            )
+            .await?;
+            print_output(cli.json, &out)
+        }
+        Command::Graph(args) => {
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
+            let out = cmd_graph(
+                storage,
+                &paths.blobs_dir,
+                args,
+                server_override.as_deref(),
+                token_override.as_deref(),
+            )
+            .await?;
+            print_output(cli.json, &out)
+        }
+        Command::Ai(args) => {
+            let storage = Arc::new(Storage::open(&paths.db_path)?);
+            let out = cmd_ai(
+                storage,
+                &paths.blobs_dir,
                 args,
                 server_override.as_deref(),
                 token_override.as_deref(),
@@ -1123,41 +1180,34 @@ fn cmd_ls(storage: &Storage, args: LsArgs) -> Result<Value, CliError> {
 }
 
 async fn cmd_search(
-    storage: &Storage,
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
     args: SearchArgs,
     server: Option<&str>,
     token: Option<&str>,
 ) -> Result<Value, CliError> {
+    let kind = args.kind.as_deref().map(parse_item_kind).transpose()?;
     if args.remote {
-        let (client, base) = authed_http_client(server, token)?;
-        let mut body = json!({
-            "query": args.query,
-            "mode": args.mode,
-            "limit": args.limit,
-            "offset": args.offset
-        });
-        if let Some(kind) = args.kind {
-            body["kind"] = Value::String(kind);
-        }
-        if let Some(folder) = args.folder {
-            body["folder_id"] = Value::String(folder);
-        }
-        if !args.tags.is_empty() {
-            body["tags"] = json!(args.tags);
-        }
-        let resp = client
-            .post(format!("{base}/v1/search"))
-            .json(&body)
-            .send()
+        let mode = RemoteSearchMode::from_str(&args.mode)?;
+        let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+        let res = engine
+            .remote_search(&RemoteSearchRequest {
+                query: args.query,
+                mode,
+                folder_id: args.folder,
+                kind,
+                tags: args.tags,
+                limit: args.limit,
+                offset: args.offset,
+            })
             .await?;
-        return parse_json_response(resp).await;
+        return Ok(serde_json::to_value(res)?);
     }
 
-    let kind = args.kind.as_deref().map(parse_item_kind).transpose()?;
     let vault_index: Option<VaultSearchIndex> = if args.unlock_vault {
         Some(
             unlock_vault_context_with_credentials(
-                storage,
+                &storage,
                 args.vault_passphrase.as_deref(),
                 args.recovery_key.as_deref(),
                 None,
@@ -1188,6 +1238,88 @@ async fn cmd_search(
         "total": res.total,
         "results": res.results
     }))
+}
+
+async fn cmd_graph(
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
+    args: GraphArgs,
+    server: Option<&str>,
+    token: Option<&str>,
+) -> Result<Value, CliError> {
+    if args.remote {
+        if args.include_vault || args.unlock_vault {
+            return Err(CliError::InvalidInput(
+                "--remote cannot be combined with --include-vault or --unlock-vault".to_string(),
+            ));
+        }
+        let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+        let snapshot = engine.fetch_remote_graph(args.folder.as_deref()).await?;
+        return Ok(serde_json::to_value(snapshot)?);
+    }
+
+    let vmk = if args.unlock_vault {
+        Some(unlock_vmk_with_credentials(
+            &storage,
+            args.vault_passphrase.as_deref(),
+            args.recovery_key.as_deref(),
+        )?)
+    } else {
+        None
+    };
+    let allow_vault = args.include_vault || args.unlock_vault;
+    let snapshot = storage
+        .query_graph_decrypted(args.folder.as_deref(), vmk.as_ref().filter(|_| allow_vault))?;
+    Ok(serde_json::to_value(snapshot)?)
+}
+
+fn ensure_local_item_ai_eligible(storage: &Storage, item_id: &str) -> Result<(), CliError> {
+    let trimmed = item_id.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidInput(
+            "item_id must not be empty".to_string(),
+        ));
+    }
+    if storage.is_item_vault_scoped(trimmed)? {
+        return Err(CliError::InvalidInput(format!(
+            "encrypted or vault-scoped item {trimmed} is excluded from remote AI indexing"
+        )));
+    }
+    Ok(())
+}
+
+async fn cmd_ai(
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
+    args: AiArgs,
+    server: Option<&str>,
+    token: Option<&str>,
+) -> Result<Value, CliError> {
+    match args.command {
+        AiCommand::Status { item_id } => {
+            ensure_local_item_ai_eligible(&storage, &item_id)?;
+            let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+            let status = engine.get_ai_index_status(&item_id).await?;
+            Ok(serde_json::to_value(status)?)
+        }
+        AiCommand::Reindex { item_id } => {
+            ensure_local_item_ai_eligible(&storage, &item_id)?;
+            let engine = build_authed_sync_engine(storage, blobs_dir, server, token, 256)?;
+            let res = engine.trigger_ai_reindex(&item_id).await?;
+            Ok(serde_json::to_value(res)?)
+        }
+    }
+}
+
+fn build_authed_sync_engine(
+    storage: Arc<Storage>,
+    blobs_dir: &Path,
+    server: Option<&str>,
+    token: Option<&str>,
+    blob_max_mb: u64,
+) -> Result<SyncEngine, CliError> {
+    let _ = token.ok_or_else(|| CliError::Auth("bearer token is required".to_string()))?;
+    build_sync_engine(storage, blobs_dir, server, token, blob_max_mb)
 }
 
 fn build_sync_engine(

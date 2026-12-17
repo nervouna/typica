@@ -11,14 +11,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
 use typica_ffi::{
-    FfiCommandInvocation, FfiCommandTarget, FfiEncryptionMode, FfiError, FfiItemCreate,
-    FfiItemFilter, FfiItemKind, FfiItemPatch, FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode,
-    FfiMarkdownDocument, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance,
-    FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, FfiWatchReport, TypicaWorkspace,
-    apply_json_patch_json, builtin_theme_presets, evaluate_jsonpath_json, extract_links,
-    format_json, list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file,
-    query_xml_nodes, resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file,
-    validate_json,
+    FfiAiIndexStatus, FfiCommandInvocation, FfiCommandTarget, FfiEncryptionMode, FfiError,
+    FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch, FfiKeyModifiers, FfiKeymapEngine,
+    FfiKeymapMode, FfiLinkType, FfiMarkdownDocument, FfiRemoteSearchMode, FfiSyncConfig,
+    FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance, FfiVimMode, FfiVimMotion,
+    FfiVimOperator, FfiVimTextObject, FfiWatchReport, TypicaWorkspace, apply_json_patch_json,
+    builtin_theme_presets, evaluate_jsonpath_json, extract_links, format_json,
+    list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file, query_xml_nodes,
+    resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file, validate_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -2815,6 +2815,10 @@ struct FfiMockState {
     drop_next_ws: bool,
     delta_page_limit: Option<usize>,
     fail_delta_since_seq: Option<u64>,
+    remote_graph: Option<Value>,
+    remote_search_results: Vec<Value>,
+    ai_statuses: HashMap<String, Value>,
+    last_search_body: Option<Value>,
 }
 
 impl FfiMockState {
@@ -2835,6 +2839,10 @@ impl FfiMockState {
             drop_next_ws: false,
             delta_page_limit: None,
             fail_delta_since_seq: None,
+            remote_graph: None,
+            remote_search_results: Vec::new(),
+            ai_statuses: HashMap::new(),
+            last_search_body: None,
         }
     }
 
@@ -3065,8 +3073,10 @@ async fn ffi_mock_handle_conn(
     let reason = match resp.status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
@@ -3486,6 +3496,138 @@ fn ffi_mock_dispatch(
                 return FfiMockResponse::json(404, &json!({ "error": "Blob not found" }));
             };
             FfiMockResponse::bytes(200, mime, bytes.clone())
+        }
+        ("GET", "/v1/graph") => {
+            let folder_filter = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("folder_id="))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if folder_filter == Some("forbidden-folder") {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({ "error": "Forbidden", "message": "Folder access denied" }),
+                );
+            }
+            if folder_filter == Some("missing-folder") {
+                return FfiMockResponse::json(404, &json!({ "error": "Folder not found" }));
+            }
+            let payload = g
+                .remote_graph
+                .clone()
+                .unwrap_or_else(|| json!({ "nodes": [], "edges": [] }));
+            if let Some(fid) = folder_filter {
+                let nodes: Vec<Value> = payload["nodes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|n| n["folder_id"].as_str() == Some(fid))
+                    .collect();
+                let ids: HashSet<String> = nodes
+                    .iter()
+                    .filter_map(|n| n["id"].as_str().map(ToOwned::to_owned))
+                    .collect();
+                let edges: Vec<Value> = payload["edges"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| {
+                        e["source"].as_str().is_some_and(|s| ids.contains(s))
+                            && e["target"].as_str().is_some_and(|t| ids.contains(t))
+                    })
+                    .collect();
+                FfiMockResponse::json(200, &json!({ "nodes": nodes, "edges": edges }))
+            } else {
+                FfiMockResponse::json(200, &payload)
+            }
+        }
+        ("POST", "/v1/search") => {
+            let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+            g.last_search_body = Some(parsed.clone());
+            let q = parsed["query"].as_str().unwrap_or("").trim().to_owned();
+            let mode = parsed["mode"].as_str().unwrap_or("hybrid");
+            if !matches!(mode, "hybrid" | "keyword" | "semantic") {
+                return FfiMockResponse::json(400, &json!({ "error": "invalid mode" }));
+            }
+            let mode_used = match mode {
+                "keyword" => "fts5_only",
+                "semantic" => "semantic_only",
+                _ => "hybrid",
+            };
+            let folder_filter = parsed["folder_id"].as_str();
+            let kind_filter = parsed["kind"].as_str();
+            let limit = parsed["limit"].as_u64().unwrap_or(20) as usize;
+            let offset = parsed["offset"].as_u64().unwrap_or(0) as usize;
+            let filtered: Vec<Value> = g
+                .remote_search_results
+                .iter()
+                .filter(|r| {
+                    if let Some(fid) = folder_filter
+                        && r["folder_id"].as_str() != Some(fid)
+                    {
+                        return false;
+                    }
+                    if let Some(k) = kind_filter
+                        && r["kind"].as_str() != Some(k)
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .cloned()
+                .collect();
+            let total = filtered.len();
+            let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
+            FfiMockResponse::json(
+                200,
+                &json!({
+                    "query": q,
+                    "mode_requested": mode,
+                    "mode_used": mode_used,
+                    "degraded": false,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "results": page
+                }),
+            )
+        }
+        ("GET", p) if p.starts_with("/v1/ai/reindex/") => {
+            let item_id = p.trim_start_matches("/v1/ai/reindex/");
+            if item_id == "remote-forbidden" {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({ "error": "Forbidden", "message": "Folder access denied" }),
+                );
+            }
+            if let Some(status) = g.ai_statuses.get(item_id) {
+                FfiMockResponse::json(200, status)
+            } else {
+                FfiMockResponse::json(404, &json!({ "error": "Item not found" }))
+            }
+        }
+        ("POST", p) if p.starts_with("/v1/ai/reindex/") => {
+            let item_id = p.trim_start_matches("/v1/ai/reindex/");
+            if item_id == "remote-forbidden" {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({ "error": "Forbidden", "message": "Folder access denied" }),
+                );
+            }
+            if g.ai_statuses.contains_key(item_id) {
+                FfiMockResponse::json(
+                    202,
+                    &json!({
+                        "item_id": item_id,
+                        "queued": true,
+                        "ai_index_status": "pending"
+                    }),
+                )
+            } else {
+                FfiMockResponse::json(404, &json!({ "error": "Item not found" }))
+            }
         }
         _ => FfiMockResponse::json(404, &json!({ "error": "Not found" })),
     }
@@ -4393,6 +4535,348 @@ fn ffi_upload_blob_thumbnail_rejects_encrypted_blob_meta_and_e2ee_items() {
     assert_eq!(
         thumb_puts,
         vec![format!("/v1/blobs/thumb/{plain_sha}").as_str()]
+    );
+    drop(g);
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_graph_remote_search_and_ai_reindex_enforce_vault_isolation_and_typed_errors() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("graph_ai.db").to_string_lossy().to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws = TypicaWorkspace::open(db_path, blobs_dir, 16 * 1024 * 1024).expect("open");
+
+    let _setup = ws
+        .setup_vault("ffi-graph-pass".to_string())
+        .expect("setup vault");
+
+    let work = ws
+        .create_folder("Work".to_string(), None, false)
+        .expect("create work");
+    let personal = ws
+        .create_folder("Personal".to_string(), None, false)
+        .expect("create personal");
+    let vault_root = ws
+        .create_folder("VaultRoot".to_string(), None, true)
+        .expect("create vault root");
+    let vault_child = ws
+        .create_folder("VaultChild".to_string(), Some(vault_root.id.clone()), false)
+        .expect("create vault child");
+
+    let target = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-node-target".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Target Architecture".to_string(),
+                content_inline: Some("Target body".to_string()),
+                folder_id: Some(work.id.clone()),
+                tag_names: vec![],
+                pinned: true,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create target");
+    let source = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-node-source".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Source Note".to_string(),
+                content_inline: Some(
+                    "Link to [[ffi-node-target]] and ![[ffi-node-personal]]".to_string(),
+                ),
+                folder_id: Some(work.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create source");
+    let _personal_item = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-node-personal".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Personal Note".to_string(),
+                content_inline: Some("Personal body".to_string()),
+                folder_id: Some(personal.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create personal");
+
+    let _source_reloaded = ws
+        .patch_item(
+            source.item.id.clone(),
+            FfiItemPatch {
+                title: None,
+                content_inline: Some(
+                    "Link to [[ffi-node-target]] and ![[ffi-node-personal]]".to_string(),
+                ),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: source.item.revision,
+            },
+            "apple".to_string(),
+        )
+        .expect("relink source");
+
+    let vault_item = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("ffi-node-vault".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Secret Graph Title".to_string(),
+                content_inline: Some("Secret body".to_string()),
+                folder_id: Some(vault_child.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create vault item");
+    assert_eq!(vault_item.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+
+    let unlocked_excl = ws.query_graph(None, false).expect("query_graph excl");
+    let excl_ids: HashSet<&str> = unlocked_excl.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        excl_ids,
+        HashSet::from(["ffi-node-target", "ffi-node-source", "ffi-node-personal"])
+    );
+    assert_eq!(unlocked_excl.edges.len(), 2);
+
+    let unlocked_incl = ws.query_graph(None, true).expect("query_graph incl");
+    let vault_node = unlocked_incl
+        .nodes
+        .iter()
+        .find(|n| n.id == "ffi-node-vault")
+        .expect("vault node present when unlocked");
+    assert_eq!(vault_node.title, "Secret Graph Title");
+    assert!(vault_node.from_vault);
+
+    let work_only = ws
+        .query_graph(Some(work.id.clone()), true)
+        .expect("query_graph work");
+    assert_eq!(work_only.nodes.len(), 2);
+    assert_eq!(work_only.edges.len(), 1);
+    assert_eq!(work_only.edges[0].link_type, FfiLinkType::Reference);
+
+    ws.lock_vault();
+    let locked_incl = ws
+        .query_graph(None, true)
+        .expect("query_graph locked must exclude vault");
+    let locked_ids: HashSet<&str> = locked_incl.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(!locked_ids.contains("ffi-node-vault"));
+    assert_eq!(locked_ids.len(), 3);
+
+    let preconfig_vault_err = ws.get_ai_index_status(vault_item.item.id.clone());
+    assert!(matches!(
+        preconfig_vault_err,
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let server = FfiMockServer::start("pat_graph_ai");
+    {
+        let mut g = server.state.lock().unwrap();
+        g.remote_graph = Some(json!({
+            "nodes": [
+                {
+                    "id": target.item.id,
+                    "title": "Target Architecture",
+                    "kind": "markdown",
+                    "folder_id": work.id,
+                    "pinned": true,
+                    "updated_at": 100
+                },
+                {
+                    "id": "remote-only-node",
+                    "title": "Remote Only",
+                    "kind": "markdown",
+                    "folder_id": work.id,
+                    "pinned": false,
+                    "updated_at": 101
+                },
+                {
+                    "id": vault_item.item.id,
+                    "title": "[Encrypted]",
+                    "kind": "markdown",
+                    "folder_id": vault_child.id,
+                    "pinned": false,
+                    "updated_at": 102
+                }
+            ],
+            "edges": [
+                {
+                    "source": "remote-only-node",
+                    "target": target.item.id,
+                    "link_type": "reference",
+                    "context_snippet": "[[ffi-node-target]]"
+                },
+                {
+                    "source": vault_item.item.id,
+                    "target": target.item.id,
+                    "link_type": "reference",
+                    "context_snippet": null
+                }
+            ]
+        }));
+        g.remote_search_results = vec![
+            json!({
+                "item_id": target.item.id,
+                "title": "Target Architecture",
+                "kind": "markdown",
+                "mime_type": "text/markdown",
+                "folder_id": work.id,
+                "snippet": "Target body",
+                "score": 0.032,
+                "fts_rank": 1,
+                "vector_rank": 2,
+                "vector_score": 0.91,
+                "tags": ["arch"],
+                "created_at": 100,
+                "updated_at": 100
+            }),
+            json!({
+                "item_id": vault_item.item.id,
+                "title": "[Encrypted]",
+                "kind": "markdown",
+                "mime_type": "text/markdown",
+                "folder_id": vault_child.id,
+                "snippet": "",
+                "score": 0.01,
+                "fts_rank": null,
+                "vector_rank": null,
+                "vector_score": null,
+                "tags": [],
+                "created_at": 102,
+                "updated_at": 102
+            }),
+        ];
+        g.ai_statuses.insert(
+            target.item.id.clone(),
+            json!({
+                "item_id": target.item.id,
+                "ai_index_status": "indexed",
+                "ai_enabled": true,
+                "policy_reason": null,
+                "revision": 1,
+                "updated_at": 100
+            }),
+        );
+    }
+
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_graph_ai".to_string()),
+        device_id: Some("apple-1".to_string()),
+    })
+    .expect("configure sync");
+
+    let remote_graph = ws.fetch_remote_graph(None).expect("fetch_remote_graph");
+    let remote_ids: HashSet<&str> = remote_graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        remote_ids,
+        HashSet::from([target.item.id.as_str(), "remote-only-node"])
+    );
+    assert_eq!(remote_graph.edges.len(), 1);
+    assert_eq!(remote_graph.edges[0].source, "remote-only-node");
+
+    let forbidden_err = ws.fetch_remote_graph(Some("forbidden-folder".to_string()));
+    assert!(matches!(forbidden_err, Err(FfiError::Auth { .. })));
+    let not_found_err = ws.fetch_remote_graph(Some("missing-folder".to_string()));
+    assert!(matches!(not_found_err, Err(FfiError::NotFound { .. })));
+
+    let search_fts = ws
+        .remote_search(
+            "Target".to_string(),
+            FfiRemoteSearchMode::Fts,
+            Some(work.id.clone()),
+            Some(FfiItemKind::Markdown),
+            10,
+            0,
+        )
+        .expect("remote_search fts");
+    assert_eq!(search_fts.mode_requested, FfiRemoteSearchMode::Fts);
+    assert_eq!(search_fts.mode_used, "fts5_only");
+    assert_eq!(search_fts.results.len(), 1);
+    assert_eq!(search_fts.results[0].item_id, target.item.id);
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .last_search_body
+            .as_ref()
+            .and_then(|v| v["mode"].as_str()),
+        Some("keyword")
+    );
+
+    let search_hyb = ws
+        .remote_search(
+            "Target".to_string(),
+            FfiRemoteSearchMode::Hybrid,
+            None,
+            None,
+            20,
+            0,
+        )
+        .expect("remote_search hybrid");
+    assert_eq!(search_hyb.mode_requested, FfiRemoteSearchMode::Hybrid);
+    assert_eq!(search_hyb.results.len(), 1);
+    assert!(
+        search_hyb
+            .results
+            .iter()
+            .all(|h| h.item_id != vault_item.item.id)
+    );
+
+    let ai_status = ws
+        .get_ai_index_status(target.item.id.clone())
+        .expect("get_ai_index_status");
+    assert_eq!(ai_status.ai_index_status, FfiAiIndexStatus::Indexed);
+    assert!(ai_status.ai_enabled);
+
+    let ai_reindex = ws
+        .trigger_ai_reindex(target.item.id.clone())
+        .expect("trigger_ai_reindex");
+    assert!(ai_reindex.queued);
+    assert_eq!(ai_reindex.ai_index_status, FfiAiIndexStatus::Pending);
+
+    assert!(matches!(
+        ws.get_ai_index_status(vault_item.item.id.clone()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        ws.trigger_ai_reindex(vault_item.item.id.clone()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        ws.get_ai_index_status("remote-forbidden".to_string()),
+        Err(FfiError::Auth { .. })
+    ));
+    assert!(matches!(
+        ws.trigger_ai_reindex("unknown-remote-id".to_string()),
+        Err(FfiError::NotFound { .. })
+    ));
+
+    let g = server.state.lock().unwrap();
+    assert!(
+        !g.requests
+            .iter()
+            .any(|(_, p)| p.contains(&vault_item.item.id))
     );
     drop(g);
 

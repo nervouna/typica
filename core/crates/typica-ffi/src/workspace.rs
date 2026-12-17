@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,17 +20,18 @@ use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
 use typica_sync::{
-    DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
-    SyncNotification, WatchOptions, WatchStopReason,
+    DeltaPullReport, RemoteSearchRequest, SyncClientConfig, SyncEngine, SyncEngineConfig,
+    SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
 };
 
 use crate::error::FfiError;
 use crate::keymap::FfiKeymapMode;
 use crate::theme::{FfiResolvedTheme, builtin_theme_presets, resolve_theme};
 use crate::types::{
-    FfiColdStartSnapshot, FfiFolder, FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter,
-    FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiSearchHit, FfiSyncConfig,
-    FfiSyncReport, FfiTag, FfiVaultSetupResult, FfiWatchReport,
+    FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot, FfiFolder, FfiGraphSnapshot,
+    FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor,
+    FfiItemPatch, FfiItemRevision, FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit,
+    FfiSyncConfig, FfiSyncReport, FfiTag, FfiVaultSetupResult, FfiWatchReport,
 };
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
@@ -177,21 +177,24 @@ impl TypicaWorkspace {
     }
 
     fn is_vault_folder(&self, folder_id: Option<&str>) -> Result<bool, FfiError> {
-        let mut current = folder_id.map(str::to_string);
-        let mut visited = HashSet::new();
-        while let Some(fid) = current {
-            if !visited.insert(fid.clone()) {
-                break;
-            }
-            let Some(folder) = self.storage.get_folder(&fid)? else {
-                break;
-            };
-            if folder.is_vault {
-                return Ok(true);
-            }
-            current = folder.parent_id;
+        Ok(self.storage.is_vault_folder(folder_id)?)
+    }
+
+    fn ensure_item_not_vault(&self, item_id: &str) -> Result<(), FfiError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "item_id must not be empty".to_string(),
+            });
         }
-        Ok(false)
+        if self.storage.is_item_vault_scoped(trimmed)? {
+            return Err(FfiError::InvalidInput {
+                message: format!(
+                    "encrypted or vault-scoped item {trimmed} is excluded from remote AI indexing"
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn update_vault_index_for_detail(
@@ -1242,6 +1245,78 @@ impl TypicaWorkspace {
             idx_guard.as_ref(),
         )?;
         Ok(res.results.into_iter().map(Into::into).collect())
+    }
+
+    pub fn query_graph(
+        &self,
+        folder_id: Option<String>,
+        include_vault: bool,
+    ) -> Result<FfiGraphSnapshot, FfiError> {
+        let vmk = if include_vault {
+            self.vault_vmk.lock().expect("vmk lock").clone()
+        } else {
+            None
+        };
+        Ok(self
+            .storage
+            .query_graph_decrypted(folder_id.as_deref(), vmk.as_ref())?
+            .into())
+    }
+
+    pub fn fetch_remote_graph(
+        &self,
+        folder_id: Option<String>,
+    ) -> Result<FfiGraphSnapshot, FfiError> {
+        let engine = self.build_sync_engine()?;
+        let snapshot = self
+            .runtime
+            .block_on(engine.fetch_remote_graph(folder_id.as_deref()))?;
+        Ok(snapshot.into())
+    }
+
+    pub fn remote_search(
+        &self,
+        query: String,
+        mode: FfiRemoteSearchMode,
+        folder_id: Option<String>,
+        kind: Option<FfiItemKind>,
+        limit: u32,
+        offset: u32,
+    ) -> Result<FfiRemoteSearchResult, FfiError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "search query must not be empty".to_string(),
+            });
+        }
+        let engine = self.build_sync_engine()?;
+        let req = RemoteSearchRequest {
+            query: trimmed.to_string(),
+            mode: mode.into(),
+            folder_id,
+            kind: kind.map(Into::into),
+            tags: Vec::new(),
+            limit: limit.clamp(1, 100) as usize,
+            offset: offset as usize,
+        };
+        let resp = self.runtime.block_on(engine.remote_search(&req))?;
+        Ok(resp.into())
+    }
+
+    pub fn get_ai_index_status(&self, item_id: String) -> Result<FfiAiIndexStatusResult, FfiError> {
+        self.ensure_item_not_vault(&item_id)?;
+        let engine = self.build_sync_engine()?;
+        let status = self
+            .runtime
+            .block_on(engine.get_ai_index_status(&item_id))?;
+        Ok(status.into())
+    }
+
+    pub fn trigger_ai_reindex(&self, item_id: String) -> Result<FfiAiReindexResult, FfiError> {
+        self.ensure_item_not_vault(&item_id)?;
+        let engine = self.build_sync_engine()?;
+        let res = self.runtime.block_on(engine.trigger_ai_reindex(&item_id))?;
+        Ok(res.into())
     }
 
     pub fn setup_vault(&self, passphrase: String) -> Result<FfiVaultSetupResult, FfiError> {
