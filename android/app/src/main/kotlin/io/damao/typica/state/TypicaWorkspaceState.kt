@@ -12,7 +12,6 @@ import io.damao.typica.data.TypicaRepository
 import io.damao.typica.data.WorkspaceSearchResult
 import io.damao.typica.data.defaultAiGlobalPolicy
 import io.damao.typica.data.unwrapFfiErrorMessage
-import io.damao.typica.share.EndpointValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -3261,10 +3260,7 @@ class TypicaWorkspaceState(
         bearerToken: String?,
         deviceId: String? = "android",
     ) {
-        val normalizedEndpoint = EndpointValidator.normalizedEndpointUrl(baseUrl)
-            ?.toString()
-            ?.trimEnd('/')
-            ?.lowercase()
+        val normalizedEndpoint = TypicaRepository.normalizeEndpointCacheKey(baseUrl)
         val previousEndpoint = configuredSyncEndpointKey
             ?: lastConfiguredSyncEndpointKey
             ?: repository.currentActiveEndpointKey()

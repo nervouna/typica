@@ -9,6 +9,7 @@ import uniffi.typica_ffi.FfiColdStartSnapshot
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
+import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiFolder
 import uniffi.typica_ffi.FfiGraphSnapshot
 import uniffi.typica_ffi.FfiItem
@@ -62,7 +63,7 @@ class TypicaRepository(
     private val workspace: TypicaWorkspace,
     val workspaceIdentifier: String = "in-memory",
     pinRateLimitStore: PinRateLimitStore = InMemoryPinRateLimitStore(),
-    nowMs: () -> Long = { System.currentTimeMillis() },
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
     val blobsDir: String? = null,
 ) : AutoCloseable {
 
@@ -95,6 +96,40 @@ class TypicaRepository(
         val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
 
         fun customThemeConfigKey(id: String): String = "theme.custom.$id"
+
+        fun normalizeEndpointCacheKey(raw: String): String? {
+            val uri = EndpointValidator.normalizedEndpointUrl(raw) ?: return null
+            val scheme = uri.scheme?.lowercase() ?: return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+            return buildString {
+                append(scheme)
+                append("://")
+                val userInfo = uri.rawUserInfo
+                if (!userInfo.isNullOrEmpty()) {
+                    append(userInfo)
+                    append('@')
+                }
+                append(host)
+                if (uri.port != -1) {
+                    append(':')
+                    append(uri.port)
+                }
+                val path = uri.rawPath?.trimEnd('/') ?: ""
+                if (path.isNotEmpty()) {
+                    append(path)
+                }
+                val query = uri.rawQuery
+                if (!query.isNullOrEmpty()) {
+                    append('?')
+                    append(query)
+                }
+                val fragment = uri.rawFragment
+                if (!fragment.isNullOrEmpty()) {
+                    append('#')
+                    append(fragment)
+                }
+            }
+        }
 
         fun open(
             dbPath: String,
@@ -949,13 +984,31 @@ class TypicaRepository(
             if (expectedMutationEpoch != null && expectedMutationEpoch != staleConfigMutationEpoch.get()) {
                 throw IllegalStateException("Stale mutation epoch for local AI policy write")
             }
-            val policy = workspace.setLocalAiGlobalEnabled(enabled, baseRevision)
             val endpointKey = activeEndpointKey
-            if (endpointKey != null) {
-                commitConfigKeyFromStorageLocked(endpointKey, AI_GLOBAL_ENABLED_CONFIG_KEY)
-                persistEndpointConfigCachesLocked()
+            if (endpointKey == null) {
+                return workspace.setLocalAiGlobalEnabled(enabled, baseRevision)
             }
-            return policy
+            val cache = endpointConfigCaches.getOrPut(endpointKey) { linkedMapOf() }
+            val existing = cache[AI_GLOBAL_ENABLED_CONFIG_KEY]
+            if (baseRevision != null) {
+                val actual = existing?.revision ?: 0uL
+                if (existing == null || existing.revision != baseRevision) {
+                    throw FfiException.Conflict(
+                        "Config revision conflict for $AI_GLOBAL_ENABLED_CONFIG_KEY: expected $baseRevision, actual $actual"
+                    )
+                }
+            }
+            val nextRevision = (existing?.revision ?: 0uL) + 1uL
+            val updatedAt = nowMs()
+            val updatedEntry = FfiConfigEntry(
+                key = AI_GLOBAL_ENABLED_CONFIG_KEY,
+                valueJson = if (enabled) "true" else "false",
+                revision = nextRevision,
+                updatedAt = updatedAt,
+            )
+            cache[AI_GLOBAL_ENABLED_CONFIG_KEY] = updatedEntry
+            persistEndpointConfigCachesLocked()
+            return parseAiGlobalPolicyFromEntry(updatedEntry)
         }
     }
 
@@ -1203,7 +1256,8 @@ class TypicaRepository(
         val normalized = EndpointValidator.normalizedEndpointUrl(baseUrl)
             ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are not permitted for sync")
         val normalizedStr = normalized.toString()
-        val normalizedKey = normalizedStr.trimEnd('/').lowercase()
+        val normalizedKey = normalizeEndpointCacheKey(normalizedStr)
+            ?: throw IllegalArgumentException("Remote cleartext http:// endpoints are not permitted for sync")
         synchronized(configCacheLock) {
             val previousKey = activeEndpointKey
             if (previousKey == null) {
@@ -1211,8 +1265,7 @@ class TypicaRepository(
                     val storageEntries = workspace.listCachedConfigs(null)
                         .filter { !isInternalLocalConfigKey(it.key) }
                     val legacyEndpoint = getPersistedSyncEndpoint()
-                        ?.trimEnd('/')
-                        ?.lowercase()
+                        ?.let { normalizeEndpointCacheKey(it) }
                     if (legacyEndpoint == null || legacyEndpoint == normalizedKey) {
                         val seeded = linkedMapOf<String, FfiConfigEntry>()
                         for (entry in storageEntries) {
@@ -1231,7 +1284,7 @@ class TypicaRepository(
                     endpointConfigCaches.getOrPut(normalizedKey) { linkedMapOf() }
                 }
                 activeEndpointKey = normalizedKey
-            } else if (!previousKey.equals(normalizedKey, ignoreCase = true)) {
+            } else if (previousKey != normalizedKey) {
                 configEndpointGeneration.incrementAndGet()
                 staleConfigMutationEpoch.incrementAndGet()
                 activeEndpointKey = normalizedKey
@@ -1357,12 +1410,10 @@ class TypicaRepository(
         val endpointsObj = parsed.entries["endpoints"] as? JsonValue.Object
         if (endpointsObj != null) {
             for ((endpointKey, rawMap) in endpointsObj.entries) {
-                val normalizedEndpoint = endpointKey.trim().trimEnd('/').lowercase()
-                if (normalizedEndpoint.isEmpty()) {
-                    continue
-                }
+                val normalizedEndpoint = normalizeEndpointCacheKey(endpointKey)
+                    ?: continue
                 val mapObj = rawMap as? JsonValue.Object ?: continue
-                val restored = linkedMapOf<String, FfiConfigEntry>()
+                val restored = endpointConfigCaches.getOrPut(normalizedEndpoint) { linkedMapOf() }
                 for ((configKey, rawEntry) in mapObj.entries) {
                     if (isInternalLocalConfigKey(configKey)) {
                         continue
@@ -1382,14 +1433,10 @@ class TypicaRepository(
                         updatedAt = updatedAt,
                     )
                 }
-                endpointConfigCaches[normalizedEndpoint] = restored
             }
         }
         val savedActive = TypicaJsonCodec.asString(parsed.entries["active_endpoint"])
-            ?.trim()
-            ?.trimEnd('/')
-            ?.lowercase()
-            ?.takeIf { it.isNotEmpty() }
+            ?.let { normalizeEndpointCacheKey(it) }
         if (savedActive != null) {
             endpointConfigCaches.getOrPut(savedActive) { linkedMapOf() }
             activeEndpointKey = savedActive
