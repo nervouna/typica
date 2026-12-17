@@ -89,6 +89,7 @@ public final class TypicaWorkspaceStore {
 
     private var refreshTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var graphTask: Task<Void, Never>?
     private var searchGeneration: UInt64 = 0
     private var graphGeneration: UInt64 = 0
     private var aiGeneration: UInt64 = 0
@@ -98,6 +99,7 @@ public final class TypicaWorkspaceStore {
     private let now: () -> Date
     private let syncExecutor: @Sendable () async throws -> WorkspaceSyncReport
     private let watchExecutor: @Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport
+    private let localGraphExecutor: @Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     private static let maxUnthrottledPinAttempts = 5
@@ -108,7 +110,8 @@ public final class TypicaWorkspaceStore {
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = { Date() },
         syncExecutor: (@Sendable () async throws -> WorkspaceSyncReport)? = nil,
-        watchExecutor: (@Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport)? = nil
+        watchExecutor: (@Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport)? = nil,
+        localGraphExecutor: (@Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot)? = nil
     ) {
         self.bridge = bridge
         self.defaults = defaults
@@ -121,6 +124,12 @@ public final class TypicaWorkspaceStore {
                 maxEvents: maxEvents,
                 timeoutSecs: timeoutSecs,
                 pullOnly: pullOnly
+            )
+        }
+        self.localGraphExecutor = localGraphExecutor ?? { folderId, includeVault in
+            try await bridge.queryGraphAsync(
+                folderId: folderId,
+                includeVault: includeVault
             )
         }
         loadPersistedPinRateLimitState()
@@ -607,6 +616,10 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    public func cancelGraphLoad() {
+        cancelGraphLoadInternal(resetSnapshot: false)
+    }
+
     public func loadGraph(
         folderId: String? = nil,
         includeVault: Bool = false,
@@ -615,8 +628,44 @@ public final class TypicaWorkspaceStore {
         guard !isAppLocked else {
             return
         }
+        graphTask?.cancel()
+        graphTask = nil
         graphGeneration &+= 1
         let gen = graphGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            await self.performLoadGraph(
+                folderId: folderId,
+                includeVault: includeVault,
+                preferRemote: preferRemote,
+                generation: gen
+            )
+        }
+        graphTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if graphGeneration == gen {
+            graphTask = nil
+        }
+    }
+
+    private func performLoadGraph(
+        folderId: String?,
+        includeVault: Bool,
+        preferRemote: Bool,
+        generation gen: UInt64
+    ) async {
+        guard !Task.isCancelled, graphGeneration == gen, !isAppLocked else {
+            if graphGeneration == gen {
+                isLoadingGraph = false
+            }
+            return
+        }
         isLoadingGraph = true
         graphError = nil
 
@@ -631,10 +680,11 @@ public final class TypicaWorkspaceStore {
             }
             do {
                 let rawRemote = try await bridge.fetchRemoteGraphAsync(folderId: folderId)
+                try Task.checkCancellation()
                 guard graphGeneration == gen, !isAppLocked else {
                     return
                 }
-                let sanitized = sanitizeRemoteGraph(rawRemote)
+                let sanitized = stripVaultNodes(from: rawRemote)
                 graphSnapshot = sanitized
                 graphIsRemote = true
                 graphIncludesVault = false
@@ -645,7 +695,10 @@ public final class TypicaWorkspaceStore {
                     isLoadingGraph = false
                 }
             } catch {
-                guard graphGeneration == gen, !isAppLocked else {
+                guard !Task.isCancelled, graphGeneration == gen, !isAppLocked else {
+                    if graphGeneration == gen {
+                        isLoadingGraph = false
+                    }
                     return
                 }
                 await loadLocalGraphFallback(
@@ -657,18 +710,39 @@ public final class TypicaWorkspaceStore {
             return
         }
 
-        let effectiveIncludeVault = includeVault && vaultUnlocked
+        let currentVaultUnlocked = vaultUnlocked && bridge.isVaultUnlocked()
+        let effectiveIncludeVault = includeVault && currentVaultUnlocked
+        if !currentVaultUnlocked, isFolderVaultIsolated(folderId) {
+            graphSnapshot = WorkspaceGraphSnapshot()
+            graphIsRemote = false
+            graphIncludesVault = false
+            graphNotice = nil
+            isLoadingGraph = false
+            return
+        }
         do {
-            let local = try await bridge.queryGraphAsync(
-                folderId: folderId,
-                includeVault: effectiveIncludeVault
-            )
+            let local = try await localGraphExecutor(folderId, effectiveIncludeVault)
+            try Task.checkCancellation()
             guard graphGeneration == gen, !isAppLocked else {
                 return
             }
-            graphSnapshot = local
+            let stillVaultUnlocked = vaultUnlocked && bridge.isVaultUnlocked()
+            guard !effectiveIncludeVault || stillVaultUnlocked else {
+                if !stillVaultUnlocked {
+                    vaultUnlocked = false
+                    stripVaultNodesFromGraph()
+                }
+                isLoadingGraph = false
+                return
+            }
+            if !stillVaultUnlocked, isFolderVaultIsolated(folderId) {
+                isLoadingGraph = false
+                return
+            }
+            let safeSnapshot = stillVaultUnlocked ? local : stripVaultNodes(from: local)
+            graphSnapshot = safeSnapshot
             graphIsRemote = false
-            graphIncludesVault = effectiveIncludeVault
+            graphIncludesVault = effectiveIncludeVault && stillVaultUnlocked
             graphNotice = nil
             isLoadingGraph = false
         } catch is CancellationError {
@@ -676,7 +750,10 @@ public final class TypicaWorkspaceStore {
                 isLoadingGraph = false
             }
         } catch {
-            guard graphGeneration == gen, !isAppLocked else {
+            guard !Task.isCancelled, graphGeneration == gen, !isAppLocked else {
+                if graphGeneration == gen {
+                    isLoadingGraph = false
+                }
                 return
             }
             graphError = error.localizedDescription
@@ -898,6 +975,7 @@ public final class TypicaWorkspaceStore {
         searchIsDegradedFallback = false
         searchUsedModeLabel = nil
         searchNotice = nil
+        cancelGraphLoadInternal(resetSnapshot: false)
         stripVaultNodesFromGraph()
         if let selectedItemDetail, isItemVaultIsolated(selectedItemDetail.item) {
             resetAiStatusState()
@@ -980,7 +1058,7 @@ public final class TypicaWorkspaceStore {
         searchTask?.cancel()
         searchTask = nil
         searchGeneration &+= 1
-        graphGeneration &+= 1
+        cancelGraphLoadInternal(resetSnapshot: true)
         folders = []
         tags = []
         items = []
@@ -995,12 +1073,6 @@ public final class TypicaWorkspaceStore {
         searchIsDegradedFallback = false
         searchUsedModeLabel = nil
         searchNotice = nil
-        graphSnapshot = WorkspaceGraphSnapshot()
-        isLoadingGraph = false
-        graphIsRemote = false
-        graphIncludesVault = false
-        graphNotice = nil
-        graphError = nil
         resetAiStatusState()
         lastError = nil
         notifyAppLocked()
@@ -1157,7 +1229,7 @@ public final class TypicaWorkspaceStore {
             searchTask?.cancel()
             searchTask = nil
             searchGeneration &+= 1
-            graphGeneration &+= 1
+            cancelGraphLoadInternal(resetSnapshot: true)
             folders = []
             tags = []
             items = []
@@ -1169,12 +1241,6 @@ public final class TypicaWorkspaceStore {
             searchIsDegradedFallback = false
             searchUsedModeLabel = nil
             searchNotice = nil
-            graphSnapshot = WorkspaceGraphSnapshot()
-            isLoadingGraph = false
-            graphIsRemote = false
-            graphIncludesVault = false
-            graphNotice = nil
-            graphError = nil
             resetAiStatusState()
             return
         }
@@ -1186,8 +1252,8 @@ public final class TypicaWorkspaceStore {
         items = snapshot.recentItems
 
         if !snapshot.vaultUnlocked {
-            stripVaultNodesFromGraph()
             if wasUnlocked {
+                cancelGraphLoadInternal(resetSnapshot: false)
                 searchTask?.cancel()
                 searchTask = nil
                 searchGeneration &+= 1
@@ -1200,6 +1266,7 @@ public final class TypicaWorkspaceStore {
             } else if searchHits.contains(where: { $0.fromVault }) {
                 searchHits.removeAll { $0.fromVault }
             }
+            stripVaultNodesFromGraph()
         }
 
         if selectedItemId == nil {
@@ -1277,17 +1344,35 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    private func cancelGraphLoadInternal(resetSnapshot: Bool) {
+        graphTask?.cancel()
+        graphTask = nil
+        graphGeneration &+= 1
+        isLoadingGraph = false
+        if resetSnapshot {
+            graphSnapshot = WorkspaceGraphSnapshot()
+            graphIsRemote = false
+            graphIncludesVault = false
+            graphNotice = nil
+            graphError = nil
+        }
+    }
+
     private func loadLocalGraphFallback(
         folderId: String?,
         notice: String,
         generation: UInt64
     ) async {
         do {
-            let local = try await bridge.queryGraphAsync(folderId: folderId, includeVault: false)
+            let local = try await localGraphExecutor(folderId, false)
+            try Task.checkCancellation()
             guard graphGeneration == generation, !isAppLocked else {
                 return
             }
-            graphSnapshot = local
+            let safeSnapshot = (vaultUnlocked && bridge.isVaultUnlocked())
+                ? local
+                : stripVaultNodes(from: local)
+            graphSnapshot = safeSnapshot
             graphIsRemote = false
             graphIncludesVault = false
             graphNotice = notice
@@ -1297,7 +1382,10 @@ public final class TypicaWorkspaceStore {
                 isLoadingGraph = false
             }
         } catch {
-            guard graphGeneration == generation, !isAppLocked else {
+            guard !Task.isCancelled, graphGeneration == generation, !isAppLocked else {
+                if graphGeneration == generation {
+                    isLoadingGraph = false
+                }
                 return
             }
             graphError = error.localizedDescription
@@ -1305,7 +1393,7 @@ public final class TypicaWorkspaceStore {
         }
     }
 
-    private func sanitizeRemoteGraph(_ snapshot: WorkspaceGraphSnapshot) -> WorkspaceGraphSnapshot {
+    private func stripVaultNodes(from snapshot: WorkspaceGraphSnapshot) -> WorkspaceGraphSnapshot {
         let allowedNodes = snapshot.nodes.filter { node in
             !node.fromVault && !isItemIdVaultIsolated(node.id) && !isFolderVaultIsolated(node.folderId)
         }
@@ -1318,14 +1406,7 @@ public final class TypicaWorkspaceStore {
 
     private func stripVaultNodesFromGraph() {
         graphIncludesVault = false
-        let remainingNodes = graphSnapshot.nodes.filter { node in
-            !node.fromVault && !isItemIdVaultIsolated(node.id) && !isFolderVaultIsolated(node.folderId)
-        }
-        let remainingIds = Set(remainingNodes.map(\.id))
-        let remainingEdges = graphSnapshot.edges.filter { edge in
-            remainingIds.contains(edge.source) && remainingIds.contains(edge.target)
-        }
-        graphSnapshot = WorkspaceGraphSnapshot(nodes: remainingNodes, edges: remainingEdges)
+        graphSnapshot = stripVaultNodes(from: graphSnapshot)
     }
 
     private func resetAiStatusState() {

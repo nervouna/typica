@@ -139,6 +139,9 @@ public struct KnowledgeGraphView: View {
             }
             await reloadGraph()
         }
+        .onDisappear {
+            store.cancelGraphLoad()
+        }
     }
 
     private var controlsBar: some View {

@@ -586,4 +586,176 @@ final class HybridSearchGraphAiTests: XCTestCase {
         }
         XCTAssertNotNil(graphView.body)
     }
+
+    @MainActor
+    func testInFlightVaultGraphLoadDoesNotRepopulateAfterLockVault() async throws {
+        let gate = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            localGraphExecutor: { folderId, includeVault in
+                let snapshot = try await bridge.queryGraphAsync(folderId: folderId, includeVault: includeVault)
+                if includeVault {
+                    await gate.signalArrivalAndWaitForRelease()
+                }
+                return snapshot
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let workFolder = try store.createFolder(name: "Work", isVault: false)
+        let vaultFolder = try store.createFolder(name: "Vault", isVault: true)
+        let publicNote = try store.createItem(
+            title: "Public Graph Node",
+            content: "Public body",
+            folderId: workFolder.id,
+            encrypt: false
+        )
+        let vaultNote = try store.createItem(
+            title: "Secret Vault Node",
+            content: "Secret body",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        await store.loadGraph(folderId: nil, includeVault: false, preferRemote: false)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([publicNote.item.id]))
+
+        let loadTask = Task { @MainActor in
+            await store.loadGraph(folderId: nil, includeVault: true, preferRemote: false)
+        }
+        await gate.waitForArrival()
+        XCTAssertTrue(store.isLoadingGraph)
+
+        store.lockVault()
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(store.isLoadingGraph)
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([publicNote.item.id]))
+
+        await gate.release()
+        await loadTask.value
+
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertFalse(store.isLoadingGraph)
+        XCTAssertFalse(store.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id || $0.fromVault }))
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([publicNote.item.id]))
+    }
+
+    @MainActor
+    func testInFlightVaultGraphLoadRespectsSheetCancellationAndDirectBridgeLock() async throws {
+        let cancelGate = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        _ = try bridge.setupVault(passphrase: "correct horse battery staple")
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            localGraphExecutor: { folderId, includeVault in
+                let snapshot = try await bridge.queryGraphAsync(folderId: folderId, includeVault: includeVault)
+                if includeVault {
+                    await cancelGate.signalArrivalAndWaitForRelease()
+                }
+                return snapshot
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let workFolder = try store.createFolder(name: "Work", isVault: false)
+        let vaultFolder = try store.createFolder(name: "Vault", isVault: true)
+        let publicNote = try store.createItem(
+            title: "Public Node",
+            content: "Public body",
+            folderId: workFolder.id,
+            encrypt: false
+        )
+        let vaultNote = try store.createItem(
+            title: "Private Node",
+            content: "Private body",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        await store.loadGraph(folderId: nil, includeVault: false, preferRemote: false)
+        XCTAssertEqual(Set(store.graphSnapshot.nodes.map(\.id)), Set([publicNote.item.id]))
+
+        let cancelledTask = Task { @MainActor in
+            await store.loadGraph(folderId: nil, includeVault: true, preferRemote: false)
+        }
+        await cancelGate.waitForArrival()
+        store.cancelGraphLoad()
+        XCTAssertFalse(store.isLoadingGraph)
+
+        await cancelGate.release()
+        await cancelledTask.value
+
+        XCTAssertFalse(store.isLoadingGraph)
+        XCTAssertFalse(store.graphIncludesVault)
+        XCTAssertFalse(store.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id || $0.fromVault }))
+
+        let bridgeLockGate = GraphLoadTestGate()
+        let storeForBridgeLock = TypicaWorkspaceStore(
+            bridge: bridge,
+            localGraphExecutor: { folderId, includeVault in
+                let snapshot = try await bridge.queryGraphAsync(folderId: folderId, includeVault: includeVault)
+                if includeVault {
+                    await bridgeLockGate.signalArrivalAndWaitForRelease()
+                }
+                return snapshot
+            }
+        )
+        try storeForBridgeLock.bootstrapColdStart()
+        await storeForBridgeLock.loadGraph(folderId: nil, includeVault: false, preferRemote: false)
+
+        let bridgeLockTask = Task { @MainActor in
+            await storeForBridgeLock.loadGraph(folderId: nil, includeVault: true, preferRemote: false)
+        }
+        await bridgeLockGate.waitForArrival()
+        bridge.lockVault()
+        await bridgeLockGate.release()
+        await bridgeLockTask.value
+
+        XCTAssertFalse(storeForBridgeLock.vaultUnlocked)
+        XCTAssertFalse(storeForBridgeLock.isLoadingGraph)
+        XCTAssertFalse(storeForBridgeLock.graphIncludesVault)
+        XCTAssertFalse(storeForBridgeLock.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id || $0.fromVault }))
+        XCTAssertEqual(Set(storeForBridgeLock.graphSnapshot.nodes.map(\.id)), Set([publicNote.item.id]))
+    }
+}
+
+private actor GraphLoadTestGate {
+    private var arrived = false
+    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func signalArrivalAndWaitForRelease() async {
+        arrived = true
+        for waiter in arrivalWaiters {
+            waiter.resume()
+        }
+        arrivalWaiters.removeAll()
+        if released {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            releaseWaiters.append(continuation)
+        }
+    }
+
+    func waitForArrival() async {
+        if arrived {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            arrivalWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        for waiter in releaseWaiters {
+            waiter.resume()
+        }
+        releaseWaiters.removeAll()
+    }
 }
