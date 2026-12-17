@@ -495,14 +495,18 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         Assert.True(store.AiIndexStatus?.AiEnabled);
         Assert.Null(store.AiStatusError);
 
-        server.SetAiReindexDelayMs(150);
+        var reindexArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reindexRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetAiReindexGate(reindexArrival, reindexRelease);
         var reindexTask = store.TriggerAiReindexAsync(publicNote.Item.Id);
+        await reindexArrival.Task;
         Assert.True(store.IsReindexingAi);
 
         await store.RefreshAiIndexStatusAsync(publicNote.Item.Id);
         Assert.False(store.IsLoadingAiStatus);
         Assert.True(store.IsReindexingAi);
 
+        reindexRelease.TrySetResult();
         var reindex = await reindexTask;
         Assert.NotNull(reindex);
         Assert.True(reindex.Queued);
@@ -771,5 +775,558 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         Assert.Equal(noteB.Item.Id, store.AiIndexStatus?.ItemId);
         Assert.Equal(FfiAiIndexStatus.Pending, store.AiIndexStatus?.AiIndexStatus);
         Assert.Null(store.AiStatusError);
+    }
+
+    [Fact]
+    public async Task BridgeAndStoreConfigAndGlobalAiPolicyRoundTripAndConflictHandling()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m15_cfg");
+        server.AddFolderScopedToken("pat_m15_scoped");
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "cfg.db"),
+            Path.Combine(_tempRoot, "cfg-blobs"));
+        using var store = new WorkspaceStore(bridge);
+        store.BootstrapColdStart();
+
+        var initialCached = bridge.GetCachedAiGlobalEnabled();
+        Assert.Equal(WorkspaceStore.AiGlobalEnabledConfigKey, initialCached.Key);
+        Assert.True(initialCached.Enabled);
+        Assert.False(initialCached.Configured);
+        Assert.Null(initialCached.Revision);
+        Assert.True(store.IsAiGlobalEnabled);
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m15_cfg", "win-cfg"));
+
+        Assert.Null(await bridge.GetRemoteConfigAsync("theme.active"));
+        var defaultPolicy = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(defaultPolicy);
+        Assert.True(defaultPolicy.Enabled);
+        Assert.False(defaultPolicy.Configured);
+        Assert.True(store.IsAiGlobalEnabled);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        var createdTheme = await store.PutRemoteConfigAsync("theme.active", "{\"name\":\"nord\"}");
+        Assert.NotNull(createdTheme);
+        Assert.Equal("theme.active", createdTheme.Key);
+        Assert.Equal(1UL, createdTheme.Revision);
+        Assert.Equal(1UL, store.GetCachedConfig("theme.active")?.Revision);
+
+        var updatedTheme = await store.PutRemoteConfigAsync("theme.active", "{\"name\":\"dracula\"}", baseRevision: 1);
+        Assert.NotNull(updatedTheme);
+        Assert.Equal(2UL, updatedTheme.Revision);
+        Assert.Equal(2UL, (await store.GetRemoteConfigAsync("theme.active"))?.Revision);
+
+        var conflictPut = await store.PutRemoteConfigAsync("theme.active", "{\"name\":\"solarized\"}", baseRevision: 1);
+        Assert.Null(conflictPut);
+        Assert.NotNull(store.ActiveConfigConflict);
+        Assert.Equal("theme.active", store.ActiveConfigConflict.Key);
+        Assert.Equal(1UL, store.ActiveConfigConflict.LocalBaseRevision);
+        Assert.Equal(2UL, store.ActiveConfigConflict.ServerRevision);
+        Assert.NotNull(store.ConfigError);
+
+        var disabledPolicy = await store.SetAiGlobalEnabledAsync(false);
+        Assert.NotNull(disabledPolicy);
+        Assert.False(disabledPolicy.Enabled);
+        Assert.True(disabledPolicy.Configured);
+        Assert.Equal(1UL, disabledPolicy.Revision);
+        Assert.False(store.IsAiGlobalEnabled);
+        Assert.Null(store.AiGlobalPolicyConflict);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        var listedAi = store.ListCachedConfigs("ai.");
+        Assert.Single(listedAi);
+        Assert.Equal(WorkspaceStore.AiGlobalEnabledConfigKey, listedAi[0].Key);
+
+        server.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "true", revision: 2);
+        var conflictPolicy = await store.SetAiGlobalEnabledAsync(false);
+        Assert.Null(conflictPolicy);
+        Assert.NotNull(store.AiGlobalPolicyConflict);
+        Assert.Equal(WorkspaceStore.AiGlobalEnabledConfigKey, store.AiGlobalPolicyConflict.Key);
+        Assert.Equal(1UL, store.AiGlobalPolicyConflict.LocalBaseRevision);
+        Assert.Equal(2UL, store.AiGlobalPolicyConflict.ServerRevision);
+        Assert.NotNull(store.AiGlobalPolicyError);
+        Assert.True(store.IsAiGlobalEnabled);
+        Assert.Equal(2UL, store.AiGlobalPolicy.Revision);
+
+        var retriedPolicy = await store.SetAiGlobalEnabledAsync(false);
+        Assert.NotNull(retriedPolicy);
+        Assert.False(retriedPolicy.Enabled);
+        Assert.Equal(3UL, retriedPolicy.Revision);
+        Assert.False(store.IsAiGlobalEnabled);
+        Assert.Null(store.AiGlobalPolicyConflict);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        var publicNote = store.CreateItem("Policy Check Note", "Body", encrypt: false)!;
+        var reindexBlocked = await store.TriggerAiReindexAsync(publicNote.Item.Id);
+        Assert.NotNull(reindexBlocked);
+        Assert.False(reindexBlocked.Queued);
+        Assert.Equal(FfiAiIndexStatus.Disabled, reindexBlocked.AiIndexStatus);
+        Assert.Equal("global_disabled", reindexBlocked.Reason);
+
+        await Assert.ThrowsAsync<FfiException.Conflict>(() =>
+            bridge.SetAiGlobalEnabledAsync(true, baseRevision: 1));
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m15_scoped", "win-scoped"));
+        var forbiddenResult = await store.SetAiGlobalEnabledAsync(true);
+        Assert.Null(forbiddenResult);
+        Assert.NotNull(store.AiGlobalPolicyError);
+        Assert.False(store.IsAiGlobalEnabled);
+    }
+
+    [Fact]
+    public async Task StoreConfigAndAiGlobalPolicyOfflineFallbackAndOutboxPersistence()
+    {
+        var server = new MockSyncHttpAndWsServer("pat_m15_offline");
+        try
+        {
+            using var bridge = TypicaWorkspaceBridge.Open(
+                Path.Combine(_tempRoot, "offline-cfg.db"),
+                Path.Combine(_tempRoot, "offline-cfg-blobs"));
+            using var store = new WorkspaceStore(bridge);
+            store.BootstrapColdStart();
+
+            var unconfiguredPolicy = await store.RefreshAiGlobalPolicyAsync();
+            Assert.NotNull(unconfiguredPolicy);
+            Assert.True(unconfiguredPolicy.Enabled);
+            Assert.False(unconfiguredPolicy.Configured);
+            Assert.NotNull(store.AiGlobalPolicyMessage);
+            Assert.Null(store.AiGlobalPolicyError);
+
+            var localOff = await store.SetAiGlobalEnabledAsync(false);
+            Assert.NotNull(localOff);
+            Assert.False(localOff.Enabled);
+            Assert.True(localOff.Configured);
+            Assert.Equal(1UL, localOff.Revision);
+            Assert.False(store.IsAiGlobalEnabled);
+            Assert.NotNull(store.AiGlobalPolicyMessage);
+            Assert.Null(store.AiGlobalPolicyError);
+            Assert.True(store.OutboxPendingCount >= 1);
+
+            var offlineTheme = await store.PutRemoteConfigAsync("theme.active", "\"nord\"");
+            Assert.NotNull(offlineTheme);
+            Assert.Equal(1UL, offlineTheme.Revision);
+            Assert.Equal("\"nord\"", store.GetCachedConfig("theme.active")?.ValueJson);
+            Assert.NotNull(store.ConfigMessage);
+            Assert.Null(store.ConfigError);
+
+            server.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "true", revision: 1);
+            server.SetConfigEntry("theme.active", "\"dark\"", revision: 1);
+            store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m15_offline", "win-offline"));
+
+            var remotePolicy = await store.RefreshAiGlobalPolicyAsync();
+            Assert.NotNull(remotePolicy);
+            Assert.True(remotePolicy.Enabled);
+            Assert.Equal(1UL, remotePolicy.Revision);
+            Assert.Null(store.AiGlobalPolicyError);
+
+            var remoteTheme = await store.GetRemoteConfigAsync("theme.active");
+            Assert.NotNull(remoteTheme);
+            Assert.Equal(1UL, remoteTheme.Revision);
+
+            server.Dispose();
+
+            var fallbackPolicy = await store.RefreshAiGlobalPolicyAsync();
+            Assert.NotNull(fallbackPolicy);
+            Assert.False(fallbackPolicy.Enabled);
+            Assert.Equal(1UL, fallbackPolicy.Revision);
+            Assert.NotNull(store.AiGlobalPolicyMessage);
+            Assert.Null(store.AiGlobalPolicyError);
+
+            var fallbackConfig = await store.GetRemoteConfigAsync("theme.active");
+            Assert.NotNull(fallbackConfig);
+            Assert.Equal("\"nord\"", fallbackConfig.ValueJson);
+            Assert.Equal(1UL, fallbackConfig.Revision);
+            Assert.NotNull(store.ConfigMessage);
+            Assert.Null(store.ConfigError);
+
+            var outboxBefore = store.OutboxPendingCount;
+            var offlineToggle = await store.SetAiGlobalEnabledAsync(false);
+            Assert.NotNull(offlineToggle);
+            Assert.False(offlineToggle.Enabled);
+            Assert.Equal(2UL, offlineToggle.Revision);
+            Assert.False(store.IsAiGlobalEnabled);
+            Assert.Null(store.AiGlobalPolicyError);
+            Assert.NotNull(store.AiGlobalPolicyMessage);
+            Assert.True(store.OutboxPendingCount > outboxBefore);
+
+            var cleanServer = new MockSyncHttpAndWsServer("pat_m15_clean_offline");
+            try
+            {
+                cleanServer.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 3);
+                cleanServer.SetConfigEntry("theme.active", "\"dark\"", revision: 3);
+                using var cleanBridge = TypicaWorkspaceBridge.Open(
+                    Path.Combine(_tempRoot, "clean-offline-cfg.db"),
+                    Path.Combine(_tempRoot, "clean-offline-cfg-blobs"));
+                using var cleanStore = new WorkspaceStore(cleanBridge);
+                cleanStore.BootstrapColdStart();
+                cleanStore.ConfigureSync(new WorkspaceSyncConfiguration(cleanServer.BaseUrl, "pat_m15_clean_offline", "win-clean-offline"));
+
+                var cleanRemotePolicy = await cleanStore.RefreshAiGlobalPolicyAsync();
+                Assert.NotNull(cleanRemotePolicy);
+                Assert.False(cleanRemotePolicy.Enabled);
+                Assert.Equal(3UL, cleanRemotePolicy.Revision);
+
+                var cleanRemoteTheme = await cleanStore.GetRemoteConfigAsync("theme.active");
+                Assert.NotNull(cleanRemoteTheme);
+                Assert.Equal("\"dark\"", cleanRemoteTheme.ValueJson);
+                Assert.Equal(3UL, cleanRemoteTheme.Revision);
+
+                cleanServer.Dispose();
+
+                var cleanFallbackPolicy = await cleanStore.RefreshAiGlobalPolicyAsync();
+                Assert.NotNull(cleanFallbackPolicy);
+                Assert.False(cleanFallbackPolicy.Enabled);
+                Assert.Equal(3UL, cleanFallbackPolicy.Revision);
+                Assert.False(cleanStore.IsAiGlobalEnabled);
+                Assert.Null(cleanStore.AiGlobalPolicyError);
+
+                var cleanFallbackTheme = await cleanStore.GetRemoteConfigAsync("theme.active");
+                Assert.NotNull(cleanFallbackTheme);
+                Assert.Equal("\"dark\"", cleanFallbackTheme.ValueJson);
+                Assert.Equal(3UL, cleanFallbackTheme.Revision);
+                Assert.Null(cleanStore.ConfigError);
+            }
+            finally
+            {
+                cleanServer.Dispose();
+            }
+        }
+        finally
+        {
+            server.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task StoreConfigAndAiGlobalPolicyLockAndEndpointSwitchIsolation()
+    {
+        using var serverA = new MockSyncHttpAndWsServer("pat_m15_a");
+        using var serverB = new MockSyncHttpAndWsServer("pat_m15_b");
+        serverA.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 1);
+        serverA.SetConfigEntry("theme.active", "\"nord\"", revision: 1);
+        serverB.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "true", revision: 4);
+        serverB.SetConfigEntry("theme.active", "\"light\"", revision: 4);
+
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "iso-cfg.db"),
+            Path.Combine(_tempRoot, "iso-cfg-blobs"));
+        using var store = new WorkspaceStore(bridge);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            bridge,
+            workspaceStore: store,
+            pinRateLimitStore: new FilePinRateLimitStore(Path.Combine(_tempRoot, "sec-cfg")));
+        coordinator.BootstrapColdStartGated();
+        coordinator.SetLocalPin("4242", "4242");
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(serverA.BaseUrl, "pat_m15_a", "win-a"));
+
+        var lockGetArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lockGetRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        serverA.SetConfigGetGate(lockGetArrival, lockGetRelease);
+
+        var inFlightWhileLockedTask = store.RefreshAiGlobalPolicyAsync();
+        await lockGetArrival.Task;
+        Assert.True(store.IsLoadingAiGlobalPolicy);
+
+        coordinator.LockWorkspace(LockReason.UserInitiated);
+        Assert.True(coordinator.IsAppLocked);
+        Assert.True(store.IsVaultLockedScreenActive);
+        Assert.False(store.IsLoadingAiGlobalPolicy);
+        Assert.True(store.IsAiGlobalEnabled);
+        Assert.Null(store.AiGlobalPolicyConflict);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        lockGetRelease.TrySetResult();
+        var postLockResult = await inFlightWhileLockedTask;
+        Assert.Null(postLockResult);
+        Assert.True(store.IsAiGlobalEnabled);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        Assert.True(coordinator.VerifyPinAndUnlock("4242"));
+        Assert.False(store.IsVaultLockedScreenActive);
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(serverA.BaseUrl, "pat_m15_a", "win-a"));
+        var loadedA = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(loadedA);
+        Assert.False(loadedA.Enabled);
+
+        serverA.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 2);
+        var conflictA = await store.SetAiGlobalEnabledAsync(true);
+        Assert.Null(conflictA);
+        Assert.NotNull(store.AiGlobalPolicyConflict);
+        Assert.NotNull(store.AiGlobalPolicyError);
+
+        var switchGetArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switchGetRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        serverA.SetConfigGetGate(switchGetArrival, switchGetRelease);
+
+        var inFlightServerATask = store.RefreshAiGlobalPolicyAsync();
+        await switchGetArrival.Task;
+        Assert.True(store.IsLoadingAiGlobalPolicy);
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(serverB.BaseUrl, "pat_m15_b", "win-b"));
+        Assert.False(store.IsLoadingAiGlobalPolicy);
+        Assert.True(store.IsAiGlobalEnabled);
+        Assert.Null(store.AiGlobalPolicyConflict);
+        Assert.Null(store.ActiveConfigConflict);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        switchGetRelease.TrySetResult();
+        var staleAResult = await inFlightServerATask;
+        Assert.Null(staleAResult);
+        Assert.True(store.IsAiGlobalEnabled);
+
+        var loadedB = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(loadedB);
+        Assert.True(loadedB.Enabled);
+        Assert.Equal(4UL, loadedB.Revision);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        var remoteThemeB = await store.GetRemoteConfigAsync("theme.active");
+        Assert.NotNull(remoteThemeB);
+        Assert.Equal(4UL, remoteThemeB.Revision);
+    }
+
+    [Fact]
+    public async Task ConfigureSyncResetsInFlightStateBeforePublishingIsSyncConfigured()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m15_sync_order");
+        server.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 2);
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "sync-order.db"),
+            Path.Combine(_tempRoot, "sync-order-blobs"));
+        using var store = new WorkspaceStore(bridge);
+        store.BootstrapColdStart();
+
+        var lastSyncConfigured = store.IsSyncConfigured;
+        Task<FfiAiGlobalPolicy?>? observedRefreshTask = null;
+        string? policyErrorAtSyncPublish = "unset";
+        ConfigConflictNotice? policyConflictAtSyncPublish = null;
+        var isLoadingAtSyncPublish = true;
+
+        store.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(WorkspaceStore.IsSyncConfigured))
+            {
+                var syncChanged = lastSyncConfigured != store.IsSyncConfigured;
+                lastSyncConfigured = store.IsSyncConfigured;
+                if (syncChanged && store.IsSyncConfigured)
+                {
+                    policyErrorAtSyncPublish = store.AiGlobalPolicyError;
+                    policyConflictAtSyncPublish = store.AiGlobalPolicyConflict;
+                    isLoadingAtSyncPublish = store.IsLoadingAiGlobalPolicy;
+                    observedRefreshTask = store.RefreshAiGlobalPolicyAsync();
+                }
+            }
+        };
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m15_sync_order", "win-sync-order"));
+
+        Assert.Null(policyErrorAtSyncPublish);
+        Assert.Null(policyConflictAtSyncPublish);
+        Assert.False(isLoadingAtSyncPublish);
+        Assert.NotNull(observedRefreshTask);
+
+        var refreshed = await observedRefreshTask!;
+        Assert.NotNull(refreshed);
+        Assert.False(refreshed.Enabled);
+        Assert.True(refreshed.Configured);
+        Assert.Equal(2UL, refreshed.Revision);
+        Assert.False(store.IsAiGlobalEnabled);
+        Assert.Equal(2UL, store.AiGlobalPolicy.Revision);
+        Assert.False(store.IsLoadingAiGlobalPolicy);
+        Assert.Null(store.AiGlobalPolicyError);
+
+        Task<FfiAiGlobalPolicy?>? observedClearRefreshTask = null;
+        store.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(WorkspaceStore.IsSyncConfigured) && !store.IsSyncConfigured)
+            {
+                observedClearRefreshTask = store.RefreshAiGlobalPolicyAsync();
+            }
+        };
+
+        store.ClearSyncConfiguration();
+        Assert.NotNull(observedClearRefreshTask);
+        var clearCached = await observedClearRefreshTask!;
+        Assert.NotNull(clearCached);
+        Assert.False(clearCached.Enabled);
+        Assert.Equal(2UL, clearCached.Revision);
+        Assert.NotNull(store.AiGlobalPolicyMessage);
+        Assert.Null(store.AiGlobalPolicyError);
+    }
+
+    [Fact]
+    public async Task AiGlobalPolicyRefreshOverlappingUpdateDoesNotStrandBusyFlagsOrOverwriteUpdate()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m15_overlap");
+        server.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "true", revision: 1);
+        using var bridge = TypicaWorkspaceBridge.Open(
+            Path.Combine(_tempRoot, "overlap-policy.db"),
+            Path.Combine(_tempRoot, "overlap-policy-blobs"));
+        using var store = new WorkspaceStore(bridge);
+        store.BootstrapColdStart();
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m15_overlap", "win-overlap"));
+
+        var initial = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(initial);
+        Assert.True(initial.Enabled);
+        Assert.Equal(1UL, initial.Revision);
+
+        var putArrival1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putRelease1 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetConfigPutGate(putArrival1, putRelease1);
+
+        var updateTask1 = store.SetAiGlobalEnabledAsync(false);
+        await putArrival1.Task;
+        Assert.True(store.IsUpdatingAiGlobalPolicy);
+
+        var overlappingRefresh1 = await store.RefreshAiGlobalPolicyAsync();
+        Assert.NotNull(overlappingRefresh1);
+        Assert.False(store.IsLoadingAiGlobalPolicy);
+        Assert.True(store.IsUpdatingAiGlobalPolicy);
+
+        putRelease1.TrySetResult();
+        var updated1 = await updateTask1;
+        Assert.NotNull(updated1);
+        Assert.False(updated1.Enabled);
+        Assert.Equal(2UL, updated1.Revision);
+        Assert.False(store.IsUpdatingAiGlobalPolicy);
+        Assert.False(store.IsLoadingAiGlobalPolicy);
+        Assert.False(store.IsAiGlobalEnabled);
+
+        var putArrival2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putRelease2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var getArrival2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var getRelease2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetConfigPutGate(putArrival2, putRelease2);
+        server.SetConfigGetGate(getArrival2, getRelease2);
+
+        var updateTask2 = store.SetAiGlobalEnabledAsync(true);
+        await putArrival2.Task;
+        Assert.True(store.IsUpdatingAiGlobalPolicy);
+
+        var refreshTask2 = store.RefreshAiGlobalPolicyAsync();
+        await getArrival2.Task;
+        Assert.True(store.IsLoadingAiGlobalPolicy);
+        Assert.True(store.IsUpdatingAiGlobalPolicy);
+
+        putRelease2.TrySetResult();
+        var updated2 = await updateTask2;
+        Assert.NotNull(updated2);
+        Assert.True(updated2.Enabled);
+        Assert.Equal(3UL, updated2.Revision);
+        Assert.False(store.IsUpdatingAiGlobalPolicy);
+        Assert.True(store.IsLoadingAiGlobalPolicy);
+
+        server.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 2);
+        getRelease2.TrySetResult();
+        var staleRefresh2 = await refreshTask2;
+        Assert.Null(staleRefresh2);
+        Assert.False(store.IsLoadingAiGlobalPolicy);
+        Assert.False(store.IsUpdatingAiGlobalPolicy);
+        Assert.True(store.IsAiGlobalEnabled);
+        Assert.Equal(3UL, store.AiGlobalPolicy.Revision);
+    }
+
+    [Fact]
+    public async Task DelayedEndpointAResponseDoesNotCorruptEndpointBCachedConfigOrPolicy()
+    {
+        using var serverA = new MockSyncHttpAndWsServer("pat_m15_delay_a");
+        var serverB = new MockSyncHttpAndWsServer("pat_m15_delay_b");
+        try
+        {
+            serverA.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 1);
+            serverA.SetConfigEntry("theme.active", "\"nord\"", revision: 1);
+            serverB.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "true", revision: 4);
+            serverB.SetConfigEntry("theme.active", "\"light\"", revision: 4);
+
+            using var bridge = TypicaWorkspaceBridge.Open(
+                Path.Combine(_tempRoot, "delay-iso.db"),
+                Path.Combine(_tempRoot, "delay-iso-blobs"));
+            using var store = new WorkspaceStore(bridge);
+            store.BootstrapColdStart();
+
+            store.ConfigureSync(new WorkspaceSyncConfiguration(serverA.BaseUrl, "pat_m15_delay_a", "win-delay-a"));
+
+            var getArrivalA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var getReleaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            serverA.SetConfigGetGate(getArrivalA, getReleaseA);
+
+            var inFlightPolicyA = store.RefreshAiGlobalPolicyAsync();
+            await getArrivalA.Task;
+            Assert.True(store.IsLoadingAiGlobalPolicy);
+
+            store.ConfigureSync(new WorkspaceSyncConfiguration(serverB.BaseUrl, "pat_m15_delay_b", "win-delay-b"));
+
+            var loadedB = await store.RefreshAiGlobalPolicyAsync();
+            Assert.NotNull(loadedB);
+            Assert.True(loadedB.Enabled);
+            Assert.Equal(4UL, loadedB.Revision);
+
+            var loadedThemeB = await store.GetRemoteConfigAsync("theme.active");
+            Assert.NotNull(loadedThemeB);
+            Assert.Equal("\"light\"", loadedThemeB.ValueJson);
+            Assert.Equal(4UL, loadedThemeB.Revision);
+
+            getReleaseA.TrySetResult();
+            var staleA = await inFlightPolicyA;
+            Assert.Null(staleA);
+
+            serverB.Dispose();
+
+            var offlineFallbackB = await store.RefreshAiGlobalPolicyAsync();
+            Assert.NotNull(offlineFallbackB);
+            Assert.True(offlineFallbackB.Enabled);
+            Assert.True(offlineFallbackB.Configured);
+            Assert.Equal(4UL, offlineFallbackB.Revision);
+            Assert.True(store.IsAiGlobalEnabled);
+            Assert.True(store.GetCachedAiGlobalPolicy().Enabled);
+            Assert.Equal(4UL, store.GetCachedAiGlobalPolicy().Revision);
+            Assert.Equal("\"light\"", store.GetCachedConfig("theme.active")?.ValueJson);
+
+            var serverA2 = new MockSyncHttpAndWsServer("pat_m15_delay_a2");
+            var serverB2 = new MockSyncHttpAndWsServer("pat_m15_delay_b2");
+            try
+            {
+                serverA2.SetConfigEntry(WorkspaceStore.AiGlobalEnabledConfigKey, "false", revision: 9);
+                using var bridge2 = TypicaWorkspaceBridge.Open(
+                    Path.Combine(_tempRoot, "delay-iso2.db"),
+                    Path.Combine(_tempRoot, "delay-iso2-blobs"));
+                using var store2 = new WorkspaceStore(bridge2);
+                store2.BootstrapColdStart();
+                store2.ConfigureSync(new WorkspaceSyncConfiguration(serverA2.BaseUrl, "pat_m15_delay_a2", "win-delay-a2"));
+
+                var getArrivalA2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var getReleaseA2 = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                serverA2.SetConfigGetGate(getArrivalA2, getReleaseA2);
+
+                var inFlightA2 = store2.RefreshAiGlobalPolicyAsync();
+                await getArrivalA2.Task;
+
+                store2.ConfigureSync(new WorkspaceSyncConfiguration(serverB2.BaseUrl, "pat_m15_delay_b2", "win-delay-b2"));
+                serverB2.Dispose();
+
+                getReleaseA2.TrySetResult();
+                Assert.Null(await inFlightA2);
+
+                var unpopulatedFallbackB2 = await store2.RefreshAiGlobalPolicyAsync();
+                Assert.NotNull(unpopulatedFallbackB2);
+                Assert.True(unpopulatedFallbackB2.Enabled);
+                Assert.False(unpopulatedFallbackB2.Configured);
+                Assert.Null(unpopulatedFallbackB2.Revision);
+                Assert.False(store2.GetCachedAiGlobalPolicy().Configured);
+                Assert.Null(store2.GetCachedAiGlobalPolicy().Revision);
+            }
+            finally
+            {
+                serverA2.Dispose();
+                serverB2.Dispose();
+            }
+        }
+        finally
+        {
+            serverB.Dispose();
+        }
     }
 }

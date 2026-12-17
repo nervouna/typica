@@ -13,6 +13,14 @@ namespace Typica.Core;
 public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsyncDisposable
 {
     public const int DefaultDisplayLimit = 200;
+    public const string AiGlobalEnabledConfigKey = "ai.global_enabled";
+
+    private static readonly FfiAiGlobalPolicy DefaultAiGlobalPolicy = new(
+        AiGlobalEnabledConfigKey,
+        Enabled: true,
+        Configured: false,
+        Revision: null,
+        UpdatedAt: null);
 
     private readonly TypicaWorkspaceBridge _bridge;
     private readonly Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>> _localGraphExecutor;
@@ -43,16 +51,35 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private bool _isReindexingAi;
     private string? _aiStatusMessage;
     private string? _aiStatusError;
+    private FfiAiGlobalPolicy _aiGlobalPolicy = DefaultAiGlobalPolicy;
+    private bool _isLoadingAiGlobalPolicy;
+    private bool _isUpdatingAiGlobalPolicy;
+    private string? _aiGlobalPolicyMessage;
+    private string? _aiGlobalPolicyError;
+    private ConfigConflictNotice? _aiGlobalPolicyConflict;
+    private ConfigConflictNotice? _activeConfigConflict;
+    private FfiConfigEntry? _lastRemoteConfigEntry;
+    private string? _configMessage;
+    private string? _configError;
     private ulong _searchGeneration;
     private ulong _graphGeneration;
     private ulong _aiStatusGeneration;
     private ulong _aiReindexGeneration;
+    private ulong _aiPolicyRefreshGeneration;
+    private ulong _aiPolicyUpdateGeneration;
+    private ulong _aiPolicyMutationEpoch;
+    private ulong _remoteConfigGeneration;
+    private ulong _syncEndpointGeneration;
+    private string? _lastConfiguredEndpointKey;
     private ulong _selectionGeneration;
     private ulong _draftEditVersion;
     private CancellationTokenSource? _searchCts;
     private CancellationTokenSource? _graphCts;
     private CancellationTokenSource? _aiStatusCts;
     private CancellationTokenSource? _aiReindexCts;
+    private CancellationTokenSource? _aiPolicyRefreshCts;
+    private CancellationTokenSource? _aiPolicyUpdateCts;
+    private CancellationTokenSource? _remoteConfigCts;
     private string _draftTitle = string.Empty;
     private string _draftContent = string.Empty;
     private bool _hasUnsavedChanges;
@@ -226,6 +253,74 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         get => _aiStatusError;
         private set => SetField(ref _aiStatusError, value);
+    }
+
+    public FfiAiGlobalPolicy AiGlobalPolicy
+    {
+        get => _aiGlobalPolicy;
+        private set
+        {
+            if (SetField(ref _aiGlobalPolicy, value))
+            {
+                OnPropertyChanged(nameof(IsAiGlobalEnabled));
+            }
+        }
+    }
+
+    public bool IsAiGlobalEnabled => _aiGlobalPolicy.Enabled;
+
+    public bool IsLoadingAiGlobalPolicy
+    {
+        get => _isLoadingAiGlobalPolicy;
+        private set => SetField(ref _isLoadingAiGlobalPolicy, value);
+    }
+
+    public bool IsUpdatingAiGlobalPolicy
+    {
+        get => _isUpdatingAiGlobalPolicy;
+        private set => SetField(ref _isUpdatingAiGlobalPolicy, value);
+    }
+
+    public string? AiGlobalPolicyMessage
+    {
+        get => _aiGlobalPolicyMessage;
+        private set => SetField(ref _aiGlobalPolicyMessage, value);
+    }
+
+    public string? AiGlobalPolicyError
+    {
+        get => _aiGlobalPolicyError;
+        private set => SetField(ref _aiGlobalPolicyError, value);
+    }
+
+    public ConfigConflictNotice? AiGlobalPolicyConflict
+    {
+        get => _aiGlobalPolicyConflict;
+        private set => SetField(ref _aiGlobalPolicyConflict, value);
+    }
+
+    public ConfigConflictNotice? ActiveConfigConflict
+    {
+        get => _activeConfigConflict;
+        private set => SetField(ref _activeConfigConflict, value);
+    }
+
+    public FfiConfigEntry? LastRemoteConfigEntry
+    {
+        get => _lastRemoteConfigEntry;
+        private set => SetField(ref _lastRemoteConfigEntry, value);
+    }
+
+    public string? ConfigMessage
+    {
+        get => _configMessage;
+        private set => SetField(ref _configMessage, value);
+    }
+
+    public string? ConfigError
+    {
+        get => _configError;
+        private set => SetField(ref _configError, value);
     }
 
     public FfiItemDetail? SelectedItemDetail
@@ -1122,6 +1217,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(config);
+        var normalizedUrl = EndpointValidator.NormalizeOrThrow(config.BaseUrl);
+        var endpointChanged = _lastConfiguredEndpointKey is not null
+            && !string.Equals(_lastConfiguredEndpointKey, normalizedUrl, StringComparison.OrdinalIgnoreCase);
+
         if (_syncCoordinator is not null)
         {
             _syncCoordinator.Configure(config);
@@ -1130,27 +1229,28 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         {
             _bridge.ConfigureSync(config);
         }
+
+        _lastConfiguredEndpointKey = normalizedUrl;
+        _syncEndpointGeneration++;
+        ResetAiStatusState();
+        ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: endpointChanged);
         IsSyncConfigured = true;
     }
 
     public void ClearSyncConfiguration()
     {
+        _syncEndpointGeneration++;
         _syncCoordinator?.ClearConfiguration();
+        ResetAiStatusState();
+        ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: false);
+        LoadCachedAiGlobalPolicySafe();
         IsSyncConfigured = false;
         IsWatching = false;
         LastWatchReport = null;
-        if (SyncStatus == SyncStatusState.Syncing)
-        {
-            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
-        }
-        else
-        {
-            SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
-        }
+        SyncStatus = OutboxPendingCount > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
         SyncStatusMessage = OutboxPendingCount > 0
             ? $"{OutboxPendingCount} local change(s)"
             : "Local ready";
-        ResetAiStatusState();
     }
 
     public async Task<FfiWatchReport?> WatchSyncOnceAsync(
@@ -1591,6 +1691,460 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
     }
 
+    public FfiConfigEntry? GetCachedConfig(string key)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(key))
+        {
+            return null;
+        }
+        return _bridge.GetCachedConfig(key);
+    }
+
+    public IReadOnlyList<FfiConfigEntry> ListCachedConfigs(string? prefix = null)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return [];
+        }
+        return _bridge.ListCachedConfigs(prefix);
+    }
+
+    public FfiAiGlobalPolicy GetCachedAiGlobalPolicy()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return DefaultAiGlobalPolicy;
+        }
+        return _bridge.GetCachedAiGlobalEnabled();
+    }
+
+    public async Task<FfiConfigEntry?> GetRemoteConfigAsync(
+        string key,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(key))
+        {
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _remoteConfigCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _remoteConfigCts = cts;
+        var gen = ++_remoteConfigGeneration;
+        var endpointGen = _syncEndpointGeneration;
+        var trimmedKey = key.Trim();
+
+        try
+        {
+            ConfigError = null;
+            ConfigMessage = null;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                var cached = _bridge.GetCachedConfig(trimmedKey);
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                LastRemoteConfigEntry = cached;
+                ConfigMessage = "Sync not configured — using cached config.";
+                return cached;
+            }
+
+            try
+            {
+                var entry = await _bridge.GetRemoteConfigAsync(trimmedKey, token);
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                LastRemoteConfigEntry = entry;
+                if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal)
+                    && !IsUpdatingAiGlobalPolicy)
+                {
+                    LoadCachedAiGlobalPolicySafe();
+                }
+                return entry;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                var cached = _bridge.GetCachedConfig(trimmedKey);
+                LastRemoteConfigEntry = cached;
+                ConfigMessage = "Server unreachable — using cached config.";
+                ConfigError = null;
+                return cached;
+            }
+            catch (Exception ex)
+            {
+                if (!IsConfigOpStale(token, gen, endpointGen))
+                {
+                    ConfigError = ex.Message;
+                }
+                return null;
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _remoteConfigCts, cts);
+        }
+    }
+
+    public async Task<FfiConfigEntry?> PutRemoteConfigAsync(
+        string key,
+        string valueJson,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(valueJson))
+        {
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _remoteConfigCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _remoteConfigCts = cts;
+        var gen = ++_remoteConfigGeneration;
+        var endpointGen = _syncEndpointGeneration;
+        var trimmedKey = key.Trim();
+
+        try
+        {
+            ConfigError = null;
+            ConfigMessage = null;
+            ActiveConfigConflict = null;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                return TrySaveLocalConfigFallback(
+                    trimmedKey,
+                    valueJson,
+                    baseRevision,
+                    "Sync not configured — saved config locally for sync.");
+            }
+
+            try
+            {
+                var updated = await _bridge.PutRemoteConfigAsync(trimmedKey, valueJson, baseRevision, token);
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                LastRemoteConfigEntry = updated;
+                ActiveConfigConflict = null;
+                ConfigError = null;
+                ConfigMessage = $"Saved config '{trimmedKey}' (rev {updated.Revision}).";
+                if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
+                {
+                    _aiPolicyMutationEpoch++;
+                    AiGlobalPolicyConflict = null;
+                    AiGlobalPolicyError = null;
+                    LoadCachedAiGlobalPolicySafe();
+                }
+                return updated;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (FfiException.Conflict ex)
+            {
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                FfiConfigEntry? latest = null;
+                try
+                {
+                    latest = await _bridge.GetRemoteConfigAsync(trimmedKey, token);
+                }
+                catch
+                {
+                }
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                if (latest is not null)
+                {
+                    LastRemoteConfigEntry = latest;
+                }
+                var conflict = new ConfigConflictNotice(
+                    Key: trimmedKey,
+                    LocalBaseRevision: baseRevision,
+                    ServerRevision: latest?.Revision,
+                    Message: ex.Message,
+                    DetectedAt: DateTimeOffset.UtcNow);
+                ActiveConfigConflict = conflict;
+                ConfigError = ex.Message;
+                if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
+                {
+                    _aiPolicyMutationEpoch++;
+                    AiGlobalPolicyConflict = conflict;
+                    AiGlobalPolicyError = ex.Message;
+                    LoadCachedAiGlobalPolicySafe();
+                }
+                return null;
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsConfigOpStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                return TrySaveLocalConfigFallback(
+                    trimmedKey,
+                    valueJson,
+                    baseRevision,
+                    "Server unreachable — saved config locally for sync.");
+            }
+            catch (Exception ex)
+            {
+                if (!IsConfigOpStale(token, gen, endpointGen))
+                {
+                    ConfigError = ex.Message;
+                }
+                return null;
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _remoteConfigCts, cts);
+        }
+    }
+
+    public async Task<FfiAiGlobalPolicy?> RefreshAiGlobalPolicyAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _aiPolicyRefreshCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _aiPolicyRefreshCts = cts;
+        var gen = ++_aiPolicyRefreshGeneration;
+        var endpointGen = _syncEndpointGeneration;
+        var updateGenAtStart = _aiPolicyUpdateGeneration;
+        var mutationEpochAtStart = _aiPolicyMutationEpoch;
+
+        try
+        {
+            if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
+            {
+                return null;
+            }
+
+            AiGlobalPolicyError = null;
+            AiGlobalPolicyMessage = null;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                var cached = _bridge.GetCachedAiGlobalEnabled();
+                if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
+                {
+                    return null;
+                }
+                AiGlobalPolicy = cached;
+                AiGlobalPolicyMessage = "Sync not configured — using cached AI policy.";
+                return cached;
+            }
+
+            IsLoadingAiGlobalPolicy = true;
+            try
+            {
+                var policy = await _bridge.GetAiGlobalEnabledAsync(token);
+                if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
+                {
+                    return null;
+                }
+                AiGlobalPolicy = policy;
+                AiGlobalPolicyConflict = null;
+                AiGlobalPolicyError = null;
+                AiGlobalPolicyMessage = policy.Configured && policy.Revision is { } rev
+                    ? $"Synced policy (rev {rev})."
+                    : null;
+                return policy;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
+                {
+                    return null;
+                }
+                var cached = _bridge.GetCachedAiGlobalEnabled();
+                AiGlobalPolicy = cached;
+                AiGlobalPolicyError = null;
+                AiGlobalPolicyMessage = "Server unreachable — using cached AI policy.";
+                return cached;
+            }
+            catch (Exception ex)
+            {
+                if (!IsAiPolicyRefreshStale(token, gen, endpointGen, updateGenAtStart, mutationEpochAtStart))
+                {
+                    AiGlobalPolicyError = ex.Message;
+                }
+                return null;
+            }
+        }
+        finally
+        {
+            if (_aiPolicyRefreshGeneration == gen)
+            {
+                IsLoadingAiGlobalPolicy = false;
+            }
+            DisposeCtsIfOwned(ref _aiPolicyRefreshCts, cts);
+        }
+    }
+
+    public async Task<FfiAiGlobalPolicy?> SetAiGlobalEnabledAsync(
+        bool enabled,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _aiPolicyRefreshCts);
+        _aiPolicyRefreshGeneration++;
+        IsLoadingAiGlobalPolicy = false;
+
+        CancelAndDisposeCts(ref _aiPolicyUpdateCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _aiPolicyUpdateCts = cts;
+        var gen = ++_aiPolicyUpdateGeneration;
+        var endpointGen = _syncEndpointGeneration;
+
+        try
+        {
+            if (IsAiPolicyUpdateStale(token, gen, endpointGen))
+            {
+                return null;
+            }
+
+            AiGlobalPolicyError = null;
+            AiGlobalPolicyMessage = null;
+            AiGlobalPolicyConflict = null;
+            ActiveConfigConflict = null;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                var offlineSaved = TrySaveLocalAiPolicyFallback(
+                    enabled,
+                    baseRevision,
+                    "Offline — saved AI policy locally for sync.");
+                _aiPolicyMutationEpoch++;
+                return offlineSaved;
+            }
+
+            var effectiveBaseRevision = baseRevision ?? (_aiGlobalPolicy.Configured ? _aiGlobalPolicy.Revision : null);
+            IsUpdatingAiGlobalPolicy = true;
+            try
+            {
+                var updated = await _bridge.SetAiGlobalEnabledAsync(enabled, effectiveBaseRevision, token);
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _aiPolicyMutationEpoch++;
+                AiGlobalPolicy = updated;
+                AiGlobalPolicyConflict = null;
+                ActiveConfigConflict = null;
+                AiGlobalPolicyError = null;
+                AiGlobalPolicyMessage = updated.Revision is { } rev
+                    ? $"Synced policy (rev {rev})."
+                    : "Synced policy.";
+                return updated;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (FfiException.Conflict ex)
+            {
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                FfiAiGlobalPolicy? latest = null;
+                try
+                {
+                    latest = await _bridge.GetAiGlobalEnabledAsync(token);
+                }
+                catch
+                {
+                }
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _aiPolicyMutationEpoch++;
+                if (latest is not null)
+                {
+                    AiGlobalPolicy = latest;
+                }
+                var conflict = new ConfigConflictNotice(
+                    Key: AiGlobalEnabledConfigKey,
+                    LocalBaseRevision: effectiveBaseRevision,
+                    ServerRevision: latest?.Revision,
+                    Message: ex.Message,
+                    DetectedAt: DateTimeOffset.UtcNow);
+                AiGlobalPolicyConflict = conflict;
+                ActiveConfigConflict = conflict;
+                AiGlobalPolicyError = ex.Message;
+                AiGlobalPolicyMessage = latest is not null
+                    ? $"Revision conflict (server rev {latest.Revision?.ToString() ?? "--"}). Latest policy loaded."
+                    : "Revision conflict while updating global AI policy.";
+                return null;
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsAiPolicyUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _aiPolicyMutationEpoch++;
+                return TrySaveLocalAiPolicyFallback(
+                    enabled,
+                    baseRevision,
+                    "Server unreachable — saved AI policy locally for sync.");
+            }
+            catch (Exception ex)
+            {
+                if (!IsAiPolicyUpdateStale(token, gen, endpointGen))
+                {
+                    AiGlobalPolicyError = ex.Message;
+                }
+                return null;
+            }
+        }
+        finally
+        {
+            if (_aiPolicyUpdateGeneration == gen)
+            {
+                IsUpdatingAiGlobalPolicy = false;
+            }
+            DisposeCtsIfOwned(ref _aiPolicyUpdateCts, cts);
+        }
+    }
+
     public async Task<BlobThumbnailLoadResult?> LoadBlobThumbnailAsync(
         FfiItem item,
         CancellationToken cancellationToken = default)
@@ -1895,14 +2449,16 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         _selectionGeneration++;
         _syncCoordinator?.CancelWatchLoop();
-        IsWatching = false;
         CancelSearchInFlight();
+        CancelGraphLoad(resetSnapshot: false);
+        ResetAiStatusState();
+        _syncEndpointGeneration++;
+        ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: true);
+        IsWatching = false;
         IsSearching = false;
         SearchIsDegradedFallback = false;
         SearchUsedModeLabel = null;
         SearchNotice = null;
-        CancelGraphLoad(resetSnapshot: false);
-        ResetAiStatusState();
 
         _bridge.LockVault();
         if (!VaultConfigured || !PinConfigured)
@@ -1939,6 +2495,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 VaultConfigured = true;
                 IsVaultLockedScreenActive = false;
                 ReloadMetadataAndItems();
+                LoadCachedAiGlobalPolicySafe();
                 if (SelectedItemDetail is not null && !HasUnsavedChanges)
                 {
                     ApplySelectedDetail(_bridge.GetItem(SelectedItemDetail.Item.Id), forceResetDraft: true);
@@ -2061,6 +2618,14 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         IsVaultLockedScreenActive = snapshot.VaultConfigured && !snapshot.VaultUnlocked;
         OutboxPendingCount = snapshot.OutboxPending;
         LastSyncedSeq = snapshot.LastSyncedSeq;
+        if (!IsVaultLockedScreenActive)
+        {
+            LoadCachedAiGlobalPolicySafe();
+        }
+        else
+        {
+            AiGlobalPolicy = DefaultAiGlobalPolicy;
+        }
         SyncStatus = snapshot.OutboxPending > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
         SyncStatusMessage = snapshot.OutboxPending > 0
             ? $"{snapshot.OutboxPending} local change(s)"
@@ -2311,6 +2876,166 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         AiStatusError = null;
     }
 
+    private void ResetRemoteAiAndConfigInFlight(bool resetPolicyToDefault)
+    {
+        CancelAndDisposeCts(ref _aiPolicyRefreshCts);
+        CancelAndDisposeCts(ref _aiPolicyUpdateCts);
+        CancelAndDisposeCts(ref _remoteConfigCts);
+        _aiPolicyRefreshGeneration++;
+        _aiPolicyUpdateGeneration++;
+        _aiPolicyMutationEpoch++;
+        _remoteConfigGeneration++;
+        IsLoadingAiGlobalPolicy = false;
+        IsUpdatingAiGlobalPolicy = false;
+        AiGlobalPolicyMessage = null;
+        AiGlobalPolicyError = null;
+        AiGlobalPolicyConflict = null;
+        ActiveConfigConflict = null;
+        LastRemoteConfigEntry = null;
+        ConfigMessage = null;
+        ConfigError = null;
+        if (resetPolicyToDefault)
+        {
+            AiGlobalPolicy = DefaultAiGlobalPolicy;
+        }
+    }
+
+    private void LoadCachedAiGlobalPolicySafe()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        try
+        {
+            AiGlobalPolicy = _bridge.GetCachedAiGlobalEnabled();
+        }
+        catch
+        {
+        }
+    }
+
+    private bool IsAiPolicyRefreshStale(
+        CancellationToken token,
+        ulong gen,
+        ulong endpointGen,
+        ulong updateGenAtStart,
+        ulong mutationEpochAtStart)
+    {
+        return token.IsCancellationRequested
+            || _aiPolicyRefreshGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _aiPolicyUpdateGeneration != updateGenAtStart
+            || _aiPolicyMutationEpoch != mutationEpochAtStart
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private bool IsAiPolicyUpdateStale(CancellationToken token, ulong gen, ulong endpointGen)
+    {
+        return token.IsCancellationRequested
+            || _aiPolicyUpdateGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private bool IsConfigOpStale(CancellationToken token, ulong gen, ulong endpointGen)
+    {
+        return token.IsCancellationRequested
+            || _remoteConfigGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private FfiAiGlobalPolicy? TrySaveLocalAiPolicyFallback(bool enabled, ulong? baseRevision, string message)
+    {
+        try
+        {
+            var localPolicy = _bridge.SetLocalAiGlobalEnabled(enabled, baseRevision);
+            AiGlobalPolicy = localPolicy;
+            AiGlobalPolicyConflict = null;
+            ActiveConfigConflict = null;
+            AiGlobalPolicyError = null;
+            AiGlobalPolicyMessage = message;
+            OutboxPendingCount = _bridge.OutboxPendingCount();
+            return localPolicy;
+        }
+        catch (FfiException.Conflict ex)
+        {
+            var cached = _bridge.GetCachedAiGlobalEnabled();
+            AiGlobalPolicy = cached;
+            var conflict = new ConfigConflictNotice(
+                Key: AiGlobalEnabledConfigKey,
+                LocalBaseRevision: baseRevision,
+                ServerRevision: cached.Revision,
+                Message: ex.Message,
+                DetectedAt: DateTimeOffset.UtcNow);
+            AiGlobalPolicyConflict = conflict;
+            ActiveConfigConflict = conflict;
+            AiGlobalPolicyError = ex.Message;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            AiGlobalPolicyError = ex.Message;
+            return null;
+        }
+    }
+
+    private FfiConfigEntry? TrySaveLocalConfigFallback(
+        string trimmedKey,
+        string valueJson,
+        ulong? baseRevision,
+        string message)
+    {
+        try
+        {
+            _ = _bridge.SetConfig(trimmedKey, valueJson, baseRevision);
+            var cached = _bridge.GetCachedConfig(trimmedKey);
+            LastRemoteConfigEntry = cached;
+            ActiveConfigConflict = null;
+            ConfigError = null;
+            ConfigMessage = message;
+            OutboxPendingCount = _bridge.OutboxPendingCount();
+            if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
+            {
+                _aiPolicyMutationEpoch++;
+                AiGlobalPolicyConflict = null;
+                AiGlobalPolicyError = null;
+                AiGlobalPolicyMessage = message;
+                LoadCachedAiGlobalPolicySafe();
+            }
+            return cached;
+        }
+        catch (FfiException.Conflict ex)
+        {
+            var cached = _bridge.GetCachedConfig(trimmedKey);
+            var conflict = new ConfigConflictNotice(
+                Key: trimmedKey,
+                LocalBaseRevision: baseRevision,
+                ServerRevision: cached?.Revision,
+                Message: ex.Message,
+                DetectedAt: DateTimeOffset.UtcNow);
+            ActiveConfigConflict = conflict;
+            ConfigError = ex.Message;
+            if (string.Equals(trimmedKey, AiGlobalEnabledConfigKey, StringComparison.Ordinal))
+            {
+                _aiPolicyMutationEpoch++;
+                AiGlobalPolicyConflict = conflict;
+                AiGlobalPolicyError = ex.Message;
+                LoadCachedAiGlobalPolicySafe();
+            }
+            return null;
+        }
+        catch (Exception ex)
+        {
+            ConfigError = ex.Message;
+            return null;
+        }
+    }
+
     private void ApplySelectedDetail(FfiItemDetail? detail, bool forceResetDraft)
     {
         var previousId = _selectedItemDetail?.Item.Id;
@@ -2417,6 +3142,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         CancelSearchInFlight();
         CancelGraphLoad(resetSnapshot: false);
         ResetAiStatusState();
+        ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: false);
         _selectionGeneration++;
         _syncCoordinator?.CancelWatchLoop();
         AttachSyncCoordinator(null);
@@ -2433,6 +3159,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         CancelSearchInFlight();
         CancelGraphLoad(resetSnapshot: false);
         ResetAiStatusState();
+        ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: false);
         if (_syncCoordinator is not null)
         {
             await _syncCoordinator.StopWatchLoopAsync().ConfigureAwait(false);

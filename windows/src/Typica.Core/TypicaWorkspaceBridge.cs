@@ -16,9 +16,15 @@ public sealed class TypicaWorkspaceBridge : IDisposable
 {
     public const ulong DefaultBlobMaxBytes = 512UL * 1024UL * 1024UL;
     public const string DefaultActor = "windows-desktop";
+    private const string AiGlobalEnabledConfigKey = "ai.global_enabled";
 
     private readonly TypicaWorkspace _workspace;
     private readonly object _pendingThumbGate = new();
+    private readonly object _configCacheGate = new();
+    private readonly Dictionary<string, Dictionary<string, FfiConfigEntry>> _endpointConfigCaches = new(StringComparer.OrdinalIgnoreCase);
+    private string? _activeEndpointKey;
+    private ulong _configEndpointGeneration;
+    private ulong _staleConfigMutationEpoch;
     private bool _disposed;
 
     private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier, string blobsDirectory)
@@ -448,13 +454,192 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public string? GetConfig(string key)
     {
         ThrowIfDisposed();
+        lock (_configCacheGate)
+        {
+            if (_activeEndpointKey is not null
+                && _endpointConfigCaches.TryGetValue(_activeEndpointKey, out var endpointCache))
+            {
+                var trimmed = key?.Trim() ?? string.Empty;
+                return endpointCache.TryGetValue(trimmed, out var cached) ? cached.ValueJson : null;
+            }
+        }
         return _workspace.GetConfig(key);
     }
 
     public ulong SetConfig(string key, string valueJson, ulong? baseRevision = null)
     {
         ThrowIfDisposed();
-        return _workspace.SetConfig(key, valueJson, baseRevision);
+        lock (_configCacheGate)
+        {
+            var revision = _workspace.SetConfig(key, valueJson, baseRevision);
+            if (_activeEndpointKey is not null)
+            {
+                CommitConfigKeyFromStorageLocked(_activeEndpointKey, key.Trim());
+            }
+            return revision;
+        }
+    }
+
+    public FfiConfigEntry? GetCachedConfig(string key)
+    {
+        ThrowIfDisposed();
+        var trimmed = key?.Trim() ?? string.Empty;
+        if (trimmed.Length == 0 || trimmed.Length > 128)
+        {
+            return _workspace.GetCachedConfig(key);
+        }
+        lock (_configCacheGate)
+        {
+            if (_activeEndpointKey is not null
+                && _endpointConfigCaches.TryGetValue(_activeEndpointKey, out var endpointCache))
+            {
+                return endpointCache.TryGetValue(trimmed, out var cached) ? cached : null;
+            }
+        }
+        return _workspace.GetCachedConfig(key);
+    }
+
+    public IReadOnlyList<FfiConfigEntry> ListCachedConfigs(string? prefix = null)
+    {
+        ThrowIfDisposed();
+        lock (_configCacheGate)
+        {
+            if (_activeEndpointKey is not null
+                && _endpointConfigCaches.TryGetValue(_activeEndpointKey, out var endpointCache))
+            {
+                IEnumerable<FfiConfigEntry> entries = endpointCache.Values;
+                if (!string.IsNullOrEmpty(prefix))
+                {
+                    entries = entries.Where(e => e.Key.StartsWith(prefix, StringComparison.Ordinal));
+                }
+                return entries.OrderBy(e => e.Key, StringComparer.Ordinal).ToList();
+            }
+        }
+        return _workspace.ListCachedConfigs(prefix);
+    }
+
+    public FfiAiGlobalPolicy GetCachedAiGlobalEnabled()
+    {
+        ThrowIfDisposed();
+        lock (_configCacheGate)
+        {
+            if (_activeEndpointKey is not null
+                && _endpointConfigCaches.TryGetValue(_activeEndpointKey, out var endpointCache))
+            {
+                endpointCache.TryGetValue(AiGlobalEnabledConfigKey, out var entry);
+                return ParseAiGlobalPolicyFromEntry(entry);
+            }
+        }
+        return _workspace.GetCachedAiGlobalEnabled();
+    }
+
+    public FfiAiGlobalPolicy SetLocalAiGlobalEnabled(bool enabled, ulong? baseRevision = null)
+    {
+        ThrowIfDisposed();
+        lock (_configCacheGate)
+        {
+            var policy = _workspace.SetLocalAiGlobalEnabled(enabled, baseRevision);
+            if (_activeEndpointKey is not null)
+            {
+                CommitConfigKeyFromStorageLocked(_activeEndpointKey, AiGlobalEnabledConfigKey);
+            }
+            return policy;
+        }
+    }
+
+    public FfiConfigEntry? GetRemoteConfig(string key)
+    {
+        ThrowIfDisposed();
+        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var entry = _workspace.GetRemoteConfig(key);
+        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, key.Trim(), entry);
+        return entry;
+    }
+
+    public Task<FfiConfigEntry?> GetRemoteConfigAsync(string key, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return GetRemoteConfig(key);
+        }, cancellationToken);
+    }
+
+    public FfiConfigEntry PutRemoteConfig(string key, string valueJson, ulong? baseRevision = null)
+    {
+        ThrowIfDisposed();
+        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var entry = _workspace.PutRemoteConfig(key, valueJson, baseRevision);
+        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, entry.Key, entry, trustReturnedEntryDirectly: true);
+        return entry;
+    }
+
+    public Task<FfiConfigEntry> PutRemoteConfigAsync(
+        string key,
+        string valueJson,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return PutRemoteConfig(key, valueJson, baseRevision);
+        }, cancellationToken);
+    }
+
+    public FfiAiGlobalPolicy GetAiGlobalEnabled()
+    {
+        ThrowIfDisposed();
+        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var policy = _workspace.GetAiGlobalEnabled();
+        var fallbackEntry = policy.Configured
+            ? new FfiConfigEntry(
+                policy.Key,
+                policy.Enabled ? "true" : "false",
+                policy.Revision ?? 0,
+                policy.UpdatedAt ?? 0)
+            : null;
+        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, AiGlobalEnabledConfigKey, fallbackEntry);
+        return policy;
+    }
+
+    public Task<FfiAiGlobalPolicy> GetAiGlobalEnabledAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return GetAiGlobalEnabled();
+        }, cancellationToken);
+    }
+
+    public FfiAiGlobalPolicy SetAiGlobalEnabled(bool enabled, ulong? baseRevision = null)
+    {
+        ThrowIfDisposed();
+        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var policy = _workspace.SetAiGlobalEnabled(enabled, baseRevision);
+        var entry = new FfiConfigEntry(
+            policy.Key,
+            policy.Enabled ? "true" : "false",
+            policy.Revision ?? 0,
+            policy.UpdatedAt ?? 0);
+        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, AiGlobalEnabledConfigKey, entry, trustReturnedEntryDirectly: true);
+        return policy;
+    }
+
+    public Task<FfiAiGlobalPolicy> SetAiGlobalEnabledAsync(
+        bool enabled,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return SetAiGlobalEnabled(enabled, baseRevision);
+        }, cancellationToken);
     }
 
     public void SetLastOpenItemId(string? itemId)
@@ -474,13 +659,39 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(config);
         var normalizedBaseUrl = EndpointValidator.NormalizeOrThrow(config.BaseUrl);
-        _workspace.ConfigureSync(new FfiSyncConfig(normalizedBaseUrl, config.BearerToken, config.DeviceId));
+        lock (_configCacheGate)
+        {
+            var previousKey = _activeEndpointKey;
+            if (previousKey is null)
+            {
+                var initialEntries = _workspace.ListCachedConfigs(null);
+                var seeded = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+                foreach (var entry in initialEntries)
+                {
+                    seeded[entry.Key] = entry;
+                }
+                _endpointConfigCaches[normalizedBaseUrl] = seeded;
+                _activeEndpointKey = normalizedBaseUrl;
+            }
+            else if (!string.Equals(previousKey, normalizedBaseUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                _configEndpointGeneration++;
+                _activeEndpointKey = normalizedBaseUrl;
+                if (!_endpointConfigCaches.ContainsKey(normalizedBaseUrl))
+                {
+                    _endpointConfigCaches[normalizedBaseUrl] = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+                }
+            }
+            _workspace.ConfigureSync(new FfiSyncConfig(normalizedBaseUrl, config.BearerToken, config.DeviceId));
+        }
     }
 
     public FfiSyncReport SyncNow()
     {
         ThrowIfDisposed();
+        var (opGen, opKey, staleEpochBefore, beforeByKey) = CaptureSyncConfigDiffContext();
         var report = _workspace.SyncNow();
+        ReconcileConfigDiffAfterSync(opGen, opKey, staleEpochBefore, beforeByKey);
         DrainPendingBlobThumbnailUploads();
         return report;
     }
@@ -488,7 +699,10 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiSyncReport PullNow()
     {
         ThrowIfDisposed();
-        return _workspace.PullNow();
+        var (opGen, opKey, staleEpochBefore, beforeByKey) = CaptureSyncConfigDiffContext();
+        var report = _workspace.PullNow();
+        ReconcileConfigDiffAfterSync(opGen, opKey, staleEpochBefore, beforeByKey);
+        return report;
     }
 
     public FfiSyncReport PushNow()
@@ -738,7 +952,10 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiWatchReport WatchSyncOnce(ulong? maxEvents = null, ulong? timeoutSecs = null, bool pullOnly = false)
     {
         ThrowIfDisposed();
-        return _workspace.WatchSyncOnce(maxEvents, timeoutSecs, pullOnly);
+        var (opGen, opKey, staleEpochBefore, beforeByKey) = CaptureSyncConfigDiffContext();
+        var report = _workspace.WatchSyncOnce(maxEvents, timeoutSecs, pullOnly);
+        ReconcileConfigDiffAfterSync(opGen, opKey, staleEpochBefore, beforeByKey);
+        return report;
     }
 
     public Task<FfiWatchReport> WatchSyncOnceAsync(
@@ -778,6 +995,11 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public void LockVault()
     {
         ThrowIfDisposed();
+        lock (_configCacheGate)
+        {
+            _configEndpointGeneration++;
+            _staleConfigMutationEpoch++;
+        }
         _workspace.LockVault();
     }
 
@@ -980,5 +1202,159 @@ public sealed class TypicaWorkspaceBridge : IDisposable
             }
         }
         return true;
+    }
+
+    private (ulong OpGen, string? OpKey, ulong StaleEpochBefore) CaptureConfigOpContext()
+    {
+        lock (_configCacheGate)
+        {
+            return (_configEndpointGeneration, _activeEndpointKey, _staleConfigMutationEpoch);
+        }
+    }
+
+    private (ulong OpGen, string? OpKey, ulong StaleEpochBefore, Dictionary<string, FfiConfigEntry> BeforeByKey) CaptureSyncConfigDiffContext()
+    {
+        lock (_configCacheGate)
+        {
+            var before = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+            foreach (var entry in _workspace.ListCachedConfigs(null))
+            {
+                before[entry.Key] = entry;
+            }
+            return (_configEndpointGeneration, _activeEndpointKey, _staleConfigMutationEpoch, before);
+        }
+    }
+
+    private void CommitConfigKeyFromStorageLocked(string endpointKey, string trimmedKey)
+    {
+        if (!_endpointConfigCaches.TryGetValue(endpointKey, out var endpointCache))
+        {
+            endpointCache = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+            _endpointConfigCaches[endpointKey] = endpointCache;
+        }
+        var cached = _workspace.GetCachedConfig(trimmedKey);
+        if (cached is not null)
+        {
+            endpointCache[trimmedKey] = cached;
+        }
+        else
+        {
+            endpointCache.Remove(trimmedKey);
+        }
+    }
+
+    private void CommitRemoteConfigEntryIfCurrent(
+        ulong opGen,
+        string? opKey,
+        ulong staleEpochBefore,
+        string trimmedKey,
+        FfiConfigEntry? directEntry,
+        bool trustReturnedEntryDirectly = false)
+    {
+        lock (_configCacheGate)
+        {
+            if (opGen != _configEndpointGeneration || opKey is null)
+            {
+                _staleConfigMutationEpoch++;
+                return;
+            }
+            if (!_endpointConfigCaches.TryGetValue(opKey, out var endpointCache))
+            {
+                endpointCache = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+                _endpointConfigCaches[opKey] = endpointCache;
+            }
+            if (!trustReturnedEntryDirectly && staleEpochBefore == _staleConfigMutationEpoch)
+            {
+                CommitConfigKeyFromStorageLocked(opKey, trimmedKey);
+                return;
+            }
+            if (directEntry is not null)
+            {
+                endpointCache[trimmedKey] = directEntry;
+            }
+            else
+            {
+                endpointCache.Remove(trimmedKey);
+            }
+        }
+    }
+
+    private void ReconcileConfigDiffAfterSync(
+        ulong opGen,
+        string? opKey,
+        ulong staleEpochBefore,
+        Dictionary<string, FfiConfigEntry> beforeByKey)
+    {
+        lock (_configCacheGate)
+        {
+            if (opGen != _configEndpointGeneration || opKey is null || staleEpochBefore != _staleConfigMutationEpoch)
+            {
+                return;
+            }
+            if (!_endpointConfigCaches.TryGetValue(opKey, out var endpointCache))
+            {
+                endpointCache = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+                _endpointConfigCaches[opKey] = endpointCache;
+            }
+            var afterByKey = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
+            foreach (var entry in _workspace.ListCachedConfigs(null))
+            {
+                afterByKey[entry.Key] = entry;
+                if (!beforeByKey.TryGetValue(entry.Key, out var prev) || !Equals(prev, entry))
+                {
+                    endpointCache[entry.Key] = entry;
+                }
+            }
+            foreach (var prevKey in beforeByKey.Keys)
+            {
+                if (!afterByKey.ContainsKey(prevKey))
+                {
+                    endpointCache.Remove(prevKey);
+                }
+            }
+        }
+    }
+
+    private static FfiAiGlobalPolicy ParseAiGlobalPolicyFromEntry(FfiConfigEntry? entry)
+    {
+        if (entry is null)
+        {
+            return new FfiAiGlobalPolicy(
+                AiGlobalEnabledConfigKey,
+                Enabled: true,
+                Configured: false,
+                Revision: null,
+                UpdatedAt: null);
+        }
+
+        var enabled = true;
+        try
+        {
+            using var doc = JsonDocument.Parse(entry.ValueJson);
+            if (doc.RootElement.ValueKind == JsonValueKind.True)
+            {
+                enabled = true;
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.False)
+            {
+                enabled = false;
+            }
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("enabled", out var prop)
+                && (prop.ValueKind == JsonValueKind.True || prop.ValueKind == JsonValueKind.False))
+            {
+                enabled = prop.GetBoolean();
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return new FfiAiGlobalPolicy(
+            AiGlobalEnabledConfigKey,
+            Enabled: enabled,
+            Configured: true,
+            Revision: entry.Revision,
+            UpdatedAt: entry.UpdatedAt);
     }
 }

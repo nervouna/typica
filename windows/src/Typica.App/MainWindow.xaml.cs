@@ -32,6 +32,8 @@ public sealed partial class MainWindow : Window
     private string? _lastAiInspectedItemId;
     private bool _lastAiInspectedSyncConfigured;
     private bool _wasInspectorVisibleForAi;
+    private bool _lastAiPolicySyncConfigured;
+    private bool _wasInspectorVisibleForAiPolicy;
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
     private bool _dialogOpen;
@@ -310,7 +312,14 @@ public sealed partial class MainWindow : Window
             or nameof(WorkspaceStore.IsLoadingAiStatus)
             or nameof(WorkspaceStore.IsReindexingAi)
             or nameof(WorkspaceStore.AiStatusMessage)
-            or nameof(WorkspaceStore.AiStatusError))
+            or nameof(WorkspaceStore.AiStatusError)
+            or nameof(WorkspaceStore.AiGlobalPolicy)
+            or nameof(WorkspaceStore.IsAiGlobalEnabled)
+            or nameof(WorkspaceStore.IsLoadingAiGlobalPolicy)
+            or nameof(WorkspaceStore.IsUpdatingAiGlobalPolicy)
+            or nameof(WorkspaceStore.AiGlobalPolicyMessage)
+            or nameof(WorkspaceStore.AiGlobalPolicyError)
+            or nameof(WorkspaceStore.AiGlobalPolicyConflict))
         {
             RefreshAiInspectorSafe();
             return;
@@ -705,6 +714,15 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnGlobalAiIndexingToggled(object sender, RoutedEventArgs e)
+    {
+        if (_isSyncingUi || IsContentProtected || _store.IsUpdatingAiGlobalPolicy || _store.IsLoadingAiGlobalPolicy)
+        {
+            return;
+        }
+        _ = _store.SetAiGlobalEnabledAsync(GlobalAiIndexingToggle.IsOn);
+    }
+
     private void OnErrorInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
     {
         _store.ClearError();
@@ -971,6 +989,7 @@ public sealed partial class MainWindow : Window
 
     private void RefreshAiInspectorSafe()
     {
+        var wasSyncing = _isSyncingUi;
         _isSyncingUi = true;
         try
         {
@@ -978,15 +997,69 @@ public sealed partial class MainWindow : Window
         }
         finally
         {
-            _isSyncingUi = false;
+            _isSyncingUi = wasSyncing;
         }
     }
 
     private void RefreshAiInspector()
     {
-        if (IsContentProtected || _store.SelectedItemDetail is not { } detail)
+        if (IsContentProtected)
+        {
+            GlobalAiIndexingToggle.IsOn = true;
+            GlobalAiIndexingToggle.IsEnabled = false;
+            GlobalAiPolicyStatusText.Text = string.Empty;
+            GlobalAiPolicyStatusText.Visibility = Visibility.Collapsed;
+            GlobalAiPolicyErrorText.Text = string.Empty;
+            GlobalAiPolicyErrorText.Visibility = Visibility.Collapsed;
+            InspectorAiVaultBlockedText.Visibility = Visibility.Collapsed;
+            InspectorAiGlobalDisabledText.Visibility = Visibility.Collapsed;
+            InspectorAiStatusText.Text = "Status: --";
+            InspectorAiStatusText.Visibility = Visibility.Visible;
+            InspectorAiReasonText.Text = string.Empty;
+            InspectorAiReasonText.Visibility = Visibility.Collapsed;
+            AiReindexButton.IsEnabled = false;
+            AiReindexButton.Content = "Reindex";
+            AiRefreshStatusButton.IsEnabled = false;
+            return;
+        }
+
+        GlobalAiIndexingToggle.IsOn = _store.IsAiGlobalEnabled;
+        GlobalAiIndexingToggle.IsEnabled = !_store.IsUpdatingAiGlobalPolicy && !_store.IsLoadingAiGlobalPolicy;
+
+        var policyStatus = _store.IsUpdatingAiGlobalPolicy
+            ? "Updating workspace AI policy..."
+            : _store.IsLoadingAiGlobalPolicy
+                ? "Loading workspace AI policy..."
+                : !string.IsNullOrWhiteSpace(_store.AiGlobalPolicyMessage)
+                    ? _store.AiGlobalPolicyMessage
+                    : _store.AiGlobalPolicy.Configured && _store.AiGlobalPolicy.Revision is { } rev
+                        ? $"Synced policy (rev {rev})"
+                        : _store.IsSyncConfigured
+                            ? "Default policy (enabled)"
+                            : "Offline cached policy";
+        GlobalAiPolicyStatusText.Text = policyStatus ?? string.Empty;
+        GlobalAiPolicyStatusText.Visibility = string.IsNullOrWhiteSpace(policyStatus)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
+        var policyError = _store.AiGlobalPolicyConflict is { } cfgConflict
+            ? $"Revision conflict on {cfgConflict.Key} (base rev {cfgConflict.LocalBaseRevision?.ToString() ?? "none"} vs server rev {cfgConflict.ServerRevision?.ToString() ?? "unknown"}). Latest policy loaded; toggle again to apply."
+            : _store.AiGlobalPolicyError;
+        if (!string.IsNullOrWhiteSpace(policyError))
+        {
+            GlobalAiPolicyErrorText.Text = policyError;
+            GlobalAiPolicyErrorText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            GlobalAiPolicyErrorText.Text = string.Empty;
+            GlobalAiPolicyErrorText.Visibility = Visibility.Collapsed;
+        }
+
+        if (_store.SelectedItemDetail is not { } detail)
         {
             InspectorAiVaultBlockedText.Visibility = Visibility.Collapsed;
+            InspectorAiGlobalDisabledText.Visibility = !_store.IsAiGlobalEnabled ? Visibility.Visible : Visibility.Collapsed;
             InspectorAiStatusText.Text = "Status: --";
             InspectorAiStatusText.Visibility = Visibility.Visible;
             InspectorAiReasonText.Text = string.Empty;
@@ -1000,6 +1073,7 @@ public sealed partial class MainWindow : Window
         if (_store.IsVaultProtectedItem(detail.Item))
         {
             InspectorAiVaultBlockedText.Visibility = Visibility.Visible;
+            InspectorAiGlobalDisabledText.Visibility = Visibility.Collapsed;
             InspectorAiStatusText.Visibility = Visibility.Collapsed;
             InspectorAiReasonText.Text = string.Empty;
             InspectorAiReasonText.Visibility = Visibility.Collapsed;
@@ -1010,6 +1084,9 @@ public sealed partial class MainWindow : Window
         }
 
         InspectorAiVaultBlockedText.Visibility = Visibility.Collapsed;
+        var isPolicyDisabled = !_store.IsAiGlobalEnabled
+            || (_store.AiIndexStatus is { } s && !s.AiEnabled && string.Equals(s.PolicyReason, "global_disabled", StringComparison.Ordinal));
+        InspectorAiGlobalDisabledText.Visibility = isPolicyDisabled ? Visibility.Visible : Visibility.Collapsed;
         InspectorAiStatusText.Visibility = Visibility.Visible;
 
         if (_store.AiIndexStatus is { } status && string.Equals(status.ItemId, detail.Item.Id, StringComparison.Ordinal))
@@ -1046,12 +1123,33 @@ public sealed partial class MainWindow : Window
         }
 
         AiReindexButton.Content = _store.IsReindexingAi ? "Reindexing..." : "Reindex";
-        AiReindexButton.IsEnabled = _store.IsSyncConfigured && !_store.IsReindexingAi;
+        AiReindexButton.IsEnabled = _store.IsSyncConfigured && !_store.IsReindexingAi && _store.IsAiGlobalEnabled;
         AiRefreshStatusButton.IsEnabled = _store.IsSyncConfigured && !_store.IsLoadingAiStatus;
+    }
+
+    private void MaybeAutoRefreshAiGlobalPolicy()
+    {
+        if (IsContentProtected || !_layout.IsInspectorVisible)
+        {
+            _wasInspectorVisibleForAiPolicy = false;
+            return;
+        }
+
+        var syncChanged = _lastAiPolicySyncConfigured != _store.IsSyncConfigured;
+        var reopened = !_wasInspectorVisibleForAiPolicy;
+        _lastAiPolicySyncConfigured = _store.IsSyncConfigured;
+        _wasInspectorVisibleForAiPolicy = true;
+
+        if (syncChanged || reopened)
+        {
+            _ = _store.RefreshAiGlobalPolicyAsync();
+        }
     }
 
     private void MaybeAutoRefreshAiStatus()
     {
+        MaybeAutoRefreshAiGlobalPolicy();
+
         if (IsContentProtected || !_layout.IsInspectorVisible || _store.SelectedItemDetail is not { } detail)
         {
             _wasInspectorVisibleForAi = false;
