@@ -720,6 +720,203 @@ final class HybridSearchGraphAiTests: XCTestCase {
         XCTAssertFalse(storeForBridgeLock.graphSnapshot.nodes.contains(where: { $0.id == vaultNote.item.id || $0.fromVault }))
         XCTAssertEqual(Set(storeForBridgeLock.graphSnapshot.nodes.map(\.id)), Set([publicNote.item.id]))
     }
+
+    @MainActor
+    func testReopeningInspectorDuringActiveAiReindexDoesNotStickIsReindexingAi() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_ai_race")
+        defer { server.stop() }
+
+        let reindexGate = GraphLoadTestGate()
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(
+            bridge: bridge,
+            aiReindexExecutor: { itemId in
+                await reindexGate.signalArrivalAndWaitForRelease()
+                return try await bridge.triggerAiReindexAsync(itemId: itemId)
+            }
+        )
+        try store.bootstrapColdStart()
+
+        let publicNote = try store.createItem(
+            title: "Concurrent AI Note",
+            content: "Reindex race regression target.",
+            encrypt: false
+        )
+        store.selectItem(publicNote.item.id)
+        server.setAiStatus(itemId: publicNote.item.id, status: "indexed", aiEnabled: true, revision: 1)
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_ai_race",
+                deviceId: "apple-ai-race-test"
+            )
+        )
+
+        await store.refreshAiIndexStatus(for: publicNote.item.id)
+        XCTAssertEqual(store.aiIndexStatus?.status, .indexed)
+        XCTAssertFalse(store.isLoadingAiStatus)
+        XCTAssertFalse(store.isReindexingAi)
+
+        let reindexTask = Task { @MainActor in
+            await store.triggerAiReindex(for: publicNote.item.id)
+        }
+        await reindexGate.waitForArrival()
+        XCTAssertTrue(store.isReindexingAi)
+
+        await store.refreshAiIndexStatus(for: publicNote.item.id)
+        XCTAssertFalse(store.isLoadingAiStatus)
+        XCTAssertTrue(store.isReindexingAi)
+
+        await reindexGate.release()
+        let reindexResult = await reindexTask.value
+        XCTAssertEqual(reindexResult?.queued, true)
+        XCTAssertEqual(reindexResult?.status, .pending)
+        XCTAssertFalse(store.isReindexingAi)
+        XCTAssertFalse(store.isLoadingAiStatus)
+        XCTAssertEqual(store.aiIndexStatus?.status, .pending)
+        XCTAssertEqual(store.aiStatusMessage, "Reindex queued.")
+        XCTAssertNil(store.aiStatusError)
+
+        let statusGate = GraphLoadTestGate()
+        let storeStatusSuperseded = TypicaWorkspaceStore(
+            bridge: bridge,
+            aiStatusExecutor: { itemId in
+                await statusGate.signalArrivalAndWaitForRelease()
+                return try await bridge.getAiIndexStatusAsync(itemId: itemId)
+            }
+        )
+        try storeStatusSuperseded.bootstrapColdStart()
+        storeStatusSuperseded.selectItem(publicNote.item.id)
+        try storeStatusSuperseded.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_ai_race",
+                deviceId: "apple-ai-race-test-2"
+            )
+        )
+
+        let statusTask = Task { @MainActor in
+            await storeStatusSuperseded.refreshAiIndexStatus(for: publicNote.item.id)
+        }
+        await statusGate.waitForArrival()
+        XCTAssertTrue(storeStatusSuperseded.isLoadingAiStatus)
+
+        server.setAiStatus(itemId: publicNote.item.id, status: "indexed", aiEnabled: true, revision: 2)
+        let secondReindex = await storeStatusSuperseded.triggerAiReindex(for: publicNote.item.id)
+        XCTAssertEqual(secondReindex?.status, .pending)
+        XCTAssertFalse(storeStatusSuperseded.isReindexingAi)
+        XCTAssertFalse(storeStatusSuperseded.isLoadingAiStatus)
+
+        await statusGate.release()
+        await statusTask.value
+        XCTAssertFalse(storeStatusSuperseded.isLoadingAiStatus)
+        XCTAssertFalse(storeStatusSuperseded.isReindexingAi)
+        XCTAssertEqual(storeStatusSuperseded.aiIndexStatus?.status, .pending)
+    }
+
+    @MainActor
+    func testKnowledgeGraphUnpulledRemoteNodeResolvesOrShowsInlineErrorWithoutClearingDetailPane() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_m13_remote_node")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let workFolder = try store.createFolder(name: "Work", isVault: false)
+        let localNote = try store.createItem(
+            title: "Existing Local Note",
+            content: "Must remain visible in detail pane.",
+            folderId: workFolder.id,
+            encrypt: false
+        )
+        store.selectItem(localNote.item.id)
+        XCTAssertEqual(store.selectedItemId, localNote.item.id)
+        XCTAssertEqual(store.selectedItemDetail?.item.id, localNote.item.id)
+
+        var selectedIds: [String] = []
+        let graphView = KnowledgeGraphView(store: store) { selectedId in
+            selectedIds.append(selectedId)
+            store.selectItem(selectedId)
+        }
+
+        let unconfiguredOpen = await graphView.resolveAndOpenNode("remote-only-unpulled")
+        XCTAssertFalse(unconfiguredOpen)
+        XCTAssertTrue(selectedIds.isEmpty)
+        XCTAssertEqual(store.selectedItemId, localNote.item.id)
+        XCTAssertEqual(store.selectedItemDetail?.item.id, localNote.item.id)
+        XCTAssertNotNil(store.graphError)
+
+        server.setRemoteGraph(
+            nodes: [
+                [
+                    "id": localNote.item.id,
+                    "title": "Existing Local Note",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": false,
+                    "updated_at": 100,
+                ],
+                [
+                    "id": "remote-only-missing",
+                    "title": "Missing Remote Node",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": false,
+                    "updated_at": 101,
+                ],
+                [
+                    "id": "remote-only-pulled",
+                    "title": "Pulled Remote Node",
+                    "kind": "markdown",
+                    "folder_id": workFolder.id,
+                    "pinned": false,
+                    "updated_at": 102,
+                ],
+            ],
+            edges: [
+                [
+                    "source": "remote-only-pulled",
+                    "target": localNote.item.id,
+                    "link_type": "reference",
+                    "context_snippet": "ref",
+                ]
+            ]
+        )
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_m13_remote_node",
+                deviceId: "apple-graph-open-test"
+            )
+        )
+
+        await store.loadGraph(folderId: nil, includeVault: false, preferRemote: true)
+        XCTAssertNil(store.graphError)
+
+        let missingOpen = await graphView.resolveAndOpenNode("remote-only-missing")
+        XCTAssertFalse(missingOpen)
+        XCTAssertTrue(selectedIds.isEmpty)
+        XCTAssertEqual(store.selectedItemId, localNote.item.id)
+        XCTAssertEqual(store.selectedItemDetail?.item.id, localNote.item.id)
+        XCTAssertNotNil(store.graphError)
+        XCTAssertNil(store.resolvingGraphItemId)
+
+        _ = server.seedItem(
+            id: "remote-only-pulled",
+            title: "Pulled Remote Node",
+            contentInline: "Synced down from remote server."
+        )
+
+        let pulledOpen = await graphView.resolveAndOpenNode("remote-only-pulled")
+        XCTAssertTrue(pulledOpen)
+        XCTAssertEqual(selectedIds, ["remote-only-pulled"])
+        XCTAssertEqual(store.selectedItemId, "remote-only-pulled")
+        XCTAssertEqual(store.selectedItemDetail?.item.id, "remote-only-pulled")
+        XCTAssertEqual(store.selectedItemDetail?.item.contentInline, "Synced down from remote server.")
+        XCTAssertNil(store.graphError)
+        XCTAssertNil(store.resolvingGraphItemId)
+    }
 }
 
 private actor GraphLoadTestGate {

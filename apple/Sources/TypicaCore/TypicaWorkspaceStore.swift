@@ -79,6 +79,7 @@ public final class TypicaWorkspaceStore {
     public private(set) var graphIncludesVault: Bool = false
     public private(set) var graphNotice: String?
     public private(set) var graphError: String?
+    public private(set) var resolvingGraphItemId: String?
     public private(set) var aiIndexStatus: WorkspaceAiIndexStatus?
     public private(set) var isLoadingAiStatus: Bool = false
     public private(set) var isReindexingAi: Bool = false
@@ -92,7 +93,8 @@ public final class TypicaWorkspaceStore {
     private var graphTask: Task<Void, Never>?
     private var searchGeneration: UInt64 = 0
     private var graphGeneration: UInt64 = 0
-    private var aiGeneration: UInt64 = 0
+    private var aiStatusGeneration: UInt64 = 0
+    private var aiReindexGeneration: UInt64 = 0
     private var hasAuthenticatedPinGateThisSession: Bool = false
     private var lockedSnapshot: WorkspaceColdStartSnapshot?
     private let defaults: UserDefaults
@@ -100,6 +102,8 @@ public final class TypicaWorkspaceStore {
     private let syncExecutor: @Sendable () async throws -> WorkspaceSyncReport
     private let watchExecutor: @Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport
     private let localGraphExecutor: @Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot
+    private let aiStatusExecutor: @Sendable (String) async throws -> WorkspaceAiIndexStatus
+    private let aiReindexExecutor: @Sendable (String) async throws -> WorkspaceAiReindexResult
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     private static let maxUnthrottledPinAttempts = 5
@@ -111,7 +115,9 @@ public final class TypicaWorkspaceStore {
         now: @escaping () -> Date = { Date() },
         syncExecutor: (@Sendable () async throws -> WorkspaceSyncReport)? = nil,
         watchExecutor: (@Sendable (UInt64?, UInt64?, Bool) async throws -> WorkspaceWatchReport)? = nil,
-        localGraphExecutor: (@Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot)? = nil
+        localGraphExecutor: (@Sendable (String?, Bool) async throws -> WorkspaceGraphSnapshot)? = nil,
+        aiStatusExecutor: (@Sendable (String) async throws -> WorkspaceAiIndexStatus)? = nil,
+        aiReindexExecutor: (@Sendable (String) async throws -> WorkspaceAiReindexResult)? = nil
     ) {
         self.bridge = bridge
         self.defaults = defaults
@@ -131,6 +137,12 @@ public final class TypicaWorkspaceStore {
                 folderId: folderId,
                 includeVault: includeVault
             )
+        }
+        self.aiStatusExecutor = aiStatusExecutor ?? { itemId in
+            try await bridge.getAiIndexStatusAsync(itemId: itemId)
+        }
+        self.aiReindexExecutor = aiReindexExecutor ?? { itemId in
+            try await bridge.triggerAiReindexAsync(itemId: itemId)
         }
         loadPersistedPinRateLimitState()
     }
@@ -620,6 +632,68 @@ public final class TypicaWorkspaceStore {
         cancelGraphLoadInternal(resetSnapshot: false)
     }
 
+    public func clearGraphError() {
+        graphError = nil
+    }
+
+    public func resolveGraphItemForNavigation(_ itemId: String) async -> Bool {
+        guard !isAppLocked else {
+            return false
+        }
+        if isItemIdVaultIsolated(itemId) && !(vaultUnlocked && bridge.isVaultUnlocked()) {
+            graphError = "Unlock the Privacy Vault to open encrypted item."
+            return false
+        }
+        do {
+            if try bridge.getItem(id: itemId) != nil {
+                graphError = nil
+                return true
+            }
+        } catch {
+            graphError = error.localizedDescription
+            return false
+        }
+
+        guard syncStatus.isConfigured else {
+            graphError = "Item is not available locally. Configure sync to pull remote graph nodes."
+            return false
+        }
+
+        if syncStatus.isSyncing {
+            graphError = "Sync is already in progress. Try opening this node again once sync finishes."
+            return false
+        }
+
+        graphError = nil
+        resolvingGraphItemId = itemId
+        defer {
+            if resolvingGraphItemId == itemId {
+                resolvingGraphItemId = nil
+            }
+        }
+
+        await triggerSync()
+        guard !isAppLocked, !Task.isCancelled else {
+            return false
+        }
+
+        do {
+            if try bridge.getItem(id: itemId) != nil {
+                graphError = nil
+                return true
+            }
+            if let syncError = syncStatus.lastError, !syncError.isEmpty {
+                graphError = "Could not pull remote item: \(syncError)"
+            } else {
+                graphError = "Remote item is not available locally after syncing."
+            }
+            return false
+        } catch {
+            graphError = error.localizedDescription
+            return false
+        }
+    }
+
     public func loadGraph(
         folderId: String? = nil,
         includeVault: Bool = false,
@@ -812,8 +886,8 @@ public final class TypicaWorkspaceStore {
         guard !isAppLocked else {
             return
         }
-        aiGeneration &+= 1
-        let gen = aiGeneration
+        aiStatusGeneration &+= 1
+        let gen = aiStatusGeneration
         aiStatusError = nil
         aiStatusMessage = nil
 
@@ -832,18 +906,19 @@ public final class TypicaWorkspaceStore {
 
         isLoadingAiStatus = true
         do {
-            let status = try await bridge.getAiIndexStatusAsync(itemId: itemId)
-            guard aiGeneration == gen, !isAppLocked else {
+            let status = try await aiStatusExecutor(itemId)
+            guard aiStatusGeneration == gen, !isAppLocked else {
                 return
             }
             aiIndexStatus = status
+            aiStatusError = nil
             isLoadingAiStatus = false
         } catch is CancellationError {
-            if aiGeneration == gen {
+            if aiStatusGeneration == gen {
                 isLoadingAiStatus = false
             }
         } catch {
-            guard aiGeneration == gen, !isAppLocked else {
+            guard aiStatusGeneration == gen, !isAppLocked else {
                 return
             }
             aiStatusError = error.localizedDescription
@@ -856,8 +931,10 @@ public final class TypicaWorkspaceStore {
         guard !isAppLocked else {
             return nil
         }
-        aiGeneration &+= 1
-        let gen = aiGeneration
+        aiStatusGeneration &+= 1
+        isLoadingAiStatus = false
+        aiReindexGeneration &+= 1
+        let gen = aiReindexGeneration
         aiStatusError = nil
         aiStatusMessage = nil
 
@@ -876,8 +953,8 @@ public final class TypicaWorkspaceStore {
 
         isReindexingAi = true
         do {
-            let result = try await bridge.triggerAiReindexAsync(itemId: itemId)
-            guard aiGeneration == gen, !isAppLocked else {
+            let result = try await aiReindexExecutor(itemId)
+            guard aiReindexGeneration == gen, !isAppLocked else {
                 return nil
             }
             let prev = aiIndexStatus
@@ -890,15 +967,16 @@ public final class TypicaWorkspaceStore {
                 updatedAt: prev?.updatedAt ?? 0
             )
             aiStatusMessage = result.queued ? "Reindex queued." : (result.reason ?? "Reindex skipped.")
+            aiStatusError = nil
             isReindexingAi = false
             return result
         } catch is CancellationError {
-            if aiGeneration == gen {
+            if aiReindexGeneration == gen {
                 isReindexingAi = false
             }
             return nil
         } catch {
-            guard aiGeneration == gen, !isAppLocked else {
+            guard aiReindexGeneration == gen, !isAppLocked else {
                 return nil
             }
             aiStatusError = error.localizedDescription
@@ -1349,6 +1427,7 @@ public final class TypicaWorkspaceStore {
         graphTask = nil
         graphGeneration &+= 1
         isLoadingGraph = false
+        resolvingGraphItemId = nil
         if resetSnapshot {
             graphSnapshot = WorkspaceGraphSnapshot()
             graphIsRemote = false
@@ -1410,7 +1489,8 @@ public final class TypicaWorkspaceStore {
     }
 
     private func resetAiStatusState() {
-        aiGeneration &+= 1
+        aiStatusGeneration &+= 1
+        aiReindexGeneration &+= 1
         aiIndexStatus = nil
         isLoadingAiStatus = false
         isReindexingAi = false
