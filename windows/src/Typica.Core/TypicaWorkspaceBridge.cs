@@ -18,13 +18,16 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public const string DefaultActor = "windows-desktop";
     private const string AiGlobalEnabledConfigKey = "ai.global_enabled";
 
+    private readonly record struct ConfigKeyOwnership(ulong MutationEpoch, ulong LastReadSeq, ulong StaleEpoch);
+
     private readonly TypicaWorkspace _workspace;
     private readonly object _pendingThumbGate = new();
     private readonly object _configCacheGate = new();
     private readonly Dictionary<string, Dictionary<string, FfiConfigEntry>> _endpointConfigCaches = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Dictionary<string, ConfigKeyOwnership>> _endpointConfigOwnership = new(StringComparer.OrdinalIgnoreCase);
     private string? _activeEndpointKey;
     private ulong _configEndpointGeneration;
-    private ulong _staleConfigMutationEpoch;
+    private ulong _nextConfigReadSeq;
     private bool _disposed;
 
     private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier, string blobsDirectory)
@@ -474,7 +477,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
             var revision = _workspace.SetConfig(key, valueJson, baseRevision);
             if (_activeEndpointKey is not null)
             {
-                CommitConfigKeyFromStorageLocked(_activeEndpointKey, key.Trim());
+                var trimmed = key.Trim();
+                CommitConfigKeyFromStorageLocked(_activeEndpointKey, trimmed);
+                AdvanceConfigMutationEpochLocked(_activeEndpointKey, trimmed);
             }
             return revision;
         }
@@ -542,6 +547,7 @@ public sealed class TypicaWorkspaceBridge : IDisposable
             if (_activeEndpointKey is not null)
             {
                 CommitConfigKeyFromStorageLocked(_activeEndpointKey, AiGlobalEnabledConfigKey);
+                AdvanceConfigMutationEpochLocked(_activeEndpointKey, AiGlobalEnabledConfigKey);
             }
             return policy;
         }
@@ -550,9 +556,18 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiConfigEntry? GetRemoteConfig(string key)
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var trimmedKey = key?.Trim() ?? string.Empty;
+        var (opGen, opKey, staleEpochBefore, mutationEpochBefore, readSeq) = CaptureConfigOpContext(trimmedKey);
         var entry = _workspace.GetRemoteConfig(key);
-        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, key.Trim(), entry);
+        CommitRemoteConfigEntryIfCurrent(
+            opGen,
+            opKey,
+            staleEpochBefore,
+            mutationEpochBefore,
+            readSeq,
+            trimmedKey,
+            entry,
+            isMutation: false);
         return entry;
     }
 
@@ -569,9 +584,18 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiConfigEntry PutRemoteConfig(string key, string valueJson, ulong? baseRevision = null)
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var trimmedKey = key?.Trim() ?? string.Empty;
+        var (opGen, opKey, staleEpochBefore, mutationEpochBefore, readSeq) = CaptureConfigOpContext(trimmedKey);
         var entry = _workspace.PutRemoteConfig(key, valueJson, baseRevision);
-        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, entry.Key, entry, trustReturnedEntryDirectly: true);
+        CommitRemoteConfigEntryIfCurrent(
+            opGen,
+            opKey,
+            staleEpochBefore,
+            mutationEpochBefore,
+            readSeq,
+            entry.Key,
+            entry,
+            isMutation: true);
         return entry;
     }
 
@@ -592,7 +616,7 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiAiGlobalPolicy GetAiGlobalEnabled()
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var (opGen, opKey, staleEpochBefore, mutationEpochBefore, readSeq) = CaptureConfigOpContext(AiGlobalEnabledConfigKey);
         var policy = _workspace.GetAiGlobalEnabled();
         var fallbackEntry = policy.Configured
             ? new FfiConfigEntry(
@@ -601,7 +625,15 @@ public sealed class TypicaWorkspaceBridge : IDisposable
                 policy.Revision ?? 0,
                 policy.UpdatedAt ?? 0)
             : null;
-        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, AiGlobalEnabledConfigKey, fallbackEntry);
+        CommitRemoteConfigEntryIfCurrent(
+            opGen,
+            opKey,
+            staleEpochBefore,
+            mutationEpochBefore,
+            readSeq,
+            AiGlobalEnabledConfigKey,
+            fallbackEntry,
+            isMutation: false);
         return policy;
     }
 
@@ -618,14 +650,22 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiAiGlobalPolicy SetAiGlobalEnabled(bool enabled, ulong? baseRevision = null)
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore) = CaptureConfigOpContext();
+        var (opGen, opKey, staleEpochBefore, mutationEpochBefore, readSeq) = CaptureConfigOpContext(AiGlobalEnabledConfigKey);
         var policy = _workspace.SetAiGlobalEnabled(enabled, baseRevision);
         var entry = new FfiConfigEntry(
             policy.Key,
             policy.Enabled ? "true" : "false",
             policy.Revision ?? 0,
             policy.UpdatedAt ?? 0);
-        CommitRemoteConfigEntryIfCurrent(opGen, opKey, staleEpochBefore, AiGlobalEnabledConfigKey, entry, trustReturnedEntryDirectly: true);
+        CommitRemoteConfigEntryIfCurrent(
+            opGen,
+            opKey,
+            staleEpochBefore,
+            mutationEpochBefore,
+            readSeq,
+            AiGlobalEnabledConfigKey,
+            entry,
+            isMutation: true);
         return policy;
     }
 
@@ -689,9 +729,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiSyncReport SyncNow()
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore, beforeByKey) = CaptureSyncConfigDiffContext();
+        var (opGen, opKey, ownershipBeforeByKey, beforeByKey) = CaptureSyncConfigDiffContext();
         var report = _workspace.SyncNow();
-        ReconcileConfigDiffAfterSync(opGen, opKey, staleEpochBefore, beforeByKey);
+        ReconcileConfigDiffAfterSync(opGen, opKey, ownershipBeforeByKey, beforeByKey);
         DrainPendingBlobThumbnailUploads();
         return report;
     }
@@ -699,9 +739,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiSyncReport PullNow()
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore, beforeByKey) = CaptureSyncConfigDiffContext();
+        var (opGen, opKey, ownershipBeforeByKey, beforeByKey) = CaptureSyncConfigDiffContext();
         var report = _workspace.PullNow();
-        ReconcileConfigDiffAfterSync(opGen, opKey, staleEpochBefore, beforeByKey);
+        ReconcileConfigDiffAfterSync(opGen, opKey, ownershipBeforeByKey, beforeByKey);
         return report;
     }
 
@@ -952,9 +992,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public FfiWatchReport WatchSyncOnce(ulong? maxEvents = null, ulong? timeoutSecs = null, bool pullOnly = false)
     {
         ThrowIfDisposed();
-        var (opGen, opKey, staleEpochBefore, beforeByKey) = CaptureSyncConfigDiffContext();
+        var (opGen, opKey, ownershipBeforeByKey, beforeByKey) = CaptureSyncConfigDiffContext();
         var report = _workspace.WatchSyncOnce(maxEvents, timeoutSecs, pullOnly);
-        ReconcileConfigDiffAfterSync(opGen, opKey, staleEpochBefore, beforeByKey);
+        ReconcileConfigDiffAfterSync(opGen, opKey, ownershipBeforeByKey, beforeByKey);
         return report;
     }
 
@@ -998,7 +1038,6 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         lock (_configCacheGate)
         {
             _configEndpointGeneration++;
-            _staleConfigMutationEpoch++;
         }
         _workspace.LockVault();
     }
@@ -1204,15 +1243,62 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return true;
     }
 
-    private (ulong OpGen, string? OpKey, ulong StaleEpochBefore) CaptureConfigOpContext()
+    private Dictionary<string, ConfigKeyOwnership> GetOrCreateEndpointOwnershipLocked(string endpointKey)
+    {
+        if (!_endpointConfigOwnership.TryGetValue(endpointKey, out var byKey))
+        {
+            byKey = new Dictionary<string, ConfigKeyOwnership>(StringComparer.Ordinal);
+            _endpointConfigOwnership[endpointKey] = byKey;
+        }
+        return byKey;
+    }
+
+    private ConfigKeyOwnership GetConfigKeyOwnershipLocked(string? endpointKey, string trimmedKey)
+    {
+        if (endpointKey is not null
+            && _endpointConfigOwnership.TryGetValue(endpointKey, out var byKey)
+            && byKey.TryGetValue(trimmedKey, out var ownership))
+        {
+            return ownership;
+        }
+        return default;
+    }
+
+    private (ulong OpGen, string? OpKey, ulong StaleEpochBefore, ulong MutationEpochBefore, ulong ReadSeq) CaptureConfigOpContext(string trimmedKey)
     {
         lock (_configCacheGate)
         {
-            return (_configEndpointGeneration, _activeEndpointKey, _staleConfigMutationEpoch);
+            var readSeq = ++_nextConfigReadSeq;
+            var ownership = GetConfigKeyOwnershipLocked(_activeEndpointKey, trimmedKey);
+            return (_configEndpointGeneration, _activeEndpointKey, ownership.StaleEpoch, ownership.MutationEpoch, readSeq);
         }
     }
 
-    private (ulong OpGen, string? OpKey, ulong StaleEpochBefore, Dictionary<string, FfiConfigEntry> BeforeByKey) CaptureSyncConfigDiffContext()
+    private void AdvanceConfigMutationEpochLocked(string endpointKey, string trimmedKey)
+    {
+        var byKey = GetOrCreateEndpointOwnershipLocked(endpointKey);
+        byKey.TryGetValue(trimmedKey, out var current);
+        byKey[trimmedKey] = current with { MutationEpoch = current.MutationEpoch + 1 };
+    }
+
+    private void AdvanceConfigStaleEpochLocked(string endpointKey, string trimmedKey)
+    {
+        var byKey = GetOrCreateEndpointOwnershipLocked(endpointKey);
+        byKey.TryGetValue(trimmedKey, out var current);
+        byKey[trimmedKey] = current with { StaleEpoch = current.StaleEpoch + 1 };
+    }
+
+    private void RecordConfigReadSeqLocked(string endpointKey, string trimmedKey, ulong readSeq)
+    {
+        var byKey = GetOrCreateEndpointOwnershipLocked(endpointKey);
+        byKey.TryGetValue(trimmedKey, out var current);
+        if (readSeq > current.LastReadSeq)
+        {
+            byKey[trimmedKey] = current with { LastReadSeq = readSeq };
+        }
+    }
+
+    private (ulong OpGen, string? OpKey, Dictionary<string, (ulong MutationEpoch, ulong StaleEpoch)> OwnershipBeforeByKey, Dictionary<string, FfiConfigEntry> BeforeByKey) CaptureSyncConfigDiffContext()
     {
         lock (_configCacheGate)
         {
@@ -1221,7 +1307,16 @@ public sealed class TypicaWorkspaceBridge : IDisposable
             {
                 before[entry.Key] = entry;
             }
-            return (_configEndpointGeneration, _activeEndpointKey, _staleConfigMutationEpoch, before);
+            var ownershipBeforeByKey = new Dictionary<string, (ulong MutationEpoch, ulong StaleEpoch)>(StringComparer.Ordinal);
+            if (_activeEndpointKey is not null
+                && _endpointConfigOwnership.TryGetValue(_activeEndpointKey, out var byKey))
+            {
+                foreach (var kvp in byKey)
+                {
+                    ownershipBeforeByKey[kvp.Key] = (kvp.Value.MutationEpoch, kvp.Value.StaleEpoch);
+                }
+            }
+            return (_configEndpointGeneration, _activeEndpointKey, ownershipBeforeByKey, before);
         }
     }
 
@@ -1247,15 +1342,20 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         ulong opGen,
         string? opKey,
         ulong staleEpochBefore,
+        ulong mutationEpochBefore,
+        ulong readSeq,
         string trimmedKey,
         FfiConfigEntry? directEntry,
-        bool trustReturnedEntryDirectly = false)
+        bool isMutation)
     {
         lock (_configCacheGate)
         {
             if (opGen != _configEndpointGeneration || opKey is null)
             {
-                _staleConfigMutationEpoch++;
+                if (_activeEndpointKey is not null)
+                {
+                    AdvanceConfigStaleEpochLocked(_activeEndpointKey, trimmedKey);
+                }
                 return;
             }
             if (!_endpointConfigCaches.TryGetValue(opKey, out var endpointCache))
@@ -1263,11 +1363,36 @@ public sealed class TypicaWorkspaceBridge : IDisposable
                 endpointCache = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
                 _endpointConfigCaches[opKey] = endpointCache;
             }
-            if (!trustReturnedEntryDirectly && staleEpochBefore == _staleConfigMutationEpoch)
+
+            var ownership = GetConfigKeyOwnershipLocked(opKey, trimmedKey);
+
+            if (!isMutation)
             {
-                CommitConfigKeyFromStorageLocked(opKey, trimmedKey);
-                return;
+                if (ownership.MutationEpoch != mutationEpochBefore || readSeq <= ownership.LastReadSeq)
+                {
+                    AdvanceConfigStaleEpochLocked(opKey, trimmedKey);
+                    return;
+                }
+                RecordConfigReadSeqLocked(opKey, trimmedKey, readSeq);
+                if (staleEpochBefore == ownership.StaleEpoch)
+                {
+                    CommitConfigKeyFromStorageLocked(opKey, trimmedKey);
+                    return;
+                }
             }
+            else
+            {
+                if (ownership.MutationEpoch != mutationEpochBefore
+                    && endpointCache.TryGetValue(trimmedKey, out var existing)
+                    && directEntry is not null
+                    && directEntry.Revision <= existing.Revision)
+                {
+                    AdvanceConfigStaleEpochLocked(opKey, trimmedKey);
+                    return;
+                }
+                AdvanceConfigMutationEpochLocked(opKey, trimmedKey);
+            }
+
             if (directEntry is not null)
             {
                 endpointCache[trimmedKey] = directEntry;
@@ -1282,12 +1407,12 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     private void ReconcileConfigDiffAfterSync(
         ulong opGen,
         string? opKey,
-        ulong staleEpochBefore,
+        Dictionary<string, (ulong MutationEpoch, ulong StaleEpoch)> ownershipBeforeByKey,
         Dictionary<string, FfiConfigEntry> beforeByKey)
     {
         lock (_configCacheGate)
         {
-            if (opGen != _configEndpointGeneration || opKey is null || staleEpochBefore != _staleConfigMutationEpoch)
+            if (opGen != _configEndpointGeneration || opKey is null)
             {
                 return;
             }
@@ -1296,20 +1421,34 @@ public sealed class TypicaWorkspaceBridge : IDisposable
                 endpointCache = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
                 _endpointConfigCaches[opKey] = endpointCache;
             }
+
+            bool IsKeyTouchedDuringSync(string key)
+            {
+                var current = GetConfigKeyOwnershipLocked(opKey, key);
+                ownershipBeforeByKey.TryGetValue(key, out var before);
+                return current.MutationEpoch != before.MutationEpoch || current.StaleEpoch != before.StaleEpoch;
+            }
+
             var afterByKey = new Dictionary<string, FfiConfigEntry>(StringComparer.Ordinal);
             foreach (var entry in _workspace.ListCachedConfigs(null))
             {
                 afterByKey[entry.Key] = entry;
+                if (IsKeyTouchedDuringSync(entry.Key))
+                {
+                    continue;
+                }
                 if (!beforeByKey.TryGetValue(entry.Key, out var prev) || !Equals(prev, entry))
                 {
                     endpointCache[entry.Key] = entry;
+                    AdvanceConfigMutationEpochLocked(opKey, entry.Key);
                 }
             }
             foreach (var prevKey in beforeByKey.Keys)
             {
-                if (!afterByKey.ContainsKey(prevKey))
+                if (!afterByKey.ContainsKey(prevKey) && !IsKeyTouchedDuringSync(prevKey))
                 {
                     endpointCache.Remove(prevKey);
+                    AdvanceConfigMutationEpochLocked(opKey, prevKey);
                 }
             }
         }
