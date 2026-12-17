@@ -1,12 +1,6 @@
 import SwiftUI
 import TypicaCore
 
-#if canImport(AppKit)
-import AppKit
-#elseif canImport(UIKit)
-import UIKit
-#endif
-
 public struct ImageViewerView: View {
     let item: WorkspaceItem
     @Binding var sourceText: String
@@ -54,6 +48,9 @@ public struct ImageViewerView: View {
             }
             loadItem()
         }
+        .task(id: "\(item.id):\(item.blobSha256 ?? "")") {
+            await viewModel.loadThumbnail(item: item, bridge: bridge)
+        }
     }
 
     private var toolbarBar: some View {
@@ -95,12 +92,29 @@ public struct ImageViewerView: View {
     private var canvasPane: some View {
         ScrollView([.horizontal, .vertical]) {
             Group {
-                if let data = viewModel.imageData, let rendered = platformImage(from: data) {
+                if let data = viewModel.imageData, let rendered = PlatformImageDecoder.image(from: data) {
                     rendered
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .scaleEffect(viewModel.zoomScale)
                         .padding(20)
+                } else if let thumbData = viewModel.thumbnailData,
+                          let thumbImage = PlatformImageDecoder.image(from: thumbData) {
+                    VStack(spacing: 12) {
+                        thumbImage
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .scaleEffect(viewModel.zoomScale)
+                            .padding(20)
+                        if let fetchError = viewModel.fetchError {
+                            Text(fetchError)
+                                .font(.caption)
+                                .foregroundStyle(Color(viewerHex: theme.tokens.error))
+                        }
+                        if item.blobSha256 != nil, bridge != nil {
+                            downloadFullImageButton
+                        }
+                    }
                 } else if let url = viewModel.sourceURL {
                     AsyncImage(url: url) { phase in
                         switch phase {
@@ -122,11 +136,21 @@ public struct ImageViewerView: View {
                         }
                     }
                 } else {
-                    ContentUnavailableView(
-                        "No Image Blob Cached",
-                        systemImage: "photo",
-                        description: Text("Sync or cache the image blob to preview it locally.")
-                    )
+                    VStack(spacing: 12) {
+                        ContentUnavailableView(
+                            "No Image Blob Cached",
+                            systemImage: "photo",
+                            description: Text("Sync or cache the image blob to preview it locally.")
+                        )
+                        if let fetchError = viewModel.fetchError {
+                            Text(fetchError)
+                                .font(.caption)
+                                .foregroundStyle(Color(viewerHex: theme.tokens.error))
+                        }
+                        if item.blobSha256 != nil, bridge != nil {
+                            downloadFullImageButton
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,6 +161,23 @@ public struct ImageViewerView: View {
                     viewModel.zoomScale = max(0.25, min(8.0, value.magnification))
                 }
         )
+    }
+
+    private var downloadFullImageButton: some View {
+        Button {
+            Task {
+                await viewModel.fetchFullImage(item: item, bridge: bridge)
+            }
+        } label: {
+            if viewModel.isFetchingFullImage {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Label("Download Full Image", systemImage: "arrow.down.circle")
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(viewModel.isFetchingFullImage)
     }
 
     private var inspectorPane: some View {
@@ -212,19 +253,5 @@ public struct ImageViewerView: View {
             isSyncingFromViewModel = true
             sourceText = serialized
         }
-    }
-
-    private func platformImage(from data: Data) -> Image? {
-        #if canImport(AppKit)
-        guard let nsImage = NSImage(data: data) else {
-            return nil
-        }
-        return Image(nsImage: nsImage)
-        #elseif canImport(UIKit)
-        guard let uiImage = UIImage(data: data) else {
-            return nil
-        }
-        return Image(uiImage: uiImage)
-        #endif
     }
 }

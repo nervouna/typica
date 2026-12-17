@@ -261,7 +261,7 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
 
     public func stagedBlobData(for descriptor: StagedShareBlobDescriptor) throws -> Data {
         let blobURL = containerBaseURL.appendingPathComponent(descriptor.relativePath, isDirectory: false)
-        return try Data(contentsOf: blobURL)
+        return try Data(contentsOf: blobURL, options: .mappedIfSafe)
     }
 
     public func markStagedBlobUploaded(sha256: String) throws {
@@ -337,6 +337,10 @@ public final class ShareIngestionCoordinator: @unchecked Sendable {
 }
 
 public struct ShareBackgroundUploader: Sendable {
+    private static let defaultMultipartThresholdBytes = 20 * 1024 * 1024
+    private static let defaultMultipartPartSizeBytes = 5 * 1024 * 1024
+    private static let maxMultipartParts = 10_000
+
     private let coordinator: ShareIngestionCoordinator
     private let transport: any ShareBlobUploadTransport
 
@@ -372,27 +376,75 @@ public struct ShareBackgroundUploader: Sendable {
                 token: bearerToken,
                 descriptor: descriptor
             )
+            let commitURL = try Self.resolveEndpointURL(
+                rawURL: presignResponse.commitUrl,
+                baseURL: baseURL,
+                defaultPath: "v1/blobs/commit"
+            )
             if !presignResponse.exists {
-                let uploadURL = try Self.resolveUploadURL(
-                    rawUploadURL: presignResponse.uploadUrl,
+                let thresholdBytes = presignResponse.multipart?.thresholdBytes ?? Self.defaultMultipartThresholdBytes
+                let normalizedMethod = presignResponse.uploadMethod?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                let useMultipart = normalizedMethod == "MULTIPART"
+                    || (normalizedMethod == nil && (presignResponse.multipart != nil || (presignResponse.uploadUrl == nil && blobData.count > thresholdBytes)))
+
+                if useMultipart {
+                    try await uploadMultipartAndCommit(
+                        baseURL: baseURL,
+                        token: bearerToken,
+                        descriptor: descriptor,
+                        bytes: blobData,
+                        presign: presignResponse,
+                        commitURL: commitURL
+                    )
+                } else {
+                    let uploadURL = try Self.resolveUploadURL(
+                        rawUploadURL: presignResponse.uploadUrl,
+                        baseURL: baseURL,
+                        sha256: descriptor.sha256
+                    )
+                    try await uploadBytes(
+                        uploadURL: uploadURL,
+                        baseURL: baseURL,
+                        token: bearerToken,
+                        bytes: blobData
+                    )
+                    try await commitBlob(
+                        commitURL: commitURL,
+                        baseURL: baseURL,
+                        token: bearerToken,
+                        descriptor: descriptor
+                    )
+                }
+            } else {
+                try await commitBlob(
+                    commitURL: commitURL,
                     baseURL: baseURL,
-                    sha256: descriptor.sha256
-                )
-                try await uploadBytes(
-                    uploadURL: uploadURL,
                     token: bearerToken,
-                    bytes: blobData
+                    descriptor: descriptor
                 )
             }
-            try await commitBlob(
-                baseURL: baseURL,
-                token: bearerToken,
-                descriptor: descriptor
-            )
             try coordinator.markStagedBlobUploaded(sha256: descriptor.sha256)
             uploadedCount += 1
         }
         return uploadedCount
+    }
+
+    private static func resolveEndpointURL(
+        rawURL: String?,
+        baseURL: URL,
+        defaultPath: String
+    ) throws -> URL {
+        if let trimmed = rawURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            guard let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+                  TypicaEndpointValidator.isAllowed(resolved) else {
+                throw WorkspaceError.invalidInput("Invalid blob endpoint URL")
+            }
+            return resolved
+        }
+        return baseURL.appendingPathComponent(defaultPath)
     }
 
     private static func resolveUploadURL(
@@ -411,13 +463,111 @@ public struct ShareBackgroundUploader: Sendable {
         return baseURL.appendingPathComponent("v1/blobs/upload/\(sha256)")
     }
 
+    private static func multipartURL(
+        baseURL: URL,
+        uploadId: String,
+        suffixSegments: [String] = [],
+        sha256Query: String? = nil
+    ) throws -> URL {
+        let allowedSegmentChars = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard let encodedUploadId = uploadId.addingPercentEncoding(withAllowedCharacters: allowedSegmentChars),
+              !encodedUploadId.isEmpty else {
+            throw WorkspaceError.invalidInput("Invalid multipart upload_id")
+        }
+        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            throw WorkspaceError.invalidInput("Invalid sync endpoint URL")
+        }
+        var basePath = components.percentEncodedPath
+        while basePath.hasSuffix("/") {
+            basePath.removeLast()
+        }
+        var segments = ["v1", "blobs", "multipart", encodedUploadId]
+        segments.append(contentsOf: suffixSegments)
+        components.percentEncodedPath = basePath + "/" + segments.joined(separator: "/")
+        if let sha256Query {
+            components.queryItems = [URLQueryItem(name: "sha256", value: sha256Query)]
+        } else {
+            components.queryItems = nil
+        }
+        guard let url = components.url, TypicaEndpointValidator.isAllowed(url) else {
+            throw WorkspaceError.invalidInput("Invalid multipart endpoint URL")
+        }
+        return url
+    }
+
+    private static func isSameOrigin(_ target: URL, as baseURL: URL) -> Bool {
+        let targetPort = target.port ?? defaultPort(forScheme: target.scheme)
+        let basePort = baseURL.port ?? defaultPort(forScheme: baseURL.scheme)
+        return target.scheme?.lowercased() == baseURL.scheme?.lowercased()
+            && target.host?.lowercased() == baseURL.host?.lowercased()
+            && targetPort == basePort
+    }
+
+    private static func defaultPort(forScheme scheme: String?) -> Int? {
+        switch scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    private struct MultipartPresignInfo: Decodable {
+        let createUrl: String?
+        let partSizeBytes: Int?
+        let thresholdBytes: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case createUrl = "create_url"
+            case partSizeBytes = "part_size_bytes"
+            case thresholdBytes = "threshold_bytes"
+        }
+    }
+
     private struct PresignResponse: Decodable {
         let exists: Bool?
+        let uploadMethod: String?
         let uploadUrl: String?
+        let commitUrl: String?
+        let multipart: MultipartPresignInfo?
 
         enum CodingKeys: String, CodingKey {
             case exists
+            case uploadMethod = "upload_method"
             case uploadUrl = "upload_url"
+            case commitUrl = "commit_url"
+            case multipart
+        }
+    }
+
+    private struct MultipartCreateResponse: Decodable {
+        let deduplicated: Bool?
+        let exists: Bool?
+        let uploadId: String?
+
+        enum CodingKeys: String, CodingKey {
+            case deduplicated
+            case exists
+            case uploadId = "upload_id"
+        }
+    }
+
+    private struct MultipartPartResponse: Decodable {
+        let partNumber: Int
+        let etag: String
+
+        enum CodingKeys: String, CodingKey {
+            case partNumber = "part_number"
+            case etag
+        }
+    }
+
+    private struct MultipartCompleteResponse: Decodable {
+        let sha256: String
+        let byteSize: Int
+
+        enum CodingKeys: String, CodingKey {
+            case sha256
+            case byteSize = "byte_size"
         }
     }
 
@@ -425,7 +575,7 @@ public struct ShareBackgroundUploader: Sendable {
         baseURL: URL,
         token: String,
         descriptor: StagedShareBlobDescriptor
-    ) async throws -> (exists: Bool, uploadUrl: String?) {
+    ) async throws -> (exists: Bool, uploadMethod: String?, uploadUrl: String?, commitUrl: String?, multipart: MultipartPresignInfo?) {
         var request = URLRequest(url: baseURL.appendingPathComponent("v1/blobs/presign"))
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -442,17 +592,233 @@ public struct ShareBackgroundUploader: Sendable {
             throw WorkspaceError.sync("Presign failed with HTTP \(http.statusCode)")
         }
         let decoded = try JSONDecoder().decode(PresignResponse.self, from: data)
-        return (decoded.exists ?? false, decoded.uploadUrl)
+        return (
+            decoded.exists ?? false,
+            decoded.uploadMethod,
+            decoded.uploadUrl,
+            decoded.commitUrl,
+            decoded.multipart
+        )
+    }
+
+    private func uploadMultipartAndCommit(
+        baseURL: URL,
+        token: String,
+        descriptor: StagedShareBlobDescriptor,
+        bytes: Data,
+        presign: (exists: Bool, uploadMethod: String?, uploadUrl: String?, commitUrl: String?, multipart: MultipartPresignInfo?),
+        commitURL: URL
+    ) async throws {
+        let createURL = try Self.resolveEndpointURL(
+            rawURL: presign.multipart?.createUrl,
+            baseURL: baseURL,
+            defaultPath: "v1/blobs/multipart/create"
+        )
+        let created = try await createMultipartUpload(
+            createURL: createURL,
+            baseURL: baseURL,
+            token: token,
+            descriptor: descriptor
+        )
+        if (created.deduplicated ?? false) || (created.exists ?? false) {
+            try await commitBlob(
+                commitURL: commitURL,
+                baseURL: baseURL,
+                token: token,
+                descriptor: descriptor
+            )
+            return
+        }
+        guard let uploadId = created.uploadId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !uploadId.isEmpty else {
+            throw WorkspaceError.sync("Multipart create response missing upload_id")
+        }
+
+        let partSize = presign.multipart?.partSizeBytes ?? Self.defaultMultipartPartSizeBytes
+        guard partSize > 0 else {
+            await bestEffortAbortMultipartUpload(
+                baseURL: baseURL,
+                uploadId: uploadId,
+                sha256: descriptor.sha256,
+                token: token
+            )
+            throw WorkspaceError.sync("Multipart part_size_bytes must be positive")
+        }
+
+        do {
+            let parts = try await uploadMultipartParts(
+                baseURL: baseURL,
+                uploadId: uploadId,
+                partSize: partSize,
+                sha256: descriptor.sha256,
+                token: token,
+                bytes: bytes
+            )
+            try await completeMultipartUpload(
+                baseURL: baseURL,
+                uploadId: uploadId,
+                token: token,
+                descriptor: descriptor,
+                parts: parts
+            )
+            try await commitBlob(
+                commitURL: commitURL,
+                baseURL: baseURL,
+                token: token,
+                descriptor: descriptor
+            )
+        } catch {
+            await bestEffortAbortMultipartUpload(
+                baseURL: baseURL,
+                uploadId: uploadId,
+                sha256: descriptor.sha256,
+                token: token
+            )
+            throw error
+        }
+    }
+
+    private func createMultipartUpload(
+        createURL: URL,
+        baseURL: URL,
+        token: String,
+        descriptor: StagedShareBlobDescriptor
+    ) async throws -> MultipartCreateResponse {
+        var request = URLRequest(url: createURL)
+        request.httpMethod = "POST"
+        if Self.isSameOrigin(createURL, as: baseURL) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyObj: [String: Any] = [
+            "sha256": descriptor.sha256,
+            "mime_type": descriptor.mimeType,
+            "byte_size": descriptor.byteSize,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])
+        let (data, http) = try await transport.send(request, body: bodyData)
+        guard (200..<300).contains(http.statusCode) else {
+            throw WorkspaceError.sync("Multipart create failed with HTTP \(http.statusCode)")
+        }
+        return try JSONDecoder().decode(MultipartCreateResponse.self, from: data)
+    }
+
+    private func uploadMultipartParts(
+        baseURL: URL,
+        uploadId: String,
+        partSize: Int,
+        sha256: String,
+        token: String,
+        bytes: Data
+    ) async throws -> [[String: Any]] {
+        let partCount = bytes.isEmpty ? 1 : (bytes.count + partSize - 1) / partSize
+        guard partCount <= Self.maxMultipartParts else {
+            throw WorkspaceError.sync("Multipart upload requires \(partCount) parts, exceeding \(Self.maxMultipartParts)")
+        }
+
+        var completedParts: [[String: Any]] = []
+        completedParts.reserveCapacity(partCount)
+
+        for index in 0..<partCount {
+            let partNumber = index + 1
+            let chunk: Data
+            if bytes.isEmpty {
+                chunk = Data()
+            } else {
+                let offset = index * partSize
+                let end = min(bytes.count, offset + partSize)
+                chunk = Data(bytes[(bytes.startIndex + offset)..<(bytes.startIndex + end)])
+            }
+            let partURL = try Self.multipartURL(
+                baseURL: baseURL,
+                uploadId: uploadId,
+                suffixSegments: ["part", "\(partNumber)"],
+                sha256Query: sha256
+            )
+            var request = URLRequest(url: partURL)
+            request.httpMethod = "PUT"
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            let (data, http) = try await transport.send(request, body: chunk)
+            guard (200..<300).contains(http.statusCode) else {
+                throw WorkspaceError.sync("Multipart part \(partNumber) upload failed with HTTP \(http.statusCode)")
+            }
+            let decoded = try JSONDecoder().decode(MultipartPartResponse.self, from: data)
+            let trimmedEtag = decoded.etag.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard decoded.partNumber == partNumber, !trimmedEtag.isEmpty else {
+                throw WorkspaceError.sync("Multipart part \(partNumber) response invalid")
+            }
+            completedParts.append([
+                "part_number": decoded.partNumber,
+                "etag": trimmedEtag,
+            ])
+        }
+        return completedParts
+    }
+
+    private func completeMultipartUpload(
+        baseURL: URL,
+        uploadId: String,
+        token: String,
+        descriptor: StagedShareBlobDescriptor,
+        parts: [[String: Any]]
+    ) async throws {
+        let completeURL = try Self.multipartURL(
+            baseURL: baseURL,
+            uploadId: uploadId,
+            suffixSegments: ["complete"]
+        )
+        var request = URLRequest(url: completeURL)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyObj: [String: Any] = [
+            "sha256": descriptor.sha256,
+            "parts": parts,
+            "mime_type": descriptor.mimeType,
+            "byte_size": descriptor.byteSize,
+        ]
+        let bodyData = try JSONSerialization.data(withJSONObject: bodyObj, options: [.sortedKeys])
+        let (data, http) = try await transport.send(request, body: bodyData)
+        guard (200..<300).contains(http.statusCode) else {
+            throw WorkspaceError.sync("Multipart complete failed with HTTP \(http.statusCode)")
+        }
+        let decoded = try JSONDecoder().decode(MultipartCompleteResponse.self, from: data)
+        guard decoded.sha256 == descriptor.sha256, decoded.byteSize == descriptor.byteSize else {
+            throw WorkspaceError.sync("Multipart complete metadata mismatch")
+        }
+    }
+
+    private func bestEffortAbortMultipartUpload(
+        baseURL: URL,
+        uploadId: String,
+        sha256: String,
+        token: String
+    ) async {
+        guard let abortURL = try? Self.multipartURL(
+            baseURL: baseURL,
+            uploadId: uploadId,
+            sha256Query: sha256
+        ) else {
+            return
+        }
+        var request = URLRequest(url: abortURL)
+        request.httpMethod = "DELETE"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        _ = try? await transport.send(request, body: nil)
     }
 
     private func uploadBytes(
         uploadURL: URL,
+        baseURL: URL,
         token: String,
         bytes: Data
     ) async throws {
         var request = URLRequest(url: uploadURL)
         request.httpMethod = "PUT"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if Self.isSameOrigin(uploadURL, as: baseURL) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let (_, http) = try await transport.send(request, body: bytes)
         guard (200..<300).contains(http.statusCode) else {
@@ -461,13 +827,16 @@ public struct ShareBackgroundUploader: Sendable {
     }
 
     private func commitBlob(
+        commitURL: URL,
         baseURL: URL,
         token: String,
         descriptor: StagedShareBlobDescriptor
     ) async throws {
-        var request = URLRequest(url: baseURL.appendingPathComponent("v1/blobs/commit"))
+        var request = URLRequest(url: commitURL)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if Self.isSameOrigin(commitURL, as: baseURL) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let bodyObj: [String: Any] = [
             "sha256": descriptor.sha256,

@@ -6,6 +6,10 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     public let databaseURL: URL?
     public let blobsDirectoryURL: URL
 
+    public var thumbnailsDirectoryURL: URL {
+        blobsDirectoryURL.appendingPathComponent("thumbs", isDirectory: true)
+    }
+
     public var localWorkspaceIdentifier: String {
         if let databaseURL {
             return databaseURL.standardizedFileURL.path
@@ -380,6 +384,78 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public func uploadBlob(sha256: String) throws {
+        try Self.mapFfiCall {
+            try workspace.uploadBlob(sha256: sha256)
+        }
+    }
+
+    public func fetchBlob(sha256: String, pinned: Bool = false) throws -> Data {
+        try Self.mapFfiCall {
+            try workspace.fetchBlob(sha256: sha256, pinned: pinned)
+        }
+    }
+
+    public func uploadBlobThumbnail(
+        sha256: String,
+        bytes: Data,
+        mimeType: String = "image/webp"
+    ) throws {
+        try Self.mapFfiCall {
+            try workspace.uploadBlobThumbnail(
+                sha256: sha256,
+                bytes: bytes,
+                mimeType: mimeType
+            )
+        }
+        try? putCachedBlobThumbnail(sha256: sha256, bytes: bytes)
+    }
+
+    public func fetchBlobThumbnail(sha256: String) throws -> Data? {
+        let fetched = try Self.mapFfiCall {
+            try workspace.fetchBlobThumbnail(sha256: sha256)
+        }
+        if let fetched, !fetched.isEmpty {
+            try? putCachedBlobThumbnail(sha256: sha256, bytes: fetched)
+        }
+        return fetched
+    }
+
+    public func getCachedBlobThumbnail(sha256: String) throws -> Data? {
+        let url = try cachedThumbnailURL(for: sha256)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        return try Data(contentsOf: url)
+    }
+
+    public func putCachedBlobThumbnail(sha256: String, bytes: Data) throws {
+        guard !bytes.isEmpty else {
+            throw WorkspaceError.invalidInput("thumbnail payload must not be empty")
+        }
+        let url = try cachedThumbnailURL(for: sha256)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try bytes.write(to: url, options: .atomic)
+    }
+
+    public func watchSyncOnce(
+        maxEvents: UInt64? = nil,
+        timeoutSecs: UInt64? = nil,
+        pullOnly: Bool = false
+    ) throws -> WorkspaceWatchReport {
+        let report = try Self.mapFfiCall {
+            try workspace.watchSyncOnce(
+                maxEvents: maxEvents,
+                timeoutSecs: timeoutSecs,
+                pullOnly: pullOnly
+            )
+        }
+        return WorkspaceWatchReport(ffi: report)
+    }
+
     public func backgroundSnapshot(recentLimit: UInt32 = 50) async throws -> WorkspaceColdStartSnapshot {
         try await Task.detached(priority: .userInitiated) {
             try self.loadColdStartSnapshot(recentLimit: recentLimit).snapshot
@@ -390,6 +466,87 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         try await Task.detached(priority: .utility) {
             try self.syncNow()
         }.value
+    }
+
+    public func uploadBlobAsync(sha256: String) async throws {
+        try await Task.detached(priority: .utility) {
+            try self.uploadBlob(sha256: sha256)
+        }.value
+    }
+
+    public func fetchBlobAsync(sha256: String, pinned: Bool = false) async throws -> Data {
+        try await Task.detached(priority: .utility) {
+            try self.fetchBlob(sha256: sha256, pinned: pinned)
+        }.value
+    }
+
+    public func uploadBlobThumbnailAsync(
+        sha256: String,
+        bytes: Data,
+        mimeType: String = "image/webp"
+    ) async throws {
+        try await Task.detached(priority: .utility) {
+            try self.uploadBlobThumbnail(sha256: sha256, bytes: bytes, mimeType: mimeType)
+        }.value
+    }
+
+    public func fetchBlobThumbnailAsync(sha256: String) async throws -> Data? {
+        try await Task.detached(priority: .utility) {
+            try self.fetchBlobThumbnail(sha256: sha256)
+        }.value
+    }
+
+    public func getCachedBlobThumbnailAsync(sha256: String) async throws -> Data? {
+        try await Task.detached(priority: .utility) {
+            try self.getCachedBlobThumbnail(sha256: sha256)
+        }.value
+    }
+
+    public func loadBlobThumbnailAsync(sha256: String) async throws -> BlobThumbnailLoadResult? {
+        try await Task.detached(priority: .utility) {
+            if let cached = try self.getCachedBlobThumbnail(sha256: sha256), !cached.isEmpty {
+                return BlobThumbnailLoadResult(bytes: cached, fromCache: true)
+            }
+            if let fetched = try self.fetchBlobThumbnail(sha256: sha256), !fetched.isEmpty {
+                return BlobThumbnailLoadResult(bytes: fetched, fromCache: false)
+            }
+            return nil
+        }.value
+    }
+
+    public func watchSyncOnceAsync(
+        maxEvents: UInt64? = nil,
+        timeoutSecs: UInt64? = nil,
+        pullOnly: Bool = false
+    ) async throws -> WorkspaceWatchReport {
+        try await Task.detached(priority: .utility) {
+            try self.watchSyncOnce(
+                maxEvents: maxEvents,
+                timeoutSecs: timeoutSecs,
+                pullOnly: pullOnly
+            )
+        }.value
+    }
+
+    private func cachedThumbnailURL(for sha256: String) throws -> URL {
+        guard Self.isValidSha256(sha256) else {
+            throw WorkspaceError.invalidInput("invalid sha256: \(sha256)")
+        }
+        let p1 = String(sha256.prefix(2))
+        let p2 = String(sha256.dropFirst(2).prefix(2))
+        return thumbnailsDirectoryURL
+            .appendingPathComponent(p1, isDirectory: true)
+            .appendingPathComponent(p2, isDirectory: true)
+            .appendingPathComponent(sha256, isDirectory: false)
+    }
+
+    private static func isValidSha256(_ value: String) -> Bool {
+        guard value.count == 64 else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (0x30...0x39).contains(scalar.value) || (0x61...0x66).contains(scalar.value)
+        }
     }
 
     public static func listCommands() -> [WorkspaceCommand] {

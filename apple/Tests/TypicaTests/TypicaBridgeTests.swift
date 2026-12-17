@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import TypicaCore
@@ -244,5 +245,120 @@ final class TypicaBridgeTests: XCTestCase {
         XCTAssertTrue(presets.contains(where: { $0.id == "light" }))
         XCTAssertTrue(presets.contains(where: { $0.id == "dark" }))
         XCTAssertEqual(try TypicaWorkspaceBridge.resolveTheme(id: "high-contrast").id, "high-contrast")
+    }
+
+    func testFfiBlobUploadFetchAndThumbnailUploadFetchAndCacheRoundTrip() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_ffi_test")
+        defer { server.stop() }
+
+        let dir1 = tempRoot.appendingPathComponent("ws1", isDirectory: true)
+        let dir2 = tempRoot.appendingPathComponent("ws2", isDirectory: true)
+        let bridge1 = try TypicaWorkspaceBridge(
+            databaseURL: dir1.appendingPathComponent("w1.db"),
+            blobsDirectoryURL: dir1.appendingPathComponent("blobs")
+        )
+        let bridge2 = try TypicaWorkspaceBridge(
+            databaseURL: dir2.appendingPathComponent("w2.db"),
+            blobsDirectoryURL: dir2.appendingPathComponent("blobs")
+        )
+
+        let syncCfg = WorkspaceSyncConfig(
+            baseUrl: server.baseURL,
+            bearerToken: "pat_ffi_test",
+            deviceId: "apple-test"
+        )
+        try bridge1.configureSync(syncCfg)
+        try bridge2.configureSync(syncCfg)
+
+        let mediaBytes = Data("typica-ffi-media-payload-2026".utf8)
+        let sha = try bridge1.registerLocalBlob(mimeType: "image/jpeg", bytes: mediaBytes, pinned: false)
+        try await bridge1.uploadBlobAsync(sha256: sha)
+        XCTAssertEqual(server.storedBlob(sha256: sha), mediaBytes)
+
+        let thumbBytes = Data([0x52, 0x49, 0x46, 0x46, 0x01, 0x02, 0x03, 0x04])
+        try await bridge1.uploadBlobThumbnailAsync(sha256: sha, bytes: thumbBytes, mimeType: "image/webp")
+        XCTAssertEqual(server.storedThumbnail(sha256: sha), thumbBytes)
+        XCTAssertEqual(try bridge1.getCachedBlobThumbnail(sha256: sha), thumbBytes)
+
+        XCTAssertNil(try bridge2.getCachedBlob(sha256: sha))
+        XCTAssertNil(try bridge2.getCachedBlobThumbnail(sha256: sha))
+
+        let fetchedBlob = try await bridge2.fetchBlobAsync(sha256: sha, pinned: true)
+        XCTAssertEqual(fetchedBlob, mediaBytes)
+        XCTAssertEqual(try bridge2.getCachedBlob(sha256: sha), mediaBytes)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(sha)"), 1)
+
+        let cachedBlobAgain = try await bridge2.fetchBlobAsync(sha256: sha, pinned: true)
+        XCTAssertEqual(cachedBlobAgain, mediaBytes)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(sha)"), 1)
+
+        let fetchedThumb = try await bridge2.fetchBlobThumbnailAsync(sha256: sha)
+        XCTAssertEqual(fetchedThumb, thumbBytes)
+        XCTAssertEqual(try bridge2.getCachedBlobThumbnail(sha256: sha), thumbBytes)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(sha)/thumb"), 1)
+
+        let loadedCached = try await bridge2.loadBlobThumbnailAsync(sha256: sha)
+        XCTAssertEqual(loadedCached?.bytes, thumbBytes)
+        XCTAssertEqual(loadedCached?.fromCache, true)
+        XCTAssertEqual(server.requestCount(method: "GET", path: "/v1/blobs/\(sha)/thumb"), 1)
+
+        let missingSha = SHA256.hash(data: Data("missing-thumb".utf8)).map { String(format: "%02x", $0) }.joined()
+        let missingThumb = try await bridge2.fetchBlobThumbnailAsync(sha256: missingSha)
+        XCTAssertNil(missingThumb)
+    }
+
+    func testFfiWatchSyncOnceReceivesWebSocketEventAndUpdatesStore() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_watch_test")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = await MainActor.run { TypicaWorkspaceStore(bridge: bridge) }
+        try await MainActor.run {
+            try store.bootstrapColdStart()
+            try store.configureSync(
+                WorkspaceSyncConfig(
+                    baseUrl: server.baseURL,
+                    bearerToken: "pat_watch_test",
+                    deviceId: "apple-watch-test"
+                )
+            )
+        }
+
+        let triggerTask = Task.detached {
+            for _ in 0..<100 {
+                if server.wsConnectionCount() >= 1 {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let seq = server.seedItem(
+                id: "watch-synced-item-1",
+                kind: "markdown",
+                mimeType: "text/markdown",
+                title: "Live WebSocket Note",
+                contentInline: "Arrived via watchSyncOnce."
+            )
+            server.broadcastWsItemUpsert(seq: seq, itemId: "watch-synced-item-1")
+        }
+
+        let report = await store.watchSyncOnce(maxEvents: 1, timeoutSecs: 5, pullOnly: false)
+        _ = try await triggerTask.value
+
+        let unwrapped = try XCTUnwrap(report)
+        XCTAssertEqual(unwrapped.eventsReceived, 1)
+        XCTAssertGreaterThanOrEqual(unwrapped.pullsRun, 1)
+        XCTAssertGreaterThanOrEqual(unwrapped.lastSyncedSeq, 1)
+        XCTAssertEqual(unwrapped.stopReason, "max_events")
+
+        let syncedItem = try bridge.getItem(id: "watch-synced-item-1")
+        XCTAssertEqual(syncedItem?.item.title, "Live WebSocket Note")
+        let storeContainsItem = await MainActor.run {
+            store.items.contains(where: { $0.id == "watch-synced-item-1" })
+        }
+        XCTAssertTrue(storeContainsItem)
+
+        let timeoutReport = try await bridge.watchSyncOnceAsync(maxEvents: 5, timeoutSecs: 1, pullOnly: true)
+        XCTAssertEqual(timeoutReport.eventsReceived, 0)
+        XCTAssertEqual(timeoutReport.stopReason, "timeout")
     }
 }
