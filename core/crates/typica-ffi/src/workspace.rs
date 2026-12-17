@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,7 @@ use typica_storage::{
 };
 use typica_sync::{
     DeltaPullReport, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncHttpClient,
+    SyncNotification, WatchOptions, WatchStopReason,
 };
 
 use crate::error::FfiError;
@@ -30,7 +31,7 @@ use crate::theme::{FfiResolvedTheme, builtin_theme_presets, resolve_theme};
 use crate::types::{
     FfiColdStartSnapshot, FfiFolder, FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter,
     FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiSearchHit, FfiSyncConfig,
-    FfiSyncReport, FfiTag, FfiVaultSetupResult,
+    FfiSyncReport, FfiTag, FfiVaultSetupResult, FfiWatchReport,
 };
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
@@ -84,6 +85,8 @@ struct DecryptedFfiFields {
 #[derive(uniffi::Object)]
 pub struct TypicaWorkspace {
     storage: Arc<Storage>,
+    blobs_dir: PathBuf,
+    blob_max_bytes: u64,
     blob_cache: Mutex<BlobCache>,
     vault_vmk: Mutex<Option<VaultMasterKey>>,
     vault_index: Mutex<Option<VaultSearchIndex>>,
@@ -99,12 +102,14 @@ impl TypicaWorkspace {
         max_bytes: u64,
     ) -> Result<Arc<Self>, FfiError> {
         fs::create_dir_all(&blobs_dir)?;
-        let blob_cache = BlobCache::new(blobs_dir, max_bytes)?;
+        let blob_cache = BlobCache::new(&blobs_dir, max_bytes)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
         Ok(Arc::new(Self {
             storage: Arc::new(storage),
+            blobs_dir,
+            blob_max_bytes: max_bytes,
             blob_cache: Mutex::new(blob_cache),
             vault_vmk: Mutex::new(None),
             vault_index: Mutex::new(None),
@@ -416,10 +421,27 @@ impl TypicaWorkspace {
         let mut cfg = SyncClientConfig::new(cfg_in.base_url.clone());
         cfg.bearer_token = cfg_in.bearer_token.clone();
         let client = SyncHttpClient::new(cfg)?;
-        let engine = SyncEngine::new(client, self.storage.clone(), SyncEngineConfig::default())?;
+        let engine = SyncEngine::new(
+            client,
+            self.storage.clone(),
+            SyncEngineConfig {
+                blobs_dir: Some(self.blobs_dir.clone()),
+                blob_max_bytes: self.blob_max_bytes,
+                ..SyncEngineConfig::default()
+            },
+        )?;
         let vmk = self.vault_vmk.lock().expect("vmk lock").clone();
         engine.set_vault_master_key(vmk);
         Ok(engine)
+    }
+
+    fn ensure_valid_sha256(sha256: &str) -> Result<(), FfiError> {
+        if !BlobMeta::is_valid_sha256(sha256) {
+            return Err(FfiError::InvalidInput {
+                message: format!("invalid sha256: {sha256}"),
+            });
+        }
+        Ok(())
     }
 
     fn pull_mutated_items_or_tags(rep: &DeltaPullReport) -> bool {
@@ -832,13 +854,14 @@ impl TypicaWorkspace {
             let guard = self.blob_cache.lock().expect("blob cache lock");
             let _ = guard.put(&self.storage, Some(&sha), &bytes, pinned, ts)?;
         }
+        let existing_meta = self.storage.get_blob_meta(&sha)?;
         self.storage.upsert_blob_meta(&BlobMeta {
             sha256: sha.clone(),
             r2_key: BlobMeta::r2_key_for_sha256(&sha)?,
             mime_type: resolved_mime,
             byte_size: bytes.len() as u64,
-            is_encrypted: false,
-            thumb_r2_key: None,
+            is_encrypted: existing_meta.as_ref().is_some_and(|m| m.is_encrypted),
+            thumb_r2_key: existing_meta.and_then(|m| m.thumb_r2_key),
             created_at: ts,
         })?;
         Ok(sha)
@@ -1551,6 +1574,205 @@ impl TypicaWorkspace {
                 .saturating_sub(rep.push.applied_count) as u64,
             last_synced_seq: self.storage.last_synced_seq()?,
             outbox_pending: self.storage.count_outbox_pending()? as u64,
+        })
+    }
+
+    pub fn upload_blob(&self, sha256: String) -> Result<(), FfiError> {
+        Self::ensure_valid_sha256(&sha256)?;
+        let engine = self.build_sync_engine()?;
+        let bytes = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            guard.get(&self.storage, &sha256, now_ms())?
+        }
+        .ok_or_else(|| FfiError::NotFound {
+            message: format!("blob not found in local cache: {sha256}"),
+        })?;
+        let meta = self.storage.get_blob_meta(&sha256)?;
+        let mime_type = meta
+            .as_ref()
+            .map_or("application/octet-stream", |m| m.mime_type.as_str());
+        let is_encrypted = meta.as_ref().is_some_and(|m| m.is_encrypted);
+        let thumb_r2_key = meta.as_ref().and_then(|m| m.thumb_r2_key.as_deref());
+        let _ = self.runtime.block_on(engine.upload_blob(
+            &bytes,
+            mime_type,
+            is_encrypted,
+            thumb_r2_key,
+        ))?;
+        Ok(())
+    }
+
+    pub fn fetch_blob(&self, sha256: String, pinned: bool) -> Result<Vec<u8>, FfiError> {
+        Self::ensure_valid_sha256(&sha256)?;
+        let ts = now_ms();
+        {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            if let Some(cached) = guard.get(&self.storage, &sha256, ts)? {
+                if pinned {
+                    let _ = guard.pin(&self.storage, &sha256, true)?;
+                }
+                if self.storage.get_blob_meta(&sha256)?.is_none() {
+                    self.storage.upsert_blob_meta(&BlobMeta {
+                        sha256: sha256.clone(),
+                        r2_key: BlobMeta::r2_key_for_sha256(&sha256)?,
+                        mime_type: "application/octet-stream".to_string(),
+                        byte_size: cached.len() as u64,
+                        is_encrypted: false,
+                        thumb_r2_key: None,
+                        created_at: ts,
+                    })?;
+                }
+                return Ok(cached);
+            }
+        }
+
+        let engine = self.build_sync_engine()?;
+        let downloaded = self
+            .runtime
+            .block_on(engine.client().download_blob(&sha256))?;
+        if (downloaded.bytes.len() as u64) <= self.blob_max_bytes {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            let _ = guard.put(&self.storage, Some(&sha256), &downloaded.bytes, pinned, ts)?;
+        }
+        let existing_meta = self.storage.get_blob_meta(&sha256)?;
+        self.storage.upsert_blob_meta(&BlobMeta {
+            sha256: sha256.clone(),
+            r2_key: existing_meta
+                .as_ref()
+                .map(|m| m.r2_key.clone())
+                .unwrap_or(BlobMeta::r2_key_for_sha256(&sha256)?),
+            mime_type: downloaded.content_type,
+            byte_size: downloaded.bytes.len() as u64,
+            is_encrypted: existing_meta.as_ref().is_some_and(|m| m.is_encrypted),
+            thumb_r2_key: existing_meta.and_then(|m| m.thumb_r2_key),
+            created_at: ts,
+        })?;
+        Ok(downloaded.bytes)
+    }
+
+    pub fn upload_blob_thumbnail(
+        &self,
+        sha256: String,
+        bytes: Vec<u8>,
+        mime_type: String,
+    ) -> Result<(), FfiError> {
+        Self::ensure_valid_sha256(&sha256)?;
+        if bytes.is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "thumbnail payload must not be empty".to_string(),
+            });
+        }
+        let engine = self.build_sync_engine()?;
+        let uploaded = self.runtime.block_on(
+            engine
+                .client()
+                .upload_blob_thumbnail(&sha256, &bytes, &mime_type),
+        )?;
+        if let Some(mut meta) = self.storage.get_blob_meta(&sha256)? {
+            meta.thumb_r2_key = Some(uploaded.thumb_r2_key);
+            self.storage.upsert_blob_meta(&meta)?;
+        }
+        Ok(())
+    }
+
+    pub fn fetch_blob_thumbnail(&self, sha256: String) -> Result<Option<Vec<u8>>, FfiError> {
+        Self::ensure_valid_sha256(&sha256)?;
+        let engine = self.build_sync_engine()?;
+        let downloaded = self
+            .runtime
+            .block_on(engine.client().fetch_blob_thumbnail(&sha256))?;
+        Ok(downloaded.map(|d| d.bytes))
+    }
+
+    pub fn watch_sync_once(
+        &self,
+        max_events: Option<u64>,
+        timeout_secs: Option<u64>,
+        pull_only: bool,
+    ) -> Result<FfiWatchReport, FfiError> {
+        let engine = Arc::new(self.build_sync_engine()?);
+        let initial_seq = self.storage.last_synced_seq()?;
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let timeout = match (max_events, timeout_secs) {
+            (_, Some(secs)) => Some(Duration::from_secs(secs)),
+            (None, None) => Some(Duration::from_secs(30)),
+            (Some(_), None) => None,
+        };
+        let options = WatchOptions {
+            pull_only,
+            max_events: max_events.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+            timeout,
+        };
+        let mut pushes_run: u64 = 0;
+        let mut last_refreshed_seq = initial_seq;
+        let mut needs_refresh = false;
+        let mut refresh_err: Option<FfiError> = None;
+
+        let rep = {
+            let mut try_refresh = || {
+                needs_refresh = true;
+                if refresh_err.is_none() {
+                    match self.refresh_vault_index_if_unlocked() {
+                        Ok(()) => {
+                            needs_refresh = false;
+                            if let Ok(seq) = self.storage.last_synced_seq() {
+                                last_refreshed_seq = last_refreshed_seq.max(seq);
+                            }
+                        }
+                        Err(err) => refresh_err = Some(err),
+                    }
+                }
+            };
+            match self
+                .runtime
+                .block_on(
+                    engine.watch_with_callback(options, shutdown_rx, |note| match note {
+                        SyncNotification::DeltaSynced(delta) => {
+                            if Self::pull_mutated_items_or_tags(delta) {
+                                try_refresh();
+                            }
+                        }
+                        SyncNotification::OutboxPushed(push) => {
+                            pushes_run = pushes_run.saturating_add(1);
+                            if push.applied_count > 0 || push.conflict_count > 0 {
+                                try_refresh();
+                            }
+                        }
+                        SyncNotification::Error { .. } => {
+                            try_refresh();
+                        }
+                        _ => {}
+                    }),
+                ) {
+                Ok(rep) => rep,
+                Err(err) => {
+                    let _ = self.refresh_vault_index_if_unlocked();
+                    return Err(err.into());
+                }
+            }
+        };
+
+        if let Some(err) = refresh_err {
+            return Err(err);
+        }
+        if needs_refresh || self.storage.last_synced_seq()? != last_refreshed_seq {
+            self.refresh_vault_index_if_unlocked()?;
+        }
+
+        let stop_reason = match rep.stop_reason {
+            WatchStopReason::MaxEvents => "max_events".to_string(),
+            WatchStopReason::Timeout => "timeout".to_string(),
+            WatchStopReason::Shutdown => "shutdown".to_string(),
+            WatchStopReason::Completed => "completed".to_string(),
+        };
+
+        Ok(FfiWatchReport {
+            events_received: rep.events_received as u64,
+            pulls_run: rep.deltas_pulled as u64,
+            pushes_run,
+            reconnects: u64::from(rep.reconnect_count),
+            last_synced_seq: self.storage.last_synced_seq()?,
+            stop_reason,
         })
     }
 

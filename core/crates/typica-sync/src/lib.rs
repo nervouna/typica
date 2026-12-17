@@ -31,8 +31,8 @@ pub use types::{
     MultipartCreateResponse, MultipartPartResponse, MultipartPresignInfo, OutboxPushReport,
     PresignBlobRequest, PresignBlobResponse, PushConflictDetail, PushMutationOutcome,
     PushMutationResult, PushMutationStatus, PushOutcomeKind, SyncCycleReport, SyncNotification,
-    SyncWsEvent, SyncWsMessage, SyncWsPong, UploadBlobResponse, UploadBlobResult, WatchOptions,
-    WatchReport, WatchStopReason,
+    SyncWsEvent, SyncWsMessage, SyncWsPong, UploadBlobResponse, UploadBlobResult,
+    UploadThumbnailResponse, WatchOptions, WatchReport, WatchStopReason,
 };
 pub use ws::connect_sync_ws;
 

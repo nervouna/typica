@@ -264,20 +264,7 @@ impl SyncEngine {
                                 report.entries_applied += delta.entries_applied;
                             }
                             SyncNotification::OutboxPushed(push) => {
-                                report.pushed_acked += push.applied_count;
-                                report.pushed_rejected += push
-                                    .mutations_processed
-                                    .saturating_sub(push.applied_count);
-                                report.pushed_conflicts += push.conflict_count;
-                                for outcome in &push.outcomes {
-                                    if let PushOutcomeKind::Conflict {
-                                        conflict_item_id: Some(cid),
-                                        ..
-                                    } = &outcome.kind
-                                    {
-                                        report.conflict_item_ids.push(cid.clone());
-                                    }
-                                }
+                                record_outbox_push(&mut report, push);
                             }
                             SyncNotification::Reconnecting { .. } => {
                                 report.reconnect_count = report.reconnect_count.saturating_add(1);
@@ -314,12 +301,48 @@ impl SyncEngine {
         }
 
         handle.shutdown().await;
+        while let Ok(note) = rx.try_recv() {
+            match &note {
+                SyncNotification::DeltaSynced(delta) => {
+                    on_notification(&note);
+                    report.deltas_pulled += 1;
+                    report.entries_applied += delta.entries_applied;
+                }
+                SyncNotification::OutboxPushed(push) => {
+                    on_notification(&note);
+                    record_outbox_push(&mut report, push);
+                }
+                SyncNotification::Reconnecting { .. } => {
+                    on_notification(&note);
+                    report.reconnect_count = report.reconnect_count.saturating_add(1);
+                }
+                SyncNotification::Error { .. } => {
+                    on_notification(&note);
+                }
+                _ => {}
+            }
+        }
         report.final_seq = self.storage.last_synced_seq()?;
         Ok(report)
     }
 
     fn emit(&self, notification: SyncNotification) {
         let _ = self.notifier.send(notification);
+    }
+}
+
+fn record_outbox_push(report: &mut WatchReport, push: &OutboxPushReport) {
+    report.pushed_acked += push.applied_count;
+    report.pushed_rejected += push.mutations_processed.saturating_sub(push.applied_count);
+    report.pushed_conflicts += push.conflict_count;
+    for outcome in &push.outcomes {
+        if let PushOutcomeKind::Conflict {
+            conflict_item_id: Some(cid),
+            ..
+        } = &outcome.kind
+        {
+            report.conflict_item_ids.push(cid.clone());
+        }
     }
 }
 

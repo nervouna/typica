@@ -27,6 +27,6 @@ pub use types::{
     FfiColdStartSnapshot, FfiEncryptionMode, FfiFolder, FfiItem, FfiItemCreate, FfiItemDetail,
     FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiLinkType,
     FfiLinkedItemSummary, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
-    FfiVaultSetupResult,
+    FfiVaultSetupResult, FfiWatchReport,
 };
 pub use workspace::TypicaWorkspace;

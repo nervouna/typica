@@ -5,7 +5,7 @@ use crate::types::{
     MultipartAbortResponse, MultipartCompletePart, MultipartCompleteRequest,
     MultipartCompleteResponse, MultipartCreateRequest, MultipartCreateResponse,
     MultipartPartResponse, PresignBlobRequest, PresignBlobResponse, UploadBlobResponse,
-    UploadBlobResult,
+    UploadBlobResult, UploadThumbnailResponse,
 };
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE, RETRY_AFTER};
@@ -528,24 +528,72 @@ impl SyncHttpClient {
         Ok(())
     }
 
+    pub async fn upload_blob_thumbnail(
+        &self,
+        sha256: &str,
+        bytes: &[u8],
+        mime_type: &str,
+    ) -> Result<UploadThumbnailResponse, SyncError> {
+        validate_sha256(sha256)?;
+        if bytes.is_empty() {
+            return Err(SyncError::InvalidResponse(
+                "thumbnail payload must not be empty".to_owned(),
+            ));
+        }
+        let resolved_mime = {
+            let trimmed = mime_type.trim();
+            if trimmed.is_empty() {
+                "image/webp"
+            } else {
+                trimmed
+            }
+        };
+        let url = self.endpoint_url(&format!("v1/blobs/thumb/{sha256}"))?;
+        let resp = self
+            .request_builder(Method::PUT, url, true)
+            .header(CONTENT_TYPE, resolved_mime)
+            .body(bytes.to_vec())
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        let parsed = ok_resp.json::<UploadThumbnailResponse>().await?;
+        if parsed.sha256 != sha256 {
+            return Err(SyncError::Sha256Mismatch {
+                expected: sha256.to_owned(),
+                actual: parsed.sha256,
+            });
+        }
+        if parsed.thumb_r2_key.trim().is_empty() {
+            return Err(SyncError::InvalidResponse(
+                "upload thumbnail response missing thumb_r2_key".to_owned(),
+            ));
+        }
+        Ok(parsed)
+    }
+
+    pub async fn fetch_blob_thumbnail(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<DownloadedBlob>, SyncError> {
+        validate_sha256(sha256)?;
+        let url = self.endpoint_url(&format!("v1/blobs/{sha256}/thumb"))?;
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let ok_resp = ensure_success(resp).await?;
+        let downloaded = parse_downloaded_blob(sha256, ok_resp, "image/webp").await?;
+        Ok(Some(downloaded))
+    }
+
     pub async fn download_blob(&self, sha256: &str) -> Result<DownloadedBlob, SyncError> {
         validate_sha256(sha256)?;
         let url = self.endpoint_url(&format!("v1/blobs/{sha256}"))?;
         let resp = self.request_builder(Method::GET, url, true).send().await?;
         let ok_resp = ensure_success(resp).await?;
+        let downloaded = parse_downloaded_blob(sha256, ok_resp, "application/octet-stream").await?;
 
-        let headers = ok_resp.headers().clone();
-        let content_type = header_str(&headers, CONTENT_TYPE)
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let etag = header_str(&headers, ETAG).map(ToOwned::to_owned);
-        let accept_ranges = headers
-            .get(reqwest::header::ACCEPT_RANGES)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
-        let bytes = ok_resp.bytes().await?.to_vec();
-
-        let actual = sha256_hex(&bytes);
+        let actual = sha256_hex(&downloaded.bytes);
         if actual != sha256 {
             return Err(SyncError::Sha256Mismatch {
                 expected: sha256.to_owned(),
@@ -553,13 +601,7 @@ impl SyncHttpClient {
             });
         }
 
-        Ok(DownloadedBlob {
-            sha256: sha256.to_owned(),
-            bytes,
-            content_type,
-            etag,
-            accept_ranges,
-        })
+        Ok(downloaded)
     }
 
     pub async fn download_blob_range(
@@ -769,6 +811,30 @@ fn header_str(
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+async fn parse_downloaded_blob(
+    sha256: &str,
+    resp: reqwest::Response,
+    default_content_type: &str,
+) -> Result<DownloadedBlob, SyncError> {
+    let headers = resp.headers().clone();
+    let content_type = header_str(&headers, CONTENT_TYPE)
+        .unwrap_or(default_content_type)
+        .to_owned();
+    let etag = header_str(&headers, ETAG).map(ToOwned::to_owned);
+    let accept_ranges = headers
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+    let bytes = resp.bytes().await?.to_vec();
+    Ok(DownloadedBlob {
+        sha256: sha256.to_owned(),
+        bytes,
+        content_type,
+        etag,
+        accept_ranges,
+    })
 }
 
 fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {

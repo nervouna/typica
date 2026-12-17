@@ -121,6 +121,16 @@ pub struct UploadBlobResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadThumbnailResponse {
+    pub sha256: String,
+    pub thumb_r2_key: String,
+    pub byte_size: u64,
+    pub mime_type: String,
+    #[serde(default)]
+    pub etag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitBlobRequest {
     pub sha256: String,
     pub mime_type: String,
