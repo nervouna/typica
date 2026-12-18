@@ -485,6 +485,76 @@ pub fn enqueue_item_upsert(
     Ok(())
 }
 
+pub fn enqueue_outbox_mutation(
+    storage: &Storage,
+    entity_type: SyncEntityType,
+    entity_id: &str,
+    op: SyncOp,
+    permanent: Option<bool>,
+    data: Option<Value>,
+    ts: i64,
+) -> Result<(), CliError> {
+    let mutation = PushMutation {
+        client_mutation_id: new_uuid()?,
+        entity_type,
+        entity_id: Some(entity_id.to_string()),
+        op,
+        base_revision: None,
+        permanent,
+        data,
+        payload: None,
+    };
+    storage.enqueue_outbox(&mutation, ts)?;
+    Ok(())
+}
+
+pub fn ensure_folder_move_preserves_vault_isolation(
+    storage: &Storage,
+    folder_id: &str,
+    new_parent_id: &str,
+) -> Result<(), CliError> {
+    let trimmed_parent = new_parent_id.trim();
+    if trimmed_parent.is_empty() || trimmed_parent == folder_id {
+        return Ok(());
+    }
+    if !storage.is_vault_folder(Some(trimmed_parent))?
+        || storage.is_vault_folder(Some(folder_id))?
+    {
+        return Ok(());
+    }
+    let all_folders = storage.list_folders(None, true)?;
+    let mut subtree = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = vec![folder_id.to_owned()];
+    while let Some(cur) = queue.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        subtree.push(cur.clone());
+        for f in &all_folders {
+            if f.parent_id.as_deref() == Some(cur.as_str()) {
+                queue.push(f.id.clone());
+            }
+        }
+    }
+    for fid in subtree {
+        let unencrypted = storage.list_items(&ItemFilter {
+            folder_id: Some(fid),
+            encryption_mode: Some(EncryptionMode::None),
+            include_deleted: true,
+            limit: 1,
+            offset: 0,
+            ..Default::default()
+        })?;
+        if !unencrypted.is_empty() {
+            return Err(CliError::InvalidInput(
+                "cannot move folder containing unencrypted items into a vault folder".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn enqueue_item_delete(
     storage: &Storage,
     item_id: &str,

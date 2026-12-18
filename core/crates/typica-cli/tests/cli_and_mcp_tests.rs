@@ -4843,3 +4843,263 @@ fn cli_local_config_and_ai_policy_infer_cached_base_revision() {
     assert_eq!(outbox[3].op, SyncOp::Upsert);
     assert_eq!(outbox[3].base_revision, None);
 }
+
+#[test]
+fn cli_folder_and_tag_organization_subcommands() {
+    let env = TestEnv::new();
+
+    let (ok_f1, f1, err_f1) = env.run_cli(&[
+        "folder",
+        "new",
+        "Work",
+        "--id",
+        "cli-fld-work",
+        "--icon",
+        "briefcase",
+        "--sort-order",
+        "3",
+        "--ai-policy",
+        "enabled",
+    ]);
+    assert!(ok_f1, "folder new failed: {err_f1}");
+    assert_eq!(f1["id"], "cli-fld-work");
+    assert_eq!(f1["name"], "Work");
+    assert_eq!(f1["icon"], "briefcase");
+    assert_eq!(f1["sort_order"], 3);
+    assert_eq!(f1["is_vault"], false);
+    assert_eq!(f1["ai_index_policy"], "enabled");
+
+    let (ok_f2, f2, err_f2) = env.run_cli(&[
+        "folder",
+        "new",
+        "Projects",
+        "--id",
+        "cli-fld-proj",
+        "--parent",
+        "cli-fld-work",
+    ]);
+    assert!(ok_f2, "folder new child failed: {err_f2}");
+    assert_eq!(f2["parent_id"], "cli-fld-work");
+
+    let (ok_fv, fv, err_fv) =
+        env.run_cli(&["folder", "new", "Vault", "--id", "cli-fld-vault", "--vault"]);
+    assert!(ok_fv, "folder new vault failed: {err_fv}");
+    assert_eq!(fv["is_vault"], true);
+
+    let (ok_ls_all, ls_all, err_ls_all) = env.run_cli(&["folder", "ls"]);
+    assert!(ok_ls_all, "folder ls failed: {err_ls_all}");
+    assert_eq!(ls_all["count"], 3);
+    assert_eq!(ls_all["folders"].as_array().map(Vec::len), Some(3));
+
+    let (ok_ls_parity, ls_parity, err_ls_parity) = env.run_cli(&["ls", "folders"]);
+    assert!(ok_ls_parity, "ls folders failed: {err_ls_parity}");
+    assert_eq!(ls_all, ls_parity);
+
+    let (ok_ls_child, ls_child, err_ls_child) =
+        env.run_cli(&["folder", "ls", "--parent", "cli-fld-work"]);
+    assert!(ok_ls_child, "folder ls --parent failed: {err_ls_child}");
+    assert_eq!(ls_child["count"], 1);
+    assert_eq!(ls_child["folders"][0]["id"], "cli-fld-proj");
+
+    let (ok_upd, upd, err_upd) = env.run_cli(&[
+        "folder",
+        "update",
+        "cli-fld-proj",
+        "--name",
+        "Active Projects",
+        "--clear-parent",
+        "--icon",
+        "star",
+        "--sort-order",
+        "10",
+        "--ai-policy",
+        "disabled",
+    ]);
+    assert!(ok_upd, "folder update failed: {err_upd}");
+    assert_eq!(upd["name"], "Active Projects");
+    assert_eq!(upd["parent_id"], Value::Null);
+    assert_eq!(upd["icon"], "star");
+    assert_eq!(upd["sort_order"], 10);
+    assert_eq!(upd["ai_index_policy"], "disabled");
+
+    let (ok_clr_icon, clr_icon, err_clr_icon) =
+        env.run_cli(&["folder", "update", "cli-fld-proj", "--clear-icon"]);
+    assert!(
+        ok_clr_icon,
+        "folder update --clear-icon failed: {err_clr_icon}"
+    );
+    assert_eq!(clr_icon["icon"], Value::Null);
+
+    let (ok_move_back, _, err_move_back) = env.run_cli(&[
+        "folder",
+        "update",
+        "cli-fld-proj",
+        "--parent",
+        "cli-fld-work",
+    ]);
+    assert!(ok_move_back, "folder move back failed: {err_move_back}");
+
+    let (ok_cycle, _, err_cycle) = env.run_cli(&[
+        "folder",
+        "update",
+        "cli-fld-work",
+        "--parent",
+        "cli-fld-proj",
+    ]);
+    assert!(!ok_cycle, "folder cycle update must fail");
+    assert!(
+        err_cycle.to_ascii_lowercase().contains("cycle"),
+        "expected cycle error, got: {err_cycle}"
+    );
+
+    let (ok_plain, _, err_plain) = env.run_cli(&[
+        "new",
+        "Plain in folder",
+        "--id",
+        "cli-plain-in-proj",
+        "--folder",
+        "cli-fld-proj",
+        "--content",
+        "plain text",
+    ]);
+    assert!(ok_plain, "new plain item failed: {err_plain}");
+
+    let (ok_vault_move, _, err_vault_move) = env.run_cli(&[
+        "folder",
+        "update",
+        "cli-fld-work",
+        "--parent",
+        "cli-fld-vault",
+    ]);
+    assert!(
+        !ok_vault_move,
+        "moving folder with unencrypted item into vault folder must fail"
+    );
+    assert!(
+        err_vault_move.to_ascii_lowercase().contains("vault"),
+        "expected vault error, got: {err_vault_move}"
+    );
+
+    let (ok_conflict, _, _) = env.run_cli(&[
+        "folder",
+        "update",
+        "cli-fld-proj",
+        "--parent",
+        "cli-fld-work",
+        "--clear-parent",
+    ]);
+    assert!(!ok_conflict, "--parent and --clear-parent must conflict");
+
+    let (ok_rm_soft, rm_soft, err_rm_soft) = env.run_cli(&["folder", "rm", "cli-fld-proj"]);
+    assert!(ok_rm_soft, "folder rm soft failed: {err_rm_soft}");
+    assert_eq!(rm_soft["ok"], true);
+    assert_eq!(rm_soft["id"], "cli-fld-proj");
+    assert_eq!(rm_soft["permanent"], false);
+
+    let (ok_ls_active, ls_active, _) = env.run_cli(&["folder", "ls"]);
+    assert_eq!(ls_active["count"], 2);
+    assert!(ok_ls_active);
+
+    let (ok_ls_inc, ls_inc, _) = env.run_cli(&["folder", "ls", "--include-deleted"]);
+    assert!(ok_ls_inc);
+    assert_eq!(ls_inc["count"], 3);
+
+    let (ok_rm_perm, rm_perm, err_rm_perm) =
+        env.run_cli(&["folder", "rm", "cli-fld-proj", "--permanent"]);
+    assert!(ok_rm_perm, "folder rm perm failed: {err_rm_perm}");
+    assert_eq!(rm_perm["ok"], true);
+    assert_eq!(rm_perm["permanent"], true);
+
+    let (ok_ls_after_perm, ls_after_perm, _) = env.run_cli(&["folder", "ls", "--include-deleted"]);
+    assert!(ok_ls_after_perm);
+    assert_eq!(ls_after_perm["count"], 2);
+
+    let (ok_t1, t1, err_t1) = env.run_cli(&[
+        "tag",
+        "new",
+        "research/ml",
+        "--id",
+        "cli-tag-1",
+        "--color",
+        "#336699",
+    ]);
+    assert!(ok_t1, "tag new failed: {err_t1}");
+    assert_eq!(t1["id"], "cli-tag-1");
+    assert_eq!(t1["name"], "research/ml");
+    assert_eq!(t1["color"], "#336699");
+
+    let (ok_t2, t2, err_t2) = env.run_cli(&["tag", "new", "ops", "--id", "cli-tag-2"]);
+    assert!(ok_t2, "tag new 2 failed: {err_t2}");
+    assert_eq!(t2["id"], "cli-tag-2");
+
+    let (ok_tls, tls, err_tls) = env.run_cli(&["tag", "ls"]);
+    assert!(ok_tls, "tag ls failed: {err_tls}");
+    assert_eq!(tls["count"], 2);
+
+    let (ok_tls_parity, tls_parity, _) = env.run_cli(&["ls", "tags"]);
+    assert!(ok_tls_parity);
+    assert_eq!(tls, tls_parity);
+
+    let (ok_tls_q, tls_q, err_tls_q) = env.run_cli(&["tag", "ls", "--query", "research"]);
+    assert!(ok_tls_q, "tag ls --query failed: {err_tls_q}");
+    assert_eq!(tls_q["count"], 1);
+    assert_eq!(tls_q["tags"][0]["id"], "cli-tag-1");
+
+    let (ok_trm_soft, trm_soft, err_trm_soft) = env.run_cli(&["tag", "rm", "cli-tag-1"]);
+    assert!(ok_trm_soft, "tag rm soft failed: {err_trm_soft}");
+    assert_eq!(trm_soft["ok"], true);
+    assert_eq!(trm_soft["id"], "cli-tag-1");
+    assert_eq!(trm_soft["permanent"], false);
+
+    let (ok_tls_after_soft, tls_after_soft, _) = env.run_cli(&["tag", "ls"]);
+    assert!(ok_tls_after_soft);
+    assert_eq!(tls_after_soft["count"], 1);
+
+    let (ok_tls_inc, tls_inc, _) = env.run_cli(&["tag", "ls", "--include-deleted"]);
+    assert!(ok_tls_inc);
+    assert_eq!(tls_inc["count"], 2);
+
+    let (ok_trm_perm, trm_perm, err_trm_perm) =
+        env.run_cli(&["tag", "rm", "cli-tag-2", "--permanent"]);
+    assert!(ok_trm_perm, "tag rm perm failed: {err_trm_perm}");
+    assert_eq!(trm_perm["ok"], true);
+    assert_eq!(trm_perm["permanent"], true);
+
+    let (ok_tls_final, tls_final, _) = env.run_cli(&["tag", "ls", "--include-deleted"]);
+    assert!(ok_tls_final);
+    assert_eq!(tls_final["count"], 1);
+
+    let storage = Storage::open(env.db_path()).expect("open storage");
+    let outbox = storage.peek_outbox(50, i64::MAX).expect("peek outbox");
+    assert!(
+        outbox
+            .iter()
+            .any(|m| m.entity_type == typica_model::SyncEntityType::Folder
+                && m.entity_id.as_deref() == Some("cli-fld-proj")
+                && m.op == SyncOp::Upsert)
+    );
+    assert!(
+        outbox
+            .iter()
+            .any(|m| m.entity_type == typica_model::SyncEntityType::Folder
+                && m.entity_id.as_deref() == Some("cli-fld-proj")
+                && m.op == SyncOp::Delete
+                && m.permanent)
+    );
+    assert!(
+        outbox
+            .iter()
+            .any(|m| m.entity_type == typica_model::SyncEntityType::Tag
+                && m.entity_id.as_deref() == Some("cli-tag-1")
+                && m.op == SyncOp::Delete
+                && !m.permanent)
+    );
+    assert!(
+        outbox
+            .iter()
+            .any(|m| m.entity_type == typica_model::SyncEntityType::Tag
+                && m.entity_id.as_deref() == Some("cli-tag-2")
+                && m.op == SyncOp::Delete
+                && m.permanent)
+    );
+}

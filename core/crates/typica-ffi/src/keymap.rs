@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use typica_keymap::{
     CommandInvocation, CommandRegistry, CommandTarget, ImeSignal, KeyCode, KeyEvent, KeyResolution,
-    KeymapEngine, KeymapMode, Modifiers, TextObjectKind, TextObjectScope, VimMode, VimMotion,
-    VimOperator, VimTextObject,
+    KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, TextObjectKind, TextObjectScope, VimMode,
+    VimMotion, VimOperator, VimTextObject,
 };
 
 use crate::error::FfiError;
@@ -432,4 +432,11 @@ pub fn list_keymap_commands() -> Vec<FfiCommandDescriptor> {
             category: format!("{:?}", d.category).to_ascii_lowercase(),
         })
         .collect()
+}
+
+#[uniffi::export]
+pub fn validate_keymap_overrides_json(json: String) -> Result<(), FfiError> {
+    let overrides = KeymapOverrides::from_json_str(&json)?;
+    overrides.validate()?;
+    Ok(())
 }

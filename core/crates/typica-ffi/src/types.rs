@@ -1,6 +1,6 @@
 use std::str::FromStr;
 use typica_model::{
-    AiIndexStatus, ConfigEntry, EncryptionMode, Folder, Item, ItemDetail, ItemKind,
+    AiIndexPolicy, AiIndexStatus, ConfigEntry, EncryptionMode, Folder, Item, ItemDetail, ItemKind,
     ItemLinkNeighbor, ItemRevision, LinkType, LinkedItemSummary, Tag, TagSummary,
 };
 use typica_storage::{GraphEdge, GraphNode, GraphSnapshot, LocalSearchHit};
@@ -253,6 +253,34 @@ impl From<ItemRevision> for FfiItemRevision {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Enum)]
+pub enum FfiFolderAiPolicy {
+    #[default]
+    Inherit,
+    Enabled,
+    Disabled,
+}
+
+impl From<AiIndexPolicy> for FfiFolderAiPolicy {
+    fn from(policy: AiIndexPolicy) -> Self {
+        match policy {
+            AiIndexPolicy::Inherit => Self::Inherit,
+            AiIndexPolicy::Enabled => Self::Enabled,
+            AiIndexPolicy::Disabled => Self::Disabled,
+        }
+    }
+}
+
+impl From<FfiFolderAiPolicy> for AiIndexPolicy {
+    fn from(policy: FfiFolderAiPolicy) -> Self {
+        match policy {
+            FfiFolderAiPolicy::Inherit => Self::Inherit,
+            FfiFolderAiPolicy::Enabled => Self::Enabled,
+            FfiFolderAiPolicy::Disabled => Self::Disabled,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiFolder {
     pub id: String,
@@ -261,6 +289,7 @@ pub struct FfiFolder {
     pub icon: Option<String>,
     pub sort_order: i64,
     pub is_vault: bool,
+    pub ai_index_policy: FfiFolderAiPolicy,
     pub created_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
@@ -275,11 +304,23 @@ impl From<Folder> for FfiFolder {
             icon: f.icon,
             sort_order: f.sort_order,
             is_vault: f.is_vault,
+            ai_index_policy: f.ai_index_policy.into(),
             created_at: f.created_at,
             updated_at: f.updated_at,
             deleted_at: f.deleted_at,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct FfiFolderPatch {
+    pub name: Option<String>,
+    pub parent_id: Option<String>,
+    pub clear_parent: bool,
+    pub icon: Option<String>,
+    pub clear_icon: bool,
+    pub sort_order: Option<i64>,
+    pub ai_index_policy: Option<FfiFolderAiPolicy>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

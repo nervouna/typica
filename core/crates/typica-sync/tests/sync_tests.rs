@@ -1208,24 +1208,85 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                 }
             }
             SyncEntityType::Folder => {
+                if m.op == SyncOp::Delete {
+                    let permanent = m.permanent.unwrap_or(false);
+                    let seq = state.next_seq();
+                    if permanent {
+                        state.folders.remove(&entity_id);
+                    } else if let Some(existing) = state.folders.get_mut(&entity_id) {
+                        existing.deleted_at = Some(9_999);
+                    }
+                    state.sync_log.push(SyncLogEntry {
+                        seq,
+                        entity_type: SyncEntityType::Folder,
+                        entity_id: entity_id.clone(),
+                        op: SyncOp::Delete,
+                        payload: Some(json!({ "permanent": permanent })),
+                        created_at: 9_999,
+                    });
+                    let res = json!({
+                        "client_mutation_id": m.client_mutation_id,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "folder",
+                        "entity_id": entity_id,
+                        "op": "delete",
+                        "seq": seq,
+                        "permanent": permanent,
+                        "deleted_at": 9_999
+                    });
+                    state
+                        .applied_mutations
+                        .insert(m.client_mutation_id.clone(), res.clone());
+                    results.push(res);
+                    continue;
+                }
+                let existing = state.folders.get(&entity_id).cloned();
                 let name = data
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or("Folder")
-                    .to_owned();
+                    .map(ToOwned::to_owned)
+                    .or_else(|| existing.as_ref().map(|f| f.name.clone()))
+                    .unwrap_or_else(|| "Folder".to_owned());
+                let parent_id = if data.get("parent_id").is_some() {
+                    data.get("parent_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                } else {
+                    existing.as_ref().and_then(|f| f.parent_id.clone())
+                };
+                let icon = if data.get("icon").is_some() {
+                    data.get("icon")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                } else {
+                    existing.as_ref().and_then(|f| f.icon.clone())
+                };
+                let sort_order = data
+                    .get("sort_order")
+                    .and_then(Value::as_i64)
+                    .or_else(|| existing.as_ref().map(|f| f.sort_order))
+                    .unwrap_or(0);
+                let is_vault = data
+                    .get("is_vault")
+                    .and_then(Value::as_bool)
+                    .or_else(|| existing.as_ref().map(|f| f.is_vault))
+                    .unwrap_or(false);
+                let ai_index_policy = data
+                    .get("ai_index_policy")
+                    .and_then(|v| serde_json::from_value::<AiIndexPolicy>(v.clone()).ok())
+                    .or_else(|| existing.as_ref().map(|f| f.ai_index_policy))
+                    .unwrap_or(AiIndexPolicy::Inherit);
                 let folder = Folder {
                     id: entity_id.clone(),
-                    parent_id: data
-                        .get("parent_id")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
+                    parent_id,
                     name,
-                    icon: None,
-                    sort_order: 0,
-                    is_vault: false,
-                    ai_index_policy: AiIndexPolicy::Inherit,
-                    created_at: 1_000,
-                    updated_at: 1_000,
+                    icon,
+                    sort_order,
+                    is_vault,
+                    ai_index_policy,
+                    created_at: existing.as_ref().map_or(1_000, |f| f.created_at),
+                    updated_at: 2_000,
                     deleted_at: None,
                 };
                 let seq = state.next_seq();
@@ -1254,15 +1315,52 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                 results.push(res);
             }
             SyncEntityType::Tag => {
+                if m.op == SyncOp::Delete {
+                    let permanent = m.permanent.unwrap_or(false);
+                    let seq = state.next_seq();
+                    if permanent {
+                        state.tags.remove(&entity_id);
+                    } else if let Some(existing) = state.tags.get_mut(&entity_id) {
+                        existing.deleted_at = Some(9_999);
+                    }
+                    state.sync_log.push(SyncLogEntry {
+                        seq,
+                        entity_type: SyncEntityType::Tag,
+                        entity_id: entity_id.clone(),
+                        op: SyncOp::Delete,
+                        payload: Some(json!({ "permanent": permanent })),
+                        created_at: 9_999,
+                    });
+                    let res = json!({
+                        "client_mutation_id": m.client_mutation_id,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "tag",
+                        "entity_id": entity_id,
+                        "op": "delete",
+                        "seq": seq,
+                        "permanent": permanent,
+                        "deleted_at": 9_999
+                    });
+                    state
+                        .applied_mutations
+                        .insert(m.client_mutation_id.clone(), res.clone());
+                    results.push(res);
+                    continue;
+                }
                 let name = data
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("tag")
                     .to_owned();
+                let color = data
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
                 let tag = Tag {
                     id: entity_id.clone(),
                     name,
-                    color: None,
+                    color,
                     created_at: 1_000,
                     deleted_at: None,
                 };
@@ -7901,6 +7999,183 @@ async fn rotate_vault_with_remote_sync_handles_pre_sync_rekeyed_revisions_and_in
             assert_eq!(storage.count_outbox_pending().unwrap(), 0);
         }
         other => panic!("expected IncompleteVaultRotation, got {other:?}"),
+    }
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn sync_pushes_folder_upsert_and_tag_delete_mutations() {
+    let server = MockServer::start("tok_org_sync").await;
+    let storage = Arc::new(Storage::open_in_memory().unwrap());
+
+    let parent = storage
+        .create_folder(
+            typica_model::FolderCreate {
+                id: Some("fld-parent".to_owned()),
+                parent_id: None,
+                name: "Parent".to_owned(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(false),
+                ai_index_policy: Some(AiIndexPolicy::Inherit),
+            },
+            1_000,
+        )
+        .unwrap();
+    let child = storage
+        .create_folder(
+            typica_model::FolderCreate {
+                id: Some("fld-child".to_owned()),
+                parent_id: Some(Some(parent.id.clone())),
+                name: "Child".to_owned(),
+                icon: Some(Some("folder".to_owned())),
+                sort_order: Some(1),
+                is_vault: Some(false),
+                ai_index_policy: Some(AiIndexPolicy::Inherit),
+            },
+            1_100,
+        )
+        .unwrap();
+    let patched = storage
+        .patch_folder(
+            &child.id,
+            typica_model::FolderPatch {
+                parent_id: Some(None),
+                name: Some("Child Renamed".to_owned()),
+                icon: Some(Some("sparkles".to_owned())),
+                sort_order: Some(9),
+                is_vault: None,
+                ai_index_policy: Some(AiIndexPolicy::Enabled),
+            },
+            1_200,
+        )
+        .unwrap();
+
+    let tag_soft = storage
+        .create_tag(Some("tag-soft"), "soft-tag", Some("#abcdef"), 1_000)
+        .unwrap();
+    let tag_perm = storage
+        .create_tag(Some("tag-perm"), "perm-tag", None, 1_000)
+        .unwrap();
+
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-fld-parent".to_owned(),
+                entity_type: SyncEntityType::Folder,
+                entity_id: Some(parent.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(serde_json::to_value(&parent).unwrap()),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-fld-child-upd".to_owned(),
+                entity_type: SyncEntityType::Folder,
+                entity_id: Some(patched.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(serde_json::to_value(&patched).unwrap()),
+                payload: None,
+            },
+            1_200,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-tag-soft-crt".to_owned(),
+                entity_type: SyncEntityType::Tag,
+                entity_id: Some(tag_soft.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(serde_json::to_value(&tag_soft).unwrap()),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-tag-perm-crt".to_owned(),
+                entity_type: SyncEntityType::Tag,
+                entity_id: Some(tag_perm.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(serde_json::to_value(&tag_perm).unwrap()),
+                payload: None,
+            },
+            1_000,
+        )
+        .unwrap();
+
+    storage.delete_tag(&tag_soft.id, false, 1_300).unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-tag-soft-del".to_owned(),
+                entity_type: SyncEntityType::Tag,
+                entity_id: Some(tag_soft.id.clone()),
+                op: SyncOp::Delete,
+                base_revision: None,
+                permanent: Some(false),
+                data: None,
+                payload: None,
+            },
+            1_300,
+        )
+        .unwrap();
+
+    storage.delete_tag(&tag_perm.id, true, 1_400).unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-tag-perm-del".to_owned(),
+                entity_type: SyncEntityType::Tag,
+                entity_id: Some(tag_perm.id.clone()),
+                op: SyncOp::Delete,
+                base_revision: None,
+                permanent: Some(true),
+                data: None,
+                payload: None,
+            },
+            1_400,
+        )
+        .unwrap();
+
+    let mut cfg = SyncClientConfig::new(server.base_url.clone());
+    cfg.bearer_token = Some("tok_org_sync".to_owned());
+    let client = SyncHttpClient::new(cfg).unwrap();
+    let engine =
+        SyncEngine::new(client, Arc::clone(&storage), SyncEngineConfig::default()).unwrap();
+
+    let rep = engine.push_now().await.unwrap();
+    assert_eq!(rep.applied_count, 6);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    {
+        let s = server.state.lock().unwrap();
+        let srv_child = s.folders.get(&child.id).expect("child folder pushed");
+        assert_eq!(srv_child.name, "Child Renamed");
+        assert_eq!(srv_child.parent_id, None);
+        assert_eq!(srv_child.icon.as_deref(), Some("sparkles"));
+        assert_eq!(srv_child.sort_order, 9);
+        assert_eq!(srv_child.ai_index_policy, AiIndexPolicy::Enabled);
+
+        let srv_soft = s.tags.get(&tag_soft.id).expect("soft-deleted tag exists");
+        assert!(srv_soft.deleted_at.is_some());
+        assert!(!s.tags.contains_key(&tag_perm.id));
     }
 
     server.shutdown();

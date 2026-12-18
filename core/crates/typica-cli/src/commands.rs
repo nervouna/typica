@@ -13,9 +13,9 @@ use typica_crypto::{
     verify_vault_key_check,
 };
 use typica_model::{
-    AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item,
-    ItemCreate, ItemKind, ItemPatch, MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType,
-    SyncOp,
+    AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
+    EncryptionMode, FolderCreate, FolderPatch, Item, ItemCreate, ItemKind, ItemPatch,
+    MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -29,9 +29,10 @@ use typica_sync::{
 use crate::config::{
     CliError, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT,
     SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig, decrypt_item_fields, encrypt_item_fields,
-    enqueue_item_upsert, is_vault_folder, list_all_items, load_config, new_uuid, now_ms,
-    parse_item_kind, parse_recovery_key, resolve_or_create_tag_ids, resolve_paths, save_config,
-    sync_links_for_item, unlock_vault_context_with_credentials, unlock_vmk_with_credentials,
+    enqueue_item_upsert, enqueue_outbox_mutation, ensure_folder_move_preserves_vault_isolation,
+    is_vault_folder, list_all_items, load_config, new_uuid, now_ms, parse_item_kind,
+    parse_recovery_key, resolve_or_create_tag_ids, resolve_paths, save_config, sync_links_for_item,
+    unlock_vault_context_with_credentials, unlock_vmk_with_credentials,
 };
 use crate::mcp::{McpServerConfig, run_stdio};
 use crate::query::{ContentEditSpec, SliceRequest, apply_content_edit, slice_item};
@@ -66,6 +67,8 @@ pub enum Command {
     Get(GetArgs),
     Edit(EditArgs),
     Ls(LsArgs),
+    Folder(FolderArgs),
+    Tag(TagArgs),
     Search(SearchArgs),
     Graph(GraphArgs),
     Ai(AiArgs),
@@ -221,6 +224,104 @@ pub struct LsArgs {
     pub limit: usize,
     #[arg(long, default_value_t = 0)]
     pub offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliAiIndexPolicy {
+    Inherit,
+    Enabled,
+    Disabled,
+}
+
+impl From<CliAiIndexPolicy> for AiIndexPolicy {
+    fn from(policy: CliAiIndexPolicy) -> Self {
+        match policy {
+            CliAiIndexPolicy::Inherit => Self::Inherit,
+            CliAiIndexPolicy::Enabled => Self::Enabled,
+            CliAiIndexPolicy::Disabled => Self::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct FolderArgs {
+    #[command(subcommand)]
+    pub command: FolderCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FolderCommand {
+    Ls {
+        #[arg(long, alias = "folder", alias = "parent-id")]
+        parent: Option<String>,
+        #[arg(long)]
+        include_deleted: bool,
+    },
+    New {
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, alias = "parent-id")]
+        parent: Option<String>,
+        #[arg(long)]
+        icon: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        sort_order: i64,
+        #[arg(long, alias = "is-vault")]
+        vault: bool,
+        #[arg(long, alias = "ai-index-policy", value_enum)]
+        ai_policy: Option<CliAiIndexPolicy>,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, alias = "parent-id")]
+        parent: Option<String>,
+        #[arg(long)]
+        clear_parent: bool,
+        #[arg(long)]
+        icon: Option<String>,
+        #[arg(long)]
+        clear_icon: bool,
+        #[arg(long)]
+        sort_order: Option<i64>,
+        #[arg(long, alias = "ai-index-policy", value_enum)]
+        ai_policy: Option<CliAiIndexPolicy>,
+    },
+    Rm {
+        id: String,
+        #[arg(long)]
+        permanent: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TagArgs {
+    #[command(subcommand)]
+    pub command: TagCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TagCommand {
+    Ls {
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        #[arg(long)]
+        include_deleted: bool,
+    },
+    New {
+        name: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        color: Option<String>,
+    },
+    Rm {
+        id: String,
+        #[arg(long)]
+        permanent: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -592,6 +693,16 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Command::Ls(args) => {
             let storage = Storage::open(&paths.db_path)?;
             let out = cmd_ls(&storage, args)?;
+            print_output(cli.json, &out)
+        }
+        Command::Folder(args) => {
+            let storage = Storage::open(&paths.db_path)?;
+            let out = cmd_folder(&storage, args)?;
+            print_output(cli.json, &out)
+        }
+        Command::Tag(args) => {
+            let storage = Storage::open(&paths.db_path)?;
+            let out = cmd_tag(&storage, args)?;
             print_output(cli.json, &out)
         }
         Command::Search(args) => {
@@ -1227,6 +1338,188 @@ fn cmd_ls(storage: &Storage, args: LsArgs) -> Result<Value, CliError> {
                 .take(args.limit)
                 .collect();
             Ok(json!({ "total": total, "items": paged }))
+        }
+    }
+}
+
+fn cmd_folder(storage: &Storage, args: FolderArgs) -> Result<Value, CliError> {
+    match args.command {
+        FolderCommand::Ls {
+            parent,
+            include_deleted,
+        } => {
+            let folders = storage.list_folders(parent.as_deref(), include_deleted)?;
+            Ok(json!({ "count": folders.len(), "folders": folders }))
+        }
+        FolderCommand::New {
+            name,
+            id,
+            parent,
+            icon,
+            sort_order,
+            vault,
+            ai_policy,
+        } => {
+            let ts = now_ms();
+            let folder_id = id.unwrap_or(new_uuid()?);
+            let normalized_icon = icon.map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            });
+            let created = storage.create_folder(
+                FolderCreate {
+                    id: Some(folder_id),
+                    parent_id: parent.map(Some),
+                    name,
+                    icon: normalized_icon,
+                    sort_order: Some(sort_order),
+                    is_vault: Some(vault),
+                    ai_index_policy: ai_policy.map(Into::into),
+                },
+                ts,
+            )?;
+            enqueue_outbox_mutation(
+                storage,
+                SyncEntityType::Folder,
+                &created.id,
+                SyncOp::Upsert,
+                None,
+                Some(serde_json::to_value(&created)?),
+                ts,
+            )?;
+            Ok(serde_json::to_value(&created)?)
+        }
+        FolderCommand::Update {
+            id,
+            name,
+            parent,
+            clear_parent,
+            icon,
+            clear_icon,
+            sort_order,
+            ai_policy,
+        } => {
+            if clear_parent && parent.is_some() {
+                return Err(CliError::InvalidInput(
+                    "--parent and --clear-parent cannot be used together".to_string(),
+                ));
+            }
+            if clear_icon && icon.is_some() {
+                return Err(CliError::InvalidInput(
+                    "--icon and --clear-icon cannot be used together".to_string(),
+                ));
+            }
+            if !clear_parent && let Some(ref pid) = parent {
+                ensure_folder_move_preserves_vault_isolation(storage, &id, pid)?;
+            }
+            let parent_id = if clear_parent {
+                Some(None)
+            } else {
+                parent.map(Some)
+            };
+            let normalized_icon = if clear_icon {
+                Some(None)
+            } else {
+                icon.map(|raw| {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                })
+            };
+            let ts = now_ms();
+            let updated = storage.patch_folder(
+                &id,
+                FolderPatch {
+                    parent_id,
+                    name,
+                    icon: normalized_icon,
+                    sort_order,
+                    is_vault: None,
+                    ai_index_policy: ai_policy.map(Into::into),
+                },
+                ts,
+            )?;
+            enqueue_outbox_mutation(
+                storage,
+                SyncEntityType::Folder,
+                &updated.id,
+                SyncOp::Upsert,
+                None,
+                Some(serde_json::to_value(&updated)?),
+                ts,
+            )?;
+            Ok(serde_json::to_value(&updated)?)
+        }
+        FolderCommand::Rm { id, permanent } => {
+            let ts = now_ms();
+            storage.delete_folder(&id, permanent, ts)?;
+            enqueue_outbox_mutation(
+                storage,
+                SyncEntityType::Folder,
+                &id,
+                SyncOp::Delete,
+                Some(permanent),
+                None,
+                ts,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "permanent": permanent,
+                "deleted_at": ts
+            }))
+        }
+    }
+}
+
+fn cmd_tag(storage: &Storage, args: TagArgs) -> Result<Value, CliError> {
+    match args.command {
+        TagCommand::Ls {
+            query,
+            include_deleted,
+        } => {
+            let tags = storage.list_tags(query.as_deref(), include_deleted)?;
+            Ok(json!({ "count": tags.len(), "tags": tags }))
+        }
+        TagCommand::New { name, id, color } => {
+            let ts = now_ms();
+            let created = storage.create_tag(id.as_deref(), &name, color.as_deref(), ts)?;
+            enqueue_outbox_mutation(
+                storage,
+                SyncEntityType::Tag,
+                &created.id,
+                SyncOp::Upsert,
+                None,
+                Some(serde_json::to_value(&created)?),
+                ts,
+            )?;
+            Ok(serde_json::to_value(&created)?)
+        }
+        TagCommand::Rm { id, permanent } => {
+            let ts = now_ms();
+            storage.delete_tag(&id, permanent, ts)?;
+            enqueue_outbox_mutation(
+                storage,
+                SyncEntityType::Tag,
+                &id,
+                SyncOp::Delete,
+                Some(permanent),
+                None,
+                ts,
+            )?;
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "permanent": permanent,
+                "deleted_at": ts
+            }))
         }
     }
 }
