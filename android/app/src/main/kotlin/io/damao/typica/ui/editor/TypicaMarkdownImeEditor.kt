@@ -952,15 +952,18 @@ fun TypicaMarkdownImeEditor(
     onExecuteCommand: (String) -> Unit,
     modifier: Modifier = Modifier,
     keymapOverridesJson: String? = null,
+    keymapOverridesLocallyApproved: Boolean = false,
 ) {
     val colors = LocalTypicaColors.current
     val keymapBridge = remember {
-        AndroidKeymapBridge(
-            initialMode = keymapMode,
-            initialOverridesJson = runCatching {
-                keymapOverridesJson?.let { AndroidKeymapBridge.normalizeOverridesJson(it) }
-            }.getOrNull(),
-        )
+        AndroidKeymapBridge(initialMode = keymapMode).apply {
+            runCatching {
+                applyRemoteOverridesJson(
+                    AndroidKeymapBridge.normalizeOverridesJson(keymapOverridesJson),
+                    locallyApproved = keymapOverridesLocallyApproved,
+                )
+            }
+        }
     }
     var vimModeBadge by remember { mutableStateOf(keymapBridge.vimMode) }
     var pendingHint by remember { mutableStateOf<String?>(null) }
@@ -974,8 +977,17 @@ fun TypicaMarkdownImeEditor(
     }
 
     val normalizedIncomingOverrides = AndroidKeymapBridge.normalizeOverridesJson(keymapOverridesJson)
-    if (keymapBridge.keymapMode != keymapMode || keymapBridge.overridesJson != normalizedIncomingOverrides) {
-        runCatching { keymapBridge.applyConfig(keymapMode, normalizedIncomingOverrides) }
+    if (keymapBridge.keymapMode != keymapMode ||
+        keymapBridge.overridesJson != normalizedIncomingOverrides ||
+        keymapBridge.overridesAreLocallyApproved != keymapOverridesLocallyApproved
+    ) {
+        runCatching {
+            keymapBridge.applyConfig(
+                keymapMode,
+                normalizedIncomingOverrides,
+                locallyApproved = keymapOverridesLocallyApproved,
+            )
+        }
         vimModeBadge = keymapBridge.vimMode
         pendingHint = keymapBridge.pendingHint
         commandBuffer = keymapBridge.commandBuffer

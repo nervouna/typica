@@ -20,6 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiFolderAiPolicy
 import uniffi.typica_ffi.FfiFolderPatch
@@ -1216,6 +1217,345 @@ class FolderTagTrashAndKeymapSyncTest {
                     assertTrue(studio.state.value.keymapOverridesDraft.contains("Ctrl+Alt+x"))
                 }
             }
+        }
+    }
+
+    @Test
+    fun remoteSensitiveKeymapOverridesRequireLocalApprovalAndPreservePriorOverrides() = runBlocking {
+        val dir = tempFolder.newFolder("keymap-remote-approval")
+        val dbPath = File(dir, "typica.db").absolutePath
+        val blobsDir = File(dir, "blobs").absolutePath
+
+        val bridge = AndroidKeymapBridge()
+        try {
+            KeymapSyncLoopbackServer().use { server ->
+                val localBaselineJson =
+                    "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+b\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Local\",\"url\":\"https://local.example\"}},{\"keys\":\"Ctrl+Alt+s\",\"command\":\"item.save\"}]}"
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                    TypicaWorkspaceState(repo).use { state ->
+                        state.bootstrapColdStart()
+                        state.bindKeymapBridge(bridge)
+                        state.configureSync(server.baseUrl, "pat_remote_keymap_approval", "android-approval-test")
+
+                        val savedLocal = state.saveKeymapOverridesNow(localBaselineJson)
+                        assertNotNull(savedLocal)
+                        assertNull(state.uiState.value.pendingRemoteKeymapOverrides)
+                        assertEquals(savedLocal?.valueJson, state.uiState.value.keymapOverridesJson)
+                        assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                        assertEquals(state.uiState.value.keymapOverridesJson, bridge.overridesJson)
+
+                        val localSaveHit = bridge.processKey(HardwareKeyInput("s", ctrl = true, alt = true), hasActiveComposition = false)
+                        assertTrue(localSaveHit.consumed)
+                        assertEquals(listOf("item.save"), localSaveHit.commands)
+
+                        server.setConfig(
+                            "keymap.overrides",
+                            mapOf(
+                                "version" to 1,
+                                "imeAutoSwitch" to true,
+                                "disabled" to emptyList<Any>(),
+                                "global" to listOf(
+                                    mapOf("keys" to "Ctrl+Alt+d", "command" to "item.delete"),
+                                    mapOf("keys" to "Ctrl+Alt+l", "command" to "app.lock_vault"),
+                                ),
+                                "presets" to emptyMap<String, Any>(),
+                            ),
+                            revision = 5L,
+                            updatedAt = 5_000L,
+                        )
+
+                        state.fetchRemoteKeymapConfigNow()
+                        assertEquals(5uL, state.uiState.value.keymapOverridesEntry?.revision)
+                        assertEquals(5uL, state.uiState.value.pendingRemoteKeymapOverrides?.revision)
+                        assertEquals(
+                            listOf("item.delete", "app.lock_vault"),
+                            state.uiState.value.pendingRemoteKeymapOverrides?.sensitiveCommands,
+                        )
+                        assertEquals(savedLocal?.valueJson, state.uiState.value.keymapOverridesJson)
+                        assertEquals(savedLocal?.valueJson, bridge.overridesJson)
+
+                        val blockedDelete = bridge.processKey(HardwareKeyInput("d", ctrl = true, alt = true), hasActiveComposition = false)
+                        assertFalse(blockedDelete.commands.contains("item.delete"))
+
+                        val localStillWorks = bridge.processKey(HardwareKeyInput("b", ctrl = true, alt = true), hasActiveComposition = false)
+                        assertTrue(localStillWorks.consumed)
+                        val buf = KeymapInvocationDispatcher.dispatch(TextBufferState("", 0), localStillWorks)
+                        assertEquals("[Local](https://local.example)", buf.text)
+                    }
+                }
+
+                TypicaRepository.open(dbPath, blobsDir).use { reopenedRepo ->
+                    TypicaWorkspaceState(reopenedRepo).use { reopenedState ->
+                        reopenedState.bootstrapColdStart()
+                        reopenedState.configureSync(server.baseUrl, "pat_remote_keymap_approval", "android-approval-test")
+                        assertEquals(5uL, reopenedState.uiState.value.pendingRemoteKeymapOverrides?.revision)
+                        assertEquals(
+                            listOf("item.delete", "app.lock_vault"),
+                            reopenedState.uiState.value.pendingRemoteKeymapOverrides?.sensitiveCommands,
+                        )
+                        assertTrue(reopenedState.uiState.value.keymapOverridesJson?.contains("Local") == true)
+
+                        val studio = ThemeStudioController(reopenedState)
+                        assertEquals(5uL, studio.state.value.pendingRemoteKeymapOverrides?.revision)
+                        assertTrue(studio.dismissPendingRemoteKeymapOverrides())
+                        assertNull(reopenedState.uiState.value.pendingRemoteKeymapOverrides)
+                        assertNull(studio.state.value.pendingRemoteKeymapOverrides)
+                        assertTrue(reopenedState.uiState.value.keymapOverridesJson?.contains("Local") == true)
+
+                        reopenedState.fetchRemoteKeymapConfigNow()
+                        assertNull(reopenedState.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(reopenedState.uiState.value.keymapOverridesJson?.contains("Local") == true)
+
+                        server.setConfig(
+                            "keymap.overrides",
+                            mapOf(
+                                "version" to 1,
+                                "imeAutoSwitch" to true,
+                                "disabled" to emptyList<Any>(),
+                                "global" to listOf(
+                                    mapOf("keys" to "Ctrl+Alt+d", "command" to "item.delete"),
+                                ),
+                                "presets" to emptyMap<String, Any>(),
+                            ),
+                            revision = 6L,
+                            updatedAt = 6_000L,
+                        )
+
+                        reopenedState.fetchRemoteKeymapConfigNow()
+                        studio.refreshKeymapFromState()
+                        assertEquals(6uL, reopenedState.uiState.value.pendingRemoteKeymapOverrides?.revision)
+                        assertEquals(listOf("item.delete"), reopenedState.uiState.value.pendingRemoteKeymapOverrides?.sensitiveCommands)
+
+                        reopenedState.bindKeymapBridge(bridge)
+                        assertTrue(reopenedState.uiState.value.keymapOverridesJson?.contains("Local") == true)
+                        assertTrue(studio.approvePendingRemoteKeymapOverrides())
+                        assertNull(reopenedState.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(reopenedState.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                        assertTrue(reopenedState.uiState.value.keymapOverridesJson?.contains("item.delete") == true)
+                        assertEquals(reopenedState.uiState.value.keymapOverridesJson, bridge.overridesJson)
+
+                        val approvedDelete = bridge.processKey(HardwareKeyInput("d", ctrl = true, alt = true), hasActiveComposition = false)
+                        assertTrue(approvedDelete.consumed)
+                        assertEquals(listOf("item.delete"), approvedDelete.commands)
+                    }
+                }
+
+                TypicaRepository.open(dbPath, blobsDir).use { persistedRepo ->
+                    TypicaWorkspaceState(persistedRepo).use { persistedState ->
+                        persistedState.bootstrapColdStart()
+                        persistedState.configureSync(server.baseUrl, "pat_remote_keymap_approval", "android-approval-test")
+                        assertNull(persistedState.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(persistedState.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                        assertTrue(persistedState.uiState.value.keymapOverridesJson?.contains("item.delete") == true)
+
+                        val pusher = Thread {
+                            assertTrue(server.waitForWsClient(5_000L))
+                            val seq = server.seedSyncConfig(
+                                "keymap.overrides",
+                                mapOf(
+                                    "version" to 1,
+                                    "imeAutoSwitch" to true,
+                                    "disabled" to emptyList<Any>(),
+                                    "global" to listOf(
+                                        mapOf("keys" to "Ctrl+Alt+e", "command" to "item.export"),
+                                    ),
+                                    "presets" to emptyMap<String, Any>(),
+                                ),
+                                revision = 7L,
+                                updatedAt = 7_000L,
+                            )
+                            server.broadcastWsConfigUpsert(seq, "keymap.overrides")
+                        }.apply {
+                            isDaemon = true
+                            start()
+                        }
+
+                        val watchReport = persistedState.watchSyncOnce(maxEvents = 1uL, timeoutSecs = 5uL, pullOnly = true)
+                        pusher.join(5_000L)
+                        assertNotNull(watchReport)
+                        assertEquals(1uL, watchReport!!.eventsReceived)
+                        assertEquals(7uL, persistedState.uiState.value.pendingRemoteKeymapOverrides?.revision)
+                        assertEquals(listOf("item.export"), persistedState.uiState.value.pendingRemoteKeymapOverrides?.sensitiveCommands)
+                        assertTrue(persistedState.uiState.value.keymapOverridesJson?.contains("item.delete") == true)
+
+                        val persistedStudio = ThemeStudioController(persistedState)
+                        persistedStudio.updateKeymapOverridesDraft(
+                            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+n\",\"command\":\"item.new\"}]}",
+                        )
+                        assertTrue(persistedStudio.saveKeymapOverrides())
+                        assertNull(persistedState.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(persistedState.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                        assertTrue(persistedState.uiState.value.keymapOverridesJson?.contains("item.new") == true)
+                    }
+                }
+            }
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun offlineLocalSensitiveKeymapSaveBypassesHoldAfterSyncConfiguration() = runBlocking {
+        val dir = tempFolder.newFolder("keymap-offline-local-approval")
+        val dbPath = File(dir, "typica.db").absolutePath
+        val blobsDir = File(dir, "blobs").absolutePath
+
+        val bridge = AndroidKeymapBridge()
+        try {
+            KeymapSyncLoopbackServer().use { server ->
+                val offlineSensitiveJson =
+                    "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+n\",\"command\":\"item.new\"}]}"
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                    TypicaWorkspaceState(repo).use { state ->
+                        state.bootstrapColdStart()
+                        state.bindKeymapBridge(bridge)
+
+                        val savedOffline = state.saveKeymapOverridesNow(offlineSensitiveJson)
+                        assertNotNull(savedOffline)
+                        assertNull(state.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                        assertEquals(savedOffline?.valueJson, state.uiState.value.keymapOverridesJson)
+
+                        state.configureSync(server.baseUrl, "pat_offline_local_approval", "android-offline-test")
+                        assertNull(state.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+
+                        val syncReport = state.triggerSyncBlocking()
+                        assertNotNull(syncReport)
+                        assertNull(state.uiState.value.pendingRemoteKeymapOverrides)
+                        assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                        assertEquals(savedOffline?.valueJson, state.uiState.value.keymapOverridesJson)
+                    }
+                }
+            }
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun mismatchedRemotePutResponsesForKeymapOverridesAreNotLocallyApproved() = runBlocking {
+        val dir = tempFolder.newFolder("keymap-mismatched-put-response")
+        val dbPath = File(dir, "typica.db").absolutePath
+        val blobsDir = File(dir, "blobs").absolutePath
+
+        val bridge = AndroidKeymapBridge()
+        try {
+            val baselineJson =
+                "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+b\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Base\",\"url\":\"https://base.example\"}}]}"
+            val baselineReorderedJson =
+                "{\n  \"global\": [\n    {\n      \"args\": {\"url\": \"https://base.example\", \"text\": \"Base\"},\n      \"command\": \"editor.insert_link\",\n      \"keys\": \"Ctrl+Alt+b\"\n    }\n  ],\n  \"version\": 1\n}"
+            val submittedSafeJson =
+                "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+k\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Safe\",\"url\":\"https://safe.example\"}}]}"
+            val mismatchedSensitiveJson =
+                "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"},{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}]}"
+            val mismatchedExportJson =
+                "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+e\",\"command\":\"item.export\"}]}"
+            val submittedSensitiveJson =
+                "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+n\",\"command\":\"item.new\"}]}"
+            val submittedSensitiveReorderedJson =
+                "{\"global\":[{\"command\":\"item.new\",\"keys\":\"Ctrl+Alt+n\"}],\"version\":1}"
+
+            var nextResponseJson = baselineReorderedJson
+            var nextRevision = 1uL
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                TypicaWorkspaceState(
+                    repository = repo,
+                    remoteConfigPutExecutor = { key, _, _ ->
+                        FfiConfigEntry(
+                            key = key,
+                            valueJson = nextResponseJson,
+                            revision = nextRevision,
+                            updatedAt = nextRevision.toLong() * 1_000L,
+                        )
+                    },
+                ).use { state ->
+                    state.bootstrapColdStart()
+                    state.bindKeymapBridge(bridge)
+                    state.configureSync("https://sync.example.test", "pat_mismatch_put", "android-mismatch-test")
+
+                    val savedBaseline = state.saveKeymapOverridesNow(baselineJson)
+                    assertNotNull(savedBaseline)
+                    assertNull(state.uiState.value.pendingRemoteKeymapOverrides)
+                    assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                    assertEquals(baselineReorderedJson.trim(), state.uiState.value.keymapOverridesJson)
+                    assertEquals(baselineReorderedJson.trim(), bridge.overridesJson)
+
+                    nextResponseJson = mismatchedSensitiveJson
+                    nextRevision = 2uL
+                    val saveResult = state.saveKeymapOverridesNow(submittedSafeJson)
+                    assertNotNull(saveResult)
+                    assertEquals(2uL, state.uiState.value.pendingRemoteKeymapOverrides?.revision)
+                    assertEquals(
+                        listOf("item.delete", "app.lock_vault"),
+                        state.uiState.value.pendingRemoteKeymapOverrides?.sensitiveCommands,
+                    )
+                    assertEquals(baselineReorderedJson.trim(), state.uiState.value.keymapOverridesJson)
+                    assertEquals(baselineReorderedJson.trim(), bridge.overridesJson)
+                    assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                    assertEquals(
+                        "Remote keymap.overrides (rev 2) requires local approval.",
+                        state.uiState.value.keymapConfigStatusMessage,
+                    )
+
+                    val blockedDelete = bridge.processKey(HardwareKeyInput("d", ctrl = true, alt = true), hasActiveComposition = false)
+                    assertFalse(blockedDelete.commands.contains("item.delete"))
+
+                    val baselineStillActive = bridge.processKey(HardwareKeyInput("b", ctrl = true, alt = true), hasActiveComposition = false)
+                    assertTrue(baselineStillActive.consumed)
+                    assertEquals(
+                        "[Base](https://base.example)",
+                        KeymapInvocationDispatcher.dispatch(TextBufferState("", 0), baselineStillActive).text,
+                    )
+
+                    nextResponseJson = mismatchedExportJson
+                    nextRevision = 3uL
+                    val genericPutResult = state.putRemoteConfigNow(
+                        TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY,
+                        submittedSafeJson,
+                    )
+                    assertNotNull(genericPutResult)
+                    assertEquals(3uL, state.uiState.value.pendingRemoteKeymapOverrides?.revision)
+                    assertEquals(
+                        listOf("item.export"),
+                        state.uiState.value.pendingRemoteKeymapOverrides?.sensitiveCommands,
+                    )
+                    assertEquals(baselineReorderedJson.trim(), state.uiState.value.keymapOverridesJson)
+                    assertEquals(baselineReorderedJson.trim(), bridge.overridesJson)
+                    assertEquals(
+                        "Saved 'keymap.overrides' (rev 3); remote keymap.overrides requires local approval.",
+                        state.uiState.value.configStatusMessage,
+                    )
+                    assertEquals(
+                        "Remote keymap.overrides (rev 3) requires local approval.",
+                        state.uiState.value.keymapConfigStatusMessage,
+                    )
+
+                    val blockedExport = bridge.processKey(HardwareKeyInput("e", ctrl = true, alt = true), hasActiveComposition = false)
+                    assertFalse(blockedExport.commands.contains("item.export"))
+
+                    nextResponseJson = submittedSensitiveReorderedJson
+                    nextRevision = 4uL
+                    val matchedGenericPut = state.putRemoteConfigNow(
+                        TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY,
+                        submittedSensitiveJson,
+                    )
+                    assertNotNull(matchedGenericPut)
+                    assertNull(state.uiState.value.pendingRemoteKeymapOverrides)
+                    assertTrue(state.uiState.value.isActiveKeymapOverridesLocallyApproved)
+                    assertEquals(submittedSensitiveReorderedJson, state.uiState.value.keymapOverridesJson)
+                    assertEquals(submittedSensitiveReorderedJson, bridge.overridesJson)
+                    assertEquals("Saved 'keymap.overrides' (rev 4).", state.uiState.value.configStatusMessage)
+
+                    val approvedNew = bridge.processKey(HardwareKeyInput("n", ctrl = true, alt = true), hasActiveComposition = false)
+                    assertTrue(approvedNew.consumed)
+                    assertEquals(listOf("item.new"), approvedNew.commands)
+                }
+            }
+        } finally {
+            bridge.close()
         }
     }
 }

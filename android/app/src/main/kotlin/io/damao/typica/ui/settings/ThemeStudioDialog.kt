@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -54,6 +55,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -110,7 +112,7 @@ fun ThemeStudioDialog(
         controller.syncKeymapModeFromState()
     }
 
-    LaunchedEffect(workspaceUi.keymapOverridesJson) {
+    LaunchedEffect(workspaceUi.keymapOverridesJson, workspaceUi.pendingRemoteKeymapOverrides) {
         controller.refreshKeymapFromState()
     }
 
@@ -843,6 +845,56 @@ private fun KeymapStudioSection(
                 enabled = !ws.isAppLocked && !ws.isLoadingKeymapConfig,
             ) {
                 Text(if (ws.isLoadingKeymapConfig) "Loading..." else "Refresh Remote")
+            }
+        }
+    }
+
+    studioState.pendingRemoteKeymapOverrides?.let { pending ->
+        StudioGroupCard(
+            title = "Pending Remote Keymap Overrides (rev ${pending.revision})",
+            colors = previewColors,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = previewColors.warning,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "This synced keymap update binds sensitive commands and is held until you approve it. Current active overrides remain in effect.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = previewColors.warning,
+                )
+            }
+            if (pending.sensitiveCommands.isNotEmpty()) {
+                Text(
+                    text = "Sensitive commands: ${pending.sensitiveCommands.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = previewColors.fgSecondary,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { controller.dismissPendingRemoteKeymapOverrides() },
+                    enabled = !ws.isAppLocked,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Dismiss")
+                }
+                Button(
+                    onClick = { controller.approvePendingRemoteKeymapOverrides() },
+                    enabled = !ws.isAppLocked,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Approve & Activate")
+                }
             }
         }
     }

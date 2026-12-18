@@ -4,11 +4,15 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -21,11 +25,16 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
@@ -36,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -45,6 +55,9 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -60,6 +73,7 @@ import io.damao.typica.share.ShareFlowException
 import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.AuthSectionTab
 import io.damao.typica.state.CompactRoute
+import io.damao.typica.state.PendingRemoteKeymapOverrides
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.ui.auth.DeviceLockGateScreen
 import io.damao.typica.ui.auth.TypicaAuthDialog
@@ -68,6 +82,7 @@ import io.damao.typica.ui.settings.WorkspaceConfigDialog
 import io.damao.typica.ui.share.PublicShareDialog
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.TypicaAppTheme
+import io.damao.typica.ui.theme.TypicaColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -344,12 +359,25 @@ fun TypicaWorkspaceScreen(
                 }
             },
         ) { paddingValues ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(paddingValues),
             ) {
-                when (state.layoutMode) {
+                state.pendingRemoteKeymapOverrides?.takeIf { !state.isAppLocked }?.let { pending ->
+                    RemoteKeymapApprovalBanner(
+                        pending = pending,
+                        colors = colors,
+                        onApprove = { workspaceState.approvePendingRemoteKeymapOverrides() },
+                        onDismiss = { workspaceState.dismissPendingRemoteKeymapOverrides() },
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    when (state.layoutMode) {
                     AdaptiveLayoutMode.COMPACT -> {
                         when (state.compactRoute) {
                             CompactRoute.FOLDERS -> SidebarPane(
@@ -530,6 +558,7 @@ fun TypicaWorkspaceScreen(
                         }
                     }
                 }
+                }
             }
         }
 
@@ -575,6 +604,60 @@ fun TypicaWorkspaceScreen(
                 onOpenAuth = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                 onDismiss = workspaceState::closeShareSheet,
             )
+        }
+    }
+}
+
+@Composable
+private fun RemoteKeymapApprovalBanner(
+    pending: PendingRemoteKeymapOverrides,
+    colors: TypicaColors,
+    onApprove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        color = colors.warning.copy(alpha = 0.14f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = colors.warning,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = "Remote keymap overrides require approval (rev ${pending.revision})",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.fgPrimary,
+                )
+                if (pending.sensitiveCommands.isNotEmpty()) {
+                    Text(
+                        text = "Sensitive commands: ${pending.sensitiveCommands.joinToString(", ")}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.fgSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            OutlinedButton(onClick = onDismiss) {
+                Text("Dismiss")
+            }
+            Button(onClick = onApprove) {
+                Text("Approve")
+            }
         }
     }
 }

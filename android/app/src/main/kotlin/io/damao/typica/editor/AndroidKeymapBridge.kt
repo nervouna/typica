@@ -121,6 +121,8 @@ class AndroidKeymapBridge(
         private set
     var overridesJson: String? = null
         private set
+    var overridesAreLocallyApproved: Boolean = false
+        private set
     var vimMode: FfiVimMode = engine.vimMode()
         private set
     var pendingHint: String? = null
@@ -151,25 +153,61 @@ class AndroidKeymapBridge(
     fun setOverridesJson(json: String) {
         engine.setOverridesJson(json)
         overridesJson = normalizeOverridesJson(json)
+        overridesAreLocallyApproved = true
+    }
+
+    fun setRemoteOverridesJson(json: String, locallyApproved: Boolean) {
+        engine.setRemoteOverridesJson(json, locallyApproved)
+        overridesJson = normalizeOverridesJson(json)
+        overridesAreLocallyApproved = locallyApproved
     }
 
     fun applyOverridesJson(json: String?) {
         val normalized = normalizeOverridesJson(json)
-        if (normalized == overridesJson) {
-            return
-        }
         if (normalized != null) {
+            if (normalized == overridesJson && overridesAreLocallyApproved) {
+                return
+            }
             engine.setOverridesJson(normalized)
             overridesJson = normalized
+            overridesAreLocallyApproved = true
         } else {
+            if (overridesJson == null) {
+                return
+            }
             engine.setOverridesJson(EMPTY_OVERRIDES_JSON)
             overridesJson = null
+            overridesAreLocallyApproved = false
+        }
+    }
+
+    fun applyRemoteOverridesJson(json: String?, locallyApproved: Boolean) {
+        val normalized = normalizeOverridesJson(json)
+        if (normalized != null) {
+            if (normalized == overridesJson && overridesAreLocallyApproved == locallyApproved) {
+                return
+            }
+            engine.setRemoteOverridesJson(normalized, locallyApproved)
+            overridesJson = normalized
+            overridesAreLocallyApproved = locallyApproved
+        } else {
+            if (overridesJson == null) {
+                return
+            }
+            engine.setRemoteOverridesJson(EMPTY_OVERRIDES_JSON, locallyApproved)
+            overridesJson = null
+            overridesAreLocallyApproved = false
         }
     }
 
     fun applyConfig(mode: FfiKeymapMode, overridesJson: String?) {
         setMode(mode)
         applyOverridesJson(overridesJson)
+    }
+
+    fun applyConfig(mode: FfiKeymapMode, overridesJson: String?, locallyApproved: Boolean) {
+        setMode(mode)
+        applyRemoteOverridesJson(overridesJson, locallyApproved)
     }
 
     companion object {
