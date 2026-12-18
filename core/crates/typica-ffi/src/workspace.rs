@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +14,9 @@ use typica_crypto::{
 };
 use typica_formats::extract_links_from_text;
 use typica_model::{
-    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, Item,
-    ItemCreate, ItemDetail, ItemLink, ItemPatch, PushMutation, SyncEntityType, SyncOp,
+    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate,
+    FolderPatch, Item, ItemCreate, ItemDetail, ItemLink, ItemPatch, PushMutation, SyncEntityType,
+    SyncOp,
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
@@ -31,8 +33,8 @@ use crate::keymap::FfiKeymapMode;
 use crate::theme::{FfiResolvedTheme, builtin_theme_presets, resolve_theme};
 use crate::types::{
     FfiAiGlobalPolicy, FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot,
-    FfiConfigEntry, FfiFolder, FfiGraphSnapshot, FfiItem, FfiItemCreate, FfiItemDetail,
-    FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
+    FfiConfigEntry, FfiFolder, FfiFolderPatch, FfiGraphSnapshot, FfiItem, FfiItemCreate,
+    FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
     FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag,
     FfiVaultRotationResult, FfiVaultSetupResult, FfiWatchReport,
 };
@@ -178,6 +180,77 @@ impl TypicaWorkspace {
 
     fn is_vault_folder(&self, folder_id: Option<&str>) -> Result<bool, FfiError> {
         Ok(self.storage.is_vault_folder(folder_id)?)
+    }
+
+    fn ensure_folder_move_preserves_vault_isolation(
+        &self,
+        folder_id: &str,
+        new_parent_id: &str,
+    ) -> Result<(), FfiError> {
+        let trimmed_parent = new_parent_id.trim();
+        if trimmed_parent.is_empty() || trimmed_parent == folder_id {
+            return Ok(());
+        }
+        if !self.storage.is_vault_folder(Some(trimmed_parent))?
+            || self.storage.is_vault_folder(Some(folder_id))?
+        {
+            return Ok(());
+        }
+        let all_folders = self.storage.list_folders(None, true)?;
+        let mut subtree = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = vec![folder_id.to_owned()];
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            subtree.push(cur.clone());
+            for f in &all_folders {
+                if f.parent_id.as_deref() == Some(cur.as_str()) {
+                    queue.push(f.id.clone());
+                }
+            }
+        }
+        for fid in subtree {
+            let unencrypted = self.storage.list_items(&ItemFilter {
+                folder_id: Some(fid),
+                encryption_mode: Some(EncryptionMode::None),
+                include_deleted: true,
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })?;
+            if !unencrypted.is_empty() {
+                return Err(FfiError::InvalidInput {
+                    message: "cannot move folder containing unencrypted items into a vault folder"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn enqueue_entity_mutation(
+        &self,
+        entity_type: SyncEntityType,
+        entity_id: String,
+        op: SyncOp,
+        permanent: Option<bool>,
+        data: Option<Value>,
+        ts: i64,
+    ) -> Result<(), FfiError> {
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type,
+            entity_id: Some(entity_id),
+            op,
+            base_revision: None,
+            permanent,
+            data,
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        Ok(())
     }
 
     fn ensure_item_not_vault(&self, item_id: &str) -> Result<(), FfiError> {
@@ -798,18 +871,72 @@ impl TypicaWorkspace {
             },
             ts,
         )?;
-        let mutation = PushMutation {
-            client_mutation_id: new_uuid()?,
-            entity_type: SyncEntityType::Folder,
-            entity_id: Some(created.id.clone()),
-            op: SyncOp::Upsert,
-            base_revision: None,
-            permanent: None,
-            data: Some(serde_json::to_value(&created)?),
-            payload: None,
-        };
-        self.storage.enqueue_outbox(&mutation, ts)?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Folder,
+            created.id.clone(),
+            SyncOp::Upsert,
+            None,
+            Some(serde_json::to_value(&created)?),
+            ts,
+        )?;
         Ok(created.into())
+    }
+
+    pub fn update_folder(&self, id: String, patch: FfiFolderPatch) -> Result<FfiFolder, FfiError> {
+        if patch.clear_parent && patch.parent_id.is_some() {
+            return Err(FfiError::InvalidInput {
+                message: "clear_parent and parent_id cannot both be set".to_string(),
+            });
+        }
+        if patch.clear_icon && patch.icon.is_some() {
+            return Err(FfiError::InvalidInput {
+                message: "clear_icon and icon cannot both be set".to_string(),
+            });
+        }
+        if !patch.clear_parent
+            && let Some(ref pid) = patch.parent_id
+        {
+            self.ensure_folder_move_preserves_vault_isolation(&id, pid)?;
+        }
+        let parent_id = if patch.clear_parent {
+            Some(None)
+        } else {
+            patch.parent_id.map(Some)
+        };
+        let icon = if patch.clear_icon {
+            Some(None)
+        } else {
+            patch.icon.map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+        };
+        let ts = now_ms();
+        let updated = self.storage.patch_folder(
+            &id,
+            FolderPatch {
+                parent_id,
+                name: patch.name,
+                icon,
+                sort_order: patch.sort_order,
+                is_vault: None,
+                ai_index_policy: patch.ai_index_policy.map(Into::into),
+            },
+            ts,
+        )?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Folder,
+            updated.id.clone(),
+            SyncOp::Upsert,
+            None,
+            Some(serde_json::to_value(&updated)?),
+            ts,
+        )?;
+        Ok(updated.into())
     }
 
     pub fn list_folders(
@@ -830,17 +957,14 @@ impl TypicaWorkspace {
         let ts = now_ms();
         self.storage.delete_folder(&id, permanent, ts)?;
         if let Some(_folder) = existing {
-            let mutation = PushMutation {
-                client_mutation_id: new_uuid()?,
-                entity_type: SyncEntityType::Folder,
-                entity_id: Some(id),
-                op: SyncOp::Delete,
-                base_revision: None,
-                permanent: Some(permanent),
-                data: None,
-                payload: None,
-            };
-            self.storage.enqueue_outbox(&mutation, ts)?;
+            self.enqueue_entity_mutation(
+                SyncEntityType::Folder,
+                id,
+                SyncOp::Delete,
+                Some(permanent),
+                None,
+                ts,
+            )?;
         }
         Ok(())
     }
@@ -848,17 +972,14 @@ impl TypicaWorkspace {
     pub fn create_tag(&self, name: String, color: Option<String>) -> Result<FfiTag, FfiError> {
         let ts = now_ms();
         let created = self.storage.create_tag(None, &name, color.as_deref(), ts)?;
-        let mutation = PushMutation {
-            client_mutation_id: new_uuid()?,
-            entity_type: SyncEntityType::Tag,
-            entity_id: Some(created.id.clone()),
-            op: SyncOp::Upsert,
-            base_revision: None,
-            permanent: None,
-            data: Some(serde_json::to_value(&created)?),
-            payload: None,
-        };
-        self.storage.enqueue_outbox(&mutation, ts)?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Tag,
+            created.id.clone(),
+            SyncOp::Upsert,
+            None,
+            Some(serde_json::to_value(&created)?),
+            ts,
+        )?;
         Ok(created.into())
     }
 
@@ -873,6 +994,20 @@ impl TypicaWorkspace {
             .into_iter()
             .map(Into::into)
             .collect())
+    }
+
+    pub fn delete_tag(&self, id: String, permanent: bool) -> Result<(), FfiError> {
+        let ts = now_ms();
+        self.storage.delete_tag(&id, permanent, ts)?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Tag,
+            id,
+            SyncOp::Delete,
+            Some(permanent),
+            None,
+            ts,
+        )?;
+        Ok(())
     }
 
     pub fn create_item(

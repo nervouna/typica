@@ -18,6 +18,7 @@ pub use keymap::{
     FfiCommandDescriptor, FfiCommandInvocation, FfiCommandTarget, FfiImeSignal, FfiKeyModifiers,
     FfiKeymapEngine, FfiKeymapMode, FfiKeymapOutput, FfiTextObjectKind, FfiTextObjectScope,
     FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, list_keymap_commands,
+    validate_keymap_overrides_json,
 };
 pub use theme::{
     FfiResolvedTheme, FfiSemanticColors, FfiSyntaxColors, FfiThemeAppearance, FfiThemeTypography,
@@ -25,11 +26,11 @@ pub use theme::{
 };
 pub use types::{
     FfiAiGlobalPolicy, FfiAiIndexStatus, FfiAiIndexStatusResult, FfiAiReindexResult,
-    FfiColdStartSnapshot, FfiConfigEntry, FfiEncryptionMode, FfiFolder, FfiGraphEdge, FfiGraphNode,
-    FfiGraphSnapshot, FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind,
-    FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiLinkType, FfiLinkedItemSummary,
-    FfiRemoteSearchHit, FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig,
-    FfiSyncReport, FfiTag, FfiTagSummary, FfiVaultRotationResult, FfiVaultSetupResult,
-    FfiWatchReport,
+    FfiColdStartSnapshot, FfiConfigEntry, FfiEncryptionMode, FfiFolder, FfiFolderAiPolicy,
+    FfiFolderPatch, FfiGraphEdge, FfiGraphNode, FfiGraphSnapshot, FfiItem, FfiItemCreate,
+    FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
+    FfiLinkType, FfiLinkedItemSummary, FfiRemoteSearchHit, FfiRemoteSearchMode,
+    FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
+    FfiVaultRotationResult, FfiVaultSetupResult, FfiWatchReport,
 };
 pub use workspace::TypicaWorkspace;

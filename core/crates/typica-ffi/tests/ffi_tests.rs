@@ -12,14 +12,15 @@ use tokio::sync::broadcast;
 use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials, unwrap_dek};
 use typica_ffi::{
     FfiAiGlobalPolicy, FfiAiIndexStatus, FfiCommandInvocation, FfiCommandTarget, FfiConfigEntry,
-    FfiEncryptionMode, FfiError, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch,
-    FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiLinkType, FfiMarkdownDocument,
-    FfiRemoteSearchMode, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance,
-    FfiVaultRotationResult, FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject,
-    FfiWatchReport, TypicaWorkspace, apply_json_patch_json, builtin_theme_presets,
-    evaluate_jsonpath_json, extract_links, format_json, list_keymap_commands, query_jsonl_text,
-    query_jsonl_viewport_from_file, query_xml_nodes, resolve_custom_theme_json, resolve_theme,
-    sniff_jsonl_schema_from_file, validate_json,
+    FfiEncryptionMode, FfiError, FfiFolderAiPolicy, FfiFolderPatch, FfiItemCreate, FfiItemFilter,
+    FfiItemKind, FfiItemPatch, FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiLinkType,
+    FfiMarkdownDocument, FfiRemoteSearchMode, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope,
+    FfiThemeAppearance, FfiVaultRotationResult, FfiVimMode, FfiVimMotion, FfiVimOperator,
+    FfiVimTextObject, FfiWatchReport, TypicaWorkspace, apply_json_patch_json,
+    builtin_theme_presets, evaluate_jsonpath_json, extract_links, format_json,
+    list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file, query_xml_nodes,
+    resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file, validate_json,
+    validate_keymap_overrides_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -488,6 +489,11 @@ fn ffi_uniffi_swift_binding_generation_check() {
     assert!(swift_src.contains("func uploadBlobThumbnail("));
     assert!(swift_src.contains("func fetchBlobThumbnail("));
     assert!(swift_src.contains("func watchSyncOnce("));
+    assert!(swift_src.contains("enum FfiFolderAiPolicy"));
+    assert!(swift_src.contains("struct FfiFolderPatch"));
+    assert!(swift_src.contains("func updateFolder("));
+    assert!(swift_src.contains("func deleteTag("));
+    assert!(swift_src.contains("func validateKeymapOverridesJson("));
     assert!(out_dir.path().join("typica_ffiFFI.h").exists());
     assert!(out_dir.path().join("typica_ffiFFI.modulemap").exists());
 
@@ -2815,6 +2821,7 @@ struct FfiMockState {
     seq: u64,
     sync_log: Vec<Value>,
     items: HashMap<String, Value>,
+    folders: HashMap<String, Value>,
     tags: HashMap<String, Value>,
     blobs: HashMap<String, (Vec<u8>, String)>,
     staged_r2: HashMap<String, (Vec<u8>, String)>,
@@ -2836,6 +2843,7 @@ struct FfiMockState {
     revisions: HashMap<String, Vec<Value>>,
     queued_push_responses: VecDeque<FfiMockResponse>,
     last_vault_setup_body: Option<Value>,
+    pushed_mutations: Vec<Value>,
 }
 
 impl FfiMockState {
@@ -2845,6 +2853,7 @@ impl FfiMockState {
             seq: 0,
             sync_log: Vec::new(),
             items: HashMap::new(),
+            folders: HashMap::new(),
             tags: HashMap::new(),
             blobs: HashMap::new(),
             staged_r2: HashMap::new(),
@@ -2866,6 +2875,7 @@ impl FfiMockState {
             revisions: HashMap::new(),
             queued_push_responses: VecDeque::new(),
             last_vault_setup_body: None,
+            pushed_mutations: Vec::new(),
         }
     }
 
@@ -3221,6 +3231,7 @@ fn ffi_mock_dispatch(
                 let eid = m["entity_id"].as_str().unwrap_or("").to_owned();
                 let op = m["op"].as_str().unwrap_or("upsert").to_owned();
                 let data = &m["data"];
+                g.pushed_mutations.push(m.clone());
                 if etype == "item" && op == "upsert" {
                     if let Some(sha) = data["blob_sha256"].as_str()
                         && !g.blobs.contains_key(sha)
@@ -3351,8 +3362,55 @@ fn ffi_mock_dispatch(
                         "revision": next_rev,
                         "item": item
                     }));
+                } else if etype == "folder" && op == "upsert" {
+                    let seq = g.next_seq();
+                    let folder = json!({
+                        "id": eid,
+                        "parent_id": data["parent_id"],
+                        "name": data["name"],
+                        "icon": data["icon"],
+                        "sort_order": data["sort_order"].as_i64().unwrap_or(0),
+                        "is_vault": data["is_vault"].as_bool().unwrap_or(false),
+                        "ai_index_policy": data.get("ai_index_policy").and_then(Value::as_str).unwrap_or("inherit"),
+                        "created_at": data.get("created_at").and_then(Value::as_i64).unwrap_or(1_000),
+                        "updated_at": data.get("updated_at").and_then(Value::as_i64).unwrap_or(1_000),
+                        "deleted_at": data["deleted_at"]
+                    });
+                    g.folders.insert(eid.clone(), folder.clone());
+                    results.push(json!({
+                        "client_mutation_id": cid,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "folder",
+                        "entity_id": eid,
+                        "op": "upsert",
+                        "seq": seq,
+                        "folder": folder
+                    }));
+                } else if etype == "tag" && op == "delete" {
+                    let seq = g.next_seq();
+                    let permanent = m["permanent"].as_bool().unwrap_or(false);
+                    if permanent {
+                        g.tags.remove(&eid);
+                    } else if let Some(existing_tag) = g.tags.get_mut(&eid) {
+                        existing_tag["deleted_at"] = json!(9_999);
+                    }
+                    results.push(json!({
+                        "client_mutation_id": cid,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "tag",
+                        "entity_id": eid,
+                        "op": "delete",
+                        "seq": seq,
+                        "permanent": permanent,
+                        "deleted_at": 9_999
+                    }));
                 } else {
                     let seq = g.next_seq();
+                    if etype == "tag" && op == "upsert" {
+                        g.tags.insert(eid.clone(), data.clone());
+                    }
                     results.push(json!({
                         "client_mutation_id": cid,
                         "status": "applied",
@@ -5825,4 +5883,344 @@ fn ffi_recover_vault_with_remote_sync_returns_partial_result_preserving_recovery
     assert_eq!(detail.item.content_inline.as_deref(), Some("Body"));
 
     server.shutdown();
+}
+
+#[test]
+fn ffi_uniffi_kotlin_binding_generation_check() {
+    let out_dir = TempDir::new().expect("tempdir");
+    let out_utf8 = Utf8PathBuf::from_path_buf(out_dir.path().to_path_buf()).expect("utf8 path");
+    generate(GenerateOptions {
+        languages: vec![TargetLanguage::Kotlin],
+        source: Utf8PathBuf::from("src:typica_ffi"),
+        out_dir: out_utf8,
+        crate_filter: Some("typica_ffi".to_string()),
+        ..Default::default()
+    })
+    .expect("generate kotlin bindings");
+
+    let kt_file = out_dir
+        .path()
+        .join("uniffi")
+        .join("typica_ffi")
+        .join("typica_ffi.kt");
+    let kt_src = std::fs::read_to_string(&kt_file).expect("read generated kotlin");
+    assert!(kt_src.contains("enum class FfiFolderAiPolicy"));
+    assert!(kt_src.contains("data class FfiFolderPatch"));
+    assert!(kt_src.contains("fun `updateFolder`(") || kt_src.contains("fun updateFolder("));
+    assert!(kt_src.contains("fun `deleteTag`(") || kt_src.contains("fun deleteTag("));
+    assert!(
+        kt_src.contains("fun `validateKeymapOverridesJson`(")
+            || kt_src.contains("fun validateKeymapOverridesJson(")
+    );
+}
+
+#[test]
+fn ffi_update_folder_delete_tag_and_sync_push() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("org-ops.db").to_string_lossy().to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let server = FfiMockServer::start("pat_test");
+
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open ws");
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-org".to_string()),
+    })
+    .expect("configure sync");
+
+    let root = ws
+        .create_folder("Projects".to_string(), None, false)
+        .expect("create root");
+    assert_eq!(root.ai_index_policy, FfiFolderAiPolicy::Inherit);
+
+    let child = ws
+        .create_folder("Specs".to_string(), Some(root.id.clone()), false)
+        .expect("create child");
+    let target_parent = ws
+        .create_folder("Archive".to_string(), None, false)
+        .expect("create archive");
+    let vault = ws
+        .create_folder("Vault".to_string(), None, true)
+        .expect("create vault");
+
+    let updated_root = ws
+        .update_folder(
+            root.id.clone(),
+            FfiFolderPatch {
+                name: Some("Engineering".to_string()),
+                parent_id: None,
+                clear_parent: false,
+                icon: Some("folder.badge.gearshape".to_string()),
+                clear_icon: false,
+                sort_order: Some(42),
+                ai_index_policy: Some(FfiFolderAiPolicy::Enabled),
+            },
+        )
+        .expect("update root");
+    assert_eq!(updated_root.name, "Engineering");
+    assert_eq!(updated_root.icon.as_deref(), Some("folder.badge.gearshape"));
+    assert_eq!(updated_root.sort_order, 42);
+    assert_eq!(updated_root.ai_index_policy, FfiFolderAiPolicy::Enabled);
+
+    let moved_child = ws
+        .update_folder(
+            child.id.clone(),
+            FfiFolderPatch {
+                name: None,
+                parent_id: Some(target_parent.id.clone()),
+                clear_parent: false,
+                icon: None,
+                clear_icon: false,
+                sort_order: Some(7),
+                ai_index_policy: Some(FfiFolderAiPolicy::Disabled),
+            },
+        )
+        .expect("move child");
+    assert_eq!(
+        moved_child.parent_id.as_deref(),
+        Some(target_parent.id.as_str())
+    );
+    assert_eq!(moved_child.sort_order, 7);
+    assert_eq!(moved_child.ai_index_policy, FfiFolderAiPolicy::Disabled);
+
+    let cleared_child = ws
+        .update_folder(
+            child.id.clone(),
+            FfiFolderPatch {
+                name: None,
+                parent_id: None,
+                clear_parent: true,
+                icon: None,
+                clear_icon: false,
+                sort_order: None,
+                ai_index_policy: None,
+            },
+        )
+        .expect("clear parent");
+    assert_eq!(cleared_child.parent_id, None);
+
+    let cleared_icon = ws
+        .update_folder(
+            root.id.clone(),
+            FfiFolderPatch {
+                name: None,
+                parent_id: None,
+                clear_parent: false,
+                icon: None,
+                clear_icon: true,
+                sort_order: None,
+                ai_index_policy: None,
+            },
+        )
+        .expect("clear icon");
+    assert_eq!(cleared_icon.icon, None);
+
+    let cycle_target = ws
+        .create_folder("Sub".to_string(), Some(root.id.clone()), false)
+        .expect("create sub");
+    let cycle_err = ws.update_folder(
+        root.id.clone(),
+        FfiFolderPatch {
+            parent_id: Some(cycle_target.id.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(cycle_err, Err(FfiError::InvalidInput { .. })));
+
+    let self_cycle_err = ws.update_folder(
+        root.id.clone(),
+        FfiFolderPatch {
+            parent_id: Some(root.id.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(self_cycle_err, Err(FfiError::InvalidInput { .. })));
+
+    let conflict_parent_err = ws.update_folder(
+        root.id.clone(),
+        FfiFolderPatch {
+            parent_id: Some(target_parent.id.clone()),
+            clear_parent: true,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        conflict_parent_err,
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let conflict_icon_err = ws.update_folder(
+        root.id.clone(),
+        FfiFolderPatch {
+            icon: Some("star".to_string()),
+            clear_icon: true,
+            ..Default::default()
+        },
+    );
+    assert!(matches!(
+        conflict_icon_err,
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    ws.create_item(
+        FfiItemCreate {
+            id: Some("plain-in-sub".to_string()),
+            kind: FfiItemKind::Markdown,
+            title: "Plain".to_string(),
+            content_inline: Some("Unencrypted".to_string()),
+            folder_id: Some(cycle_target.id.clone()),
+            tag_names: vec![],
+            pinned: false,
+            encrypt: false,
+        },
+        "apple".to_string(),
+    )
+    .expect("create plain item");
+    let vault_move_err = ws.update_folder(
+        root.id.clone(),
+        FfiFolderPatch {
+            parent_id: Some(vault.id.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(vault_move_err, Err(FfiError::InvalidInput { .. })));
+
+    let tag_soft = ws
+        .create_tag("soft-tag".to_string(), Some("#112233".to_string()))
+        .expect("create soft tag");
+    let tag_perm = ws
+        .create_tag("perm-tag".to_string(), None)
+        .expect("create perm tag");
+
+    let sync_before_delete = ws.sync_now().expect("sync creates/updates");
+    assert!(sync_before_delete.pushed_acked >= 8);
+
+    ws.delete_tag(tag_soft.id.clone(), false)
+        .expect("soft delete tag");
+    assert!(
+        !ws.list_tags(None, false)
+            .expect("list active tags")
+            .iter()
+            .any(|t| t.id == tag_soft.id)
+    );
+    let soft_row = ws
+        .list_tags(None, true)
+        .expect("list all tags")
+        .into_iter()
+        .find(|t| t.id == tag_soft.id)
+        .expect("soft-deleted tag still present");
+    assert!(soft_row.deleted_at.is_some());
+
+    ws.delete_tag(tag_perm.id.clone(), true)
+        .expect("permanent delete tag");
+    assert!(
+        !ws.list_tags(None, true)
+            .expect("list all tags after perm delete")
+            .iter()
+            .any(|t| t.id == tag_perm.id)
+    );
+
+    let missing_tag_err = ws.delete_tag("missing-tag".to_string(), false);
+    assert!(matches!(missing_tag_err, Err(FfiError::NotFound { .. })));
+
+    let sync_deletes = ws.sync_now().expect("sync tag deletes");
+    assert_eq!(sync_deletes.pushed_acked, 2);
+    assert_eq!(sync_deletes.outbox_pending, 0);
+
+    {
+        let g = server.state.lock().unwrap();
+        let folder_upserts: Vec<&Value> = g
+            .pushed_mutations
+            .iter()
+            .filter(|m| {
+                m["entity_type"] == "folder" && m["entity_id"] == root.id && m["op"] == "upsert"
+            })
+            .collect();
+        assert!(folder_upserts.len() >= 2);
+        let latest_root = folder_upserts.last().unwrap();
+        assert_eq!(latest_root["data"]["name"], "Engineering");
+        assert_eq!(latest_root["data"]["sort_order"], 42);
+        assert_eq!(latest_root["data"]["ai_index_policy"], "enabled");
+        assert_eq!(latest_root["data"]["icon"], Value::Null);
+
+        let tag_deletes: Vec<&Value> = g
+            .pushed_mutations
+            .iter()
+            .filter(|m| m["entity_type"] == "tag" && m["op"] == "delete")
+            .collect();
+        assert_eq!(tag_deletes.len(), 2);
+        assert!(
+            tag_deletes.iter().any(
+                |m| m["entity_id"] == tag_soft.id && !m["permanent"].as_bool().unwrap_or(false)
+            )
+        );
+        assert!(
+            tag_deletes
+                .iter()
+                .any(|m| m["entity_id"] == tag_perm.id && m["permanent"] == true)
+        );
+        assert!(
+            g.tags
+                .get(&tag_soft.id)
+                .is_some_and(|t| !t["deleted_at"].is_null())
+        );
+        assert!(!g.tags.contains_key(&tag_perm.id));
+    }
+
+    let snapshot = ws.cold_start_snapshot(10).expect("cold start snapshot");
+    let snap_root = snapshot
+        .folders
+        .iter()
+        .find(|f| f.id == root.id)
+        .expect("root in snapshot");
+    assert_eq!(snap_root.ai_index_policy, FfiFolderAiPolicy::Enabled);
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_validate_keymap_overrides_json_accepts_valid_and_rejects_malformed() {
+    let valid = r#"{
+        "version": 1,
+        "imeAutoSwitch": true,
+        "disabled": [{ "keys": "Cmd+e" }],
+        "global": [{ "keys": "Space f", "command": "nav.quick_open" }],
+        "presets": {
+            "default": { "bindings": [] },
+            "vim": { "normal": [{ "keys": "j", "command": "vim.move_up" }] },
+            "emacs": { "bindings": [{ "keys": "Ctrl+l", "command": "nav.toggle_sidebar" }] }
+        }
+    }"#;
+    assert!(validate_keymap_overrides_json(valid.to_string()).is_ok());
+
+    let malformed_json = "{not json";
+    assert!(matches!(
+        validate_keymap_overrides_json(malformed_json.to_string()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let unknown_command = r#"{ "global": [{ "keys": "Cmd+k", "command": "unknown.command" }] }"#;
+    assert!(matches!(
+        validate_keymap_overrides_json(unknown_command.to_string()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let bad_keys = r#"{ "global": [{ "keys": "Cmd+", "command": "nav.quick_open" }] }"#;
+    assert!(matches!(
+        validate_keymap_overrides_json(bad_keys.to_string()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let bad_version = r#"{ "version": 2 }"#;
+    assert!(matches!(
+        validate_keymap_overrides_json(bad_version.to_string()),
+        Err(FfiError::InvalidInput { .. })
+    ));
+
+    let unknown_field = r#"{ "version": 1, "extra": true }"#;
+    assert!(matches!(
+        validate_keymap_overrides_json(unknown_field.to_string()),
+        Err(FfiError::InvalidInput { .. })
+    ));
 }
