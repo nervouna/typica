@@ -79,6 +79,9 @@ import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiKeymapMode
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SidebarPane(
@@ -790,6 +793,9 @@ fun InspectorPane(
     onTriggerAiReindex: () -> Unit = {},
     onToggleGlobalAi: (Boolean) -> Unit = {},
     onOpenConfigSheet: () -> Unit = {},
+    onRestoreRevision: (ULong) -> Unit = {},
+    onRefreshRevisions: () -> Unit = {},
+    onOpenVaultUnlock: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -1013,6 +1019,143 @@ fun InspectorPane(
             }
         }
 
+        HorizontalDivider(color = colors.border)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Revisions", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+            IconButton(
+                onClick = onRefreshRevisions,
+                enabled = !state.isLoadingRevisions && !state.isRestoringRevision,
+                modifier = Modifier.size(24.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = "Refresh Revisions",
+                    tint = colors.fgMuted,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+        val inVaultFolder = detail.item.folderId != null &&
+            state.folders.any { it.id == detail.item.folderId && it.isVault }
+        val vaultLockedForItem = detail.item.decryptionLocked ||
+            ((detail.item.encryptionMode == FfiEncryptionMode.E2EE_V1 || inVaultFolder) && !state.vaultUnlocked)
+        if (vaultLockedForItem) {
+            Surface(
+                color = colors.bgPrimary,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = colors.warning,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Privacy Vault Locked",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.fgPrimary,
+                        )
+                    }
+                    Text(
+                        text = "Unlock Privacy Vault to restore encrypted item revisions.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.fgMuted,
+                    )
+                    OutlinedButton(onClick = onOpenVaultUnlock) {
+                        Icon(
+                            imageVector = Icons.Default.LockOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(" Unlock Vault")
+                    }
+                }
+            }
+        }
+        state.revisionError?.takeIf { it.isNotBlank() }?.let { err ->
+            Text(
+                text = err,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.error,
+            )
+        }
+        when {
+            state.isLoadingRevisions -> {
+                Text(
+                    text = "Loading revisions...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+            }
+            state.selectedRevisions.isEmpty() -> {
+                Text(
+                    text = "No saved revisions yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+            }
+            else -> {
+                state.selectedRevisions.forEach { rev ->
+                    val isCurrentRevision = rev.revision == detail.item.revision
+                    Surface(
+                        color = colors.bgPrimary,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = rev.title.ifBlank { "Untitled" },
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.fgPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "r${rev.revision} · ${rev.actor} · ${formatRevisionTimestamp(rev.createdAt)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.fgMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (isCurrentRevision) {
+                                Text(
+                                    text = "Current",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.accent,
+                                )
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onRestoreRevision(rev.revision) },
+                                    enabled = !vaultLockedForItem && !state.isRestoringRevision,
+                                ) {
+                                    Text(if (state.isRestoringRevision) "Restoring..." else "Restore")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (detail.backlinks.isNotEmpty()) {
             HorizontalDivider(color = colors.border)
             Text("Backlinks", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
@@ -1100,4 +1243,11 @@ fun CommandPaletteDialog(
             }
         },
     )
+}
+
+private fun formatRevisionTimestamp(epochMs: Long): String {
+    if (epochMs <= 0L) {
+        return "Unknown time"
+    }
+    return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(epochMs))
 }

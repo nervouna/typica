@@ -1,12 +1,25 @@
 package io.damao.typica.auth
 
+import io.damao.typica.data.unwrapFfiErrorMessage
 import io.damao.typica.state.TypicaWorkspaceState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import uniffi.typica_ffi.FfiVaultRotationResult
 import uniffi.typica_ffi.FfiVaultSetupResult
 import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
 
 data class AuthUiState(
     val endpointUrl: String = "",
@@ -19,6 +32,8 @@ data class AuthUiState(
     val biometricVaultUnlockEnabled: Boolean = false,
     val canUseBiometrics: Boolean = false,
     val pendingRecoverySetup: FfiVaultSetupResult? = null,
+    val lastVaultRotationResult: FfiVaultRotationResult? = null,
+    val incompleteRotationWarning: String? = null,
     val vaultServerSyncPending: Boolean = false,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
@@ -34,8 +49,16 @@ class TypicaAuthStore(
     passkeyAuthorizer: PasskeyAuthorizer,
     private val apiClient: TypicaAuthApiClient = TypicaAuthApiClient(),
     private val onSessionChanged: ((endpoint: String?, token: String?) -> Unit)? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val passkeyCoordinator = PasskeyCoordinator(apiClient = apiClient, authorizer = passkeyAuthorizer)
+    private val storeSupervisor = SupervisorJob()
+    private val storeScope = CoroutineScope(storeSupervisor + ioDispatcher)
+    private val rotationMutex = Mutex()
+    private val activeBusyCount = AtomicInteger(0)
+    private val deferredRecoveryLock = Any()
+    private var deferredRecoverySetupWhileLocked: FfiVaultSetupResult? = null
+    private var deferredRotationResultWhileLocked: FfiVaultRotationResult? = null
 
     private val _uiState = MutableStateFlow(
         run {
@@ -57,6 +80,25 @@ class TypicaAuthStore(
     val normalizedEndpointUrl: String
         get() = persistedAuthenticatedEndpoint()?.toString().orEmpty()
 
+    init {
+        storeScope.launch {
+            var wasLocked = workspaceState.uiState.value.isAppLocked
+            workspaceState.uiState.collect { wsState ->
+                val isLocked = wsState.isAppLocked
+                if (wasLocked && !isLocked) {
+                    restoreDeferredRecoveryMaterialIfUnlocked()
+                } else if (!wasLocked && isLocked) {
+                    synchronized(deferredRecoveryLock) {
+                        if (workspaceState.uiState.value.isAppLocked) {
+                            clearSensitiveTransientState()
+                        }
+                    }
+                }
+                wasLocked = isLocked
+            }
+        }
+    }
+
     fun updateEndpointUrl(raw: String) {
         _uiState.update { it.copy(endpointUrl = raw) }
     }
@@ -73,6 +115,7 @@ class TypicaAuthStore(
         if (workspaceState.uiState.value.isAppLocked) {
             return
         }
+        restoreDeferredRecoveryMaterialIfUnlocked()
         val endpoint = persistedAuthenticatedEndpoint()
         val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
         if (endpoint == null || token == null) {
@@ -251,16 +294,22 @@ class TypicaAuthStore(
             metadataStore.putString(KEY_USERNAME, null)
             workspaceState.clearSyncConfiguration()
             onSessionChanged?.invoke(null, null)
-            _uiState.update {
-                it.copy(
-                    authenticatedEndpointUrl = null,
-                    signedInUsername = null,
-                    isSignedIn = false,
-                    tokens = emptyList(),
-                    lastCreatedRawToken = null,
-                    statusMessage = "Signed out.",
-                    errorMessage = null,
-                )
+            synchronized(deferredRecoveryLock) {
+                deferredRecoverySetupWhileLocked = null
+                deferredRotationResultWhileLocked = null
+                _uiState.update {
+                    it.copy(
+                        authenticatedEndpointUrl = null,
+                        signedInUsername = null,
+                        isSignedIn = false,
+                        tokens = emptyList(),
+                        lastCreatedRawToken = null,
+                        pendingRecoverySetup = null,
+                        lastVaultRotationResult = null,
+                        statusMessage = "Signed out.",
+                        errorMessage = null,
+                    )
+                }
             }
         } finally {
             setBusy(false)
@@ -363,6 +412,7 @@ class TypicaAuthStore(
         val unlocked = workspaceState.unlockAppWithPin(pin)
         if (unlocked) {
             loadPersistedSessionIfUnlocked()
+            restoreDeferredRecoveryMaterialIfUnlocked()
             _uiState.update { it.copy(errorMessage = null) }
         } else {
             _uiState.update {
@@ -380,6 +430,7 @@ class TypicaAuthStore(
             val unlocked = workspaceState.unlockAppWithBiometrics(biometrics)
             if (unlocked) {
                 loadPersistedSessionIfUnlocked()
+                restoreDeferredRecoveryMaterialIfUnlocked()
                 _uiState.update { it.copy(errorMessage = null) }
             }
             unlocked
@@ -395,8 +446,15 @@ class TypicaAuthStore(
     }
 
     fun lockApp() {
-        clearSensitiveTransientState()
-        workspaceState.lockApp()
+        synchronized(deferredRecoveryLock) {
+            val wasLocked = workspaceState.uiState.value.isAppLocked
+            workspaceState.lockApp()
+            if (!wasLocked) {
+                deferredRecoverySetupWhileLocked = null
+                deferredRotationResultWhileLocked = null
+            }
+            clearSensitiveTransientState()
+        }
     }
 
     suspend fun setupPrivacyVault(
@@ -536,7 +594,20 @@ class TypicaAuthStore(
     }
 
     fun acknowledgeRecoveryKeySaved() {
-        _uiState.update { it.copy(pendingRecoverySetup = null) }
+        synchronized(deferredRecoveryLock) {
+            deferredRecoverySetupWhileLocked = null
+            deferredRotationResultWhileLocked = null
+            _uiState.update {
+                it.copy(
+                    pendingRecoverySetup = null,
+                    lastVaultRotationResult = null,
+                )
+            }
+        }
+    }
+
+    fun clearIncompleteRotationWarning() {
+        _uiState.update { it.copy(incompleteRotationWarning = null) }
     }
 
     fun unlockVault(passphrase: String): Boolean {
@@ -552,6 +623,171 @@ class TypicaAuthStore(
             }
         }
         return ok
+    }
+
+    fun unlockVaultWithRecoveryKey(recoveryInput: String): Boolean {
+        val trimmed = recoveryInput.trim()
+        if (trimmed.isEmpty()) {
+            val err = AuthFlowException.InvalidInput("Enter your 24-word or Base32 recovery key.")
+            _uiState.update { it.copy(errorMessage = err.message) }
+            throw err
+        }
+        return try {
+            val ok = workspaceState.unlockVaultWithRecoveryKey(trimmed)
+            if (!ok) {
+                _uiState.update { it.copy(errorMessage = "Incorrect Privacy Vault recovery key.") }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        statusMessage = "Privacy Vault unlocked with recovery key.",
+                        errorMessage = null,
+                    )
+                }
+            }
+            ok
+        } catch (err: Throwable) {
+            _uiState.update { it.copy(errorMessage = unwrapFfiErrorMessage(err)) }
+            throw err
+        }
+    }
+
+    suspend fun recoverVaultWithRemoteSync(
+        recoveryInput: String,
+        newPassphrase: String,
+        actor: String = "android",
+    ): FfiVaultRotationResult {
+        val trimmedRecovery = recoveryInput.trim()
+        if (trimmedRecovery.isEmpty()) {
+            val err = AuthFlowException.InvalidInput("Enter your 24-word or Base32 recovery key.")
+            _uiState.update { it.copy(errorMessage = err.message) }
+            throw err
+        }
+        if (newPassphrase.length < 8) {
+            val err = AuthFlowException.InvalidInput("Vault passphrase must be at least 8 characters.")
+            _uiState.update { it.copy(errorMessage = err.message) }
+            throw err
+        }
+        setBusy(true)
+        val deferred = storeScope.async {
+            try {
+                rotationMutex.withLock {
+                    if (_uiState.value.isSignedIn && !workspaceState.uiState.value.syncConfigured) {
+                        val endpoint = persistedAuthenticatedEndpoint()
+                        val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
+                        if (endpoint == null || token == null) {
+                            throw AuthFlowException.NotSignedIn()
+                        }
+                        workspaceState.configureSync(
+                            baseUrl = endpoint.toString(),
+                            bearerToken = token,
+                            deviceId = "android-client",
+                        )
+                    }
+                    val result = workspaceState.recoverVaultWithRemoteSync(
+                        recoveryInput = trimmedRecovery,
+                        newPassphrase = newPassphrase,
+                        actor = actor,
+                    )
+                    vaultProtector.clearProtectedPassphrase()
+                    metadataStore.putBoolean(KEY_BIOMETRIC_VAULT_UNLOCK, false)
+                    setVaultServerSyncPending(false)
+                    val setupView = FfiVaultSetupResult(
+                        vaultKdfSalt = result.vaultKdfSalt,
+                        vaultKeyCheck = result.vaultKeyCheck,
+                        recoveryKeyMnemonic = result.recoveryKeyMnemonic,
+                        recoveryKeyBase32 = result.recoveryKeyBase32,
+                    )
+                    val warning = if (result.incompleteRemoteRotation) {
+                        buildString {
+                            append("Vault credentials rotated, but ")
+                            append(result.pendingOutbox)
+                            append(" rekeyed item(s) remain in the outbox")
+                            result.pushError?.takeIf { it.isNotBlank() }?.let { detail ->
+                                append(" (")
+                                append(detail)
+                                append(")")
+                            }
+                            append(". Save your new recovery key and run Sync to finish pushing rekeyed items.")
+                        }
+                    } else {
+                        null
+                    }
+                    val status = when {
+                        result.incompleteRemoteRotation ->
+                            "Vault passphrase rotated; ${result.pendingOutbox} outbox item(s) pending Sync push. Save your new recovery key."
+                        result.syncedRemote ->
+                            "Privacy Vault passphrase rotated and synced (${result.rekeyedItems} items, ${result.rekeyedRevisionsCount} revisions). Save your new 24-word recovery key."
+                        else ->
+                            "Privacy Vault passphrase rotated locally. Save your new 24-word recovery key."
+                    }
+                    synchronized(deferredRecoveryLock) {
+                        val appLocked = workspaceState.uiState.value.isAppLocked
+                        if (appLocked) {
+                            deferredRecoverySetupWhileLocked = setupView
+                            deferredRotationResultWhileLocked = result
+                            _uiState.update {
+                                it.copy(
+                                    biometricVaultUnlockEnabled = false,
+                                    pendingRecoverySetup = null,
+                                    lastVaultRotationResult = null,
+                                    incompleteRotationWarning = warning,
+                                    statusMessage = status,
+                                    errorMessage = null,
+                                )
+                            }
+                        } else {
+                            deferredRecoverySetupWhileLocked = null
+                            deferredRotationResultWhileLocked = null
+                            _uiState.update {
+                                it.copy(
+                                    biometricVaultUnlockEnabled = false,
+                                    pendingRecoverySetup = setupView,
+                                    lastVaultRotationResult = result,
+                                    incompleteRotationWarning = warning,
+                                    statusMessage = status,
+                                    errorMessage = null,
+                                )
+                            }
+                        }
+                    }
+                    result
+                }
+            } catch (err: Throwable) {
+                if (err !is CancellationException) {
+                    _uiState.update { it.copy(errorMessage = unwrapFfiErrorMessage(err)) }
+                }
+                throw err
+            } finally {
+                setBusy(false)
+            }
+        }
+        return deferred.await()
+    }
+
+    suspend fun syncPendingVaultRotation(): Boolean {
+        setBusy(true)
+        return try {
+            val report = withContext(ioDispatcher) {
+                workspaceState.triggerSyncBlocking()
+            }
+            val after = workspaceState.uiState.value
+            if (report != null && after.outboxPending == 0uL && report.pushedRejected == 0uL) {
+                _uiState.update {
+                    it.copy(
+                        incompleteRotationWarning = null,
+                        statusMessage = "Synced pending rekeyed vault items.",
+                        errorMessage = null,
+                    )
+                }
+                true
+            } else {
+                val errMsg = after.syncError ?: "Sync did not finish flushing pending outbox items (${after.outboxPending} remaining)."
+                _uiState.update { it.copy(errorMessage = errMsg) }
+                false
+            }
+        } finally {
+            setBusy(false)
+        }
     }
 
     suspend fun enableBiometricVaultUnlock(passphrase: String) {
@@ -632,6 +868,10 @@ class TypicaAuthStore(
             }
             return false
         }
+        synchronized(deferredRecoveryLock) {
+            deferredRecoverySetupWhileLocked = null
+            deferredRotationResultWhileLocked = null
+        }
         clearSensitiveTransientState()
         _uiState.update {
             it.copy(
@@ -647,7 +887,29 @@ class TypicaAuthStore(
             it.copy(
                 lastCreatedRawToken = null,
                 pendingRecoverySetup = null,
+                lastVaultRotationResult = null,
             )
+        }
+    }
+
+    private fun restoreDeferredRecoveryMaterialIfUnlocked() {
+        synchronized(deferredRecoveryLock) {
+            if (workspaceState.uiState.value.isAppLocked) {
+                return
+            }
+            val deferredSetup = deferredRecoverySetupWhileLocked
+            val deferredResult = deferredRotationResultWhileLocked
+            if (deferredSetup == null && deferredResult == null) {
+                return
+            }
+            deferredRecoverySetupWhileLocked = null
+            deferredRotationResultWhileLocked = null
+            _uiState.update { current ->
+                current.copy(
+                    pendingRecoverySetup = current.pendingRecoverySetup ?: deferredSetup,
+                    lastVaultRotationResult = current.lastVaultRotationResult ?: deferredResult,
+                )
+            }
         }
     }
 
@@ -715,7 +977,12 @@ class TypicaAuthStore(
     }
 
     private fun setBusy(busy: Boolean) {
-        _uiState.update { it.copy(isBusy = busy) }
+        val remaining = if (busy) {
+            activeBusyCount.incrementAndGet()
+        } else {
+            activeBusyCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        }
+        _uiState.update { it.copy(isBusy = remaining > 0) }
     }
 
     companion object {

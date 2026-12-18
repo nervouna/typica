@@ -18,6 +18,7 @@ import uniffi.typica_ffi.FfiItemDetail
 import uniffi.typica_ffi.FfiItemFilter
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiItemPatch
+import uniffi.typica_ffi.FfiItemRevision
 import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiRemoteSearchHit
 import uniffi.typica_ffi.FfiRemoteSearchMode
@@ -27,6 +28,7 @@ import uniffi.typica_ffi.FfiSearchHit
 import uniffi.typica_ffi.FfiSyncConfig
 import uniffi.typica_ffi.FfiSyncReport
 import uniffi.typica_ffi.FfiTag
+import uniffi.typica_ffi.FfiVaultRotationResult
 import uniffi.typica_ffi.FfiVaultSetupResult
 import uniffi.typica_ffi.FfiWatchReport
 import uniffi.typica_ffi.TypicaWorkspace
@@ -74,6 +76,7 @@ class TypicaRepository(
     )
     private val syncTransportConfigLock = Any()
     private val configCacheLock = Any()
+    private var syncTransportConfigured: Boolean = false
     private var activeEndpointKey: String? = null
     private var persistedSyncEndpoint: String? = null
     private val endpointConfigCaches = linkedMapOf<String, MutableMap<String, FfiConfigEntry>>()
@@ -453,6 +456,18 @@ class TypicaRepository(
         actor: String = "android",
     ) {
         workspace.deleteItem(id, permanent, actor)
+    }
+
+    fun listItemRevisions(itemId: String): List<FfiItemRevision> {
+        return workspace.listItemRevisions(itemId)
+    }
+
+    fun restoreItemRevision(
+        itemId: String,
+        revision: ULong,
+        actor: String = "android",
+    ): FfiItemDetail {
+        return workspace.restoreItemRevision(itemId, revision, actor)
     }
 
     fun setLastOpenItemId(itemId: String?) {
@@ -1256,6 +1271,43 @@ class TypicaRepository(
         return workspace.unlockVault(passphrase)
     }
 
+    fun unlockVaultWithRecoveryKey(recoveryInput: String): Boolean {
+        return workspace.unlockVaultWithRecoveryKey(recoveryInput)
+    }
+
+    fun recoverVaultWithRecoveryKey(
+        recoveryInput: String,
+        newPassphrase: String,
+    ): FfiVaultSetupResult {
+        return workspace.recoverVaultWithRecoveryKey(recoveryInput, newPassphrase)
+    }
+
+    fun recoverVaultWithRemoteSync(
+        recoveryInput: String,
+        newPassphrase: String,
+        actor: String = "android",
+    ): FfiVaultRotationResult {
+        if (isSyncConfigured()) {
+            return workspace.recoverVaultWithRemoteSync(recoveryInput, newPassphrase, actor)
+        }
+        val local = workspace.recoverVaultWithRecoveryKey(recoveryInput, newPassphrase)
+        return FfiVaultRotationResult(
+            vaultKdfSalt = local.vaultKdfSalt,
+            vaultKeyCheck = local.vaultKeyCheck,
+            recoveryKeyMnemonic = local.recoveryKeyMnemonic,
+            recoveryKeyBase32 = local.recoveryKeyBase32,
+            rekeyedItems = 0uL,
+            rekeyedRevisionsCount = 0uL,
+            syncedRemote = false,
+            pushedAcked = 0uL,
+            pendingOutbox = outboxPendingCount(),
+            incompleteRemoteRotation = false,
+            pushError = null,
+        )
+    }
+
+    fun isSyncConfigured(): Boolean = synchronized(syncTransportConfigLock) { syncTransportConfigured }
+
     fun lockVault() {
         workspace.lockVault()
     }
@@ -1328,6 +1380,7 @@ class TypicaRepository(
                         deviceId = deviceId,
                     )
                 )
+                syncTransportConfigured = !bearerToken.isNullOrBlank()
                 persistedSyncEndpoint = normalizedStr
                 persistEndpointConfigCachesLocked()
             }
@@ -1339,6 +1392,7 @@ class TypicaRepository(
             synchronized(configCacheLock) {
                 configEndpointGeneration.incrementAndGet()
                 staleConfigMutationEpoch.incrementAndGet()
+                syncTransportConfigured = false
                 workspace.configureSync(
                     FfiSyncConfig(
                         baseUrl = "http://127.0.0.1:9",
