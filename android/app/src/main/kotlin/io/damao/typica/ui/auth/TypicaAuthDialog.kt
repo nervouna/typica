@@ -99,6 +99,9 @@ fun TypicaAuthDialog(
     var vaultPassphrase by remember { mutableStateOf("") }
     var vaultConfirmPassphrase by remember { mutableStateOf("") }
     var recoveryConfirmed by remember { mutableStateOf(false) }
+    var recoveryKeyInput by remember { mutableStateOf("") }
+    var rotationNewPassphrase by remember { mutableStateOf("") }
+    var rotationConfirmPassphrase by remember { mutableStateOf("") }
 
     DisposableEffect(Unit) {
         authStore.refreshCapabilities()
@@ -109,6 +112,9 @@ fun TypicaAuthDialog(
             pinConfirmation = ""
             vaultPassphrase = ""
             vaultConfirmPassphrase = ""
+            recoveryKeyInput = ""
+            rotationNewPassphrase = ""
+            rotationConfirmPassphrase = ""
             authStore.clearSensitiveTransientState()
         }
     }
@@ -237,6 +243,12 @@ fun TypicaAuthDialog(
                             onVaultConfirmPassphraseChange = { vaultConfirmPassphrase = it },
                             recoveryConfirmed = recoveryConfirmed,
                             onRecoveryConfirmedChange = { recoveryConfirmed = it },
+                            recoveryKeyInput = recoveryKeyInput,
+                            onRecoveryKeyInputChange = { recoveryKeyInput = it },
+                            rotationNewPassphrase = rotationNewPassphrase,
+                            onRotationNewPassphraseChange = { rotationNewPassphrase = it },
+                            rotationConfirmPassphrase = rotationConfirmPassphrase,
+                            onRotationConfirmPassphraseChange = { rotationConfirmPassphrase = it },
                         )
                     }
                 }
@@ -619,6 +631,12 @@ private fun VaultSection(
     onVaultConfirmPassphraseChange: (String) -> Unit,
     recoveryConfirmed: Boolean,
     onRecoveryConfirmedChange: (Boolean) -> Unit,
+    recoveryKeyInput: String,
+    onRecoveryKeyInputChange: (String) -> Unit,
+    rotationNewPassphrase: String,
+    onRotationNewPassphraseChange: (String) -> Unit,
+    rotationConfirmPassphrase: String,
+    onRotationConfirmPassphraseChange: (String) -> Unit,
 ) {
     if (authState.vaultServerSyncPending) {
         AuthGroupCard(title = "Privacy Vault Server Sync Pending", colors = colors) {
@@ -644,6 +662,35 @@ private fun VaultSection(
         }
     }
 
+    authState.incompleteRotationWarning?.let { warning ->
+        AuthGroupCard(title = "Incomplete Remote Rotation", colors = colors) {
+            Text(
+                text = warning,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.warning,
+            )
+            Text(
+                text = "Pending outbox items: ${wsState.outboxPending}",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.fgSecondary,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { scope.launch { runCatching { authStore.syncPendingVaultRotation() } } },
+                    enabled = wsState.syncConfigured && !wsState.isSyncing && !authState.isBusy,
+                ) {
+                    Text(if (wsState.isSyncing) "Syncing..." else "Run Sync Now")
+                }
+                OutlinedButton(
+                    onClick = { authStore.clearIncompleteRotationWarning() },
+                    enabled = !authState.isBusy,
+                ) {
+                    Text("Dismiss")
+                }
+            }
+        }
+    }
+
     authState.pendingRecoverySetup?.let { recovery ->
         AuthGroupCard(title = "24-Word Privacy Vault Recovery Key", colors = colors) {
             Text(
@@ -651,6 +698,20 @@ private fun VaultSection(
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.warning,
             )
+            authState.lastVaultRotationResult?.let { rot ->
+                val summary = if (rot.incompleteRemoteRotation) {
+                    "Credentials rotated; ${rot.pendingOutbox} rekeyed item(s) still need Sync${rot.pushError?.let { ": $it" } ?: "."}"
+                } else if (rot.syncedRemote) {
+                    "Rotated and synced ${rot.rekeyedItems} item(s), ${rot.rekeyedRevisionsCount} revision(s)."
+                } else {
+                    "Rotated local vault credentials."
+                }
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (rot.incompleteRemoteRotation) colors.warning else colors.success,
+                )
+            }
             Surface(
                 color = colors.bgSecondary,
                 shape = RoundedCornerShape(8.dp),
@@ -783,6 +844,30 @@ private fun VaultSection(
                     }
                 }
             }
+
+            AuthGroupCard(title = "Unlock with Recovery Key", colors = colors) {
+                OutlinedTextField(
+                    value = recoveryKeyInput,
+                    onValueChange = onRecoveryKeyInputChange,
+                    label = { Text("24-Word or Base32 Recovery Key") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        val rk = recoveryKeyInput
+                        val result = runCatching { authStore.unlockVaultWithRecoveryKey(rk) }
+                        if (result.getOrNull() == true) {
+                            onRecoveryKeyInputChange("")
+                        }
+                    },
+                    enabled = recoveryKeyInput.isNotBlank() && !authState.isBusy,
+                ) {
+                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Text(" Unlock with Recovery Key")
+                }
+            }
         }
         else -> {
             AuthGroupCard(title = "Privacy Vault Unlocked", colors = colors) {
@@ -836,6 +921,72 @@ private fun VaultSection(
                     Icon(Icons.Default.Lock, contentDescription = null, modifier = Modifier.size(16.dp))
                     Text(" Lock & Redact Privacy Vault")
                 }
+            }
+        }
+    }
+
+    if (wsState.vaultConfigured) {
+        AuthGroupCard(title = "Rotate Passphrase with Recovery Key", colors = colors) {
+            Text(
+                text = if (wsState.syncConfigured || authState.isSignedIn) {
+                    "Enter your 24-word or Base32 recovery key and a new passphrase to rotate and sync vault credentials."
+                } else {
+                    "Enter your 24-word or Base32 recovery key and a new passphrase to rotate local vault credentials."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgSecondary,
+            )
+            OutlinedTextField(
+                value = recoveryKeyInput,
+                onValueChange = onRecoveryKeyInputChange,
+                label = { Text("24-Word or Base32 Recovery Key") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = rotationNewPassphrase,
+                onValueChange = onRotationNewPassphraseChange,
+                label = { Text("New Vault Passphrase (8+ characters)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = rotationConfirmPassphrase,
+                onValueChange = onRotationConfirmPassphraseChange,
+                label = { Text("Confirm New Passphrase") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Button(
+                onClick = {
+                    val rk = recoveryKeyInput
+                    val newPass = rotationNewPassphrase
+                    scope.launch {
+                        val result = runCatching {
+                            authStore.recoverVaultWithRemoteSync(
+                                recoveryInput = rk,
+                                newPassphrase = newPass,
+                            )
+                        }
+                        if (result.isSuccess) {
+                            onRecoveryKeyInputChange("")
+                            onRotationNewPassphraseChange("")
+                            onRotationConfirmPassphraseChange("")
+                            onRecoveryConfirmedChange(false)
+                        }
+                    }
+                },
+                enabled = recoveryKeyInput.isNotBlank() &&
+                    rotationNewPassphrase.length >= 8 &&
+                    rotationNewPassphrase == rotationConfirmPassphrase &&
+                    !authState.isBusy,
+            ) {
+                Text("Rotate Vault Passphrase")
             }
         }
     }

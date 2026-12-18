@@ -472,6 +472,9 @@ fun TypicaWorkspaceScreen(
                                         workspaceState.setAiGlobalEnabled(enabled)
                                     },
                                     onOpenConfigSheet = workspaceState::openConfigSheet,
+                                    onRestoreRevision = { revision -> workspaceState.restoreRevision(revision) },
+                                    onRefreshRevisions = workspaceState::refreshRevisions,
+                                    onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
                                     modifier = Modifier.width(260.dp),
                                 )
                             }
