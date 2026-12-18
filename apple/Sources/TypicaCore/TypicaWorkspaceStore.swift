@@ -133,6 +133,7 @@ public final class TypicaWorkspaceStore {
     private var configWriteGeneration: UInt64 = 0
     private var configWriteStateVersion: UInt64 = 0
     private var syncEndpointGeneration: UInt64 = 0
+    private var vaultLockGeneration: UInt64 = 0
     private var configuredSyncEndpoint: String?
     private var hasAuthenticatedPinGateThisSession: Bool = false
     private var lockedSnapshot: WorkspaceColdStartSnapshot?
@@ -1811,12 +1812,16 @@ public final class TypicaWorkspaceStore {
             lastError = error.localizedDescription
             throw error
         }
+        let lockGenerationBeforeAwait = vaultLockGeneration
         do {
             let result = try await bridge.recoverVaultWithRemoteSyncAsync(
                 recoveryInput: trimmedRecovery,
                 newPassphrase: newPassphrase,
                 actor: actor
             )
+            if vaultLockGeneration != lockGenerationBeforeAwait {
+                bridge.lockVault()
+            }
             vaultConfigured = true
             vaultUnlocked = bridge.isVaultUnlocked()
             syncStatus.outboxPending = (try? bridge.outboxPendingCount()) ?? result.pendingOutbox
@@ -1845,6 +1850,9 @@ public final class TypicaWorkspaceStore {
             }
             return result
         } catch {
+            if vaultLockGeneration != lockGenerationBeforeAwait {
+                bridge.lockVault()
+            }
             vaultUnlocked = bridge.isVaultUnlocked()
             if let pending = try? bridge.outboxPendingCount() {
                 syncStatus.outboxPending = pending
@@ -1949,6 +1957,7 @@ public final class TypicaWorkspaceStore {
     }
 
     public func lockVault() {
+        vaultLockGeneration &+= 1
         bridge.lockVault()
         vaultUnlocked = bridge.isVaultUnlocked()
         searchTask?.cancel()
@@ -2038,6 +2047,7 @@ public final class TypicaWorkspaceStore {
         guard pinConfigured else {
             throw WorkspaceError.invalidInput("Configure a local PIN before locking the workspace")
         }
+        vaultLockGeneration &+= 1
         hasAuthenticatedPinGateThisSession = false
         isAppLocked = true
         lockedSnapshot = nil

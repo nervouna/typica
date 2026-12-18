@@ -26,6 +26,20 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         var lastVaultSetupBody: [String: Any]?
         var revisions: [String: [[String: Any]]] = [:]
         var queuedPushResponses: [(status: Int, body: [String: Any])] = []
+        var requestGate: RequestGate?
+    }
+
+    private final class RequestGate: @unchecked Sendable {
+        let method: String
+        let path: String
+        var triggered = false
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+
+        init(method: String, path: String) {
+            self.method = method
+            self.path = path
+        }
     }
 
     private let expectedToken: String
@@ -89,14 +103,19 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
     func stop() {
         let connectionsToCancel: [NWConnection]
         let currentListener: NWListener?
+        let pendingGate: RequestGate?
         lock.lock()
         connectionsToCancel = Array(activeConnections.values)
         activeConnections.removeAll()
         state.wsConnections.removeAll()
         currentListener = listener
         listener = nil
+        pendingGate = state.requestGate
+        state.requestGate = nil
         lock.unlock()
 
+        pendingGate?.entered.signal()
+        pendingGate?.release.signal()
         currentListener?.cancel()
         for conn in connectionsToCancel {
             conn.cancel()
@@ -325,6 +344,43 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         lock.withLock {
             state.queuedPushResponses.append((status: status, body: body))
         }
+    }
+
+    func setRequestGate(method: String, path: String) {
+        let previousGate: RequestGate? = lock.withLock {
+            let old = state.requestGate
+            state.requestGate = RequestGate(method: method, path: path)
+            return old
+        }
+        previousGate?.entered.signal()
+        previousGate?.release.signal()
+    }
+
+    func waitForRequestGate(timeoutSeconds: TimeInterval = 5) async throws {
+        let gate = lock.withLock { state.requestGate }
+        guard let gate else {
+            return
+        }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global().async {
+                let result = gate.entered.wait(timeout: .now() + timeoutSeconds)
+                switch result {
+                case .success:
+                    continuation.resume(returning: ())
+                case .timedOut:
+                    continuation.resume(throwing: URLError(.timedOut))
+                }
+            }
+        }
+    }
+
+    func releaseRequestGate() {
+        let gate: RequestGate? = lock.withLock {
+            let current = state.requestGate
+            state.requestGate = nil
+            return current
+        }
+        gate?.release.signal()
     }
 
     func itemRecord(id: String) -> [String: Any]? {
@@ -562,8 +618,17 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         let path = components?.path ?? target
         let queryItems = components?.queryItems ?? []
 
-        lock.withLock {
+        let matchedGate: RequestGate? = lock.withLock {
             state.requests.append((method, path))
+            if let gate = state.requestGate, !gate.triggered, gate.method == method, gate.path == path {
+                gate.triggered = true
+                return gate
+            }
+            return nil
+        }
+        if let matchedGate {
+            matchedGate.entered.signal()
+            matchedGate.release.wait()
         }
 
         guard headers["authorization"] == "Bearer \(expectedToken)" else {

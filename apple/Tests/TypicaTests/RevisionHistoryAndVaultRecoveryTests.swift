@@ -785,4 +785,98 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
         XCTAssertFalse(authStore.vaultServerSyncPending)
         XCTAssertTrue(store.isVaultUnlocked)
     }
+
+    @MainActor
+    func testRecoverVaultWithRemoteSyncPreservesConcurrentLockVaultAndLockApp() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "tok_concurrent_lock_1")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+        try store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "tok_concurrent_lock_1",
+                deviceId: "apple-concurrent-test"
+            )
+        )
+
+        let setup = try store.setupVault(passphrase: "initial-concurrent-pass-1")
+        server.setVaultParams(
+            configured: true,
+            vaultKdfSalt: setup.vaultKdfSalt,
+            vaultKeyCheck: setup.vaultKeyCheck
+        )
+
+        let vaultFolder = try store.createFolder(name: "Vault", isVault: true)
+        let secret = try store.createItem(
+            title: "Concurrent Vault Note",
+            content: "Top secret concurrent body",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+        store.selectItem(secret.item.id)
+        XCTAssertEqual(store.selectedItemDetail?.item.contentInline, "Top secret concurrent body")
+        await store.triggerSync()
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
+
+        server.setRequestGate(method: "PUT", path: "/v1/auth/vault/setup")
+        let rotationTask = Task { @MainActor in
+            try await store.recoverVaultWithRemoteSync(
+                recoveryInput: setup.recoveryKeyMnemonic,
+                newPassphrase: "rotated-concurrent-pass-2"
+            )
+        }
+
+        try await server.waitForRequestGate()
+        store.lockVault()
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(bridge.isVaultUnlocked())
+        server.releaseRequestGate()
+
+        let rotationResult = try await rotationTask.value
+        XCTAssertTrue(rotationResult.syncedRemote)
+        XCTAssertFalse(rotationResult.incompleteRemoteRotation)
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(store.isVaultUnlocked)
+        XCTAssertFalse(bridge.isVaultUnlocked())
+        XCTAssertEqual(store.selectedItemDetail?.item.id, secret.item.id)
+        XCTAssertEqual(store.selectedItemDetail?.item.decryptionLocked, true)
+        XCTAssertNil(store.selectedItemDetail?.item.contentInline)
+        XCTAssertEqual(store.items.first(where: { $0.id == secret.item.id })?.decryptionLocked, true)
+
+        XCTAssertFalse(try store.unlockVault(passphrase: "initial-concurrent-pass-1"))
+        XCTAssertTrue(try store.unlockVault(passphrase: "rotated-concurrent-pass-2"))
+        XCTAssertTrue(store.vaultUnlocked)
+        XCTAssertEqual(store.selectedItemDetail?.item.contentInline, "Top secret concurrent body")
+
+        try store.setLocalPin("246810")
+        server.setRequestGate(method: "PUT", path: "/v1/auth/vault/setup")
+        let secondRotationTask = Task { @MainActor in
+            try await store.recoverVaultWithRemoteSync(
+                recoveryInput: rotationResult.recoveryKeyBase32,
+                newPassphrase: "rotated-concurrent-pass-3"
+            )
+        }
+
+        try await server.waitForRequestGate()
+        try store.lockApp()
+        XCTAssertTrue(store.isAppLocked)
+        server.releaseRequestGate()
+
+        let secondResult = try await secondRotationTask.value
+        XCTAssertTrue(secondResult.syncedRemote)
+        XCTAssertTrue(store.isAppLocked)
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(bridge.isVaultUnlocked())
+
+        XCTAssertTrue(try store.unlockAppWithPin("246810"))
+        XCTAssertFalse(store.isAppLocked)
+        XCTAssertFalse(store.vaultUnlocked)
+        XCTAssertFalse(bridge.isVaultUnlocked())
+        XCTAssertEqual(store.selectedItemDetail?.item.decryptionLocked, true)
+        XCTAssertTrue(try store.unlockVault(passphrase: "rotated-concurrent-pass-3"))
+        XCTAssertEqual(store.selectedItemDetail?.item.contentInline, "Top secret concurrent body")
+    }
 }
