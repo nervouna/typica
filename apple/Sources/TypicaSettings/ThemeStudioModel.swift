@@ -219,6 +219,20 @@ public final class ThemeStudioViewModel {
         "Noto Sans CJK SC, PingFang SC, sans-serif",
     ]
 
+    public static let defaultKeymapOverridesTemplate: String = """
+    {
+      "version": 1,
+      "imeAutoSwitch": true,
+      "disabled": [],
+      "global": [],
+      "presets": {
+        "default": { "bindings": [] },
+        "vim": { "normal": [] },
+        "emacs": { "bindings": [] }
+      }
+    }
+    """
+
     public let store: TypicaWorkspaceStore
     public let builtinPresets: [WorkspaceTheme]
     public private(set) var customThemes: [WorkspaceTheme] = []
@@ -229,6 +243,9 @@ public final class ThemeStudioViewModel {
     public var statusMessage: String?
     public var applyLiveToWorkspace: Bool = true
     public var keymapMode: KeymapMode
+    public var keymapOverridesDraft: String
+    public var keymapOverridesValidationError: String?
+    public var keymapOverridesIsValid: Bool = true
 
     public init(store: TypicaWorkspaceStore) {
         self.store = store
@@ -237,10 +254,12 @@ public final class ThemeStudioViewModel {
         self.draft = CustomThemeDraft(from: active)
         self.resolvedPreviewTheme = active
         self.keymapMode = store.keymapMode
+        self.keymapOverridesDraft = Self.formattedKeymapOverrides(store.keymapOverridesJson) ?? Self.defaultKeymapOverridesTemplate
         reloadCustomThemes()
         if let json = try? draft.toThemeInputJSON() {
             self.rawThemeJson = json
         }
+        _ = validateKeymapOverridesDraft()
     }
 
     public func reloadCustomThemes() {
@@ -312,6 +331,95 @@ public final class ThemeStudioViewModel {
         try store.setKeymapMode(mode)
         keymapMode = mode
         statusMessage = "Keymap mode set to \(mode.displayTitle)"
+    }
+
+    @discardableResult
+    public func validateKeymapOverridesDraft() -> Bool {
+        let trimmed = keymapOverridesDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.isEmpty ? "{\"version\":1}" : trimmed
+        do {
+            try TypicaWorkspaceBridge.validateKeymapOverridesJSON(candidate)
+            keymapOverridesValidationError = nil
+            keymapOverridesIsValid = true
+            return true
+        } catch {
+            keymapOverridesValidationError = error.localizedDescription
+            keymapOverridesIsValid = false
+            return false
+        }
+    }
+
+    public func resetKeymapOverridesDraftToDefault() {
+        keymapOverridesDraft = Self.defaultKeymapOverridesTemplate
+        _ = validateKeymapOverridesDraft()
+        statusMessage = "Reset keymap overrides draft to default template"
+    }
+
+    public func refreshKeymapFromStore() {
+        keymapMode = store.keymapMode
+        if let remoteJson = Self.formattedKeymapOverrides(store.keymapOverridesJson) {
+            keymapOverridesDraft = remoteJson
+        } else if store.keymapOverridesJson == nil {
+            keymapOverridesDraft = Self.defaultKeymapOverridesTemplate
+        }
+        _ = validateKeymapOverridesDraft()
+    }
+
+    public func fetchRemoteKeymapConfig() async {
+        await store.fetchRemoteKeymapConfig()
+        refreshKeymapFromStore()
+        if let err = store.keymapConfigError {
+            validationError = err
+        } else if let msg = store.keymapConfigStatusMessage {
+            validationError = nil
+            statusMessage = msg
+        }
+    }
+
+    public func saveKeymapMode(_ mode: KeymapMode) async {
+        keymapMode = mode
+        if let saved = await store.saveKeymapMode(mode) {
+            keymapMode = saved
+            validationError = nil
+            statusMessage = store.keymapConfigStatusMessage ?? "Keymap mode set to \(saved.displayTitle)"
+        } else {
+            keymapMode = store.keymapMode
+            validationError = store.keymapConfigError
+        }
+    }
+
+    @discardableResult
+    public func saveKeymapOverrides() async -> Bool {
+        guard validateKeymapOverridesDraft() else {
+            validationError = keymapOverridesValidationError
+            return false
+        }
+        let saved = await store.saveKeymapOverrides(keymapOverridesDraft)
+        if saved != nil || store.keymapConfigError == nil {
+            refreshKeymapFromStore()
+            validationError = nil
+            statusMessage = store.keymapConfigStatusMessage ?? "Saved keymap.overrides"
+            return true
+        }
+        validationError = store.keymapConfigError
+        return false
+    }
+
+    private static func formattedKeymapOverrides(_ raw: String?) -> String? {
+        guard let raw else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null" else {
+            return nil
+        }
+        if let data = trimmed.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data),
+           let pretty = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+           let formatted = String(data: pretty, encoding: .utf8) {
+            return formatted
+        }
+        return trimmed
     }
 
     public func resetDraftToCurrentStoreTheme() {

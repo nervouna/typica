@@ -203,6 +203,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
     @Binding var isFocused: Bool
     let theme: WorkspaceTheme
     let keymapMode: KeymapMode
+    let keymapOverridesJson: String?
     let keymapCoordinator: TypicaKeymapCoordinator
     let onCommand: (String) -> Void
 
@@ -244,6 +245,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             initialText: text,
             theme: theme,
             keymapMode: keymapMode,
+            keymapOverridesJson: keymapOverridesJson,
             keymapCoordinator: keymapCoordinator,
             onCommand: onCommand
         )
@@ -261,7 +263,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             scrollOffset: scrollOffset,
             isFocused: isFocused,
             theme: theme,
-            keymapMode: keymapMode
+            keymapMode: keymapMode,
+            keymapOverridesJson: keymapOverridesJson
         )
     }
 
@@ -351,13 +354,17 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             scrollOffset: Double,
             isFocused: Bool,
             theme: WorkspaceTheme,
-            keymapMode: KeymapMode
+            keymapMode: KeymapMode,
+            keymapOverridesJson: String? = nil
         ) {
             guard let textView else {
                 return
             }
             if keymapCoordinator.keymapMode != keymapMode {
                 keymapCoordinator.setMode(keymapMode)
+            }
+            if keymapCoordinator.overridesJson != keymapOverridesJson {
+                try? keymapCoordinator.applyOverridesJson(keymapOverridesJson)
             }
             if textView.hasMarkedText() {
                 return
@@ -723,6 +730,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
     @Binding var isFocused: Bool
     let theme: WorkspaceTheme
     let keymapMode: KeymapMode
+    let keymapOverridesJson: String?
     let keymapCoordinator: TypicaKeymapCoordinator
     let onCommand: (String) -> Void
 
@@ -764,6 +772,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             initialText: text,
             theme: theme,
             keymapMode: keymapMode,
+            keymapOverridesJson: keymapOverridesJson,
             keymapCoordinator: keymapCoordinator,
             onCommand: onCommand
         )
@@ -780,7 +789,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             scrollOffset: scrollOffset,
             isFocused: isFocused,
             theme: theme,
-            keymapMode: keymapMode
+            keymapMode: keymapMode,
+            keymapOverridesJson: keymapOverridesJson
         )
     }
 
@@ -854,13 +864,17 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             scrollOffset: Double,
             isFocused: Bool,
             theme: WorkspaceTheme,
-            keymapMode: KeymapMode
+            keymapMode: KeymapMode,
+            keymapOverridesJson: String? = nil
         ) {
             guard let textView else {
                 return
             }
             if keymapCoordinator.keymapMode != keymapMode {
                 keymapCoordinator.setMode(keymapMode)
+            }
+            if keymapCoordinator.overridesJson != keymapOverridesJson {
+                try? keymapCoordinator.applyOverridesJson(keymapOverridesJson)
             }
             if textView.markedTextRange != nil {
                 return
@@ -1056,6 +1070,7 @@ public struct TypicaTextKit2View: View {
     @Binding private var isFocused: Bool
     private let theme: WorkspaceTheme
     private let keymapMode: KeymapMode
+    private let keymapOverridesJson: String?
     private let onCommand: (String) -> Void
     @State private var keymapCoordinator: TypicaKeymapCoordinator
 
@@ -1068,6 +1083,7 @@ public struct TypicaTextKit2View: View {
         isFocused: Binding<Bool> = .constant(false),
         theme: WorkspaceTheme = .fallbackLight,
         keymapMode: KeymapMode = .default,
+        keymapOverridesJson: String? = nil,
         onCommand: @escaping (String) -> Void = { _ in }
     ) {
         self.itemId = itemId
@@ -1078,8 +1094,11 @@ public struct TypicaTextKit2View: View {
         self._isFocused = isFocused
         self.theme = theme
         self.keymapMode = keymapMode
+        self.keymapOverridesJson = keymapOverridesJson
         self.onCommand = onCommand
-        self._keymapCoordinator = State(initialValue: TypicaKeymapCoordinator(mode: keymapMode))
+        self._keymapCoordinator = State(
+            initialValue: TypicaKeymapCoordinator(mode: keymapMode, overridesJson: keymapOverridesJson)
+        )
     }
 
     public var body: some View {
@@ -1094,6 +1113,7 @@ public struct TypicaTextKit2View: View {
                 isFocused: $isFocused,
                 theme: theme,
                 keymapMode: keymapMode,
+                keymapOverridesJson: keymapOverridesJson,
                 keymapCoordinator: keymapCoordinator,
                 onCommand: onCommand
             )
@@ -1107,6 +1127,7 @@ public struct TypicaTextKit2View: View {
                 isFocused: $isFocused,
                 theme: theme,
                 keymapMode: keymapMode,
+                keymapOverridesJson: keymapOverridesJson,
                 keymapCoordinator: keymapCoordinator,
                 onCommand: onCommand
             )
@@ -1156,6 +1177,7 @@ public struct TypicaTextKit2View: View {
         initialText: String,
         theme: WorkspaceTheme,
         keymapMode: KeymapMode = .default,
+        keymapOverridesJson: String? = nil,
         keymapCoordinator: TypicaKeymapCoordinator? = nil,
         onCommand: @escaping (String) -> Void = { _ in }
     ) -> TypicaMacEditorContainer {
@@ -1166,7 +1188,10 @@ public struct TypicaTextKit2View: View {
         textContainer.widthTracksTextView = true
         textLayoutManager.textContainer = textContainer
 
-        let coordinator = keymapCoordinator ?? TypicaKeymapCoordinator(mode: keymapMode)
+        let coordinator = keymapCoordinator ?? TypicaKeymapCoordinator(
+            mode: keymapMode,
+            overridesJson: keymapOverridesJson
+        )
         let executor = TypicaCommandExecutor(onWorkspaceCommand: onCommand)
         let textView = TypicaMacTextView(
             frame: NSRect(x: 0, y: 0, width: 800, height: 600),
@@ -1211,6 +1236,7 @@ public struct TypicaTextKit2View: View {
         initialText: String,
         theme: WorkspaceTheme,
         keymapMode: KeymapMode = .default,
+        keymapOverridesJson: String? = nil,
         keymapCoordinator: TypicaKeymapCoordinator? = nil,
         onCommand: @escaping (String) -> Void = { _ in }
     ) -> TypicaIOSEditorContainer {
@@ -1221,7 +1247,10 @@ public struct TypicaTextKit2View: View {
         textContainer.widthTracksTextView = true
         textLayoutManager.textContainer = textContainer
 
-        let coordinator = keymapCoordinator ?? TypicaKeymapCoordinator(mode: keymapMode)
+        let coordinator = keymapCoordinator ?? TypicaKeymapCoordinator(
+            mode: keymapMode,
+            overridesJson: keymapOverridesJson
+        )
         let executor = TypicaCommandExecutor(onWorkspaceCommand: onCommand)
         let textView = TypicaIOSTextView(
             frame: CGRect(x: 0, y: 0, width: 390, height: 600),

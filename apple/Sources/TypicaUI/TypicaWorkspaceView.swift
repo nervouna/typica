@@ -11,7 +11,17 @@ public struct TypicaWorkspaceView: View {
     @State private var authStore: TypicaAuthStore
     @State private var quickCaptureText: String = ""
     @State private var newFolderName: String = ""
+    @State private var newFolderParentId: String?
     @State private var isCreatingFolder: Bool = false
+    @State private var isCreatingTag: Bool = false
+    @State private var newTagName: String = ""
+    @State private var newTagColor: String = ""
+    @State private var newItemTagName: String = ""
+    @State private var editingFolder: WorkspaceFolder?
+    @State private var folderEditName: String = ""
+    @State private var folderEditParentId: String?
+    @State private var folderEditAiPolicy: FolderAiPolicy = .inherit
+    @State private var folderEditIcon: String = ""
     @State private var shareModel = PublicShareSheetModel()
     @State private var configKeyInput: String = TypicaWorkspaceBridge.aiGlobalEnabledConfigKey
     @State private var configValueInput: String = "true"
@@ -166,6 +176,9 @@ public struct TypicaWorkspaceView: View {
                 .sheet(isPresented: $layout.isConfigPresented) {
                     workspaceConfigSheetView
                 }
+                .sheet(item: $editingFolder) { folder in
+                    folderEditorSheet(folder)
+                }
                 .background(
                     Button("") {
                         layout.openCommandPalette()
@@ -178,13 +191,36 @@ public struct TypicaWorkspaceView: View {
                     TextField("Folder name", text: $newFolderName)
                     Button("Create") {
                         let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty, let folder = try? store.createFolder(name: trimmed) {
+                        if !trimmed.isEmpty,
+                           let folder = try? store.createFolder(name: trimmed, parentId: newFolderParentId) {
                             selectFolder(folder.id)
                         }
                         newFolderName = ""
+                        newFolderParentId = nil
                     }
                     Button("Cancel", role: .cancel) {
                         newFolderName = ""
+                        newFolderParentId = nil
+                    }
+                }
+                .alert("New Tag", isPresented: $isCreatingTag) {
+                    TextField("Tag name (e.g. research/ml)", text: $newTagName)
+                    TextField("Hex color (optional, e.g. #2563EB)", text: $newTagColor)
+                    Button("Create") {
+                        let trimmedName = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedColor = newTagColor.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedName.isEmpty {
+                            _ = try? store.createTag(
+                                name: trimmedName,
+                                color: trimmedColor.isEmpty ? nil : trimmedColor
+                            )
+                        }
+                        newTagName = ""
+                        newTagColor = ""
+                    }
+                    Button("Cancel", role: .cancel) {
+                        newTagName = ""
+                        newTagColor = ""
                     }
                 }
             }
@@ -264,6 +300,12 @@ public struct TypicaWorkspaceView: View {
                         layout.compactPath = [.folder(nil)]
                     } label: {
                         Label("Pinned", systemImage: "pin")
+                    }
+                    Button {
+                        store.selectTrashFilter()
+                        layout.compactPath = [.folder(nil)]
+                    } label: {
+                        Label("Trash", systemImage: "trash")
                     }
                 }
                 Section("Folders") {
@@ -369,6 +411,19 @@ public struct TypicaWorkspaceView: View {
                 }
                 .buttonStyle(.plain)
                 Button {
+                    store.selectTrashFilter()
+                } label: {
+                    HStack {
+                        Label("Trash", systemImage: "trash")
+                        Spacer()
+                        if store.trashOnlyFilter {
+                            Image(systemName: "checkmark")
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                Button {
                     layout.isGraphPresented = true
                 } label: {
                     Label("Knowledge Graph", systemImage: "point.3.connected.trianglepath.dotted")
@@ -377,16 +432,32 @@ public struct TypicaWorkspaceView: View {
             }
 
             Section("Folders") {
-                ForEach(store.folders) { folder in
+                ForEach(orderedSidebarFolders(), id: \.folder.id) { entry in
+                    let folder = entry.folder
                     Button {
                         selectFolder(folder.id)
                     } label: {
-                        HStack {
+                        HStack(spacing: 6) {
+                            if entry.depth > 0 {
+                                Spacer()
+                                    .frame(width: CGFloat(min(entry.depth, 4)) * 12)
+                            }
                             Label(
                                 folder.name,
                                 systemImage: folder.isVault ? "lock.shield" : "folder"
                             )
                             Spacer()
+                            if folder.aiIndexPolicy != .inherit {
+                                Text(folder.aiIndexPolicy == .enabled ? "AI On" : "AI Off")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(
+                                        Color(
+                                            typicaHex: folder.aiIndexPolicy == .enabled
+                                                ? store.activeTheme.tokens.success
+                                                : store.activeTheme.tokens.warning
+                                        )
+                                    )
+                            }
                             if store.selectedFolderId == folder.id {
                                 Image(systemName: "checkmark")
                                     .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
@@ -394,17 +465,97 @@ public struct TypicaWorkspaceView: View {
                         }
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("New Subfolder...") {
+                            newFolderParentId = folder.id
+                            newFolderName = ""
+                            isCreatingFolder = true
+                        }
+                        Button("Edit Folder / AI Policy...") {
+                            beginEditingFolder(folder)
+                        }
+                        Menu("Move to Parent") {
+                            Button("Root (Top Level)") {
+                                _ = try? store.updateFolder(
+                                    id: folder.id,
+                                    patch: WorkspaceFolderPatch(clearParent: true)
+                                )
+                            }
+                            ForEach(store.validParentFolders(forFolderId: folder.id)) { parent in
+                                Button(parent.name) {
+                                    _ = try? store.updateFolder(
+                                        id: folder.id,
+                                        patch: WorkspaceFolderPatch(parentId: parent.id)
+                                    )
+                                }
+                            }
+                        }
+                        Menu("AI Index Policy") {
+                            ForEach(FolderAiPolicy.allCases, id: \.self) { policy in
+                                Button(policy.displayTitle) {
+                                    _ = try? store.updateFolder(
+                                        id: folder.id,
+                                        patch: WorkspaceFolderPatch(aiIndexPolicy: policy)
+                                    )
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("Move to Trash") {
+                            try? store.deleteFolder(id: folder.id, permanent: false)
+                        }
+                        Button("Delete Permanently", role: .destructive) {
+                            try? store.deleteFolder(id: folder.id, permanent: true)
+                        }
+                    }
                 }
             }
 
-            Section("Tags") {
+            Section {
                 ForEach(store.tags) { tag in
                     Button {
                         store.selectTag(tag.name)
                     } label: {
-                        Label(tag.name, systemImage: "tag")
+                        HStack {
+                            if let hex = tag.color, !hex.isEmpty {
+                                Circle()
+                                    .fill(Color(typicaHex: hex))
+                                    .frame(width: 8, height: 8)
+                            }
+                            Label(tag.name, systemImage: "tag")
+                            Spacer()
+                            if store.selectedTagName == tag.name {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Filter by Tag") {
+                            store.selectTag(tag.name)
+                        }
+                        Divider()
+                        Button("Move to Trash") {
+                            try? store.deleteTag(id: tag.id, permanent: false)
+                        }
+                        Button("Delete Permanently", role: .destructive) {
+                            try? store.deleteTag(id: tag.id, permanent: true)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Tags")
+                    Spacer()
+                    Button {
+                        newTagName = ""
+                        newTagColor = ""
+                        isCreatingTag = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
 
@@ -488,6 +639,8 @@ public struct TypicaWorkspaceView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    newFolderParentId = nil
+                    newFolderName = ""
                     isCreatingFolder = true
                 } label: {
                     Image(systemName: "folder.badge.plus")
@@ -564,6 +717,28 @@ public struct TypicaWorkspaceView: View {
 
             Divider()
 
+            if store.trashOnlyFilter {
+                HStack {
+                    Label("Trash", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Button("Empty Trash", role: .destructive) {
+                        try? store.purgeTrash()
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption)
+                    .disabled(
+                        store.items.isEmpty
+                            && store.deletedFolders.isEmpty
+                            && store.deletedTags.isEmpty
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(typicaHex: store.activeTheme.tokens.bgElevated))
+                Divider()
+            }
+
             if !store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 List(store.searchHits) { hit in
                     Button {
@@ -601,13 +776,65 @@ public struct TypicaWorkspaceView: View {
                 }
                 .listStyle(.plain)
             } else {
-                List(store.items) { item in
-                    Button {
-                        selectItem(item.id)
-                    } label: {
-                        itemRowLabel(item)
+                List {
+                    Section(store.trashOnlyFilter ? "Deleted Items" : "Items") {
+                        ForEach(store.items) { item in
+                            Button {
+                                selectItem(item.id)
+                            } label: {
+                                itemRowLabel(item)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                if item.deletedAt != nil {
+                                    Button("Restore") {
+                                        if let restored = try? store.restoreTrashedItem(id: item.id) {
+                                            layout.applyItemDetail(restored)
+                                        }
+                                    }
+                                    Button("Delete Permanently", role: .destructive) {
+                                        try? store.deleteItem(id: item.id, permanent: true)
+                                    }
+                                } else {
+                                    Button("Move to Trash", role: .destructive) {
+                                        try? store.deleteItem(id: item.id, permanent: false)
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
+
+                    if store.trashOnlyFilter && !store.deletedFolders.isEmpty {
+                        Section("Deleted Folders") {
+                            ForEach(store.deletedFolders) { folder in
+                                HStack {
+                                    Label(folder.name, systemImage: "folder")
+                                    Spacer()
+                                    Button("Purge", role: .destructive) {
+                                        try? store.deleteFolder(id: folder.id, permanent: true)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .font(.caption)
+                                }
+                            }
+                        }
+                    }
+
+                    if store.trashOnlyFilter && !store.deletedTags.isEmpty {
+                        Section("Deleted Tags") {
+                            ForEach(store.deletedTags) { tag in
+                                HStack {
+                                    Label(tag.name, systemImage: "tag")
+                                    Spacer()
+                                    Button("Purge", role: .destructive) {
+                                        try? store.deleteTag(id: tag.id, permanent: true)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .font(.caption)
+                                }
+                            }
+                        }
+                    }
                 }
                 .listStyle(.plain)
             }
@@ -686,6 +913,29 @@ public struct TypicaWorkspaceView: View {
 
             Group {
                 if let detail = store.selectedItemDetail {
+                    if detail.item.deletedAt != nil {
+                        HStack(spacing: 10) {
+                            Label("This item is in Trash.", systemImage: "trash")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Button("Restore") {
+                                if let restored = try? store.restoreTrashedItem(id: detail.item.id) {
+                                    layout.applyItemDetail(restored)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                            Button("Delete Permanently", role: .destructive) {
+                                try? store.deleteItem(id: detail.item.id, permanent: true)
+                                layout.selectItem(nil)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .font(.caption)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(typicaHex: store.activeTheme.tokens.warning).opacity(0.14))
+                    }
                     if detail.item.decryptionLocked {
                         ContentUnavailableView(
                             "Item Locked",
@@ -711,6 +961,7 @@ public struct TypicaWorkspaceView: View {
                                     isFocused: $layout.isEditorFocused,
                                     theme: store.activeTheme,
                                     keymapMode: store.keymapMode,
+                                    keymapOverridesJson: store.keymapOverridesJson,
                                     onCommand: { commandId in
                                         dispatcher.execute(commandId: commandId)
                                     }
@@ -812,14 +1063,79 @@ public struct TypicaWorkspaceView: View {
                     LabeledContent("Kind", value: detail.item.kind.displayTitle)
                     LabeledContent("Revision", value: "\(detail.item.revision)")
                     LabeledContent("Mode", value: detail.item.encryptionMode.rawValue)
+                    Menu("Folder: \(folderDisplayName(for: detail.item.folderId))") {
+                        Button("Root (No Folder)") {
+                            moveSelectedItem(toFolderId: nil, detail: detail)
+                        }
+                        ForEach(store.folders) { folder in
+                            Button(folder.name) {
+                                moveSelectedItem(toFolderId: folder.id, detail: detail)
+                            }
+                        }
+                    }
+                    .disabled(store.isAppLocked || detail.item.decryptionLocked)
                 }
                 Section("Tags") {
                     if detail.tags.isEmpty {
                         Text("No tags")
                             .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
                     } else {
-                        ForEach(detail.tags) { tag in
-                            Text(tag.name)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(detail.tags) { tag in
+                                    HStack(spacing: 4) {
+                                        Text("#\(tag.name)")
+                                            .font(.caption)
+                                        Button {
+                                            removeTagFromSelectedItem(tag.name, detail: detail)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.caption2)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(store.isAppLocked || detail.item.decryptionLocked)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color(typicaHex: store.activeTheme.tokens.bgElevated))
+                                    .clipShape(Capsule())
+                                }
+                            }
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("Add tag...", text: $newItemTagName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .onSubmit {
+                                addTagToSelectedItem(newItemTagName, detail: detail)
+                            }
+                        Button("Add") {
+                            addTagToSelectedItem(newItemTagName, detail: detail)
+                        }
+                        .buttonStyle(.bordered)
+                        .font(.caption)
+                        .disabled(
+                            store.isAppLocked
+                                || detail.item.decryptionLocked
+                                || newItemTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    }
+                    let unassignedTags = store.tags.filter { workspaceTag in
+                        !detail.tags.contains(where: { $0.name.caseInsensitiveCompare(workspaceTag.name) == .orderedSame })
+                    }
+                    if !unassignedTags.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(unassignedTags) { tag in
+                                    Button("+ \(tag.name)") {
+                                        addTagToSelectedItem(tag.name, detail: detail)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .font(.caption2)
+                                    .disabled(store.isAppLocked || detail.item.decryptionLocked)
+                                }
+                            }
                         }
                     }
                 }
@@ -1138,6 +1454,26 @@ public struct TypicaWorkspaceView: View {
             } else {
                 Text("Select an item to inspect.")
                     .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            }
+
+            if let selectedFolderId = store.selectedFolderId,
+               let activeFolder = store.folders.first(where: { $0.id == selectedFolderId }) {
+                Section("Selected Folder") {
+                    LabeledContent("Name", value: activeFolder.name)
+                    LabeledContent("AI Policy", value: activeFolder.aiIndexPolicy.displayTitle)
+                    HStack(spacing: 8) {
+                        Button("Edit Folder...") {
+                            beginEditingFolder(activeFolder)
+                        }
+                        .buttonStyle(.bordered)
+                        .font(.caption)
+                        Button("Trash Folder", role: .destructive) {
+                            try? store.deleteFolder(id: activeFolder.id, permanent: false)
+                        }
+                        .buttonStyle(.bordered)
+                        .font(.caption)
+                    }
+                }
             }
 
             Section("Global AI & Remote Config") {
@@ -1537,5 +1873,150 @@ public struct TypicaWorkspaceView: View {
 
     private func selectItem(_ itemId: String) {
         _ = dispatcher.selectItem(itemId)
+    }
+
+    private func beginEditingFolder(_ folder: WorkspaceFolder) {
+        folderEditName = folder.name
+        folderEditParentId = folder.parentId
+        folderEditAiPolicy = folder.aiIndexPolicy
+        folderEditIcon = folder.icon ?? ""
+        editingFolder = folder
+    }
+
+    private func folderEditorSheet(_ folder: WorkspaceFolder) -> some View {
+        NavigationStack {
+            Form {
+                Section("Identity") {
+                    TextField("Folder name", text: $folderEditName)
+                    TextField("Icon (optional)", text: $folderEditIcon)
+                }
+                Section("Parent Folder") {
+                    Picker("Parent", selection: $folderEditParentId) {
+                        Text("Root (Top Level)").tag(String?.none)
+                        ForEach(store.validParentFolders(forFolderId: folder.id)) { candidate in
+                            Text(candidate.name).tag(Optional(candidate.id))
+                        }
+                    }
+                }
+                Section("AI Index Policy") {
+                    Picker("AI Policy", selection: $folderEditAiPolicy) {
+                        ForEach(FolderAiPolicy.allCases, id: \.self) { policy in
+                            Text(policy.displayTitle).tag(policy)
+                        }
+                    }
+                }
+                Section("Danger Zone") {
+                    Button("Move Folder to Trash", role: .destructive) {
+                        try? store.deleteFolder(id: folder.id, permanent: false)
+                        editingFolder = nil
+                    }
+                    Button("Delete Folder Permanently", role: .destructive) {
+                        try? store.deleteFolder(id: folder.id, permanent: true)
+                        editingFolder = nil
+                    }
+                }
+            }
+            .navigationTitle("Folder Settings")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        editingFolder = nil
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let trimmedName = folderEditName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmedIcon = folderEditIcon.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let patch = WorkspaceFolderPatch(
+                            name: trimmedName.isEmpty ? nil : trimmedName,
+                            parentId: folderEditParentId,
+                            clearParent: folderEditParentId == nil,
+                            icon: trimmedIcon.isEmpty ? nil : trimmedIcon,
+                            clearIcon: trimmedIcon.isEmpty,
+                            aiIndexPolicy: folderEditAiPolicy
+                        )
+                        _ = try? store.updateFolder(id: folder.id, patch: patch)
+                        editingFolder = nil
+                    }
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, idealWidth: 460, minHeight: 360, idealHeight: 420)
+        #endif
+    }
+
+    private func orderedSidebarFolders() -> [(folder: WorkspaceFolder, depth: Int)] {
+        var result: [(folder: WorkspaceFolder, depth: Int)] = []
+        var visited: Set<String> = []
+        let folderIds = Set(store.folders.map(\.id))
+
+        func appendChildren(of parentId: String?, depth: Int) {
+            let children = store.folders
+                .filter { $0.parentId == parentId }
+                .sorted { lhs, rhs in
+                    if lhs.sortOrder != rhs.sortOrder {
+                        return lhs.sortOrder < rhs.sortOrder
+                    }
+                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                }
+            for child in children where visited.insert(child.id).inserted {
+                result.append((child, depth))
+                appendChildren(of: child.id, depth: depth + 1)
+            }
+        }
+
+        appendChildren(of: nil, depth: 0)
+        for orphan in store.folders where !visited.contains(orphan.id) {
+            if let pid = orphan.parentId, !folderIds.contains(pid), visited.insert(orphan.id).inserted {
+                result.append((orphan, 0))
+                appendChildren(of: orphan.id, depth: 1)
+            }
+        }
+        return result
+    }
+
+    private func folderDisplayName(for folderId: String?) -> String {
+        guard let folderId, let folder = store.folders.first(where: { $0.id == folderId }) else {
+            return "Root"
+        }
+        return folder.name
+    }
+
+    private func addTagToSelectedItem(_ rawTag: String, detail: WorkspaceItemDetail) {
+        let isDirty = layout.isEditorDraftDirty
+        if let updated = try? store.addTagToSelectedItem(
+            rawTag,
+            titleDraft: isDirty ? layout.editorTitleDraft : nil,
+            contentDraft: isDirty ? layout.editorContentDraft : nil,
+            baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+        ) {
+            layout.applyItemDetail(updated)
+            newItemTagName = ""
+        }
+    }
+
+    private func removeTagFromSelectedItem(_ tagName: String, detail: WorkspaceItemDetail) {
+        let isDirty = layout.isEditorDraftDirty
+        if let updated = try? store.removeTagFromSelectedItem(
+            tagName,
+            titleDraft: isDirty ? layout.editorTitleDraft : nil,
+            contentDraft: isDirty ? layout.editorContentDraft : nil,
+            baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+        ) {
+            layout.applyItemDetail(updated)
+        }
+    }
+
+    private func moveSelectedItem(toFolderId folderId: String?, detail: WorkspaceItemDetail) {
+        let isDirty = layout.isEditorDraftDirty
+        if let updated = try? store.moveSelectedItem(
+            toFolderId: folderId,
+            titleDraft: isDirty ? layout.editorTitleDraft : nil,
+            contentDraft: isDirty ? layout.editorContentDraft : nil,
+            baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+        ) {
+            layout.applyItemDetail(updated)
+        }
     }
 }

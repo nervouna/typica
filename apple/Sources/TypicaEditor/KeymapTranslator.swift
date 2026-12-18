@@ -258,26 +258,37 @@ public struct KeymapInterceptResult: Equatable, Sendable {
 
 @MainActor
 @Observable
-public final class TypicaKeymapCoordinator {
+public final class TypicaKeymapCoordinator: TypicaWorkspaceStoreObserver {
     private let engine: FfiKeymapEngine
     public let inputSourceCoordinator: VimInputSourceCoordinator
 
     public private(set) var keymapMode: KeymapMode
+    public private(set) var overridesJson: String?
     public private(set) var vimMode: EditorVimMode
     public private(set) var pendingHint: String?
     public private(set) var commandBuffer: String
 
     public init(
         mode: KeymapMode = .default,
+        overridesJson: String? = nil,
         inputSourceCoordinator: VimInputSourceCoordinator = VimInputSourceCoordinator()
     ) {
         let ffiEngine = FfiKeymapEngine(mode: mode.ffiValue)
         self.engine = ffiEngine
         self.inputSourceCoordinator = inputSourceCoordinator
         self.keymapMode = mode
+        self.overridesJson = nil
         self.vimMode = EditorVimMode(ffi: ffiEngine.vimMode())
         self.pendingHint = nil
         self.commandBuffer = ffiEngine.commandBuffer()
+        if let overridesJson {
+            try? applyOverridesJson(overridesJson)
+        }
+    }
+
+    public func bind(to store: TypicaWorkspaceStore) {
+        store.addObserver(self)
+        try? apply(mode: store.keymapMode, overridesJson: store.keymapOverridesJson)
     }
 
     public func setMode(_ mode: KeymapMode) {
@@ -296,6 +307,37 @@ public final class TypicaKeymapCoordinator {
 
     public func setOverridesJson(_ json: String) throws {
         try engine.setOverridesJson(json: json)
+        overridesJson = json
+    }
+
+    public func applyOverridesJson(_ json: String?) throws {
+        let trimmed = json?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty, trimmed != "null" {
+            guard overridesJson != trimmed else {
+                return
+            }
+            try engine.setOverridesJson(json: trimmed)
+            overridesJson = trimmed
+        } else {
+            guard overridesJson != nil else {
+                return
+            }
+            try engine.setOverridesJson(json: "{\"version\":1}")
+            overridesJson = nil
+        }
+    }
+
+    public func apply(mode: KeymapMode, overridesJson: String?) throws {
+        setMode(mode)
+        try applyOverridesJson(overridesJson)
+    }
+
+    public func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateKeymapMode mode: KeymapMode,
+        overridesJson: String?
+    ) {
+        try? apply(mode: mode, overridesJson: overridesJson)
     }
 
     public func processKey(

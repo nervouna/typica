@@ -28,9 +28,27 @@ public protocol TypicaWorkspaceStoreObserver: AnyObject {
         _ store: TypicaWorkspaceStore,
         prepareForRevisionRestoreOfItem itemId: String
     ) throws
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateKeymapMode mode: KeymapMode,
+        overridesJson: String?
+    )
 }
 
 public extension TypicaWorkspaceStoreObserver {
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateSelection detail: WorkspaceItemDetail?,
+        vaultUnlocked: Bool
+    ) {}
+
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didCommitItem detail: WorkspaceItemDetail
+    ) {}
+
+    func workspaceStoreDidLockVault(_ store: TypicaWorkspaceStore) {}
+
     func workspaceStore(
         _ store: TypicaWorkspaceStore,
         didUpdateFilterSelectedFolderId folderId: String?
@@ -42,6 +60,12 @@ public extension TypicaWorkspaceStoreObserver {
         _ store: TypicaWorkspaceStore,
         prepareForRevisionRestoreOfItem itemId: String
     ) throws {}
+
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didUpdateKeymapMode mode: KeymapMode,
+        overridesJson: String?
+    ) {}
 }
 
 private final class WeakStoreObserver {
@@ -59,9 +83,12 @@ public final class TypicaWorkspaceStore {
     public private(set) var folders: [WorkspaceFolder] = []
     public private(set) var tags: [WorkspaceTag] = []
     public private(set) var items: [WorkspaceItem] = []
+    public private(set) var deletedFolders: [WorkspaceFolder] = []
+    public private(set) var deletedTags: [WorkspaceTag] = []
     public private(set) var selectedFolderId: String?
     public private(set) var selectedTagName: String?
     public private(set) var pinnedOnlyFilter: Bool = false
+    public private(set) var trashOnlyFilter: Bool = false
     public private(set) var selectedItemId: String?
     public private(set) var selectedItemDetail: WorkspaceItemDetail?
     public private(set) var selectedItemRevisions: [WorkspaceItemRevision] = []
@@ -70,6 +97,15 @@ public final class TypicaWorkspaceStore {
     public private(set) var isRestoringItemRevision: Bool = false
     public private(set) var activeTheme: WorkspaceTheme = .fallbackLight
     public private(set) var keymapMode: KeymapMode = .default
+    public private(set) var keymapModeEntry: WorkspaceConfigEntry?
+    public private(set) var keymapOverridesJson: String?
+    public private(set) var keymapOverridesEntry: WorkspaceConfigEntry?
+    public private(set) var keymapConfigIsCachedFallback: Bool = false
+    public private(set) var isLoadingKeymapConfig: Bool = false
+    public private(set) var isSavingKeymapConfig: Bool = false
+    public private(set) var keymapConfigStatusMessage: String?
+    public private(set) var keymapConfigError: String?
+    public private(set) var keymapConfigConflict: String?
     public private(set) var vaultConfigured: Bool = false
     public private(set) var vaultUnlocked: Bool = false
     public var isVaultUnlocked: Bool { vaultUnlocked }
@@ -132,6 +168,9 @@ public final class TypicaWorkspaceStore {
     private var configReadGeneration: UInt64 = 0
     private var configWriteGeneration: UInt64 = 0
     private var configWriteStateVersion: UInt64 = 0
+    private var keymapReadGeneration: UInt64 = 0
+    private var keymapWriteGeneration: UInt64 = 0
+    private var keymapWriteStateVersion: UInt64 = 0
     private var syncEndpointGeneration: UInt64 = 0
     private var vaultLockGeneration: UInt64 = 0
     private var configuredSyncEndpoint: String?
@@ -244,6 +283,7 @@ public final class TypicaWorkspaceStore {
         } else {
             scheduleItemRevisionsLoad(for: selectedItemDetail)
             notifySelectionUpdated()
+            notifyKeymapUpdated()
         }
     }
 
@@ -275,6 +315,7 @@ public final class TypicaWorkspaceStore {
             } else {
                 notifySelectionUpdated()
             }
+            notifyKeymapUpdated()
         } catch {
             lastError = error.localizedDescription
         }
@@ -303,6 +344,7 @@ public final class TypicaWorkspaceStore {
         selectedFolderId = folderId
         selectedTagName = nil
         pinnedOnlyFilter = false
+        trashOnlyFilter = false
         do {
             try reloadFilteredItems()
             try refreshSearchHitsIfActive()
@@ -320,6 +362,7 @@ public final class TypicaWorkspaceStore {
         selectedTagName = tagName
         selectedFolderId = nil
         pinnedOnlyFilter = false
+        trashOnlyFilter = false
         do {
             try reloadFilteredItems()
             lastError = nil
@@ -334,6 +377,24 @@ public final class TypicaWorkspaceStore {
             return
         }
         pinnedOnlyFilter = true
+        trashOnlyFilter = false
+        selectedFolderId = nil
+        selectedTagName = nil
+        do {
+            try reloadFilteredItems()
+            lastError = nil
+        } catch {
+            lastError = error.localizedDescription
+        }
+        notifyFilterUpdated()
+    }
+
+    public func selectTrashFilter() {
+        guard !isAppLocked else {
+            return
+        }
+        trashOnlyFilter = true
+        pinnedOnlyFilter = false
         selectedFolderId = nil
         selectedTagName = nil
         do {
@@ -438,6 +499,8 @@ public final class TypicaWorkspaceStore {
         content: String?,
         pinned: Bool? = nil,
         tagNames: [String]? = nil,
+        folderId: String? = nil,
+        clearFolder: Bool = false,
         baseRevision: UInt64? = nil
     ) throws -> WorkspaceItemDetail? {
         if isAppLocked {
@@ -452,6 +515,8 @@ public final class TypicaWorkspaceStore {
                 patch: WorkspaceItemPatch(
                     title: title,
                     contentInline: content,
+                    folderId: folderId,
+                    clearFolder: clearFolder,
                     pinned: pinned,
                     tagNames: tagNames,
                     baseRevision: baseRevision ?? current.item.revision
@@ -477,6 +542,75 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    @discardableResult
+    public func addTagToSelectedItem(
+        _ rawTagName: String,
+        titleDraft: String? = nil,
+        contentDraft: String? = nil,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceItemDetail? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        guard let current = selectedItemDetail else {
+            return nil
+        }
+        let trimmed = rawTagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return current
+        }
+        var nextTags = current.tags.map(\.name)
+        if !nextTags.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            nextTags.append(trimmed)
+        }
+        return try updateSelectedItem(
+            title: titleDraft,
+            content: contentDraft,
+            tagNames: nextTags,
+            baseRevision: baseRevision ?? current.item.revision
+        )
+    }
+
+    @discardableResult
+    public func removeTagFromSelectedItem(
+        _ tagName: String,
+        titleDraft: String? = nil,
+        contentDraft: String? = nil,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceItemDetail? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        guard let current = selectedItemDetail else {
+            return nil
+        }
+        let nextTags = current.tags.map(\.name).filter {
+            $0.caseInsensitiveCompare(tagName) != .orderedSame
+        }
+        return try updateSelectedItem(
+            title: titleDraft,
+            content: contentDraft,
+            tagNames: nextTags,
+            baseRevision: baseRevision ?? current.item.revision
+        )
+    }
+
+    @discardableResult
+    public func moveSelectedItem(
+        toFolderId folderId: String?,
+        titleDraft: String? = nil,
+        contentDraft: String? = nil,
+        baseRevision: UInt64? = nil
+    ) throws -> WorkspaceItemDetail? {
+        try updateSelectedItem(
+            title: titleDraft,
+            content: contentDraft,
+            folderId: folderId,
+            clearFolder: folderId == nil,
+            baseRevision: baseRevision
+        )
+    }
+
     public func deleteItem(id: String, permanent: Bool = false) throws {
         if isAppLocked {
             throw WorkspaceError.auth("Workspace is locked")
@@ -494,6 +628,59 @@ public final class TypicaWorkspaceStore {
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
             if deletedSelected {
+                notifySelectionUpdated()
+            }
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func restoreTrashedItem(id: String) throws -> WorkspaceItemDetail? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let revisions = try bridge.listItemRevisions(itemId: id)
+        guard let targetRev = revisions.first?.revision else {
+            let err = WorkspaceError.notFound("No revision available to restore item")
+            lastError = err.localizedDescription
+            throw err
+        }
+        return try restoreItemRevision(itemId: id, revision: targetRev)
+    }
+
+    public func purgeTrash() throws {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        do {
+            let trashedItems = try fetchTrashedItems(limit: Int.max)
+            var clearedSelection = false
+            for item in trashedItems {
+                try bridge.deleteItem(id: item.id, permanent: true)
+                if selectedItemId == item.id {
+                    selectedItemId = nil
+                    selectedItemDetail = nil
+                    resetItemRevisionsState()
+                    try? bridge.setLastOpenItemId(nil)
+                    clearedSelection = true
+                }
+            }
+            let trashedFolders = try bridge.listFolders(includeDeleted: true).filter { $0.deletedAt != nil }
+            for folder in trashedFolders {
+                try bridge.deleteFolder(id: folder.id, permanent: true)
+            }
+            let trashedTags = try bridge.listTags(includeDeleted: true).filter { $0.deletedAt != nil }
+            for tag in trashedTags {
+                try bridge.deleteTag(id: tag.id, permanent: true)
+            }
+            folders = try bridge.listFolders()
+            tags = try bridge.listTags()
+            try reloadFilteredItems()
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            if clearedSelection {
                 notifySelectionUpdated()
             }
         } catch {
@@ -524,6 +711,76 @@ public final class TypicaWorkspaceStore {
     }
 
     @discardableResult
+    public func updateFolder(
+        id: String,
+        patch: WorkspaceFolderPatch
+    ) throws -> WorkspaceFolder {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        do {
+            let updated = try bridge.updateFolder(id: id, patch: patch)
+            folders = try bridge.listFolders()
+            try reloadFilteredItems()
+            if let currentId = selectedItemId {
+                selectedItemDetail = try bridge.getItem(id: currentId)
+            }
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            notifySelectionUpdated()
+            return updated
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func deleteFolder(id: String, permanent: Bool = false) throws {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        do {
+            try bridge.deleteFolder(id: id, permanent: permanent)
+            folders = try bridge.listFolders()
+            let clearedFolder = selectedFolderId == id
+            if clearedFolder {
+                selectedFolderId = nil
+            }
+            try reloadFilteredItems()
+            if let currentId = selectedItemId {
+                selectedItemDetail = try bridge.getItem(id: currentId)
+            }
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            if clearedFolder {
+                notifyFilterUpdated()
+            }
+            notifySelectionUpdated()
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func descendantFolderIds(of folderId: String) -> Set<String> {
+        var visited: Set<String> = [folderId]
+        var queue: [String] = [folderId]
+        while let cur = queue.popLast() {
+            for folder in folders where folder.parentId == cur {
+                if visited.insert(folder.id).inserted {
+                    queue.append(folder.id)
+                }
+            }
+        }
+        return visited
+    }
+
+    public func validParentFolders(forFolderId folderId: String) -> [WorkspaceFolder] {
+        let excluded = descendantFolderIds(of: folderId)
+        return folders.filter { !excluded.contains($0.id) }
+    }
+
+    @discardableResult
     public func createTag(name: String, color: String? = nil) throws -> WorkspaceTag {
         if isAppLocked {
             throw WorkspaceError.auth("Workspace is locked")
@@ -534,6 +791,34 @@ public final class TypicaWorkspaceStore {
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
             return created
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func deleteTag(id: String, permanent: Bool = false) throws {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let targetName = tags.first(where: { $0.id == id })?.name
+        do {
+            try bridge.deleteTag(id: id, permanent: permanent)
+            tags = try bridge.listTags()
+            let clearedTagFilter = targetName != nil && selectedTagName == targetName
+            if clearedTagFilter {
+                selectedTagName = nil
+            }
+            try reloadFilteredItems()
+            if let currentId = selectedItemId {
+                selectedItemDetail = try bridge.getItem(id: currentId)
+            }
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            if clearedTagFilter {
+                notifyFilterUpdated()
+            }
+            notifySelectionUpdated()
         } catch {
             lastError = error.localizedDescription
             throw error
@@ -1286,6 +1571,12 @@ public final class TypicaWorkspaceStore {
                !isUpdatingAiGlobalPolicy {
                 syncAiPolicyFromLocalCache(isCachedFallback: false)
             }
+            if trimmed == TypicaWorkspaceBridge.keymapModeRemoteConfigKey
+                || trimmed == TypicaWorkspaceBridge.keymapModeConfigKey
+                || trimmed == TypicaWorkspaceBridge.keymapOverridesConfigKey {
+                syncKeymapFromLocalCache(fallbackMode: keymapMode, isCachedFallback: false)
+                notifyKeymapUpdated()
+            }
             return entry
         } catch is CancellationError {
             if configReadGeneration == readGen && syncEndpointGeneration == endpointGen {
@@ -1392,6 +1683,15 @@ public final class TypicaWorkspaceStore {
                 syncAiPolicyFromLocalCache(isCachedFallback: false)
                 aiGlobalPolicyConflict = nil
                 aiGlobalPolicyError = nil
+            }
+            if entry.key == TypicaWorkspaceBridge.keymapModeRemoteConfigKey
+                || entry.key == TypicaWorkspaceBridge.keymapModeConfigKey
+                || entry.key == TypicaWorkspaceBridge.keymapOverridesConfigKey {
+                keymapWriteStateVersion &+= 1
+                syncKeymapFromLocalCache(fallbackMode: keymapMode, isCachedFallback: false)
+                keymapConfigConflict = nil
+                keymapConfigError = nil
+                notifyKeymapUpdated()
             }
             return entry
         } catch is CancellationError {
@@ -2058,9 +2358,12 @@ public final class TypicaWorkspaceStore {
         folders = []
         tags = []
         items = []
+        deletedFolders = []
+        deletedTags = []
         selectedFolderId = nil
         selectedTagName = nil
         pinnedOnlyFilter = false
+        trashOnlyFilter = false
         selectedItemId = nil
         selectedItemDetail = nil
         searchQuery = ""
@@ -2108,11 +2411,408 @@ public final class TypicaWorkspaceStore {
     }
 
     public func setKeymapMode(_ mode: KeymapMode) throws {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
         let encoded = String(data: try JSONEncoder().encode(mode.rawValue), encoding: .utf8) ?? "\"\(mode.rawValue)\""
         _ = try bridge.setConfig(key: TypicaWorkspaceBridge.keymapModeConfigKey, valueJson: encoded)
+        _ = try bridge.setConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey, valueJson: encoded)
+        keymapWriteGeneration &+= 1
+        keymapWriteStateVersion &+= 1
         keymapMode = mode
+        keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+        refreshCachedConfigsQuietly()
         syncStatus.outboxPending = try bridge.outboxPendingCount()
         lastError = nil
+        notifyKeymapUpdated()
+    }
+
+    public func clearKeymapConfigError() {
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+    }
+
+    @discardableResult
+    public func saveKeymapMode(
+        _ mode: KeymapMode,
+        baseRevision: UInt64? = nil
+    ) async -> KeymapMode? {
+        guard !isAppLocked else {
+            return nil
+        }
+        let encoded = String(data: (try? JSONEncoder().encode(mode.rawValue)) ?? Data(), encoding: .utf8) ?? "\"\(mode.rawValue)\""
+        keymapWriteGeneration &+= 1
+        let writeGen = keymapWriteGeneration
+        keymapWriteStateVersion &+= 1
+        let endpointGen = syncEndpointGeneration
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+        keymapConfigStatusMessage = nil
+
+        guard syncStatus.isConfigured else {
+            isSavingKeymapConfig = false
+            do {
+                let effectiveBase = baseRevision ?? keymapModeEntry?.revision
+                _ = try bridge.setConfig(
+                    key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey,
+                    valueJson: encoded,
+                    baseRevision: effectiveBase
+                )
+                _ = try bridge.setConfig(
+                    key: TypicaWorkspaceBridge.keymapModeConfigKey,
+                    valueJson: encoded
+                )
+                guard keymapWriteGeneration == writeGen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                keymapWriteStateVersion &+= 1
+                keymapMode = mode
+                keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+                keymapConfigIsCachedFallback = true
+                keymapConfigStatusMessage = "Saved keymap.mode locally (pending sync)."
+                refreshCachedConfigsQuietly()
+                if let pending = try? bridge.outboxPendingCount() {
+                    syncStatus.outboxPending = pending
+                }
+                notifyKeymapUpdated()
+                return mode
+            } catch let error as WorkspaceError {
+                guard keymapWriteGeneration == writeGen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                keymapWriteStateVersion &+= 1
+                if case .conflict(let message) = error {
+                    keymapConfigConflict = message
+                    keymapConfigError = message
+                } else {
+                    keymapConfigError = error.localizedDescription
+                }
+                return nil
+            } catch {
+                guard keymapWriteGeneration == writeGen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                keymapWriteStateVersion &+= 1
+                keymapConfigError = error.localizedDescription
+                return nil
+            }
+        }
+
+        let effectiveBaseRevision = baseRevision
+            ?? keymapModeEntry?.revision
+            ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey))?.revision
+        isSavingKeymapConfig = true
+        do {
+            let entry = try await remoteConfigPutExecutor(
+                TypicaWorkspaceBridge.keymapModeRemoteConfigKey,
+                encoded,
+                effectiveBaseRevision
+            )
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            guard keymapWriteGeneration == writeGen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            keymapWriteStateVersion &+= 1
+            keymapModeEntry = entry
+            keymapMode = Self.decodeKeymapMode(from: entry.valueJson) ?? mode
+            keymapConfigIsCachedFallback = false
+            keymapConfigConflict = nil
+            keymapConfigError = nil
+            keymapConfigStatusMessage = "Saved keymap.mode (rev \(entry.revision))."
+            refreshCachedConfigsQuietly()
+            notifyKeymapUpdated()
+            return keymapMode
+        } catch is CancellationError {
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            return nil
+        } catch let error as WorkspaceError {
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            guard keymapWriteGeneration == writeGen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            keymapWriteStateVersion &+= 1
+            if case .conflict(let message) = error {
+                keymapConfigConflict = message
+                keymapConfigError = message
+            } else {
+                keymapConfigError = error.localizedDescription
+            }
+            return nil
+        } catch {
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            guard keymapWriteGeneration == writeGen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            keymapWriteStateVersion &+= 1
+            keymapConfigError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func saveKeymapOverrides(
+        _ rawJson: String,
+        baseRevision: UInt64? = nil
+    ) async -> WorkspaceConfigEntry? {
+        guard !isAppLocked else {
+            return nil
+        }
+        let trimmed = rawJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedJson = trimmed.isEmpty ? "{\"version\":1}" : trimmed
+        do {
+            try TypicaWorkspaceBridge.validateKeymapOverridesJSON(normalizedJson)
+        } catch {
+            keymapConfigConflict = nil
+            keymapConfigError = error.localizedDescription
+            return nil
+        }
+
+        keymapWriteGeneration &+= 1
+        let writeGen = keymapWriteGeneration
+        keymapWriteStateVersion &+= 1
+        let endpointGen = syncEndpointGeneration
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+        keymapConfigStatusMessage = nil
+
+        guard syncStatus.isConfigured else {
+            isSavingKeymapConfig = false
+            do {
+                let effectiveBase = baseRevision ?? keymapOverridesEntry?.revision
+                _ = try bridge.setConfig(
+                    key: TypicaWorkspaceBridge.keymapOverridesConfigKey,
+                    valueJson: normalizedJson,
+                    baseRevision: effectiveBase
+                )
+                guard keymapWriteGeneration == writeGen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                keymapWriteStateVersion &+= 1
+                let savedEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey)
+                keymapOverridesEntry = savedEntry
+                keymapOverridesJson = savedEntry?.valueJson ?? normalizedJson
+                keymapConfigIsCachedFallback = true
+                keymapConfigStatusMessage = "Saved keymap.overrides locally (pending sync)."
+                refreshCachedConfigsQuietly()
+                if let pending = try? bridge.outboxPendingCount() {
+                    syncStatus.outboxPending = pending
+                }
+                notifyKeymapUpdated()
+                return savedEntry
+            } catch let error as WorkspaceError {
+                guard keymapWriteGeneration == writeGen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                keymapWriteStateVersion &+= 1
+                if case .conflict(let message) = error {
+                    keymapConfigConflict = message
+                    keymapConfigError = message
+                } else {
+                    keymapConfigError = error.localizedDescription
+                }
+                return nil
+            } catch {
+                guard keymapWriteGeneration == writeGen,
+                      syncEndpointGeneration == endpointGen,
+                      !isAppLocked else {
+                    return nil
+                }
+                keymapWriteStateVersion &+= 1
+                keymapConfigError = error.localizedDescription
+                return nil
+            }
+        }
+
+        let effectiveBaseRevision = baseRevision
+            ?? keymapOverridesEntry?.revision
+            ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey))?.revision
+        isSavingKeymapConfig = true
+        do {
+            let entry = try await remoteConfigPutExecutor(
+                TypicaWorkspaceBridge.keymapOverridesConfigKey,
+                normalizedJson,
+                effectiveBaseRevision
+            )
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            guard keymapWriteGeneration == writeGen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            keymapWriteStateVersion &+= 1
+            keymapOverridesEntry = entry
+            keymapOverridesJson = bridge.resolveConfiguredKeymapOverridesJSON() ?? entry.valueJson
+            keymapConfigIsCachedFallback = false
+            keymapConfigConflict = nil
+            keymapConfigError = nil
+            keymapConfigStatusMessage = "Saved keymap.overrides (rev \(entry.revision))."
+            refreshCachedConfigsQuietly()
+            notifyKeymapUpdated()
+            return entry
+        } catch is CancellationError {
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            return nil
+        } catch let error as WorkspaceError {
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            guard keymapWriteGeneration == writeGen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            keymapWriteStateVersion &+= 1
+            if case .conflict(let message) = error {
+                keymapConfigConflict = message
+                keymapConfigError = message
+            } else {
+                keymapConfigError = error.localizedDescription
+            }
+            return nil
+        } catch {
+            if keymapWriteGeneration == writeGen && syncEndpointGeneration == endpointGen {
+                isSavingKeymapConfig = false
+            }
+            guard keymapWriteGeneration == writeGen,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return nil
+            }
+            keymapWriteStateVersion &+= 1
+            keymapConfigError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func fetchRemoteKeymapConfig() async {
+        guard !isAppLocked else {
+            return
+        }
+        keymapReadGeneration &+= 1
+        let readGen = keymapReadGeneration
+        let writeStateAtStart = keymapWriteStateVersion
+        let endpointGen = syncEndpointGeneration
+        if !isSavingKeymapConfig {
+            keymapConfigError = nil
+            keymapConfigConflict = nil
+            keymapConfigStatusMessage = nil
+        }
+
+        guard syncStatus.isConfigured else {
+            loadCachedKeymapFallback(
+                notice: "Sync not configured — using cached keymap config.",
+                readGeneration: readGen,
+                writeStateAtStart: writeStateAtStart,
+                endpointGeneration: endpointGen
+            )
+            return
+        }
+
+        isLoadingKeymapConfig = true
+        do {
+            let remoteMode = try await remoteConfigFetchExecutor(TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+            let remoteOverrides = try await remoteConfigFetchExecutor(TypicaWorkspaceBridge.keymapOverridesConfigKey)
+            if keymapReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingKeymapConfig = false
+            }
+            guard keymapReadGeneration == readGen,
+                  keymapWriteStateVersion == writeStateAtStart,
+                  !isSavingKeymapConfig,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return
+            }
+            keymapModeEntry = remoteMode ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey))
+            keymapOverridesEntry = remoteOverrides ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey))
+            if let remoteMode, let parsedMode = Self.decodeKeymapMode(from: remoteMode.valueJson) {
+                keymapMode = parsedMode
+            } else {
+                keymapMode = bridge.resolveConfiguredKeymapMode(fallback: keymapMode)
+            }
+            keymapOverridesJson = bridge.resolveConfiguredKeymapOverridesJSON()
+            keymapConfigIsCachedFallback = false
+            keymapConfigError = nil
+            keymapConfigConflict = nil
+            keymapConfigStatusMessage = "Synced keymap config."
+            refreshCachedConfigsQuietly()
+            notifyKeymapUpdated()
+        } catch is CancellationError {
+            if keymapReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingKeymapConfig = false
+            }
+        } catch let error as WorkspaceError {
+            if keymapReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingKeymapConfig = false
+            }
+            guard keymapReadGeneration == readGen,
+                  keymapWriteStateVersion == writeStateAtStart,
+                  !isSavingKeymapConfig,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return
+            }
+            switch error {
+            case .auth(let message), .invalidInput(let message):
+                keymapConfigError = message
+            case .conflict(let message):
+                keymapConfigConflict = message
+                keymapConfigError = message
+            default:
+                loadCachedKeymapFallback(
+                    notice: "Remote keymap config unavailable — using cached local config.",
+                    readGeneration: readGen,
+                    writeStateAtStart: writeStateAtStart,
+                    endpointGeneration: endpointGen
+                )
+            }
+        } catch {
+            if keymapReadGeneration == readGen && syncEndpointGeneration == endpointGen {
+                isLoadingKeymapConfig = false
+            }
+            guard keymapReadGeneration == readGen,
+                  keymapWriteStateVersion == writeStateAtStart,
+                  !isSavingKeymapConfig,
+                  syncEndpointGeneration == endpointGen,
+                  !isAppLocked else {
+                return
+            }
+            loadCachedKeymapFallback(
+                notice: "Remote keymap config unavailable — using cached local config.",
+                readGeneration: readGen,
+                writeStateAtStart: writeStateAtStart,
+                endpointGeneration: endpointGen
+            )
+        }
     }
 
     public func configureSync(_ config: WorkspaceSyncConfig) throws {
@@ -2221,12 +2921,13 @@ public final class TypicaWorkspaceStore {
         scheduleItemRevisionsLoad(for: selectedItemDetail)
         lastError = nil
         notifySelectionUpdated()
+        notifyKeymapUpdated()
     }
 
     private func applySnapshot(_ snapshot: WorkspaceColdStartSnapshot, allowInitialPinGate: Bool) {
         let wasUnlocked = vaultUnlocked
         activeTheme = bridge.resolveConfiguredActiveTheme(fallback: snapshot.theme)
-        keymapMode = snapshot.keymapMode
+        keymapMode = bridge.resolveConfiguredKeymapMode(fallback: snapshot.keymapMode)
         vaultConfigured = snapshot.vaultConfigured
         vaultUnlocked = snapshot.vaultUnlocked
         pinConfigured = snapshot.pinConfigured
@@ -2244,6 +2945,9 @@ public final class TypicaWorkspaceStore {
             folders = []
             tags = []
             items = []
+            deletedFolders = []
+            deletedTags = []
+            trashOnlyFilter = false
             selectedItemId = nil
             selectedItemDetail = nil
             searchQuery = ""
@@ -2308,6 +3012,14 @@ public final class TypicaWorkspaceStore {
         let snapshotObservers = observers.compactMap(\.value)
         for observer in snapshotObservers {
             observer.workspaceStore(self, didUpdateSelection: selectedItemDetail, vaultUnlocked: vaultUnlocked)
+        }
+    }
+
+    private func notifyKeymapUpdated() {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStore(self, didUpdateKeymapMode: keymapMode, overridesJson: keymapOverridesJson)
         }
     }
 
@@ -2525,6 +3237,9 @@ public final class TypicaWorkspaceStore {
         configReadGeneration &+= 1
         configWriteGeneration &+= 1
         configWriteStateVersion &+= 1
+        keymapReadGeneration &+= 1
+        keymapWriteGeneration &+= 1
+        keymapWriteStateVersion &+= 1
         isLoadingAiGlobalPolicy = false
         isUpdatingAiGlobalPolicy = false
         aiGlobalPolicyMessage = nil
@@ -2537,9 +3252,18 @@ public final class TypicaWorkspaceStore {
         configStatusMessage = nil
         configError = nil
         configConflict = nil
+        isLoadingKeymapConfig = false
+        isSavingKeymapConfig = false
+        keymapConfigStatusMessage = nil
+        keymapConfigError = nil
+        keymapConfigConflict = nil
         if resetPolicyToDefault {
             aiGlobalPolicy = WorkspaceAiGlobalPolicy()
             aiGlobalPolicyIsCachedFallback = false
+            keymapModeEntry = nil
+            keymapOverridesEntry = nil
+            keymapOverridesJson = nil
+            keymapConfigIsCachedFallback = false
             cachedConfigs = []
         }
     }
@@ -2554,6 +3278,53 @@ public final class TypicaWorkspaceStore {
         if markCachedFallbackIfConfigured {
             aiGlobalPolicyIsCachedFallback = cachedPolicy.configured
         }
+        syncKeymapFromLocalCache(
+            fallbackMode: keymapMode,
+            isCachedFallback: markCachedFallbackIfConfigured && (keymapModeEntry != nil || keymapOverridesEntry != nil)
+        )
+    }
+
+    private func syncKeymapFromLocalCache(fallbackMode: KeymapMode, isCachedFallback: Bool) {
+        guard !isAppLocked else {
+            return
+        }
+        keymapMode = bridge.resolveConfiguredKeymapMode(fallback: fallbackMode)
+        keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+        keymapOverridesEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey)
+        keymapOverridesJson = bridge.resolveConfiguredKeymapOverridesJSON()
+        keymapConfigIsCachedFallback = isCachedFallback
+    }
+
+    private func loadCachedKeymapFallback(
+        notice: String,
+        readGeneration: UInt64,
+        writeStateAtStart: UInt64,
+        endpointGeneration: UInt64
+    ) {
+        if keymapReadGeneration == readGeneration && syncEndpointGeneration == endpointGeneration {
+            isLoadingKeymapConfig = false
+        }
+        guard keymapReadGeneration == readGeneration,
+              keymapWriteStateVersion == writeStateAtStart,
+              !isSavingKeymapConfig,
+              syncEndpointGeneration == endpointGeneration,
+              !isAppLocked else {
+            return
+        }
+        syncKeymapFromLocalCache(fallbackMode: keymapMode, isCachedFallback: true)
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+        keymapConfigStatusMessage = notice
+        refreshCachedConfigsQuietly()
+        notifyKeymapUpdated()
+    }
+
+    private static func decodeKeymapMode(from valueJson: String) -> KeymapMode? {
+        guard let data = valueJson.data(using: .utf8),
+              let raw = try? JSONDecoder().decode(String.self, from: data) else {
+            return nil
+        }
+        return KeymapMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
     }
 
     private func syncAiPolicyFromLocalCache(isCachedFallback: Bool) {
@@ -2642,8 +3413,45 @@ public final class TypicaWorkspaceStore {
         return trimmed.lowercased()
     }
 
+    private func fetchTrashedItems(limit: Int) throws -> [WorkspaceItem] {
+        let pageSize: UInt32 = 200
+        var offset: UInt32 = 0
+        var trashed: [WorkspaceItem] = []
+
+        while trashed.count < limit {
+            let page = try bridge.listItems(
+                WorkspaceItemFilter(includeDeleted: true, limit: pageSize, offset: offset)
+            )
+            if page.isEmpty {
+                break
+            }
+            for item in page where item.deletedAt != nil {
+                trashed.append(item)
+                if trashed.count >= limit {
+                    break
+                }
+            }
+            if page.count < Int(pageSize) {
+                break
+            }
+            offset += pageSize
+        }
+
+        return trashed
+    }
+
     private func reloadFilteredItems() throws {
         let displayLimit = 200
+        if trashOnlyFilter {
+            items = try fetchTrashedItems(limit: displayLimit)
+            deletedFolders = try bridge.listFolders(includeDeleted: true).filter { $0.deletedAt != nil }
+            deletedTags = try bridge.listTags(includeDeleted: true).filter { $0.deletedAt != nil }
+            return
+        }
+
+        deletedFolders = []
+        deletedTags = []
+
         if let tagName = selectedTagName {
             let pageSize: UInt32 = 200
             var offset: UInt32 = 0

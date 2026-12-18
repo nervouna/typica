@@ -12,6 +12,7 @@ public struct ThemeStudioView: View {
         case presets = "Presets"
         case typography = "Typography"
         case colors = "Colors"
+        case keymap = "Keymap"
         case json = "JSON"
 
         public var id: String { rawValue }
@@ -47,6 +48,12 @@ public struct ThemeStudioView: View {
         .frame(minWidth: 520, idealWidth: 920, minHeight: 480, idealHeight: 680)
         #endif
         .background(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.bgPrimary))
+        .onChange(of: store.keymapMode) { _, newMode in
+            viewModel.keymapMode = newMode
+        }
+        .onChange(of: store.keymapOverridesJson) { _, _ in
+            viewModel.refreshKeymapFromStore()
+        }
     }
 
     private var headerBar: some View {
@@ -152,6 +159,8 @@ public struct ThemeStudioView: View {
                     typographySection
                 case .colors:
                     colorsSection
+                case .keymap:
+                    keymapSection
                 case .json:
                     jsonSection
                 }
@@ -166,7 +175,9 @@ public struct ThemeStudioView: View {
                 Picker("Keymap", selection: Binding(
                     get: { viewModel.keymapMode },
                     set: { newMode in
-                        try? viewModel.setKeymapMode(newMode)
+                        Task {
+                            await viewModel.saveKeymapMode(newMode)
+                        }
                     }
                 )) {
                     ForEach(KeymapMode.allCases, id: \.self) { mode in
@@ -433,6 +444,173 @@ public struct ThemeStudioView: View {
         }
     }
 
+    private var keymapSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            GroupBox("Preset Mode (keymap.mode)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("Keymap", selection: Binding(
+                        get: { viewModel.keymapMode },
+                        set: { newMode in
+                            Task {
+                                await viewModel.saveKeymapMode(newMode)
+                            }
+                        }
+                    )) {
+                        ForEach(KeymapMode.allCases, id: \.self) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(store.isAppLocked || store.isSavingKeymapConfig)
+
+                    HStack(spacing: 8) {
+                        Text(store.keymapModeEntry.map { "rev \($0.revision)" } ?? "local")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        if store.keymapConfigIsCachedFallback {
+                            Text("Cached (Offline)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.warning).opacity(0.16))
+                                .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.warning))
+                                .clipShape(Capsule())
+                        } else if store.syncStatus.isConfigured {
+                            Text("Synced")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.success).opacity(0.16))
+                                .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.success))
+                                .clipShape(Capsule())
+                        }
+                        Spacer()
+                        Button {
+                            Task {
+                                await viewModel.fetchRemoteKeymapConfig()
+                            }
+                        } label: {
+                            Label("Reload", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(.bordered)
+                        .font(.caption)
+                        .disabled(store.isAppLocked || store.isLoadingKeymapConfig || store.isSavingKeymapConfig)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            if let conflict = store.keymapConfigConflict {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Revision Conflict (409): \(conflict)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.error))
+                    Button("Reload Latest Keymap Config") {
+                        Task {
+                            await viewModel.fetchRemoteKeymapConfig()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.error).opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
+            GroupBox("Keymap Overrides JSON (keymap.overrides)") {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(store.keymapOverridesEntry.map { "rev \($0.revision)" } ?? "unconfigured")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if viewModel.keymapOverridesIsValid {
+                            Label("Valid Schema", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.success))
+                        } else {
+                            Label("Invalid JSON", systemImage: "xmark.octagon.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.error))
+                        }
+                    }
+
+                    TextEditor(text: $viewModel.keymapOverridesDraft)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(minHeight: 220)
+                        .padding(6)
+                        .background(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.bgSecondary))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .onChange(of: viewModel.keymapOverridesDraft) { _, _ in
+                            _ = viewModel.validateKeymapOverridesDraft()
+                        }
+
+                    if let overrideError = viewModel.keymapOverridesValidationError {
+                        Text(overrideError)
+                            .font(.caption)
+                            .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.error))
+                    }
+
+                    HStack(spacing: 8) {
+                        Button("Validate") {
+                            _ = viewModel.validateKeymapOverridesDraft()
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("Reset Template") {
+                            viewModel.resetKeymapOverridesDraftToDefault()
+                        }
+                        .buttonStyle(.bordered)
+
+                        Spacer()
+
+                        Button("Save & Sync Keymap") {
+                            Task {
+                                _ = await viewModel.saveKeymapOverrides()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(
+                            store.isAppLocked
+                                || store.isSavingKeymapConfig
+                                || !viewModel.keymapOverridesIsValid
+                        )
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            if !store.commands.isEmpty {
+                GroupBox("Canonical Command IDs") {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 4) {
+                            ForEach(store.commands) { cmd in
+                                HStack {
+                                    Text(cmd.id)
+                                        .font(.caption2.monospaced())
+                                    Spacer()
+                                    Text(cmd.title)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 140)
+                }
+            }
+        }
+        .task(id: "keymap-section-\(store.syncStatus.isConfigured)") {
+            if !store.isAppLocked && store.syncStatus.isConfigured {
+                await viewModel.fetchRemoteKeymapConfig()
+            } else {
+                viewModel.refreshKeymapFromStore()
+            }
+        }
+    }
+
     private var jsonSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Declarative Theme JSON (`theme-schema.json`)")
@@ -481,7 +659,8 @@ public struct ThemeStudioView: View {
                 itemId: "theme-studio-preview",
                 text: $previewMarkdown,
                 theme: previewTheme,
-                keymapMode: viewModel.keymapMode
+                keymapMode: viewModel.keymapMode,
+                keymapOverridesJson: store.keymapOverridesJson
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 

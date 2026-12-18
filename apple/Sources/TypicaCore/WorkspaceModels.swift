@@ -197,6 +197,36 @@ public enum ThemeAppearance: String, Hashable, Sendable {
     }
 }
 
+public enum FolderAiPolicy: String, CaseIterable, Hashable, Sendable {
+    case inherit
+    case enabled
+    case disabled
+
+    init(ffi: FfiFolderAiPolicy) {
+        switch ffi {
+        case .inherit: self = .inherit
+        case .enabled: self = .enabled
+        case .disabled: self = .disabled
+        }
+    }
+
+    var ffiValue: FfiFolderAiPolicy {
+        switch self {
+        case .inherit: return .inherit
+        case .enabled: return .enabled
+        case .disabled: return .disabled
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .inherit: return "Inherit Global Policy"
+        case .enabled: return "Enabled"
+        case .disabled: return "Disabled"
+        }
+    }
+}
+
 public struct WorkspaceFolder: Identifiable, Hashable, Sendable {
     public let id: String
     public let parentId: String?
@@ -204,6 +234,7 @@ public struct WorkspaceFolder: Identifiable, Hashable, Sendable {
     public let icon: String?
     public let sortOrder: Int64
     public let isVault: Bool
+    public let aiIndexPolicy: FolderAiPolicy
     public let createdAt: Int64
     public let updatedAt: Int64
     public let deletedAt: Int64?
@@ -215,9 +246,50 @@ public struct WorkspaceFolder: Identifiable, Hashable, Sendable {
         self.icon = ffi.icon
         self.sortOrder = ffi.sortOrder
         self.isVault = ffi.isVault
+        self.aiIndexPolicy = FolderAiPolicy(ffi: ffi.aiIndexPolicy)
         self.createdAt = ffi.createdAt
         self.updatedAt = ffi.updatedAt
         self.deletedAt = ffi.deletedAt
+    }
+}
+
+public struct WorkspaceFolderPatch: Hashable, Sendable {
+    public var name: String?
+    public var parentId: String?
+    public var clearParent: Bool
+    public var icon: String?
+    public var clearIcon: Bool
+    public var sortOrder: Int64?
+    public var aiIndexPolicy: FolderAiPolicy?
+
+    public init(
+        name: String? = nil,
+        parentId: String? = nil,
+        clearParent: Bool = false,
+        icon: String? = nil,
+        clearIcon: Bool = false,
+        sortOrder: Int64? = nil,
+        aiIndexPolicy: FolderAiPolicy? = nil
+    ) {
+        self.name = name
+        self.parentId = parentId
+        self.clearParent = clearParent
+        self.icon = icon
+        self.clearIcon = clearIcon
+        self.sortOrder = sortOrder
+        self.aiIndexPolicy = aiIndexPolicy
+    }
+
+    var ffiValue: FfiFolderPatch {
+        FfiFolderPatch(
+            name: name,
+            parentId: parentId,
+            clearParent: clearParent,
+            icon: icon,
+            clearIcon: clearIcon,
+            sortOrder: sortOrder,
+            aiIndexPolicy: aiIndexPolicy?.ffiValue
+        )
     }
 }
 
