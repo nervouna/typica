@@ -31,10 +31,15 @@ public final class TypicaAuthStore {
     public private(set) var biometricAppUnlockEnabled: Bool = true
     public private(set) var biometricVaultUnlockEnabled: Bool = false
     public private(set) var pendingRecoverySetup: WorkspaceVaultSetup?
+    public private(set) var lastVaultRotationResult: WorkspaceVaultRotationResult?
     public private(set) var vaultServerSyncPending: Bool = false
     public private(set) var isBusy: Bool = false
     public var statusMessage: String?
     public var errorMessage: String?
+
+    public var hasIncompleteRemoteRotationOutbox: Bool {
+        (lastVaultRotationResult?.incompleteRemoteRotation == true) && workspaceStore.syncStatus.outboxPending > 0
+    }
 
     public var normalizedEndpointURL: String {
         (try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL).absoluteString) ?? endpointURL
@@ -199,6 +204,7 @@ public final class TypicaAuthStore {
         isSignedIn = false
         tokens = []
         lastCreatedRawToken = nil
+        lastVaultRotationResult = nil
         defaults.removeObject(forKey: DefaultsKeys.username)
         statusMessage = "Signed out."
         errorMessage = nil
@@ -434,6 +440,153 @@ public final class TypicaAuthStore {
             errorMessage = nil
         }
         return ok
+    }
+
+    public func unlockVaultWithRecoveryKey(recoveryInput: String) throws -> Bool {
+        let trimmed = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let error = AuthFlowError.invalidInput("Recovery key must not be empty.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        do {
+            let ok = try workspaceStore.unlockVaultWithRecoveryKey(recoveryInput: trimmed)
+            if !ok {
+                errorMessage = "Incorrect Privacy Vault recovery key."
+            } else {
+                statusMessage = "Privacy Vault unlocked with recovery key."
+                errorMessage = nil
+            }
+            return ok
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func recoverVaultWithRecoveryKey(
+        recoveryInput: String,
+        newPassphrase: String,
+        syncToServer: Bool = true
+    ) async throws -> WorkspaceVaultRotationResult {
+        let trimmedRecovery = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRecovery.isEmpty else {
+            let error = AuthFlowError.invalidInput("Recovery key must not be empty.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        guard newPassphrase.count >= 8 else {
+            let error = AuthFlowError.invalidInput("Vault passphrase must be at least 8 characters.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        isBusy = true
+        defer { isBusy = false }
+
+        let actor: String
+        if let username = signedInUsername?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !username.isEmpty {
+            actor = username
+        } else {
+            actor = "owner"
+        }
+
+        let useRemoteSync: Bool
+        if syncToServer {
+            if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
+               let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+               !token.isEmpty {
+                do {
+                    try workspaceStore.configureSync(
+                        WorkspaceSyncConfig(
+                            baseUrl: endpoint.absoluteString,
+                            bearerToken: token,
+                            deviceId: "apple-client"
+                        )
+                    )
+                } catch {
+                    errorMessage = error.localizedDescription
+                    throw error
+                }
+                useRemoteSync = true
+            } else if isSignedIn {
+                let authError = AuthFlowError.notSignedIn
+                errorMessage = authError.localizedDescription
+                throw authError
+            } else {
+                useRemoteSync = workspaceStore.syncStatus.isConfigured
+            }
+        } else {
+            useRemoteSync = false
+        }
+
+        let result: WorkspaceVaultRotationResult
+        do {
+            if useRemoteSync {
+                result = try await workspaceStore.recoverVaultWithRemoteSync(
+                    recoveryInput: trimmedRecovery,
+                    newPassphrase: newPassphrase,
+                    actor: actor
+                )
+            } else {
+                let setup = try workspaceStore.recoverVaultWithRecoveryKey(
+                    recoveryInput: trimmedRecovery,
+                    newPassphrase: newPassphrase
+                )
+                result = WorkspaceVaultRotationResult(setup: setup)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+
+        pendingRecoverySetup = result.vaultSetup
+        lastVaultRotationResult = result
+        setVaultServerSyncPending(false)
+
+        if biometricVaultUnlockEnabled {
+            if biometrics.canEvaluateBiometrics() {
+                do {
+                    try keychain.saveString(
+                        newPassphrase,
+                        account: TypicaKeychainAccounts.vaultPassphrase,
+                        requireBiometry: true
+                    )
+                } catch {
+                    try? keychain.deleteSecret(account: TypicaKeychainAccounts.vaultPassphrase)
+                    biometricVaultUnlockEnabled = false
+                    defaults.set(false, forKey: DefaultsKeys.biometricVaultUnlock)
+                }
+            } else {
+                try? keychain.deleteSecret(account: TypicaKeychainAccounts.vaultPassphrase)
+                biometricVaultUnlockEnabled = false
+                defaults.set(false, forKey: DefaultsKeys.biometricVaultUnlock)
+            }
+        }
+
+        if result.incompleteRemoteRotation {
+            let pendingCount = result.pendingOutbox
+            let itemNoun = pendingCount == 1 ? "item remains" : "items remain"
+            statusMessage = "Privacy Vault passphrase rotated and remote credentials updated. Save your new 24-word recovery key."
+            errorMessage = "Remote vault credentials rotated, but \(pendingCount) rekeyed \(itemNoun) in the outbox. Run Sync Now to finish uploading."
+        } else {
+            statusMessage = "Privacy Vault passphrase rotated. Save your new 24-word recovery key."
+            errorMessage = nil
+        }
+        return result
+    }
+
+    public func syncIncompleteVaultRotationOutbox() async {
+        isBusy = true
+        defer { isBusy = false }
+        await workspaceStore.triggerSync()
+        if let syncError = workspaceStore.syncStatus.lastError, !syncError.isEmpty {
+            errorMessage = syncError
+        } else if workspaceStore.syncStatus.outboxPending == 0 {
+            errorMessage = nil
+            statusMessage = "Synced rekeyed Privacy Vault items to server."
+        }
     }
 
     public func enableBiometricVaultUnlock(passphrase: String) throws {

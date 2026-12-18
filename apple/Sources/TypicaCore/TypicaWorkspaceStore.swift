@@ -24,6 +24,10 @@ public protocol TypicaWorkspaceStoreObserver: AnyObject {
         didUpdateFilterSelectedFolderId folderId: String?
     )
     func workspaceStoreDidLockApp(_ store: TypicaWorkspaceStore)
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        prepareForRevisionRestoreOfItem itemId: String
+    ) throws
 }
 
 public extension TypicaWorkspaceStoreObserver {
@@ -33,6 +37,11 @@ public extension TypicaWorkspaceStoreObserver {
     ) {}
 
     func workspaceStoreDidLockApp(_ store: TypicaWorkspaceStore) {}
+
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        prepareForRevisionRestoreOfItem itemId: String
+    ) throws {}
 }
 
 private final class WeakStoreObserver {
@@ -55,10 +64,15 @@ public final class TypicaWorkspaceStore {
     public private(set) var pinnedOnlyFilter: Bool = false
     public private(set) var selectedItemId: String?
     public private(set) var selectedItemDetail: WorkspaceItemDetail?
+    public private(set) var selectedItemRevisions: [WorkspaceItemRevision] = []
+    public private(set) var isLoadingItemRevisions: Bool = false
+    public private(set) var itemRevisionsError: String?
+    public private(set) var isRestoringItemRevision: Bool = false
     public private(set) var activeTheme: WorkspaceTheme = .fallbackLight
     public private(set) var keymapMode: KeymapMode = .default
     public private(set) var vaultConfigured: Bool = false
     public private(set) var vaultUnlocked: Bool = false
+    public var isVaultUnlocked: Bool { vaultUnlocked }
     public private(set) var pinConfigured: Bool = false
     public private(set) var isAppLocked: Bool = false
     public private(set) var pinFailedAttempts: Int = 0
@@ -106,8 +120,10 @@ public final class TypicaWorkspaceStore {
     private var refreshTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var graphTask: Task<Void, Never>?
+    private var itemRevisionsTask: Task<Void, Never>?
     private var searchGeneration: UInt64 = 0
     private var graphGeneration: UInt64 = 0
+    private var itemRevisionsGeneration: UInt64 = 0
     private var aiStatusGeneration: UInt64 = 0
     private var aiReindexGeneration: UInt64 = 0
     private var aiGlobalPolicyReadGeneration: UInt64 = 0
@@ -131,6 +147,7 @@ public final class TypicaWorkspaceStore {
     private let aiGlobalPolicyUpdateExecutor: @Sendable (Bool, UInt64?) async throws -> WorkspaceAiGlobalPolicy
     private let remoteConfigFetchExecutor: @Sendable (String) async throws -> WorkspaceConfigEntry?
     private let remoteConfigPutExecutor: @Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry
+    private let itemRevisionsExecutor: @Sendable (String) async throws -> [WorkspaceItemRevision]
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     private static let maxUnthrottledPinAttempts = 5
@@ -148,7 +165,8 @@ public final class TypicaWorkspaceStore {
         aiGlobalPolicyFetchExecutor: (@Sendable () async throws -> WorkspaceAiGlobalPolicy)? = nil,
         aiGlobalPolicyUpdateExecutor: (@Sendable (Bool, UInt64?) async throws -> WorkspaceAiGlobalPolicy)? = nil,
         remoteConfigFetchExecutor: (@Sendable (String) async throws -> WorkspaceConfigEntry?)? = nil,
-        remoteConfigPutExecutor: (@Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry)? = nil
+        remoteConfigPutExecutor: (@Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry)? = nil,
+        itemRevisionsExecutor: (@Sendable (String) async throws -> [WorkspaceItemRevision])? = nil
     ) {
         self.bridge = bridge
         self.defaults = defaults
@@ -191,6 +209,9 @@ public final class TypicaWorkspaceStore {
                 baseRevision: baseRevision
             )
         }
+        self.itemRevisionsExecutor = itemRevisionsExecutor ?? { itemId in
+            try await bridge.listItemRevisionsAsync(itemId: itemId)
+        }
         loadPersistedPinRateLimitState()
     }
 
@@ -217,8 +238,10 @@ public final class TypicaWorkspaceStore {
         syncStatus.lastRefreshedAt = Date()
         lastError = nil
         if isAppLocked {
+            resetItemRevisionsState()
             notifyAppLocked()
         } else {
+            scheduleItemRevisionsLoad(for: selectedItemDetail)
             notifySelectionUpdated()
         }
     }
@@ -229,6 +252,7 @@ public final class TypicaWorkspaceStore {
             let snapshot = try await bridge.backgroundSnapshot(recentLimit: recentLimit)
             applySnapshot(snapshot, allowInitialPinGate: false)
             if isAppLocked {
+                resetItemRevisionsState()
                 syncStatus.lastRefreshedAt = Date()
                 lastError = nil
                 return
@@ -242,6 +266,7 @@ public final class TypicaWorkspaceStore {
             } else {
                 selectedItemDetail = nil
             }
+            scheduleItemRevisionsLoad(for: selectedItemDetail)
             syncStatus.lastRefreshedAt = Date()
             lastError = nil
             if wasUnlocked && !vaultUnlocked {
@@ -334,6 +359,7 @@ public final class TypicaWorkspaceStore {
             selectedItemId = itemId
             selectedItemDetail = detail
             resetAiStatusState()
+            scheduleItemRevisionsLoad(for: detail)
             lastError = nil
             notifySelectionUpdated()
         } catch {
@@ -374,6 +400,7 @@ public final class TypicaWorkspaceStore {
             try reloadFilteredItems()
             tags = try bridge.listTags()
             syncStatus.outboxPending = try bridge.outboxPendingCount()
+            scheduleItemRevisionsLoad(for: created)
             lastError = nil
             notifySelectionUpdated()
             return created
@@ -435,6 +462,7 @@ public final class TypicaWorkspaceStore {
                 tags = try bridge.listTags()
             }
             syncStatus.outboxPending = try bridge.outboxPendingCount()
+            scheduleItemRevisionsLoad(for: updated)
             lastError = nil
             if title != nil || content != nil || tagNames != nil {
                 notifyCommittedItem(updated)
@@ -458,6 +486,7 @@ public final class TypicaWorkspaceStore {
             if deletedSelected {
                 selectedItemId = nil
                 selectedItemDetail = nil
+                resetItemRevisionsState()
                 try? bridge.setLastOpenItemId(nil)
             }
             try reloadFilteredItems()
@@ -1672,6 +1701,7 @@ public final class TypicaWorkspaceStore {
                 if let selectedItemId {
                     selectedItemDetail = try bridge.getItem(id: selectedItemId)
                 }
+                scheduleItemRevisionsLoad(for: selectedItemDetail)
                 if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     performSearch(searchQuery)
                 }
@@ -1681,6 +1711,239 @@ public final class TypicaWorkspaceStore {
             return unlocked
         } catch {
             lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func unlockVaultWithRecoveryKey(recoveryInput: String) throws -> Bool {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let trimmed = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let error = WorkspaceError.invalidInput("Recovery key must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        do {
+            let unlocked = try bridge.unlockVaultWithRecoveryKey(recoveryInput: trimmed)
+            vaultUnlocked = bridge.isVaultUnlocked()
+            if unlocked {
+                try reloadFilteredItems()
+                if let selectedItemId {
+                    selectedItemDetail = try bridge.getItem(id: selectedItemId)
+                }
+                scheduleItemRevisionsLoad(for: selectedItemDetail)
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    performSearch(searchQuery)
+                }
+                lastError = nil
+                notifySelectionUpdated()
+            }
+            return unlocked
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func recoverVaultWithRecoveryKey(
+        recoveryInput: String,
+        newPassphrase: String
+    ) throws -> WorkspaceVaultSetup {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let trimmedRecovery = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRecovery.isEmpty else {
+            let error = WorkspaceError.invalidInput("Recovery key must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        guard !newPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let error = WorkspaceError.invalidInput("New vault passphrase must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        do {
+            let setup = try bridge.recoverVaultWithRecoveryKey(
+                recoveryInput: trimmedRecovery,
+                newPassphrase: newPassphrase
+            )
+            vaultConfigured = true
+            vaultUnlocked = bridge.isVaultUnlocked()
+            try reloadFilteredItems()
+            if let selectedItemId {
+                selectedItemDetail = try bridge.getItem(id: selectedItemId)
+            }
+            scheduleItemRevisionsLoad(for: selectedItemDetail)
+            if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                performSearch(searchQuery)
+            }
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            lastError = nil
+            notifySelectionUpdated()
+            return setup
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func recoverVaultWithRemoteSync(
+        recoveryInput: String,
+        newPassphrase: String,
+        actor: String = "owner"
+    ) async throws -> WorkspaceVaultRotationResult {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let trimmedRecovery = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRecovery.isEmpty else {
+            let error = WorkspaceError.invalidInput("Recovery key must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        guard !newPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let error = WorkspaceError.invalidInput("New vault passphrase must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        do {
+            let result = try await bridge.recoverVaultWithRemoteSyncAsync(
+                recoveryInput: trimmedRecovery,
+                newPassphrase: newPassphrase,
+                actor: actor
+            )
+            vaultConfigured = true
+            vaultUnlocked = bridge.isVaultUnlocked()
+            syncStatus.outboxPending = (try? bridge.outboxPendingCount()) ?? result.pendingOutbox
+            if let snapshot = try? bridge.loadColdStartSnapshot(recentLimit: 1).snapshot {
+                syncStatus.lastSyncedSeq = snapshot.lastSyncedSeq
+            }
+            if !result.incompleteRemoteRotation {
+                syncStatus.lastSyncedAt = Date()
+                syncStatus.lastError = nil
+            } else if let pushError = result.pushError, !pushError.isEmpty {
+                syncStatus.lastError = pushError
+            }
+            if !isAppLocked {
+                folders = try bridge.listFolders()
+                tags = try bridge.listTags()
+                try reloadFilteredItems()
+                if let selectedItemId {
+                    selectedItemDetail = try bridge.getItem(id: selectedItemId)
+                }
+                scheduleItemRevisionsLoad(for: selectedItemDetail)
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    performSearch(searchQuery)
+                }
+                lastError = nil
+                notifySelectionUpdated()
+            }
+            return result
+        } catch {
+            vaultUnlocked = bridge.isVaultUnlocked()
+            if let pending = try? bridge.outboxPendingCount() {
+                syncStatus.outboxPending = pending
+            }
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func refreshSelectedItemRevisions(for itemId: String? = nil) async {
+        guard !isAppLocked else {
+            resetItemRevisionsState()
+            return
+        }
+        let targetId = itemId ?? selectedItemDetail?.item.id
+        guard let targetId,
+              let detail = selectedItemDetail,
+              detail.item.id == targetId,
+              !detail.item.decryptionLocked else {
+            resetItemRevisionsState()
+            return
+        }
+        if selectedItemRevisions.first?.itemId != targetId {
+            selectedItemRevisions = []
+        }
+        itemRevisionsTask?.cancel()
+        itemRevisionsTask = nil
+        itemRevisionsGeneration &+= 1
+        let gen = itemRevisionsGeneration
+        isLoadingItemRevisions = true
+        itemRevisionsError = nil
+        await performLoadItemRevisions(itemId: targetId, generation: gen)
+    }
+
+    @discardableResult
+    public func restoreItemRevision(
+        itemId: String,
+        revision: UInt64,
+        actor: String = "owner"
+    ) throws -> WorkspaceItemDetail {
+        if isAppLocked {
+            let error = WorkspaceError.auth("Workspace is locked")
+            lastError = error.localizedDescription
+            itemRevisionsError = error.localizedDescription
+            throw error
+        }
+        let trimmedId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else {
+            let error = WorkspaceError.invalidInput("Item id must not be empty")
+            lastError = error.localizedDescription
+            itemRevisionsError = error.localizedDescription
+            throw error
+        }
+
+        let knownDetail = (selectedItemDetail?.item.id == trimmedId ? selectedItemDetail : nil)
+            ?? (try? bridge.getItem(id: trimmedId))
+        if let knownDetail,
+           knownDetail.item.decryptionLocked
+            || (isItemVaultIsolated(knownDetail.item) && !(vaultUnlocked && bridge.isVaultUnlocked())) {
+            let error = WorkspaceError.vaultLocked("Unlock Privacy Vault before restoring this item.")
+            lastError = error.localizedDescription
+            itemRevisionsError = error.localizedDescription
+            throw error
+        }
+
+        isRestoringItemRevision = true
+        defer { isRestoringItemRevision = false }
+
+        do {
+            try notifyPrepareForRevisionRestore(itemId: trimmedId)
+            let restored = try bridge.restoreItemRevision(
+                itemId: trimmedId,
+                revision: revision,
+                actor: actor
+            )
+            try reloadFilteredItems()
+            tags = try bridge.listTags()
+            if selectedItemId == trimmedId {
+                selectedItemDetail = restored
+                itemRevisionsTask?.cancel()
+                itemRevisionsTask = nil
+                itemRevisionsGeneration &+= 1
+                isLoadingItemRevisions = false
+                itemRevisionsError = nil
+                selectedItemRevisions = try bridge.listItemRevisions(itemId: trimmedId)
+                try? bridge.setLastOpenItemId(trimmedId)
+            }
+            syncStatus.outboxPending = try bridge.outboxPendingCount()
+            try? refreshSearchHitsIfActive()
+            lastError = nil
+            if selectedItemId == trimmedId {
+                notifyCommittedItem(restored)
+            }
+            return restored
+        } catch {
+            lastError = error.localizedDescription
+            if selectedItemId == trimmedId {
+                itemRevisionsError = error.localizedDescription
+            }
             throw error
         }
     }
@@ -1713,6 +1976,7 @@ public final class TypicaWorkspaceStore {
         } else {
             self.selectedItemDetail = nil
         }
+        scheduleItemRevisionsLoad(for: self.selectedItemDetail)
         notifyVaultLocked()
     }
 
@@ -1796,6 +2060,7 @@ public final class TypicaWorkspaceStore {
         searchUsedModeLabel = nil
         searchNotice = nil
         resetAiStatusState()
+        resetItemRevisionsState()
         resetConfigAndAiPolicyState(resetPolicyToDefault: true)
         lastError = nil
         notifyAppLocked()
@@ -1943,6 +2208,7 @@ public final class TypicaWorkspaceStore {
         if let activeId = selectedItemId {
             selectedItemDetail = try bridge.getItem(id: activeId)
         }
+        scheduleItemRevisionsLoad(for: selectedItemDetail)
         lastError = nil
         notifySelectionUpdated()
     }
@@ -1977,6 +2243,7 @@ public final class TypicaWorkspaceStore {
             searchUsedModeLabel = nil
             searchNotice = nil
             resetAiStatusState()
+            resetItemRevisionsState()
             resetConfigAndAiPolicyState(resetPolicyToDefault: true)
             return
         }
@@ -2039,6 +2306,90 @@ public final class TypicaWorkspaceStore {
         let snapshotObservers = observers.compactMap(\.value)
         for observer in snapshotObservers {
             observer.workspaceStore(self, didCommitItem: detail)
+        }
+    }
+
+    private func notifyPrepareForRevisionRestore(itemId: String) throws {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            try observer.workspaceStore(self, prepareForRevisionRestoreOfItem: itemId)
+        }
+    }
+
+    private func resetItemRevisionsState() {
+        itemRevisionsTask?.cancel()
+        itemRevisionsTask = nil
+        itemRevisionsGeneration &+= 1
+        selectedItemRevisions = []
+        isLoadingItemRevisions = false
+        itemRevisionsError = nil
+    }
+
+    private func scheduleItemRevisionsLoad(for detail: WorkspaceItemDetail?) {
+        guard !isAppLocked, let detail, !detail.item.decryptionLocked else {
+            resetItemRevisionsState()
+            return
+        }
+        let targetId = detail.item.id
+        if selectedItemRevisions.first?.itemId != targetId {
+            selectedItemRevisions = []
+        }
+        itemRevisionsTask?.cancel()
+        itemRevisionsGeneration &+= 1
+        let gen = itemRevisionsGeneration
+        isLoadingItemRevisions = true
+        itemRevisionsError = nil
+        itemRevisionsTask = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            await self.performLoadItemRevisions(itemId: targetId, generation: gen)
+        }
+    }
+
+    private func performLoadItemRevisions(itemId: String, generation gen: UInt64) async {
+        guard !Task.isCancelled,
+              itemRevisionsGeneration == gen,
+              !isAppLocked,
+              selectedItemDetail?.item.id == itemId,
+              selectedItemDetail?.item.decryptionLocked == false else {
+            if itemRevisionsGeneration == gen {
+                isLoadingItemRevisions = false
+            }
+            return
+        }
+        do {
+            let revisions = try await itemRevisionsExecutor(itemId)
+            guard !Task.isCancelled,
+                  itemRevisionsGeneration == gen,
+                  !isAppLocked,
+                  selectedItemDetail?.item.id == itemId,
+                  selectedItemDetail?.item.decryptionLocked == false else {
+                if itemRevisionsGeneration == gen {
+                    isLoadingItemRevisions = false
+                }
+                return
+            }
+            selectedItemRevisions = revisions
+            itemRevisionsError = nil
+            isLoadingItemRevisions = false
+        } catch is CancellationError {
+            if itemRevisionsGeneration == gen {
+                isLoadingItemRevisions = false
+            }
+        } catch {
+            guard !Task.isCancelled,
+                  itemRevisionsGeneration == gen,
+                  !isAppLocked,
+                  selectedItemDetail?.item.id == itemId else {
+                if itemRevisionsGeneration == gen {
+                    isLoadingItemRevisions = false
+                }
+                return
+            }
+            itemRevisionsError = error.localizedDescription
+            isLoadingItemRevisions = false
         }
     }
 
