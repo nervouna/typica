@@ -1360,14 +1360,22 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
         try
         {
-            var revisions = _bridge.ListItemRevisions(id);
-            if (revisions.Count == 0)
+            var detail = _bridge.GetItem(id);
+            if (detail is null || detail.Item.DeletedAt is null)
             {
-                LastError = "No local revision is available to restore this trashed item.";
+                LastError = "Trashed item not found.";
                 return null;
             }
 
-            var restored = _bridge.RestoreItemRevision(id, revisions[0].Revision);
+            var revisions = _bridge.ListItemRevisions(id);
+            var matchingRevision = FindMatchingLocalRevision(detail.Item, revisions);
+            if (matchingRevision is null)
+            {
+                LastError = "Cannot restore trashed item because no local revision matches its current synced state.";
+                return null;
+            }
+
+            var restored = _bridge.RestoreItemRevision(id, matchingRevision.Revision);
             ReloadMetadataAndItems();
             if (string.Equals(SelectedItemDetail?.Item.Id, id, StringComparison.Ordinal))
             {
@@ -1382,6 +1390,30 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             LastError = ex.Message;
             return null;
         }
+    }
+
+    private static FfiItemRevision? FindMatchingLocalRevision(
+        FfiItem item,
+        IReadOnlyList<FfiItemRevision> revisions)
+    {
+        foreach (var revision in revisions)
+        {
+            if (revision.Revision != item.Revision)
+            {
+                continue;
+            }
+
+            if (item.EncryptionMode != FfiEncryptionMode.E2eeV1
+                && (!string.Equals(revision.Title, item.Title, StringComparison.Ordinal)
+                    || !string.Equals(revision.ContentInline, item.ContentInline, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            return revision;
+        }
+
+        return null;
     }
 
     public bool PurgeTrash()

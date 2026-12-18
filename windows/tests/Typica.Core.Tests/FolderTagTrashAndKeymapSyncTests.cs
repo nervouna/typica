@@ -269,6 +269,53 @@ public sealed class FolderTagTrashAndKeymapSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task RestoreTrashedItemRejectsSyncedItemWithoutMatchingLocalRevision()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_m18_trash_guard");
+        var (bridge, store, _, _) = CreateWorkspace("trash-sync-guard");
+        await using var syncCoordinator = new SyncHubCoordinator(bridge);
+        store.AttachSyncCoordinator(syncCoordinator);
+        using var _b = bridge;
+        using var _s = store;
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_m18_trash_guard", "win-trash-guard"));
+
+        var localCreated = store.CreateItem("Local Original", "Original local content")!;
+        Assert.NotNull(await store.TriggerBackgroundSyncAsync());
+
+        const long remoteDeletedAt = 1700000005000L;
+        server.UpsertRemoteItem(
+            localCreated.Item.Id,
+            "markdown",
+            "text/markdown",
+            "Remote Edited Title",
+            "Remote newer body",
+            revision: 3,
+            deletedAt: remoteDeletedAt);
+        Assert.NotNull(await store.TriggerBackgroundSyncAsync());
+
+        var syncedDetail = bridge.GetItem(localCreated.Item.Id);
+        Assert.NotNull(syncedDetail);
+        Assert.Equal("Remote Edited Title", syncedDetail.Item.Title);
+        Assert.Equal("Remote newer body", syncedDetail.Item.ContentInline);
+        Assert.Equal(3UL, syncedDetail.Item.Revision);
+        Assert.Equal(remoteDeletedAt, syncedDetail.Item.DeletedAt);
+
+        var outboxBeforeRestore = store.OutboxPendingCount;
+        var restoreResult = store.RestoreTrashedItem(localCreated.Item.Id);
+        Assert.Null(restoreResult);
+        Assert.Equal("Cannot restore trashed item because no local revision matches its current synced state.", store.LastError);
+        Assert.Equal(outboxBeforeRestore, store.OutboxPendingCount);
+
+        var afterFailedRestore = bridge.GetItem(localCreated.Item.Id);
+        Assert.NotNull(afterFailedRestore);
+        Assert.Equal("Remote Edited Title", afterFailedRestore.Item.Title);
+        Assert.Equal("Remote newer body", afterFailedRestore.Item.ContentInline);
+        Assert.Equal(3UL, afterFailedRestore.Item.Revision);
+        Assert.Equal(remoteDeletedAt, afterFailedRestore.Item.DeletedAt);
+    }
+
+    [Fact]
     public async Task KeymapValidationSyncConflictOfflineFallbackAndLiveControllerReload()
     {
         const string validOverrides =
@@ -402,7 +449,13 @@ public sealed class FolderTagTrashAndKeymapSyncTests : IDisposable
         reopenedController.BindToStore(reopenedStore);
         Assert.Equal(FfiKeymapMode.Emacs, reopenedStore.KeymapMode);
         Assert.Equal(FfiKeymapMode.Emacs, reopenedController.Mode);
-        Assert.Equal(validOverrides.Trim(), reopenedController.OverridesJson);
+        var expectedCanonicalOverrides = TypicaWorkspaceBridge.FormatJson(validOverrides, pretty: false);
+        Assert.Equal(expectedCanonicalOverrides, reopenedStore.KeymapOverridesJson);
+        Assert.Equal(reopenedStore.KeymapOverridesJson, reopenedController.OverridesJson);
+
+        var reopenedBuffer = new TestableTextBuffer(string.Empty);
+        _ = executor.HandleKey(new KeyInputEvent("t", Ctrl: true, Alt: true), reopenedController, reopenedBuffer);
+        Assert.Equal("[Typica](https://typica.dev)", reopenedBuffer.BufferText);
     }
 
     [Fact]
