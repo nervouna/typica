@@ -1129,6 +1129,166 @@ impl CommandId {
             .get(self)
             .expect("all CommandId variants are registered")
     }
+
+    pub fn is_sensitive_for_remote_override(self) -> bool {
+        match self {
+            Self::ItemNew
+            | Self::ItemSave
+            | Self::ItemDelete
+            | Self::ItemPinToggle
+            | Self::ItemShare
+            | Self::ItemExport
+            | Self::SyncTrigger
+            | Self::AppSettings
+            | Self::AppLockVault
+            | Self::EditorCut
+            | Self::EditorCopy
+            | Self::EditorPaste
+            | Self::EditorReplace
+            | Self::VimEnterCommand
+            | Self::VimExCommand
+            | Self::VimDeleteChar
+            | Self::VimDeleteCharBackward
+            | Self::VimDeleteMotion
+            | Self::VimDeleteLine
+            | Self::VimDeleteToLineEnd
+            | Self::VimChangeMotion
+            | Self::VimChangeLine
+            | Self::VimChangeToLineEnd
+            | Self::VimYankMotion
+            | Self::VimYankLine
+            | Self::VimPutAfter
+            | Self::VimPutBefore
+            | Self::EmacsKillLine
+            | Self::EmacsKillRegion
+            | Self::EmacsCopyRegion
+            | Self::EmacsYank
+            | Self::EmacsYankPop
+            | Self::EmacsExecuteExtendedCommand
+            | Self::EmacsSaveBuffer
+            | Self::EmacsKillBuffer => true,
+            Self::NavQuickOpen
+            | Self::NavCommandPalette
+            | Self::NavSearch
+            | Self::NavFocusSidebar
+            | Self::NavFocusList
+            | Self::NavFocusEditor
+            | Self::NavFocusInspector
+            | Self::NavToggleSidebar
+            | Self::NavToggleInspector
+            | Self::NavBack
+            | Self::NavForward
+            | Self::NavNextTab
+            | Self::NavPrevTab
+            | Self::NavCloseTab
+            | Self::ItemRevisions
+            | Self::EditorTogglePreview
+            | Self::EditorToggleSplit
+            | Self::EditorUndo
+            | Self::EditorRedo
+            | Self::EditorSelectAll
+            | Self::EditorFind
+            | Self::EditorFindNext
+            | Self::EditorFindPrev
+            | Self::EditorInsertNewline
+            | Self::EditorDeleteBackward
+            | Self::EditorDeleteForward
+            | Self::EditorIndent
+            | Self::EditorOutdent
+            | Self::EditorToggleBold
+            | Self::EditorToggleItalic
+            | Self::EditorToggleCode
+            | Self::EditorInsertLink
+            | Self::EditorMoveLeft
+            | Self::EditorMoveRight
+            | Self::EditorMoveUp
+            | Self::EditorMoveDown
+            | Self::EditorMoveLineStart
+            | Self::EditorMoveLineEnd
+            | Self::EditorMoveDocStart
+            | Self::EditorMoveDocEnd
+            | Self::EditorMoveWordForward
+            | Self::EditorMoveWordBackward
+            | Self::EditorPageUp
+            | Self::EditorPageDown
+            | Self::EditorCancel
+            | Self::VimEnterNormal
+            | Self::VimEnterInsert
+            | Self::VimEnterInsertAfter
+            | Self::VimEnterInsertLineStart
+            | Self::VimEnterInsertLineEnd
+            | Self::VimOpenLineBelow
+            | Self::VimOpenLineAbove
+            | Self::VimEnterVisual
+            | Self::VimEnterVisualLine
+            | Self::VimMoveLeft
+            | Self::VimMoveDown
+            | Self::VimMoveUp
+            | Self::VimMoveRight
+            | Self::VimMoveWordForward
+            | Self::VimMoveWordBackward
+            | Self::VimMoveWordEnd
+            | Self::VimMoveBigWordForward
+            | Self::VimMoveBigWordBackward
+            | Self::VimMoveBigWordEnd
+            | Self::VimMoveLineStart
+            | Self::VimMoveFirstNonBlank
+            | Self::VimMoveLineEnd
+            | Self::VimMoveDocStart
+            | Self::VimMoveDocEnd
+            | Self::VimMoveLineNumber
+            | Self::VimMoveParagraphForward
+            | Self::VimMoveParagraphBackward
+            | Self::VimMoveMatchingBracket
+            | Self::VimFindCharForward
+            | Self::VimFindCharBackward
+            | Self::VimTillCharForward
+            | Self::VimTillCharBackward
+            | Self::VimRepeatFind
+            | Self::VimRepeatFindReverse
+            | Self::VimIndentMotion
+            | Self::VimIndentLine
+            | Self::VimOutdentMotion
+            | Self::VimOutdentLine
+            | Self::VimUndo
+            | Self::VimRedo
+            | Self::VimRepeatLast
+            | Self::VimJoinLines
+            | Self::VimReplaceChar
+            | Self::VimSearchForward
+            | Self::VimSearchBackward
+            | Self::VimSearchNext
+            | Self::VimSearchPrev
+            | Self::EmacsMoveNextLine
+            | Self::EmacsMovePrevLine
+            | Self::EmacsMoveForwardChar
+            | Self::EmacsMoveBackwardChar
+            | Self::EmacsMoveLineStart
+            | Self::EmacsMoveLineEnd
+            | Self::EmacsMoveForwardWord
+            | Self::EmacsMoveBackwardWord
+            | Self::EmacsMoveDocStart
+            | Self::EmacsMoveDocEnd
+            | Self::EmacsScrollUp
+            | Self::EmacsScrollDown
+            | Self::EmacsRecenter
+            | Self::EmacsDeleteForwardChar
+            | Self::EmacsSetMark
+            | Self::EmacsExchangePointAndMark
+            | Self::EmacsPopMark
+            | Self::EmacsKeyboardQuit
+            | Self::EmacsUndo
+            | Self::EmacsIsearchForward
+            | Self::EmacsIsearchBackward
+            | Self::EmacsFindFile
+            | Self::EmacsSwitchBuffer
+            | Self::EmacsSplitWindowBelow
+            | Self::EmacsSplitWindowRight
+            | Self::EmacsDeleteOtherWindows
+            | Self::EmacsOtherWindow
+            | Self::EmacsTogglePreview => false,
+        }
+    }
 }
 
 impl fmt::Display for CommandId {

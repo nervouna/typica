@@ -43,6 +43,7 @@ export {
 export {
   hasScope,
   isFolderAllowed,
+  isOwnerSession,
   isResourceAllowed,
   isVaultExcludedAuth,
   requireAuth,

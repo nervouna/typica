@@ -21,6 +21,10 @@ export function hasScope(auth: AuthContext, requiredScope: TokenScope): boolean 
   return auth.scopes.includes(requiredScope);
 }
 
+export function isOwnerSession(auth: AuthContext): boolean {
+  return auth.tokenType === "session" && hasScope(auth, "owner");
+}
+
 export function isFolderAllowed(
   auth: AuthContext,
   folderId: string | null | undefined,

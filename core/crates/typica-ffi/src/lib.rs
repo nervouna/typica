@@ -18,7 +18,8 @@ pub use keymap::{
     FfiCommandDescriptor, FfiCommandInvocation, FfiCommandTarget, FfiImeSignal, FfiKeyModifiers,
     FfiKeymapEngine, FfiKeymapMode, FfiKeymapOutput, FfiTextObjectKind, FfiTextObjectScope,
     FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, list_keymap_commands,
-    validate_keymap_overrides_json,
+    list_sensitive_remote_keymap_commands, validate_keymap_overrides_json,
+    validate_remote_keymap_overrides_json,
 };
 pub use theme::{
     FfiResolvedTheme, FfiSemanticColors, FfiSyntaxColors, FfiThemeAppearance, FfiThemeTypography,

@@ -132,6 +132,10 @@ export function serializeFolder(row: FolderRow) {
   };
 }
 
+export function isKeymapConfigKey(key: string): boolean {
+  return key.startsWith("keymap.") || key === "editor.keymap_mode";
+}
+
 export function serializeConfig(row: ConfigRow) {
   let parsedValue: unknown = null;
   try {

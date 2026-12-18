@@ -17,6 +17,8 @@ pub enum KeymapError {
     UnknownKeymapMode(String),
     #[error("unknown key context: {0}")]
     UnknownKeyContext(String),
+    #[error("remote keymap override command requires local approval: {0}")]
+    SensitiveCommandRequiresApproval(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

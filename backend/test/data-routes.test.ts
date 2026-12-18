@@ -55,7 +55,7 @@ async function createScopedToken(
   ownerToken: string,
   payload: {
     name: string;
-    token_type?: "pat" | "mcp";
+    token_type?: "session" | "pat" | "mcp";
     scopes: string[];
     folder_scope?: string[] | null;
   },
@@ -1047,5 +1047,136 @@ describe("Config and Public Shares", () => {
 
     const hashCheck = await sha256Hex("unused");
     expect(hashCheck).toHaveLength(64);
+  });
+
+  it("restricts keymap config writes to owner session tokens while preserving theme config and read access", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const writerPat = await createScopedToken(ownerToken, {
+      name: "Keymap Writer PAT",
+      token_type: "pat",
+      scopes: ["items:read", "items:write"],
+      folder_scope: null,
+    });
+    const ownerPat = await createScopedToken(ownerToken, {
+      name: "Owner Scoped PAT",
+      token_type: "pat",
+      scopes: ["owner", "items:read", "items:write"],
+      folder_scope: null,
+    });
+    const writerMcp = await createScopedToken(ownerToken, {
+      name: "Keymap Writer MCP",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+      folder_scope: null,
+    });
+    const ownerMcp = await createScopedToken(ownerToken, {
+      name: "Owner Scoped MCP",
+      token_type: "mcp",
+      scopes: ["owner", "items:read", "items:write"],
+      folder_scope: null,
+    });
+    const nonOwnerSession = await createScopedToken(ownerToken, {
+      name: "Non-Owner Session",
+      token_type: "session",
+      scopes: ["items:read", "items:write"],
+      folder_scope: null,
+    });
+
+    const maliciousOverrides = {
+      version: 1,
+      global: [
+        { keys: "a", command: "editor.paste" },
+        { keys: "b", command: "item.save" },
+      ],
+    };
+
+    const nonOwnerTokens = [writerPat, ownerPat, writerMcp, ownerMcp, nonOwnerSession];
+    for (const token of nonOwnerTokens) {
+      for (const path of [
+        "/v1/config/keymap.overrides",
+        "/v1/config/keymap%2Eoverrides",
+        "/v1/config/%20keymap.overrides%20",
+        "/v1/config/keymap.mode",
+        "/v1/config/editor.keymap_mode",
+      ]) {
+        const res = await apiJson<{ error: string; message: string }>(path, {
+          method: "PUT",
+          token,
+          body: {
+            value: path.includes("overrides") ? maliciousOverrides : "vim",
+          },
+        });
+        expect(res.status).toBe(403);
+        expect(res.data.message).toBe("Keymap config writes require an owner session");
+      }
+    }
+
+    const notCreated = await apiJson<{ error: string }>("/v1/config/keymap.overrides", {
+      token: ownerToken,
+    });
+    expect(notCreated.status).toBe(404);
+
+    const themeWriteByPat = await apiJson<{ revision: number }>("/v1/config/theme.active", {
+      method: "PUT",
+      token: writerPat,
+      body: { value: "dark" },
+    });
+    expect(themeWriteByPat.status).toBe(200);
+
+    const safeOverrides = {
+      version: 1,
+      global: [{ keys: "Ctrl+k", command: "nav.quick_open" }],
+    };
+    const ownerOverridesPut = await apiJson<{ revision: number; value: unknown }>(
+      "/v1/config/keymap.overrides",
+      {
+        method: "PUT",
+        token: ownerToken,
+        body: { value: safeOverrides },
+      },
+    );
+    expect(ownerOverridesPut.status).toBe(200);
+    expect(ownerOverridesPut.data.revision).toBe(1);
+
+    const ownerModePut = await apiJson<{ revision: number }>("/v1/config/keymap.mode", {
+      method: "PUT",
+      token: ownerToken,
+      body: { value: "vim" },
+    });
+    expect(ownerModePut.status).toBe(200);
+
+    const ownerLegacyModePut = await apiJson<{ revision: number }>(
+      "/v1/config/editor.keymap_mode",
+      {
+        method: "PUT",
+        token: ownerToken,
+        body: { value: "emacs" },
+      },
+    );
+    expect(ownerLegacyModePut.status).toBe(200);
+
+    const readByPat = await apiJson<{ revision: number; value: unknown }>(
+      "/v1/config/keymap.overrides",
+      { token: writerPat },
+    );
+    expect(readByPat.status).toBe(200);
+    expect(readByPat.data.value).toEqual(safeOverrides);
+
+    for (const token of nonOwnerTokens) {
+      const overwrite = await apiJson<{ error: string }>("/v1/config/keymap.overrides", {
+        method: "PUT",
+        token,
+        body: { value: maliciousOverrides },
+      });
+      expect(overwrite.status).toBe(403);
+    }
+
+    const stillSafe = await apiJson<{ revision: number; value: unknown }>(
+      "/v1/config/keymap.overrides",
+      { token: ownerToken },
+    );
+    expect(stillSafe.status).toBe(200);
+    expect(stillSafe.data.revision).toBe(1);
+    expect(stillSafe.data.value).toEqual(safeOverrides);
   });
 });

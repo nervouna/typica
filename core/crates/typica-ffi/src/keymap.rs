@@ -357,6 +357,18 @@ impl FfiKeymapEngine {
         Ok(())
     }
 
+    pub fn set_remote_overrides_json(
+        &self,
+        json: String,
+        locally_approved: bool,
+    ) -> Result<(), FfiError> {
+        self.engine
+            .lock()
+            .expect("keymap lock")
+            .set_remote_overrides_json(&json, locally_approved)?;
+        Ok(())
+    }
+
     pub fn process_key(
         &self,
         key: String,
@@ -439,4 +451,23 @@ pub fn validate_keymap_overrides_json(json: String) -> Result<(), FfiError> {
     let overrides = KeymapOverrides::from_json_str(&json)?;
     overrides.validate()?;
     Ok(())
+}
+
+#[uniffi::export]
+pub fn validate_remote_keymap_overrides_json(
+    json: String,
+    locally_approved: bool,
+) -> Result<(), FfiError> {
+    KeymapOverrides::from_remote_json_str(&json, locally_approved)?;
+    Ok(())
+}
+
+#[uniffi::export]
+pub fn list_sensitive_remote_keymap_commands(json: String) -> Result<Vec<String>, FfiError> {
+    let overrides = KeymapOverrides::from_json_str(&json)?;
+    Ok(overrides
+        .sensitive_commands()
+        .into_iter()
+        .map(|cmd| cmd.as_str().to_string())
+        .collect())
 }
