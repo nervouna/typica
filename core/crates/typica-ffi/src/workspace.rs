@@ -1302,6 +1302,58 @@ impl TypicaWorkspace {
             .collect())
     }
 
+    pub fn verify_local_revision_matches_item(
+        &self,
+        item_id: String,
+        revision: u64,
+    ) -> Result<bool, FfiError> {
+        let existing = self
+            .storage
+            .get_item(&item_id)?
+            .ok_or_else(|| FfiError::NotFound {
+                message: format!("item not found: {item_id}"),
+            })?;
+        let in_vault = self.is_vault_folder(existing.folder_id.as_deref())?;
+        if (existing.encryption_mode == EncryptionMode::E2eeV1 || in_vault)
+            && !self.is_vault_unlocked()
+        {
+            return Err(FfiError::VaultLocked {
+                message: "vault must be unlocked before verifying an E2EE or vault item revision"
+                    .to_string(),
+            });
+        }
+        let Some(rev) = self.storage.get_item_revision(&item_id, revision)? else {
+            return Ok(false);
+        };
+        if rev.revision != existing.revision
+            || rev.encryption_mode != existing.encryption_mode
+            || rev.kind != Some(existing.kind)
+            || rev.blob_sha256 != existing.blob_sha256
+        {
+            return Ok(false);
+        }
+        if existing.encryption_mode == EncryptionMode::E2eeV1 {
+            let existing_dec = self.decrypt_for_ffi(&existing)?;
+            let mut candidate = existing.clone();
+            candidate.title = rev.title;
+            candidate.content_inline = rev.content_inline;
+            candidate.encryption_mode = rev.encryption_mode;
+            candidate.encryption_meta = rev.encryption_meta;
+            let rev_dec = self.decrypt_for_ffi(&candidate)?;
+            if existing_dec.locked || rev_dec.locked {
+                return Err(FfiError::VaultLocked {
+                    message:
+                        "vault must be unlocked before verifying an E2EE or vault item revision"
+                            .to_string(),
+                });
+            }
+            return Ok(
+                existing_dec.title == rev_dec.title && existing_dec.content == rev_dec.content
+            );
+        }
+        Ok(rev.title == existing.title && rev.content_inline == existing.content_inline)
+    }
+
     pub fn restore_item_revision(
         &self,
         item_id: String,

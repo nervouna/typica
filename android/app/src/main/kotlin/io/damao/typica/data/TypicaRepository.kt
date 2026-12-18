@@ -525,6 +525,10 @@ class TypicaRepository(
         return workspace.listItemRevisions(itemId)
     }
 
+    fun verifyLocalRevisionMatchesItem(itemId: String, revision: ULong): Boolean {
+        return workspace.verifyLocalRevisionMatchesItem(itemId, revision)
+    }
+
     fun restoreItemRevision(
         itemId: String,
         revision: ULong,

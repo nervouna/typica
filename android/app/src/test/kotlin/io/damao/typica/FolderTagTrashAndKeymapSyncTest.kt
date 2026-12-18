@@ -13,12 +13,14 @@ import io.damao.typica.ui.editor.KeymapInvocationDispatcher
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiFolderAiPolicy
 import uniffi.typica_ffi.FfiFolderPatch
 import uniffi.typica_ffi.FfiKeymapMode
@@ -47,6 +49,7 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
     private val syncConfigEvents = CopyOnWriteArrayList<Map<String, Any?>>()
     private val syncItemEvents = CopyOnWriteArrayList<Map<String, Any?>>()
     private val wsClients = CopyOnWriteArrayList<OutputStream>()
+    val pushedItemPayloads = ConcurrentHashMap<String, Map<String, Any?>>()
     val recordedRequests = CopyOnWriteArrayList<String>()
 
     val baseUrl: String
@@ -95,6 +98,8 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
         revision: Long,
         updatedAt: Long,
         deletedAt: Long?,
+        encryptionMode: String = "none",
+        encryptionMeta: Map<String, Any?>? = null,
     ): Int {
         val seq = syncSeq.incrementAndGet()
         syncItemEvents.add(
@@ -109,8 +114,8 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
                 "byte_size" to (contentInline?.toByteArray(StandardCharsets.UTF_8)?.size ?: 0),
                 "metadata" to emptyMap<String, Any>(),
                 "extracted_text" to null,
-                "encryption_mode" to "none",
-                "encryption_meta" to null,
+                "encryption_mode" to encryptionMode,
+                "encryption_meta" to encryptionMeta,
                 "ai_index_status" to "pending",
                 "revision" to revision,
                 "pinned" to false,
@@ -316,6 +321,11 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
                             val valJson = dataObj?.get("value") ?: dataObj?.get("value_json")
                             val rawVal = if (valJson != null) unwrapJsonValue(valJson) else null
                             setConfig(entityId, rawVal, ((configs[entityId]?.get("revision") as? Number)?.toLong() ?: 0L) + 1L)
+                        } else if (entityType == "item" && entityId.isNotBlank()) {
+                            val dataObj = (mObj["data"] as? JsonValue.Object)?.entries
+                            if (dataObj != null) {
+                                pushedItemPayloads[entityId] = dataObj.mapValues { (_, v) -> unwrapJsonValue(v) }
+                            }
                         }
                         applied.add(
                             mapOf(
@@ -996,6 +1006,214 @@ class FolderTagTrashAndKeymapSyncTest {
                     val afterAttempt = repo.getItem(note.item.id)
                     assertNotNull(afterAttempt?.item?.deletedAt)
                     assertEquals("Remote newer trashed content", afterAttempt?.item?.contentInline)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun restoreTrashedUnlockedE2eeItemSucceedsAndRejectsStaleRemoteE2eeRevision() = runBlocking {
+        val dir = tempFolder.newFolder("trash-e2ee-restore")
+        val dbPath = File(dir, "typica.db").absolutePath
+        val blobsDir = File(dir, "blobs").absolutePath
+
+        KeymapSyncLoopbackServer().use { server ->
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                TypicaWorkspaceState(repo).use { state ->
+                    state.bootstrapColdStart()
+                    state.setupVault("vault-trash-pass")
+
+                    val secretNote = requireNotNull(
+                        state.createNote(
+                            title = "Vault Secret Title",
+                            content = "Vault secret body",
+                            encrypt = true,
+                        )
+                    )
+                    assertEquals(FfiEncryptionMode.E2EE_V1, secretNote.item.encryptionMode)
+
+                    state.selectItem(secretNote.item.id)
+                    state.updateEditorTitle("Vault Secret Updated")
+                    state.updateEditorContent("Vault secret updated body", 25, 25)
+                    assertTrue(state.saveCurrentDraft())
+
+                    state.deleteSelectedItem(permanent = false)
+                    val trashedDetail = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(trashedDetail.item.deletedAt)
+                    assertFalse(trashedDetail.item.decryptionLocked)
+                    assertEquals("Vault Secret Updated", trashedDetail.item.title)
+                    assertEquals("Vault secret updated body", trashedDetail.item.contentInline)
+
+                    val latestStoredRev = repo.listItemRevisions(secretNote.item.id).first()
+                    assertEquals(trashedDetail.item.revision, latestStoredRev.revision)
+                    assertNotEquals(trashedDetail.item.title, latestStoredRev.title)
+
+                    assertTrue(state.lockVault())
+                    assertNull(state.restoreTrashedItem(secretNote.item.id))
+                    assertNotNull(state.uiState.value.lastError)
+                    assertNotNull(repo.getItem(secretNote.item.id)?.item?.deletedAt)
+
+                    assertTrue(state.unlockVault("vault-trash-pass"))
+                    state.selectTrash()
+                    state.selectItem(secretNote.item.id)
+
+                    val restored = state.restoreTrashedItem(secretNote.item.id)
+                    assertNotNull(restored)
+                    assertNull(restored?.item?.deletedAt)
+                    assertEquals("Vault Secret Updated", restored?.item?.title)
+                    assertEquals("Vault secret updated body", restored?.item?.contentInline)
+                    assertFalse(state.uiState.value.editorDraft.isReadOnly)
+                    assertNull(state.uiState.value.lastError)
+
+                    state.configureSync(server.baseUrl, "pat_e2ee_trash", "android-e2ee-trash")
+                    assertNotNull(state.triggerSyncBlocking())
+                    val pushedPayload = requireNotNull(server.pushedItemPayloads[secretNote.item.id])
+                    @Suppress("UNCHECKED_CAST")
+                    val pushedMeta = pushedPayload["encryption_meta"] as? Map<String, Any?>
+                    assertNotNull(pushedMeta)
+
+                    assertEquals(4uL, restored?.item?.revision)
+                    state.updateEditorTitle("Vault Secret Rev5 Local")
+                    state.updateEditorContent("Vault secret rev5 body", 22, 22)
+                    assertTrue(state.saveCurrentDraft())
+                    assertNotNull(state.triggerSyncBlocking())
+                    val localRev5 = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertEquals(5uL, localRev5.item.revision)
+                    assertTrue(repo.verifyLocalRevisionMatchesItem(secretNote.item.id, 5uL))
+
+                    server.seedSyncItem(
+                        id = secretNote.item.id,
+                        title = pushedPayload["title"] as String,
+                        contentInline = pushedPayload["content_inline"] as? String,
+                        revision = 5L,
+                        updatedAt = 1_800_000_000_000L,
+                        deletedAt = 1_800_000_000_050L,
+                        encryptionMode = "e2ee_v1",
+                        encryptionMeta = pushedMeta,
+                    )
+                    assertNotNull(state.triggerSyncBlocking())
+
+                    val sameRevConflict = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(sameRevConflict.item.deletedAt)
+                    assertEquals(5uL, sameRevConflict.item.revision)
+                    assertEquals(FfiEncryptionMode.E2EE_V1, sameRevConflict.item.encryptionMode)
+                    assertFalse(sameRevConflict.item.decryptionLocked)
+                    assertEquals("Vault Secret Updated", sameRevConflict.item.title)
+                    assertEquals("Vault secret updated body", sameRevConflict.item.contentInline)
+                    assertFalse(repo.verifyLocalRevisionMatchesItem(secretNote.item.id, 5uL))
+
+                    val sameRevRestore = state.restoreTrashedItem(secretNote.item.id)
+                    assertNull(sameRevRestore)
+                    assertNotNull(state.uiState.value.lastError)
+                    val afterSameRevAttempt = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(afterSameRevAttempt.item.deletedAt)
+                    assertEquals(5uL, afterSameRevAttempt.item.revision)
+                    assertEquals("Vault Secret Updated", afterSameRevAttempt.item.title)
+                    assertEquals("Vault secret updated body", afterSameRevAttempt.item.contentInline)
+
+                    server.seedSyncItem(
+                        id = secretNote.item.id,
+                        title = pushedPayload["title"] as String,
+                        contentInline = pushedPayload["content_inline"] as? String,
+                        revision = 9L,
+                        updatedAt = 1_800_000_000_100L,
+                        deletedAt = 1_800_000_000_200L,
+                        encryptionMode = "e2ee_v1",
+                        encryptionMeta = pushedMeta,
+                    )
+                    assertNotNull(state.triggerSyncBlocking())
+
+                    val synced = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(synced.item.deletedAt)
+                    assertEquals(9uL, synced.item.revision)
+                    assertEquals(FfiEncryptionMode.E2EE_V1, synced.item.encryptionMode)
+                    assertFalse(synced.item.decryptionLocked)
+
+                    val staleRestore = state.restoreTrashedItem(secretNote.item.id)
+                    assertNull(staleRestore)
+                    assertNotNull(state.uiState.value.lastError)
+                    val afterStaleAttempt = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(afterStaleAttempt.item.deletedAt)
+                    assertEquals(9uL, afterStaleAttempt.item.revision)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun themeStudioPreservesDirtyKeymapOverridesAcrossModeSwitch() = runBlocking {
+        val dir = tempFolder.newFolder("theme-studio-keymap-dirty")
+        val dbPath = File(dir, "typica.db").absolutePath
+        val blobsDir = File(dir, "blobs").absolutePath
+
+        KeymapSyncLoopbackServer().use { server ->
+            server.setConfig("keymap.mode", "default", revision = 1L, updatedAt = 1_000L)
+            server.setConfig(
+                "keymap.overrides",
+                mapOf(
+                    "version" to 1,
+                    "imeAutoSwitch" to true,
+                    "disabled" to emptyList<Any>(),
+                    "global" to listOf(
+                        mapOf(
+                            "keys" to "Ctrl+Alt+a",
+                            "command" to "editor.insert_link",
+                            "args" to mapOf("text" to "Initial", "url" to "https://initial.typica.dev"),
+                        )
+                    ),
+                    "presets" to mapOf(
+                        "default" to mapOf("bindings" to emptyList<Any>()),
+                        "vim" to mapOf("normal" to emptyList<Any>()),
+                        "emacs" to mapOf("bindings" to emptyList<Any>()),
+                    ),
+                ),
+                revision = 1L,
+                updatedAt = 1_001L,
+            )
+
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                TypicaWorkspaceState(repo).use { state ->
+                    state.bootstrapColdStart()
+                    state.configureSync(server.baseUrl, "pat_studio_keymap", "android-studio")
+                    state.fetchRemoteKeymapConfigNow()
+
+                    val studio = ThemeStudioController(state)
+                    assertFalse(studio.state.value.isKeymapOverridesDirty)
+
+                    val dirtyDraft =
+                        "{\"version\":1,\"imeAutoSwitch\":true,\"disabled\":[],\"global\":[{\"keys\":\"Ctrl+Alt+x\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Unsaved\",\"url\":\"https://unsaved.typica.dev\"}}],\"presets\":{\"default\":{\"bindings\":[]},\"vim\":{\"normal\":[]},\"emacs\":{\"bindings\":[]}}}"
+                    studio.updateKeymapOverridesDraft(dirtyDraft)
+                    assertTrue(studio.state.value.isKeymapOverridesDirty)
+                    assertEquals(dirtyDraft, studio.state.value.keymapOverridesDraft)
+
+                    studio.saveKeymapMode(FfiKeymapMode.VIM)
+                    studio.syncKeymapModeFromState()
+                    studio.refreshKeymapFromState()
+                    assertEquals(FfiKeymapMode.VIM, studio.state.value.keymapMode)
+                    assertEquals(dirtyDraft, studio.state.value.keymapOverridesDraft)
+                    assertTrue(studio.state.value.isKeymapOverridesDirty)
+
+                    server.setConfig("keymap.overrides", mapOf("version" to 1), revision = 2L, updatedAt = 2_000L)
+                    state.fetchRemoteKeymapConfigNow()
+                    studio.refreshKeymapFromState()
+                    assertEquals(dirtyDraft, studio.state.value.keymapOverridesDraft)
+                    assertTrue(studio.state.value.isKeymapOverridesDirty)
+
+                    studio.resetKeymapOverridesDraftToDefault()
+                    assertTrue(studio.state.value.isKeymapOverridesDirty)
+                    studio.saveKeymapMode(FfiKeymapMode.EMACS)
+                    studio.syncKeymapModeFromState()
+                    studio.refreshKeymapFromState()
+                    assertEquals(FfiKeymapMode.EMACS, studio.state.value.keymapMode)
+                    assertEquals(
+                        ThemeStudioController.DEFAULT_KEYMAP_OVERRIDES_TEMPLATE,
+                        studio.state.value.keymapOverridesDraft,
+                    )
+
+                    studio.updateKeymapOverridesDraft(dirtyDraft)
+                    assertTrue(studio.saveKeymapOverrides())
+                    assertFalse(studio.state.value.isKeymapOverridesDirty)
+                    assertTrue(studio.state.value.keymapOverridesDraft.contains("Ctrl+Alt+x"))
                 }
             }
         }
