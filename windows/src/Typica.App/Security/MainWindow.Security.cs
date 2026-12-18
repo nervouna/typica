@@ -188,14 +188,20 @@ public sealed partial class MainWindow
         _activeSecurityCenterControl?.Detach();
         _activeShareControl?.Detach();
         _activeGraphControl?.Detach();
+        _activeOrganizationControl?.Detach();
+        _activeKeymapStudioControl?.Detach();
         _store.CancelGraphLoad(resetSnapshot: true);
         _securityCoordinator?.ClearLastCreatedRawToken();
         TryHideDialog(_activeSecurityCenterDialog);
         TryHideDialog(_activeShareDialog);
         TryHideDialog(_activeThemeStudioDialog);
         TryHideDialog(_activeGraphDialog);
+        TryHideDialog(_activeOrganizationDialog);
+        TryHideDialog(_activeKeymapStudioDialog);
         TryHideDialog(_activeModalDialog);
         _layout.CloseGraphDialog();
+        _layout.CloseOrganizationDialog();
+        _layout.CloseKeymapStudioDialog();
     }
 
     private static void TryHideDialog(ContentDialog? dialog)

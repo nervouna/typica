@@ -108,6 +108,18 @@ public sealed class WorkspaceCommandDispatcher
                 _layout.OpenNewFolderDialog();
                 return true;
 
+            case "folder.manage":
+                _layout.OpenOrganizationDialog();
+                return true;
+
+            case "trash.open":
+                _store.SelectTrashFilter();
+                return true;
+
+            case "studio.keymap":
+                _layout.OpenKeymapStudioDialog();
+                return true;
+
             case "sync.trigger":
                 _ = _store.TriggerBackgroundSyncAsync();
                 return true;
@@ -190,6 +202,24 @@ public sealed class WorkspaceCommandDispatcher
             return;
         }
         _store.SelectPinnedFilter();
+    }
+
+    public void SelectTrashFilter()
+    {
+        if (_isAppLocked?.Invoke() == true)
+        {
+            return;
+        }
+        _store.SelectTrashFilter();
+    }
+
+    public FfiItemDetail? RestoreTrashedItem(string id)
+    {
+        if (_isAppLocked?.Invoke() == true)
+        {
+            return null;
+        }
+        return _store.RestoreTrashedItem(id);
     }
 
     public FfiItemDetail? CreateEmptyItemInActiveScope(string title = "Untitled Note")

@@ -39,7 +39,8 @@ public enum SidebarFilterMode
     All,
     Pinned,
     Folder,
-    Tag
+    Tag,
+    Trash
 }
 
 public sealed record ConflictNotice(

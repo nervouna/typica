@@ -59,11 +59,13 @@
                 <Button x:Name="QuickCaptureButton" Content="Quick Capture" Click="OnQuickCaptureClick" />
                 <Button x:Name="ImportFileButton" Content="Import" Click="OnImportFileClick" />
                 <Button x:Name="NewFolderButton" Content="New Folder" Click="OnNewFolderClick" />
+                <Button x:Name="OrganizeButton" Content="Organize" Click="OnOrganizeClick" />
                 <Button x:Name="GraphButton" Content="Graph" Click="OnGraphClick" />
                 <Button x:Name="CommandPaletteButton" Content="Commands" Click="OnCommandPaletteClick" />
                 <Button x:Name="WatchButton" Content="Watch" Click="OnWatchClick" />
                 <Button x:Name="SyncButton" Content="Sync" Click="OnSyncClick" />
                 <Button x:Name="ThemeStudioButton" Content="Theme" Click="OnThemeStudioClick" />
+                <Button x:Name="KeymapStudioButton" Content="Keymap" Click="OnKeymapStudioClick" />
                 <Button x:Name="SecurityCenterButton" Content="Security" Click="OnSecurityCenterClick" />
                 <Button x:Name="LockWorkspaceButton" Content="Lock" Click="OnLockWorkspaceClick" />
                 <Button x:Name="ToggleInspectorButton" Content="Inspector" Click="OnToggleInspectorClick" />
@@ -103,16 +105,36 @@
                         HorizontalContentAlignment="Left"
                         Content="Pinned"
                         Click="OnSelectPinnedClick" />
+                    <Button
+                        x:Name="TrashFilterButton"
+                        HorizontalAlignment="Stretch"
+                        HorizontalContentAlignment="Left"
+                        Content="Trash"
+                        Click="OnSelectTrashClick" />
                 </StackPanel>
 
                 <ScrollViewer Grid.Row="1">
                     <StackPanel Spacing="12">
                         <StackPanel Spacing="4">
-                            <TextBlock
-                                Text="FOLDERS"
-                                FontSize="11"
-                                FontWeight="SemiBold"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock
+                                    Grid.Column="0"
+                                    Text="FOLDERS"
+                                    VerticalAlignment="Center"
+                                    FontSize="11"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Button
+                                    Grid.Column="1"
+                                    Content="Manage"
+                                    Padding="6,2"
+                                    FontSize="11"
+                                    Click="OnOrganizeClick" />
+                            </Grid>
                             <ListView
                                 x:Name="FoldersListView"
                                 SelectionMode="Single"
@@ -120,11 +142,25 @@
                         </StackPanel>
 
                         <StackPanel Spacing="4">
-                            <TextBlock
-                                Text="TAGS"
-                                FontSize="11"
-                                FontWeight="SemiBold"
-                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock
+                                    Grid.Column="0"
+                                    Text="TAGS"
+                                    VerticalAlignment="Center"
+                                    FontSize="11"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Button
+                                    Grid.Column="1"
+                                    Content="Manage"
+                                    Padding="6,2"
+                                    FontSize="11"
+                                    Click="OnOrganizeClick" />
+                            </Grid>
                             <ListView
                                 x:Name="TagsListView"
                                 SelectionMode="Single"
@@ -157,6 +193,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
@@ -166,9 +203,37 @@
                     HorizontalAlignment="Stretch"
                     SelectionChanged="OnKindFilterChanged" />
 
+                <Border
+                    x:Name="TrashSummaryBar"
+                    Grid.Row="1"
+                    Padding="8,6"
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    Visibility="Collapsed">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="TrashSummaryText"
+                            Grid.Column="0"
+                            FontSize="12"
+                            VerticalAlignment="Center"
+                            TextWrapping="Wrap" />
+                        <Button
+                            x:Name="PurgeTrashButton"
+                            Grid.Column="1"
+                            Content="Empty Trash"
+                            Click="OnPurgeTrashClick" />
+                    </Grid>
+                </Border>
+
                 <TextBlock
                     x:Name="SearchNoticeText"
-                    Grid.Row="1"
+                    Grid.Row="2"
                     FontSize="12"
                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     TextWrapping="Wrap"
@@ -176,13 +241,13 @@
 
                 <ListView
                     x:Name="ItemsListView"
-                    Grid.Row="2"
+                    Grid.Row="3"
                     SelectionMode="Single"
                     SelectionChanged="OnItemSelectionChanged" />
 
                 <ListView
                     x:Name="SearchHitsListView"
-                    Grid.Row="2"
+                    Grid.Row="3"
                     Visibility="Collapsed"
                     SelectionMode="Single"
                     SelectionChanged="OnSearchHitSelectionChanged" />
@@ -194,6 +259,7 @@
                 Padding="20,16"
                 RowSpacing="12">
                 <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
@@ -220,7 +286,41 @@
                     </InfoBar.ActionButton>
                 </InfoBar>
 
-                <Grid Grid.Row="2" ColumnSpacing="8">
+                <Border
+                    x:Name="TrashItemBanner"
+                    Grid.Row="2"
+                    Padding="10,8"
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    Visibility="Collapsed">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            Text="This item is in Trash. Restore it to resume editing or purge it permanently."
+                            VerticalAlignment="Center"
+                            TextWrapping="Wrap" />
+                        <Button
+                            x:Name="RestoreItemButton"
+                            Grid.Column="1"
+                            Style="{ThemeResource AccentButtonStyle}"
+                            Content="Restore"
+                            Click="OnRestoreItemClick" />
+                        <Button
+                            x:Name="PermanentDeleteItemButton"
+                            Grid.Column="2"
+                            Content="Delete Permanently"
+                            Click="OnPermanentDeleteItemClick" />
+                    </Grid>
+                </Border>
+
+                <Grid Grid.Row="3" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -244,7 +344,7 @@
 
                 <viewers:ViewerHostControl
                     x:Name="ContentViewerHost"
-                    Grid.Row="3" />
+                    Grid.Row="4" />
             </Grid>
 
             <Grid
@@ -264,7 +364,28 @@
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock x:Name="InspectorKindText" Text="Kind: --" />
                         <TextBlock x:Name="InspectorRevisionText" Text="Revision: --" />
+                        <ComboBox
+                            x:Name="InspectorFolderCombo"
+                            Header="Folder"
+                            HorizontalAlignment="Stretch"
+                            SelectionChanged="OnInspectorFolderChanged" />
                         <TextBlock x:Name="InspectorTagsText" Text="Tags: --" TextWrapping="Wrap" />
+                        <StackPanel x:Name="InspectorTagChipsPanel" Spacing="4" />
+                        <Grid ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="InspectorAddTagBox"
+                                Grid.Column="0"
+                                PlaceholderText="Add tag..." />
+                            <Button
+                                x:Name="InspectorAddTagButton"
+                                Grid.Column="1"
+                                Content="Add"
+                                Click="OnAddItemTagClick" />
+                        </Grid>
                         <TextBlock x:Name="InspectorBacklinksText" Text="Backlinks: 0" />
                         <TextBlock x:Name="InspectorOutboxText" Text="Outbox pending: 0" />
                         <TextBlock

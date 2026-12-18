@@ -24,6 +24,8 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private bool _isNewFolderDialogOpen;
     private bool _isShareDialogOpen;
     private bool _isGraphDialogOpen;
+    private bool _isOrganizationDialogOpen;
+    private bool _isKeymapStudioDialogOpen;
     private string? _selectedFolderId;
 
     public WorkspaceLayoutState(double initialWidth = 1280.0)
@@ -86,6 +88,18 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     {
         get => _isGraphDialogOpen;
         set => SetField(ref _isGraphDialogOpen, value);
+    }
+
+    public bool IsOrganizationDialogOpen
+    {
+        get => _isOrganizationDialogOpen;
+        set => SetField(ref _isOrganizationDialogOpen, value);
+    }
+
+    public bool IsKeymapStudioDialogOpen
+    {
+        get => _isKeymapStudioDialogOpen;
+        set => SetField(ref _isKeymapStudioDialogOpen, value);
     }
 
     public string? SelectedFolderId
@@ -186,6 +200,26 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     public void CloseGraphDialog()
     {
         IsGraphDialogOpen = false;
+    }
+
+    public void OpenOrganizationDialog()
+    {
+        IsOrganizationDialogOpen = true;
+    }
+
+    public void CloseOrganizationDialog()
+    {
+        IsOrganizationDialogOpen = false;
+    }
+
+    public void OpenKeymapStudioDialog()
+    {
+        IsKeymapStudioDialogOpen = true;
+    }
+
+    public void CloseKeymapStudioDialog()
+    {
+        IsKeymapStudioDialogOpen = false;
     }
 
     public void SelectFolder(string? folderId)

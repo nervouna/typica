@@ -15,19 +15,40 @@ public sealed record KeyDispatchOutcome(
 
 public sealed class TypicaKeymapController : IDisposable
 {
+    public const string DefaultOverridesJson = """
+        {
+          "version": 1,
+          "imeAutoSwitch": true,
+          "disabled": [],
+          "global": [],
+          "presets": {}
+        }
+        """;
+
     private readonly FfiKeymapEngine _engine;
     private readonly TsfImeCoordinator _ime;
+    private WorkspaceStore? _boundStore;
+    private string? _overridesJson;
     private bool _disposed;
 
-    public TypicaKeymapController(FfiKeymapMode mode, TsfImeCoordinator? ime = null)
+    public TypicaKeymapController(
+        FfiKeymapMode mode,
+        TsfImeCoordinator? ime = null,
+        string? overridesJson = null)
     {
         _engine = TypicaWorkspaceBridge.CreateKeymapEngine(mode);
         _ime = ime ?? new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher());
+        if (!string.IsNullOrWhiteSpace(overridesJson))
+        {
+            SetOverridesJson(overridesJson);
+        }
     }
 
     public TsfImeCoordinator Ime => _ime;
 
     public FfiKeymapMode Mode => _engine.Mode();
+
+    public string? OverridesJson => _overridesJson;
 
     public FfiVimMode VimMode => _engine.VimMode();
 
@@ -45,6 +66,65 @@ public sealed class TypicaKeymapController : IDisposable
     public void SetOverridesJson(string json)
     {
         _engine.SetOverridesJson(json);
+        _overridesJson = json;
+    }
+
+    public void ResetOverrides()
+    {
+        _engine.SetOverridesJson("{\"version\":1}");
+        _overridesJson = null;
+    }
+
+    public void ApplySyncedConfig(FfiKeymapMode mode, string? overridesJson)
+    {
+        SetMode(mode);
+        var trimmed = overridesJson?.Trim();
+        if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "null", StringComparison.Ordinal))
+        {
+            ResetOverrides();
+            return;
+        }
+        SetOverridesJson(trimmed);
+    }
+
+    public void BindToStore(WorkspaceStore store)
+    {
+        ArgumentNullException.ThrowIfNull(store);
+        if (_boundStore is not null)
+        {
+            _boundStore.KeymapChanged -= OnStoreKeymapChanged;
+        }
+        _boundStore = store;
+        store.KeymapChanged += OnStoreKeymapChanged;
+        ApplyFromStoreSafely(store.KeymapMode, store.KeymapOverridesJson);
+    }
+
+    private void OnStoreKeymapChanged(FfiKeymapMode mode, string? overridesJson)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        ApplyFromStoreSafely(mode, overridesJson);
+    }
+
+    private void ApplyFromStoreSafely(FfiKeymapMode mode, string? overridesJson)
+    {
+        try
+        {
+            ApplySyncedConfig(mode, overridesJson);
+        }
+        catch
+        {
+            SetMode(mode);
+            try
+            {
+                ResetOverrides();
+            }
+            catch
+            {
+            }
+        }
     }
 
     public KeyDispatchOutcome HandleKey(KeyInputEvent keyEvent)
@@ -168,6 +248,11 @@ public sealed class TypicaKeymapController : IDisposable
             return;
         }
         _disposed = true;
+        if (_boundStore is not null)
+        {
+            _boundStore.KeymapChanged -= OnStoreKeymapChanged;
+            _boundStore = null;
+        }
         _engine.Dispose();
     }
 }

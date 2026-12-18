@@ -18,7 +18,8 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         string? BlobSha256,
         string? FolderId,
         long Revision,
-        long Seq);
+        long Seq,
+        long? DeletedAt = null);
 
     public sealed record SeededConfigDelta(
         string Key,
@@ -366,6 +367,45 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 Revision: 1,
                 Seq: _latestSeq);
             _items.Add(item);
+        }
+        return item;
+    }
+
+    public SeededItem UpsertRemoteItem(
+        string id,
+        string kind,
+        string mimeType,
+        string title,
+        string? contentInline,
+        string? blobSha256 = null,
+        string? folderId = null,
+        long revision = 1,
+        long? deletedAt = null)
+    {
+        SeededItem item;
+        lock (_syncGate)
+        {
+            _latestSeq++;
+            item = new SeededItem(
+                id,
+                kind,
+                mimeType,
+                title,
+                contentInline,
+                blobSha256,
+                folderId,
+                Revision: revision,
+                Seq: _latestSeq,
+                DeletedAt: deletedAt);
+            var existingIdx = _items.FindIndex(existing => string.Equals(existing.Id, id, StringComparison.Ordinal));
+            if (existingIdx >= 0)
+            {
+                _items[existingIdx] = item;
+            }
+            else
+            {
+                _items.Add(item);
+            }
         }
         return item;
     }
@@ -722,7 +762,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                             pinned = false,
                             created_at = 1700000000000L + i.Seq,
                             updated_at = 1700000000000L + i.Seq,
-                            deleted_at = (long?)null,
+                            deleted_at = i.DeletedAt,
                             tags = Array.Empty<object>(),
                             backlinks = Array.Empty<object>(),
                             outgoing_links = Array.Empty<object>()

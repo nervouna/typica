@@ -13,6 +13,7 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
     private readonly ToggleSwitch _livePreviewToggle;
     private readonly ComboBox _keymapCombo;
     private TsfRichEditBoxCoordinator? _coordinator;
+    private bool _isSyncingKeymap;
 
     public MarkdownEditorControl()
     {
@@ -41,7 +42,7 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
 
         _keymapCombo.SelectionChanged += (_, _) =>
         {
-            if (_coordinator is null)
+            if (_coordinator is null || _isSyncingKeymap)
             {
                 return;
             }
@@ -88,7 +89,8 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
         FfiKeymapMode keymapMode,
         Action<string>? onWorkspaceCommand = null,
         Action<string>? onTextCommitted = null,
-        Func<IntPtr>? hwndProvider = null)
+        Func<IntPtr>? hwndProvider = null,
+        string? keymapOverridesJson = null)
     {
         _coordinator?.Dispose();
         _coordinator = new TsfRichEditBoxCoordinator(
@@ -97,14 +99,43 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
             keymapMode,
             onWorkspaceCommand,
             onTextCommitted,
-            hwndProvider);
+            hwndProvider,
+            keymapOverridesJson);
         _coordinator.StateChanged += RefreshBadges;
-        _keymapCombo.SelectedIndex = keymapMode switch
+        _isSyncingKeymap = true;
+        try
         {
-            FfiKeymapMode.Vim => 1,
-            FfiKeymapMode.Emacs => 2,
-            _ => 0
-        };
+            _keymapCombo.SelectedIndex = keymapMode switch
+            {
+                FfiKeymapMode.Vim => 1,
+                FfiKeymapMode.Emacs => 2,
+                _ => 0
+            };
+        }
+        finally
+        {
+            _isSyncingKeymap = false;
+        }
+        RefreshBadges();
+    }
+
+    public void UpdateKeymapConfig(FfiKeymapMode keymapMode, string? keymapOverridesJson)
+    {
+        _isSyncingKeymap = true;
+        try
+        {
+            _keymapCombo.SelectedIndex = keymapMode switch
+            {
+                FfiKeymapMode.Vim => 1,
+                FfiKeymapMode.Emacs => 2,
+                _ => 0
+            };
+            _coordinator?.SetKeymapConfig(keymapMode, keymapOverridesJson);
+        }
+        finally
+        {
+            _isSyncingKeymap = false;
+        }
         RefreshBadges();
     }
 

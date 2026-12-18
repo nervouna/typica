@@ -14,6 +14,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 {
     public const int DefaultDisplayLimit = 200;
     public const string AiGlobalEnabledConfigKey = "ai.global_enabled";
+    public const string KeymapModeConfigKey = TypicaWorkspaceBridge.KeymapModeRemoteConfigKey;
+    public const string KeymapOverridesConfigKey = TypicaWorkspaceBridge.KeymapOverridesConfigKey;
 
     private static readonly FfiAiGlobalPolicy DefaultAiGlobalPolicy = new(
         AiGlobalEnabledConfigKey,
@@ -30,9 +32,19 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private FfiItemDetail? _selectedItemDetail;
     private FfiResolvedTheme? _activeTheme;
     private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
+    private string? _keymapOverridesJson;
+    private FfiConfigEntry? _keymapModeEntry;
+    private FfiConfigEntry? _keymapOverridesEntry;
+    private bool _keymapConfigIsCachedFallback;
+    private bool _isLoadingKeymapConfig;
+    private bool _isSavingKeymapConfig;
+    private string? _keymapConfigStatusMessage;
+    private string? _keymapConfigError;
+    private ConfigConflictNotice? _keymapConfigConflict;
     private string? _selectedFolderId;
     private string? _selectedTagName;
     private bool _pinnedOnlyFilter;
+    private bool _trashOnlyFilter;
     private FfiItemKind? _selectedKindFilter;
     private string _searchQuery = string.Empty;
     private WorkspaceSearchMode _searchMode = WorkspaceSearchMode.Local;
@@ -68,6 +80,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private ulong _aiPolicyRefreshGeneration;
     private ulong _aiPolicyUpdateGeneration;
     private ulong _aiPolicyMutationEpoch;
+    private ulong _keymapRefreshGeneration;
+    private ulong _keymapModeUpdateGeneration;
+    private ulong _keymapOverridesUpdateGeneration;
+    private ulong _keymapMutationEpoch;
     private ulong _remoteConfigGeneration;
     private ulong _syncEndpointGeneration;
     private string? _lastConfiguredEndpointKey;
@@ -79,6 +95,9 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private CancellationTokenSource? _aiReindexCts;
     private CancellationTokenSource? _aiPolicyRefreshCts;
     private CancellationTokenSource? _aiPolicyUpdateCts;
+    private CancellationTokenSource? _keymapRefreshCts;
+    private CancellationTokenSource? _keymapModeUpdateCts;
+    private CancellationTokenSource? _keymapOverridesUpdateCts;
     private CancellationTokenSource? _remoteConfigCts;
     private string _draftTitle = string.Empty;
     private string _draftContent = string.Empty;
@@ -151,11 +170,17 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public event Action? FilterUpdated;
 
+    public event Action<FfiKeymapMode, string?>? KeymapChanged;
+
     public ObservableCollection<FfiItem> Items { get; } = new();
 
     public ObservableCollection<FfiFolder> Folders { get; } = new();
 
     public ObservableCollection<FfiTag> Tags { get; } = new();
+
+    public ObservableCollection<FfiFolder> DeletedFolders { get; } = new();
+
+    public ObservableCollection<FfiTag> DeletedTags { get; } = new();
 
     public ObservableCollection<WorkspaceSearchHit> SearchHits { get; } = new();
 
@@ -347,6 +372,60 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         private set => SetField(ref _keymapMode, value);
     }
 
+    public string? KeymapOverridesJson
+    {
+        get => _keymapOverridesJson;
+        private set => SetField(ref _keymapOverridesJson, value);
+    }
+
+    public FfiConfigEntry? KeymapModeEntry
+    {
+        get => _keymapModeEntry;
+        private set => SetField(ref _keymapModeEntry, value);
+    }
+
+    public FfiConfigEntry? KeymapOverridesEntry
+    {
+        get => _keymapOverridesEntry;
+        private set => SetField(ref _keymapOverridesEntry, value);
+    }
+
+    public bool KeymapConfigIsCachedFallback
+    {
+        get => _keymapConfigIsCachedFallback;
+        private set => SetField(ref _keymapConfigIsCachedFallback, value);
+    }
+
+    public bool IsLoadingKeymapConfig
+    {
+        get => _isLoadingKeymapConfig;
+        private set => SetField(ref _isLoadingKeymapConfig, value);
+    }
+
+    public bool IsSavingKeymapConfig
+    {
+        get => _isSavingKeymapConfig;
+        private set => SetField(ref _isSavingKeymapConfig, value);
+    }
+
+    public string? KeymapConfigStatusMessage
+    {
+        get => _keymapConfigStatusMessage;
+        private set => SetField(ref _keymapConfigStatusMessage, value);
+    }
+
+    public string? KeymapConfigError
+    {
+        get => _keymapConfigError;
+        private set => SetField(ref _keymapConfigError, value);
+    }
+
+    public ConfigConflictNotice? KeymapConfigConflict
+    {
+        get => _keymapConfigConflict;
+        private set => SetField(ref _keymapConfigConflict, value);
+    }
+
     public string? SelectedFolderId
     {
         get => _selectedFolderId;
@@ -383,6 +462,18 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
     }
 
+    public bool TrashOnlyFilter
+    {
+        get => _trashOnlyFilter;
+        private set
+        {
+            if (SetField(ref _trashOnlyFilter, value))
+            {
+                OnPropertyChanged(nameof(FilterMode));
+            }
+        }
+    }
+
     public FfiItemKind? SelectedKindFilter
     {
         get => _selectedKindFilter;
@@ -393,6 +484,10 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         get
         {
+            if (_trashOnlyFilter)
+            {
+                return SidebarFilterMode.Trash;
+            }
             if (_pinnedOnlyFilter)
             {
                 return SidebarFilterMode.Pinned;
@@ -549,6 +644,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SelectedFolderId = null;
         SelectedTagName = null;
         PinnedOnlyFilter = false;
+        TrashOnlyFilter = false;
         ReloadFilteredItemsSafe();
     }
 
@@ -557,6 +653,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SelectedFolderId = folderId;
         SelectedTagName = null;
         PinnedOnlyFilter = false;
+        TrashOnlyFilter = false;
         ReloadFilteredItemsSafe();
     }
 
@@ -565,6 +662,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SelectedTagName = tagName;
         SelectedFolderId = null;
         PinnedOnlyFilter = false;
+        TrashOnlyFilter = false;
         ReloadFilteredItemsSafe();
     }
 
@@ -573,6 +671,21 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SelectedFolderId = null;
         SelectedTagName = null;
         PinnedOnlyFilter = true;
+        TrashOnlyFilter = false;
+        ReloadFilteredItemsSafe();
+    }
+
+    public void SelectTrashFilter()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        SelectedFolderId = null;
+        SelectedTagName = null;
+        PinnedOnlyFilter = false;
+        TrashOnlyFilter = true;
+        ClearSearchState();
         ReloadFilteredItemsSafe();
     }
 
@@ -872,13 +985,16 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         try
         {
             var detail = _bridge.GetItem(itemId);
-            if (detail is null || detail.Item.DeletedAt is not null)
+            if (detail is null || (detail.Item.DeletedAt is not null && !TrashOnlyFilter))
             {
                 LastError = $"Item '{itemId}' was not found locally.";
                 return;
             }
             ApplySelectedDetail(detail, forceResetDraft: true);
-            _bridge.SetLastOpenItemId(detail.Item.Id);
+            if (detail.Item.DeletedAt is null)
+            {
+                _bridge.SetLastOpenItemId(detail.Item.Id);
+            }
             LastError = null;
         }
         catch (Exception ex)
@@ -1196,14 +1312,152 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             return false;
         }
 
-        var targetId = SelectedItemDetail.Item.Id;
+        return DeleteItem(SelectedItemDetail.Item.Id, permanent);
+    }
+
+    public bool DeleteItem(string id, bool permanent = false)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        var isSelected = string.Equals(SelectedItemDetail?.Item.Id, id, StringComparison.Ordinal);
+        if (isSelected && !permanent && HasUnsavedChanges)
+        {
+            if (ActiveConflict is not null || !SaveDraft())
+            {
+                return false;
+            }
+        }
+
         try
         {
-            _bridge.DeleteItem(targetId, permanent);
+            _bridge.DeleteItem(id, permanent);
             ReloadMetadataAndItems();
-            var next = Items.Count > 0 ? _bridge.GetItem(Items[0].Id) : null;
-            ApplySelectedDetail(next, forceResetDraft: true);
-            _bridge.SetLastOpenItemId(next?.Item.Id);
+            if (isSelected)
+            {
+                var next = Items.Count > 0 ? _bridge.GetItem(Items[0].Id) : null;
+                ApplySelectedDetail(next, forceResetDraft: true);
+                _bridge.SetLastOpenItemId(next?.Item.DeletedAt is null ? next?.Item.Id : null);
+            }
+            LastError = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public FfiItemDetail? RestoreTrashedItem(string id)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(id))
+        {
+            return null;
+        }
+
+        try
+        {
+            var detail = _bridge.GetItem(id);
+            if (detail is null || detail.Item.DeletedAt is null)
+            {
+                LastError = "Trashed item not found.";
+                return null;
+            }
+
+            var revisions = _bridge.ListItemRevisions(id);
+            var matchingRevision = FindMatchingLocalRevision(detail.Item, revisions);
+            if (matchingRevision is null)
+            {
+                LastError = "Cannot restore trashed item because no local revision matches its current synced state.";
+                return null;
+            }
+
+            var restored = _bridge.RestoreItemRevision(id, matchingRevision.Revision);
+            ReloadMetadataAndItems();
+            if (string.Equals(SelectedItemDetail?.Item.Id, id, StringComparison.Ordinal))
+            {
+                ApplySelectedDetail(restored, forceResetDraft: true);
+                _bridge.SetLastOpenItemId(restored.Item.Id);
+            }
+            LastError = null;
+            return restored;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
+        }
+    }
+
+    private static FfiItemRevision? FindMatchingLocalRevision(
+        FfiItem item,
+        IReadOnlyList<FfiItemRevision> revisions)
+    {
+        foreach (var revision in revisions)
+        {
+            if (revision.Revision != item.Revision)
+            {
+                continue;
+            }
+
+            if (item.EncryptionMode != FfiEncryptionMode.E2eeV1
+                && (!string.Equals(revision.Title, item.Title, StringComparison.Ordinal)
+                    || !string.Equals(revision.ContentInline, item.ContentInline, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            return revision;
+        }
+
+        return null;
+    }
+
+    public bool PurgeTrash()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+
+        try
+        {
+            var trashedItems = _bridge.ListTrashedItems(maxResults: uint.MaxValue, pageSize: 200);
+            var selectedWasPurged = false;
+            foreach (var item in trashedItems)
+            {
+                _bridge.DeleteItem(item.Id, permanent: true);
+                if (string.Equals(SelectedItemDetail?.Item.Id, item.Id, StringComparison.Ordinal))
+                {
+                    selectedWasPurged = true;
+                }
+            }
+
+            var trashedFolders = _bridge.ListFolders(parentId: null, includeDeleted: true)
+                .Where(f => f.DeletedAt is not null)
+                .ToList();
+            foreach (var folder in trashedFolders)
+            {
+                _bridge.DeleteFolder(folder.Id, permanent: true);
+            }
+
+            var trashedTags = _bridge.ListTags(query: null, includeDeleted: true)
+                .Where(t => t.DeletedAt is not null)
+                .ToList();
+            foreach (var tag in trashedTags)
+            {
+                _bridge.DeleteTag(tag.Id, permanent: true);
+            }
+
+            ReloadMetadataAndItems();
+            if (selectedWasPurged)
+            {
+                ApplySelectedDetail(null, forceResetDraft: true);
+                _bridge.SetLastOpenItemId(null);
+            }
             LastError = null;
             return true;
         }
@@ -1229,6 +1483,345 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             LastError = ex.Message;
             return null;
         }
+    }
+
+    public FfiFolder? UpdateFolder(string id, FfiFolderPatch patch)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(id) || patch is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var updated = _bridge.UpdateFolder(id, patch);
+            ReloadMetadataAndItems();
+            if (SelectedItemDetail is { } current && !HasUnsavedChanges)
+            {
+                ApplySelectedDetail(_bridge.GetItem(current.Item.Id), forceResetDraft: true);
+            }
+            LastError = null;
+            return updated;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
+        }
+    }
+
+    public bool DeleteFolder(string id, bool permanent = false)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        try
+        {
+            _bridge.DeleteFolder(id, permanent);
+            var clearedFolder = string.Equals(SelectedFolderId, id, StringComparison.Ordinal);
+            if (clearedFolder)
+            {
+                SelectedFolderId = null;
+            }
+            ReloadMetadataAndItems();
+            if (SelectedItemDetail is { } current)
+            {
+                ApplySelectedDetail(_bridge.GetItem(current.Item.Id), forceResetDraft: !HasUnsavedChanges);
+            }
+            if (clearedFolder)
+            {
+                FilterUpdated?.Invoke();
+            }
+            LastError = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public HashSet<string> GetDescendantFolderIds(string folderId)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        if (string.IsNullOrWhiteSpace(folderId))
+        {
+            return visited;
+        }
+
+        visited.Add(folderId);
+        var queue = new Queue<string>();
+        queue.Enqueue(folderId);
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            foreach (var folder in Folders)
+            {
+                if (string.Equals(folder.ParentId, current, StringComparison.Ordinal) && visited.Add(folder.Id))
+                {
+                    queue.Enqueue(folder.Id);
+                }
+            }
+        }
+        return visited;
+    }
+
+    public IReadOnlyList<FfiFolder> GetValidParentFolders(string folderId)
+    {
+        var excluded = GetDescendantFolderIds(folderId);
+        return Folders.Where(f => !excluded.Contains(f.Id)).ToList();
+    }
+
+    public bool MoveSelectedItemToFolder(string? folderId)
+    {
+        if (_disposed || IsVaultLockedScreenActive || SelectedItemDetail is null)
+        {
+            return false;
+        }
+        if (ActiveConflict is not null)
+        {
+            return false;
+        }
+        if (HasUnsavedChanges && !SaveDraft())
+        {
+            return false;
+        }
+
+        var current = SelectedItemDetail;
+        var targetFolderId = string.IsNullOrWhiteSpace(folderId) ? null : folderId.Trim();
+        try
+        {
+            var updated = _bridge.PatchItem(
+                current.Item.Id,
+                new FfiItemPatch(
+                    Title: null,
+                    ContentInline: null,
+                    ClearContent: false,
+                    FolderId: targetFolderId,
+                    ClearFolder: targetFolderId is null,
+                    Pinned: null,
+                    Archived: null,
+                    TagNames: null,
+                    BaseRevision: current.Item.Revision));
+            ReloadMetadataAndItems();
+            ApplySelectedDetail(updated, forceResetDraft: true);
+            LastError = null;
+            return true;
+        }
+        catch (FfiException.Conflict ex)
+        {
+            HandleSelectedItemPatchConflict(current, ex.Message);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public FfiTag? CreateTag(string name, string? color = null)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        try
+        {
+            var tag = _bridge.CreateTag(
+                name.Trim(),
+                string.IsNullOrWhiteSpace(color) ? null : color.Trim());
+            ReloadTags();
+            OutboxPendingCount = _bridge.OutboxPendingCount();
+            LastError = null;
+            return tag;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return null;
+        }
+    }
+
+    public bool DeleteTag(string id, bool permanent = false)
+    {
+        if (_disposed || IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(id))
+        {
+            return false;
+        }
+
+        var targetName = Tags.FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.Ordinal))?.Name;
+        try
+        {
+            _bridge.DeleteTag(id, permanent);
+            var clearedTag = targetName is not null
+                && string.Equals(SelectedTagName, targetName, StringComparison.Ordinal);
+            if (clearedTag)
+            {
+                SelectedTagName = null;
+            }
+            ReloadMetadataAndItems();
+            if (SelectedItemDetail is { } current)
+            {
+                ApplySelectedDetail(_bridge.GetItem(current.Item.Id), forceResetDraft: !HasUnsavedChanges);
+            }
+            if (clearedTag)
+            {
+                FilterUpdated?.Invoke();
+            }
+            LastError = null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    public bool AddTagToSelectedItem(string rawTagName)
+    {
+        var trimmed = rawTagName?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed) || _disposed || IsVaultLockedScreenActive || SelectedItemDetail is null)
+        {
+            return false;
+        }
+        if (ActiveConflict is not null)
+        {
+            return false;
+        }
+        if (SelectedItemDetail.Tags.Any(t => string.Equals(t.Name, trimmed, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+        if (HasUnsavedChanges && !SaveDraft())
+        {
+            return false;
+        }
+
+        var current = SelectedItemDetail;
+        var nextTags = current.Tags.Select(t => t.Name).ToList();
+        if (!nextTags.Any(t => string.Equals(t, trimmed, StringComparison.OrdinalIgnoreCase)))
+        {
+            nextTags.Add(trimmed);
+        }
+
+        return ApplyTagsToSelectedItem(current, nextTags);
+    }
+
+    public bool RemoveTagFromSelectedItem(string tagName)
+    {
+        var trimmed = tagName?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmed) || _disposed || IsVaultLockedScreenActive || SelectedItemDetail is null)
+        {
+            return false;
+        }
+        if (ActiveConflict is not null)
+        {
+            return false;
+        }
+        if (!SelectedItemDetail.Tags.Any(t => string.Equals(t.Name, trimmed, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+        if (HasUnsavedChanges && !SaveDraft())
+        {
+            return false;
+        }
+
+        var current = SelectedItemDetail;
+        var nextTags = current.Tags
+            .Select(t => t.Name)
+            .Where(t => !string.Equals(t, trimmed, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        return ApplyTagsToSelectedItem(current, nextTags);
+    }
+
+    public bool SetSelectedItemTags(IReadOnlyList<string> tagNames)
+    {
+        ArgumentNullException.ThrowIfNull(tagNames);
+        if (_disposed || IsVaultLockedScreenActive || SelectedItemDetail is null)
+        {
+            return false;
+        }
+        if (ActiveConflict is not null)
+        {
+            return false;
+        }
+        if (HasUnsavedChanges && !SaveDraft())
+        {
+            return false;
+        }
+
+        var current = SelectedItemDetail;
+        var normalized = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in tagNames)
+        {
+            var trimmed = raw?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(trimmed) && seen.Add(trimmed))
+            {
+                normalized.Add(trimmed);
+            }
+        }
+
+        return ApplyTagsToSelectedItem(current, normalized);
+    }
+
+    private bool ApplyTagsToSelectedItem(FfiItemDetail current, IReadOnlyList<string> nextTags)
+    {
+        try
+        {
+            var updated = _bridge.PatchItem(
+                current.Item.Id,
+                new FfiItemPatch(
+                    Title: null,
+                    ContentInline: null,
+                    ClearContent: false,
+                    FolderId: null,
+                    ClearFolder: false,
+                    Pinned: null,
+                    Archived: null,
+                    TagNames: nextTags,
+                    BaseRevision: current.Item.Revision));
+            ReloadMetadataAndItems();
+            ApplySelectedDetail(updated, forceResetDraft: true);
+            LastError = null;
+            return true;
+        }
+        catch (FfiException.Conflict ex)
+        {
+            HandleSelectedItemPatchConflict(current, ex.Message);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return false;
+        }
+    }
+
+    private void HandleSelectedItemPatchConflict(FfiItemDetail current, string message)
+    {
+        var latest = _bridge.GetItem(current.Item.Id);
+        var storedRevision = latest?.Item.Revision ?? current.Item.Revision;
+        if (latest is not null)
+        {
+            SelectedItemDetail = latest;
+        }
+        ActiveConflict = new ConflictNotice(
+            ItemId: current.Item.Id,
+            Title: DraftTitle,
+            LocalBaseRevision: current.Item.Revision,
+            StoredRevision: storedRevision,
+            Message: message,
+            DetectedAt: DateTimeOffset.UtcNow);
+        LastError = message;
     }
 
     public void ConfigureSync(WorkspaceSyncConfiguration config)
@@ -1263,6 +1856,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         ResetAiStatusState();
         ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: false);
         LoadCachedAiGlobalPolicySafe();
+        LoadCachedKeymapConfigSafe();
         IsSyncConfigured = false;
         IsWatching = false;
         LastWatchReport = null;
@@ -1847,6 +2441,12 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 {
                     LoadCachedAiGlobalPolicySafe();
                 }
+                if (IsKeymapConfigKey(trimmedKey) && !IsSavingKeymapConfig)
+                {
+                    _keymapMutationEpoch++;
+                    SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                    NotifyKeymapChanged();
+                }
                 return entry;
             }
             catch (OperationCanceledException)
@@ -1932,6 +2532,14 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     AiGlobalPolicyError = null;
                     LoadCachedAiGlobalPolicySafe();
                 }
+                if (IsKeymapConfigKey(trimmedKey))
+                {
+                    _keymapMutationEpoch++;
+                    KeymapConfigConflict = null;
+                    KeymapConfigError = null;
+                    SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                    NotifyKeymapChanged();
+                }
                 return updated;
             }
             catch (OperationCanceledException)
@@ -1974,6 +2582,14 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     AiGlobalPolicyConflict = conflict;
                     AiGlobalPolicyError = ex.Message;
                     LoadCachedAiGlobalPolicySafe();
+                }
+                if (IsKeymapConfigKey(trimmedKey))
+                {
+                    _keymapMutationEpoch++;
+                    KeymapConfigConflict = conflict;
+                    KeymapConfigError = ex.Message;
+                    SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                    NotifyKeymapChanged();
                 }
                 return null;
             }
@@ -2224,6 +2840,393 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 IsUpdatingAiGlobalPolicy = false;
             }
             DisposeCtsIfOwned(ref _aiPolicyUpdateCts, cts);
+        }
+    }
+
+    public void ClearKeymapConfigError()
+    {
+        KeymapConfigError = null;
+        KeymapConfigConflict = null;
+    }
+
+    public async Task RefreshKeymapConfigAsync(CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
+        CancelAndDisposeCts(ref _keymapRefreshCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _keymapRefreshCts = cts;
+        var gen = ++_keymapRefreshGeneration;
+        var endpointGen = _syncEndpointGeneration;
+        var modeUpdateGenAtStart = _keymapModeUpdateGeneration;
+        var overridesUpdateGenAtStart = _keymapOverridesUpdateGeneration;
+        var mutationEpochAtStart = _keymapMutationEpoch;
+
+        try
+        {
+            if (IsKeymapRefreshStale(token, gen, endpointGen, modeUpdateGenAtStart, overridesUpdateGenAtStart, mutationEpochAtStart))
+            {
+                return;
+            }
+
+            KeymapConfigError = null;
+            KeymapConfigConflict = null;
+            KeymapConfigStatusMessage = null;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                if (IsKeymapRefreshStale(token, gen, endpointGen, modeUpdateGenAtStart, overridesUpdateGenAtStart, mutationEpochAtStart))
+                {
+                    return;
+                }
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+                KeymapConfigStatusMessage = "Sync not configured — using cached keymap config.";
+                NotifyKeymapChanged();
+                return;
+            }
+
+            IsLoadingKeymapConfig = true;
+            try
+            {
+                var modeEntry = await _bridge.GetRemoteConfigAsync(KeymapModeConfigKey, token);
+                var overridesEntry = await _bridge.GetRemoteConfigAsync(KeymapOverridesConfigKey, token);
+                if (IsKeymapRefreshStale(token, gen, endpointGen, modeUpdateGenAtStart, overridesUpdateGenAtStart, mutationEpochAtStart))
+                {
+                    return;
+                }
+
+                if (modeEntry is not null && TypicaWorkspaceBridge.ParseKeymapModeJson(modeEntry.ValueJson) is null)
+                {
+                    KeymapConfigError = $"Invalid remote {KeymapModeConfigKey} value: {modeEntry.ValueJson}";
+                    return;
+                }
+
+                if (overridesEntry is not null)
+                {
+                    var trimmed = overridesEntry.ValueJson.Trim();
+                    if (!string.IsNullOrEmpty(trimmed) && !string.Equals(trimmed, "null", StringComparison.Ordinal))
+                    {
+                        TypicaWorkspaceBridge.ValidateKeymapOverridesJson(trimmed);
+                    }
+                }
+
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                KeymapConfigError = null;
+                KeymapConfigConflict = null;
+                KeymapConfigStatusMessage = "Synced keymap config.";
+                NotifyKeymapChanged();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsKeymapRefreshStale(token, gen, endpointGen, modeUpdateGenAtStart, overridesUpdateGenAtStart, mutationEpochAtStart))
+                {
+                    return;
+                }
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+                KeymapConfigError = null;
+                KeymapConfigConflict = null;
+                KeymapConfigStatusMessage = "Server unreachable — using cached keymap config.";
+                NotifyKeymapChanged();
+            }
+            catch (Exception ex)
+            {
+                if (!IsKeymapRefreshStale(token, gen, endpointGen, modeUpdateGenAtStart, overridesUpdateGenAtStart, mutationEpochAtStart))
+                {
+                    KeymapConfigError = ex.Message;
+                }
+            }
+        }
+        finally
+        {
+            if (_keymapRefreshGeneration == gen)
+            {
+                IsLoadingKeymapConfig = false;
+            }
+            DisposeCtsIfOwned(ref _keymapRefreshCts, cts);
+        }
+    }
+
+    public async Task<FfiKeymapMode?> SaveKeymapModeAsync(
+        FfiKeymapMode mode,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _keymapRefreshCts);
+        _keymapRefreshGeneration++;
+        IsLoadingKeymapConfig = false;
+
+        CancelAndDisposeCts(ref _keymapModeUpdateCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _keymapModeUpdateCts = cts;
+        var gen = ++_keymapModeUpdateGeneration;
+        var endpointGen = _syncEndpointGeneration;
+        var encodedJson = TypicaWorkspaceBridge.SerializeKeymapModeJson(mode);
+
+        try
+        {
+            if (IsKeymapModeUpdateStale(token, gen, endpointGen))
+            {
+                return null;
+            }
+
+            KeymapConfigError = null;
+            KeymapConfigConflict = null;
+            ActiveConfigConflict = null;
+            KeymapConfigStatusMessage = null;
+
+            var effectiveBaseRevision = baseRevision ?? KeymapModeEntry?.Revision;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                _keymapMutationEpoch++;
+                return TrySaveLocalKeymapModeFallback(
+                    mode,
+                    encodedJson,
+                    effectiveBaseRevision,
+                    "Offline — saved keymap.mode locally for sync.");
+            }
+
+            UpdateKeymapSavingFlag();
+            try
+            {
+                var updated = await _bridge.PutRemoteConfigAsync(KeymapModeConfigKey, encodedJson, effectiveBaseRevision, token);
+                if (IsKeymapModeUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _keymapMutationEpoch++;
+                KeymapModeEntry = updated;
+                KeymapMode = mode;
+                KeymapConfigIsCachedFallback = false;
+                KeymapConfigConflict = null;
+                ActiveConfigConflict = null;
+                KeymapConfigError = null;
+                KeymapConfigStatusMessage = $"Synced keymap.mode (rev {updated.Revision}).";
+                NotifyKeymapChanged();
+                return mode;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (FfiException.Conflict ex)
+            {
+                if (IsKeymapModeUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                FfiConfigEntry? latest = null;
+                try
+                {
+                    latest = await _bridge.GetRemoteConfigAsync(KeymapModeConfigKey, token);
+                }
+                catch
+                {
+                }
+                if (IsKeymapModeUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _keymapMutationEpoch++;
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                var conflict = new ConfigConflictNotice(
+                    Key: KeymapModeConfigKey,
+                    LocalBaseRevision: effectiveBaseRevision,
+                    ServerRevision: latest?.Revision ?? KeymapModeEntry?.Revision,
+                    Message: ex.Message,
+                    DetectedAt: DateTimeOffset.UtcNow);
+                KeymapConfigConflict = conflict;
+                ActiveConfigConflict = conflict;
+                KeymapConfigError = ex.Message;
+                KeymapConfigStatusMessage = conflict.ServerRevision is { } rev
+                    ? $"Revision conflict on keymap.mode (server rev {rev})."
+                    : "Revision conflict while updating keymap.mode.";
+                NotifyKeymapChanged();
+                return null;
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsKeymapModeUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _keymapMutationEpoch++;
+                return TrySaveLocalKeymapModeFallback(
+                    mode,
+                    encodedJson,
+                    effectiveBaseRevision,
+                    "Server unreachable — saved keymap.mode locally for sync.");
+            }
+            catch (Exception ex)
+            {
+                if (!IsKeymapModeUpdateStale(token, gen, endpointGen))
+                {
+                    KeymapConfigError = ex.Message;
+                }
+                return null;
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _keymapModeUpdateCts, cts);
+            UpdateKeymapSavingFlag();
+        }
+    }
+
+    public async Task<FfiConfigEntry?> SaveKeymapOverridesAsync(
+        string overridesJson,
+        ulong? baseRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return null;
+        }
+
+        var trimmed = overridesJson?.Trim() ?? string.Empty;
+        var candidate = string.IsNullOrEmpty(trimmed) ? "{\"version\":1}" : trimmed;
+
+        try
+        {
+            TypicaWorkspaceBridge.ValidateKeymapOverridesJson(candidate);
+        }
+        catch (Exception ex)
+        {
+            KeymapConfigConflict = null;
+            KeymapConfigError = ex.Message;
+            return null;
+        }
+
+        CancelAndDisposeCts(ref _keymapRefreshCts);
+        _keymapRefreshGeneration++;
+        IsLoadingKeymapConfig = false;
+
+        CancelAndDisposeCts(ref _keymapOverridesUpdateCts);
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = cts.Token;
+        _keymapOverridesUpdateCts = cts;
+        var gen = ++_keymapOverridesUpdateGeneration;
+        var endpointGen = _syncEndpointGeneration;
+
+        try
+        {
+            if (IsKeymapOverridesUpdateStale(token, gen, endpointGen))
+            {
+                return null;
+            }
+
+            KeymapConfigError = null;
+            KeymapConfigConflict = null;
+            ActiveConfigConflict = null;
+            KeymapConfigStatusMessage = null;
+
+            var effectiveBaseRevision = baseRevision ?? KeymapOverridesEntry?.Revision;
+
+            if (!IsSyncConfigured && _syncCoordinator?.CurrentConfiguration is null)
+            {
+                _keymapMutationEpoch++;
+                return TrySaveLocalKeymapOverridesFallback(
+                    candidate,
+                    effectiveBaseRevision,
+                    "Offline — saved keymap.overrides locally for sync.");
+            }
+
+            UpdateKeymapSavingFlag();
+            try
+            {
+                var updated = await _bridge.PutRemoteConfigAsync(KeymapOverridesConfigKey, candidate, effectiveBaseRevision, token);
+                if (IsKeymapOverridesUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _keymapMutationEpoch++;
+                KeymapOverridesEntry = updated;
+                KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson() ?? candidate;
+                KeymapConfigIsCachedFallback = false;
+                KeymapConfigConflict = null;
+                ActiveConfigConflict = null;
+                KeymapConfigError = null;
+                KeymapConfigStatusMessage = $"Synced keymap.overrides (rev {updated.Revision}).";
+                NotifyKeymapChanged();
+                return updated;
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (FfiException.Conflict ex)
+            {
+                if (IsKeymapOverridesUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                FfiConfigEntry? latest = null;
+                try
+                {
+                    latest = await _bridge.GetRemoteConfigAsync(KeymapOverridesConfigKey, token);
+                }
+                catch
+                {
+                }
+                if (IsKeymapOverridesUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _keymapMutationEpoch++;
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                var conflict = new ConfigConflictNotice(
+                    Key: KeymapOverridesConfigKey,
+                    LocalBaseRevision: effectiveBaseRevision,
+                    ServerRevision: latest?.Revision ?? KeymapOverridesEntry?.Revision,
+                    Message: ex.Message,
+                    DetectedAt: DateTimeOffset.UtcNow);
+                KeymapConfigConflict = conflict;
+                ActiveConfigConflict = conflict;
+                KeymapConfigError = ex.Message;
+                KeymapConfigStatusMessage = conflict.ServerRevision is { } rev
+                    ? $"Revision conflict on keymap.overrides (server rev {rev})."
+                    : "Revision conflict while updating keymap.overrides.";
+                NotifyKeymapChanged();
+                return null;
+            }
+            catch (FfiException.Sync)
+            {
+                if (IsKeymapOverridesUpdateStale(token, gen, endpointGen))
+                {
+                    return null;
+                }
+                _keymapMutationEpoch++;
+                return TrySaveLocalKeymapOverridesFallback(
+                    candidate,
+                    effectiveBaseRevision,
+                    "Server unreachable — saved keymap.overrides locally for sync.");
+            }
+            catch (Exception ex)
+            {
+                if (!IsKeymapOverridesUpdateStale(token, gen, endpointGen))
+                {
+                    KeymapConfigError = ex.Message;
+                }
+                return null;
+            }
+        }
+        finally
+        {
+            DisposeCtsIfOwned(ref _keymapOverridesUpdateCts, cts);
+            UpdateKeymapSavingFlag();
         }
     }
 
@@ -2498,8 +3501,12 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 ReloadFolders();
                 ReloadTags();
                 Items.Clear();
+                DeletedFolders.Clear();
+                DeletedTags.Clear();
                 SearchHits.Clear();
                 OnPropertyChanged(nameof(Items));
+                OnPropertyChanged(nameof(DeletedFolders));
+                OnPropertyChanged(nameof(DeletedTags));
                 OnPropertyChanged(nameof(SearchHits));
                 OutboxPendingCount = _bridge.OutboxPendingCount();
                 LastError = null;
@@ -2508,10 +3515,11 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
             ReloadMetadataAndItems();
             ReloadCachedAiGlobalPolicyFromStorageRefresh();
+            ReloadCachedKeymapConfigFromStorageRefresh();
             if (SelectedItemDetail is not null && !HasUnsavedChanges)
             {
                 var refreshed = _bridge.GetItem(SelectedItemDetail.Item.Id);
-                if (refreshed is not null && refreshed.Item.DeletedAt is null)
+                if (refreshed is not null && (refreshed.Item.DeletedAt is null || TrashOnlyFilter))
                 {
                     ApplySelectedDetail(refreshed, forceResetDraft: true);
                 }
@@ -2559,8 +3567,12 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         HasUnsavedChanges = false;
         ActiveConflict = null;
         Items.Clear();
+        DeletedFolders.Clear();
+        DeletedTags.Clear();
         SearchHits.Clear();
         OnPropertyChanged(nameof(Items));
+        OnPropertyChanged(nameof(DeletedFolders));
+        OnPropertyChanged(nameof(DeletedTags));
         OnPropertyChanged(nameof(SearchHits));
 
         VaultUnlocked = false;
@@ -2579,6 +3591,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 IsVaultLockedScreenActive = false;
                 ReloadMetadataAndItems();
                 LoadCachedAiGlobalPolicySafe();
+                LoadCachedKeymapConfigSafe();
                 if (SelectedItemDetail is not null && !HasUnsavedChanges)
                 {
                     ApplySelectedDetail(_bridge.GetItem(SelectedItemDetail.Item.Id), forceResetDraft: true);
@@ -2694,7 +3707,11 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private void ApplyColdStartSnapshot(FfiColdStartSnapshot snapshot)
     {
         ActiveTheme = snapshot.Theme;
-        KeymapMode = snapshot.KeymapMode;
+        KeymapMode = _bridge.ResolveConfiguredKeymapMode(snapshot.KeymapMode);
+        KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+        KeymapOverridesEntry = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
+        KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson();
+        KeymapConfigIsCachedFallback = false;
         VaultConfigured = snapshot.VaultConfigured;
         VaultUnlocked = snapshot.VaultUnlocked;
         PinConfigured = snapshot.PinConfigured;
@@ -2704,6 +3721,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         if (!IsVaultLockedScreenActive)
         {
             LoadCachedAiGlobalPolicySafe();
+            NotifyKeymapChanged();
         }
         else
         {
@@ -2771,9 +3789,42 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         if (IsVaultLockedScreenActive)
         {
             Items.Clear();
+            DeletedFolders.Clear();
+            DeletedTags.Clear();
             OnPropertyChanged(nameof(Items));
+            OnPropertyChanged(nameof(DeletedFolders));
+            OnPropertyChanged(nameof(DeletedTags));
             return;
         }
+
+        if (TrashOnlyFilter)
+        {
+            var trashed = _bridge.ListTrashedItems(
+                maxResults: DefaultDisplayLimit,
+                pageSize: DefaultDisplayLimit);
+            if (SelectedKindFilter is { } trashKind)
+            {
+                trashed = trashed.Where(i => i.Kind == trashKind).ToList();
+            }
+            ReplaceCollection(Items, trashed);
+            ReplaceCollection(
+                DeletedFolders,
+                _bridge.ListFolders(parentId: null, includeDeleted: true)
+                    .Where(f => f.DeletedAt is not null)
+                    .ToList());
+            ReplaceCollection(
+                DeletedTags,
+                _bridge.ListTags(query: null, includeDeleted: true)
+                    .Where(t => t.DeletedAt is not null)
+                    .ToList());
+            OnPropertyChanged(nameof(Items));
+            OnPropertyChanged(nameof(DeletedFolders));
+            OnPropertyChanged(nameof(DeletedTags));
+            return;
+        }
+
+        DeletedFolders.Clear();
+        DeletedTags.Clear();
 
         if (!string.IsNullOrWhiteSpace(SelectedTagName))
         {
@@ -2834,6 +3885,22 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
 
         _ = PerformSearchCoreAsync(SearchQuery, _searchMode, clearLastError: false, CancellationToken.None);
+    }
+
+    private void ClearSearchState()
+    {
+        CancelSearchInFlight();
+        IsSearching = false;
+        SearchIsDegradedFallback = false;
+        SearchUsedModeLabel = null;
+        SearchNotice = null;
+        if (!string.IsNullOrEmpty(_searchQuery))
+        {
+            _searchQuery = string.Empty;
+            OnPropertyChanged(nameof(SearchQuery));
+        }
+        ReplaceCollection(SearchHits, []);
+        OnPropertyChanged(nameof(SearchHits));
     }
 
     private void CancelSearchInFlight()
@@ -2967,16 +4034,28 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         CancelAndDisposeCts(ref _aiPolicyRefreshCts);
         CancelAndDisposeCts(ref _aiPolicyUpdateCts);
+        CancelAndDisposeCts(ref _keymapRefreshCts);
+        CancelAndDisposeCts(ref _keymapModeUpdateCts);
+        CancelAndDisposeCts(ref _keymapOverridesUpdateCts);
         CancelAndDisposeCts(ref _remoteConfigCts);
         _aiPolicyRefreshGeneration++;
         _aiPolicyUpdateGeneration++;
         _aiPolicyMutationEpoch++;
+        _keymapRefreshGeneration++;
+        _keymapModeUpdateGeneration++;
+        _keymapOverridesUpdateGeneration++;
+        _keymapMutationEpoch++;
         _remoteConfigGeneration++;
         IsLoadingAiGlobalPolicy = false;
         IsUpdatingAiGlobalPolicy = false;
         AiGlobalPolicyMessage = null;
         AiGlobalPolicyError = null;
         AiGlobalPolicyConflict = null;
+        IsLoadingKeymapConfig = false;
+        IsSavingKeymapConfig = false;
+        KeymapConfigStatusMessage = null;
+        KeymapConfigError = null;
+        KeymapConfigConflict = null;
         ActiveConfigConflict = null;
         LastRemoteConfigEntry = null;
         ConfigMessage = null;
@@ -2984,6 +4063,218 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         if (resetPolicyToDefault)
         {
             AiGlobalPolicy = DefaultAiGlobalPolicy;
+            KeymapMode = FfiKeymapMode.Default;
+            KeymapOverridesJson = null;
+            KeymapModeEntry = null;
+            KeymapOverridesEntry = null;
+            KeymapConfigIsCachedFallback = false;
+            NotifyKeymapChanged();
+        }
+    }
+
+    private static bool IsKeymapConfigKey(string key) =>
+        string.Equals(key, KeymapModeConfigKey, StringComparison.Ordinal)
+        || string.Equals(key, TypicaWorkspaceBridge.KeymapModeConfigKey, StringComparison.Ordinal)
+        || string.Equals(key, KeymapOverridesConfigKey, StringComparison.Ordinal);
+
+    private void NotifyKeymapChanged()
+    {
+        KeymapChanged?.Invoke(KeymapMode, KeymapOverridesJson);
+    }
+
+    private void UpdateKeymapSavingFlag()
+    {
+        IsSavingKeymapConfig = _keymapModeUpdateCts is not null || _keymapOverridesUpdateCts is not null;
+    }
+
+    private void SyncKeymapFromLocalCache(FfiKeymapMode fallbackMode, bool isCachedFallback)
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        KeymapMode = _bridge.ResolveConfiguredKeymapMode(fallbackMode);
+        KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+        KeymapOverridesEntry = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
+        KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson();
+        KeymapConfigIsCachedFallback = isCachedFallback && (KeymapModeEntry is not null || KeymapOverridesEntry is not null);
+    }
+
+    private void LoadCachedKeymapConfigSafe()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        try
+        {
+            SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+            NotifyKeymapChanged();
+        }
+        catch
+        {
+        }
+    }
+
+    private void ReloadCachedKeymapConfigFromStorageRefresh()
+    {
+        if (_disposed || IsVaultLockedScreenActive || IsSavingKeymapConfig)
+        {
+            return;
+        }
+        try
+        {
+            var previousMode = _keymapMode;
+            var previousOverrides = _keymapOverridesJson;
+            var previousModeEntry = _keymapModeEntry;
+            var previousOverridesEntry = _keymapOverridesEntry;
+
+            var nextMode = _bridge.ResolveConfiguredKeymapMode(previousMode);
+            var nextModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+            var nextOverridesEntry = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
+            var nextOverrides = _bridge.ResolveConfiguredKeymapOverridesJson();
+
+            if (nextMode != previousMode
+                || !string.Equals(nextOverrides, previousOverrides, StringComparison.Ordinal)
+                || !Equals(nextModeEntry, previousModeEntry)
+                || !Equals(nextOverridesEntry, previousOverridesEntry))
+            {
+                _keymapMutationEpoch++;
+                KeymapMode = nextMode;
+                KeymapModeEntry = nextModeEntry;
+                KeymapOverridesEntry = nextOverridesEntry;
+                KeymapOverridesJson = nextOverrides;
+                KeymapConfigIsCachedFallback = false;
+                KeymapConfigConflict = null;
+                KeymapConfigError = null;
+                KeymapConfigStatusMessage = "Synced keymap config.";
+                NotifyKeymapChanged();
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private bool IsKeymapRefreshStale(
+        CancellationToken token,
+        ulong gen,
+        ulong endpointGen,
+        ulong modeUpdateGenAtStart,
+        ulong overridesUpdateGenAtStart,
+        ulong mutationEpochAtStart)
+    {
+        return token.IsCancellationRequested
+            || _keymapRefreshGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _keymapModeUpdateGeneration != modeUpdateGenAtStart
+            || _keymapOverridesUpdateGeneration != overridesUpdateGenAtStart
+            || _keymapMutationEpoch != mutationEpochAtStart
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private bool IsKeymapModeUpdateStale(CancellationToken token, ulong gen, ulong endpointGen)
+    {
+        return token.IsCancellationRequested
+            || _keymapModeUpdateGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private bool IsKeymapOverridesUpdateStale(CancellationToken token, ulong gen, ulong endpointGen)
+    {
+        return token.IsCancellationRequested
+            || _keymapOverridesUpdateGeneration != gen
+            || _syncEndpointGeneration != endpointGen
+            || _disposed
+            || IsVaultLockedScreenActive;
+    }
+
+    private FfiKeymapMode? TrySaveLocalKeymapModeFallback(
+        FfiKeymapMode mode,
+        string encodedJson,
+        ulong? baseRevision,
+        string message)
+    {
+        try
+        {
+            _ = _bridge.SetConfig(KeymapModeConfigKey, encodedJson, baseRevision);
+            KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+            KeymapMode = mode;
+            KeymapConfigIsCachedFallback = true;
+            KeymapConfigConflict = null;
+            ActiveConfigConflict = null;
+            KeymapConfigError = null;
+            KeymapConfigStatusMessage = message;
+            OutboxPendingCount = _bridge.OutboxPendingCount();
+            NotifyKeymapChanged();
+            return mode;
+        }
+        catch (FfiException.Conflict ex)
+        {
+            var cached = _bridge.GetCachedConfig(KeymapModeConfigKey);
+            SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+            var conflict = new ConfigConflictNotice(
+                Key: KeymapModeConfigKey,
+                LocalBaseRevision: baseRevision,
+                ServerRevision: cached?.Revision,
+                Message: ex.Message,
+                DetectedAt: DateTimeOffset.UtcNow);
+            KeymapConfigConflict = conflict;
+            ActiveConfigConflict = conflict;
+            KeymapConfigError = ex.Message;
+            NotifyKeymapChanged();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            KeymapConfigError = ex.Message;
+            return null;
+        }
+    }
+
+    private FfiConfigEntry? TrySaveLocalKeymapOverridesFallback(
+        string candidateJson,
+        ulong? baseRevision,
+        string message)
+    {
+        try
+        {
+            _ = _bridge.SetConfig(KeymapOverridesConfigKey, candidateJson, baseRevision);
+            var cached = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
+            KeymapOverridesEntry = cached;
+            KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson() ?? candidateJson;
+            KeymapConfigIsCachedFallback = true;
+            KeymapConfigConflict = null;
+            ActiveConfigConflict = null;
+            KeymapConfigError = null;
+            KeymapConfigStatusMessage = message;
+            OutboxPendingCount = _bridge.OutboxPendingCount();
+            NotifyKeymapChanged();
+            return cached;
+        }
+        catch (FfiException.Conflict ex)
+        {
+            var cached = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
+            SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+            var conflict = new ConfigConflictNotice(
+                Key: KeymapOverridesConfigKey,
+                LocalBaseRevision: baseRevision,
+                ServerRevision: cached?.Revision,
+                Message: ex.Message,
+                DetectedAt: DateTimeOffset.UtcNow);
+            KeymapConfigConflict = conflict;
+            ActiveConfigConflict = conflict;
+            KeymapConfigError = ex.Message;
+            NotifyKeymapChanged();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            KeymapConfigError = ex.Message;
+            return null;
         }
     }
 
@@ -3120,6 +4411,15 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 AiGlobalPolicyMessage = message;
                 LoadCachedAiGlobalPolicySafe();
             }
+            if (IsKeymapConfigKey(trimmedKey))
+            {
+                _keymapMutationEpoch++;
+                KeymapConfigConflict = null;
+                KeymapConfigError = null;
+                KeymapConfigStatusMessage = message;
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+                NotifyKeymapChanged();
+            }
             return cached;
         }
         catch (FfiException.Conflict ex)
@@ -3139,6 +4439,14 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 AiGlobalPolicyConflict = conflict;
                 AiGlobalPolicyError = ex.Message;
                 LoadCachedAiGlobalPolicySafe();
+            }
+            if (IsKeymapConfigKey(trimmedKey))
+            {
+                _keymapMutationEpoch++;
+                KeymapConfigConflict = conflict;
+                KeymapConfigError = ex.Message;
+                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+                NotifyKeymapChanged();
             }
             return null;
         }
