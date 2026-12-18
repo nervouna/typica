@@ -1,0 +1,202 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Typica.App.OrganizationControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid MinWidth="680" MaxHeight="600" RowSpacing="8">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <InfoBar
+            x:Name="ErrorInfoBar"
+            Grid.Row="0"
+            IsOpen="False"
+            IsClosable="True"
+            Severity="Error"
+            Title="Organization error" />
+
+        <InfoBar
+            x:Name="StatusInfoBar"
+            Grid.Row="1"
+            IsOpen="False"
+            IsClosable="True"
+            Severity="Success"
+            Title="Updated" />
+
+        <Pivot Grid.Row="2">
+            <PivotItem Header="Folders">
+                <ScrollViewer Padding="0,8,12,0">
+                    <StackPanel Spacing="12">
+                        <Border
+                            Padding="10"
+                            CornerRadius="6"
+                            BorderThickness="1"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            Background="{ThemeResource LayerFillColorDefaultBrush}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Create Folder" FontWeight="SemiBold" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="180" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox
+                                        x:Name="NewFolderNameBox"
+                                        Grid.Column="0"
+                                        PlaceholderText="New folder name" />
+                                    <ComboBox
+                                        x:Name="NewFolderParentCombo"
+                                        Grid.Column="1"
+                                        HorizontalAlignment="Stretch" />
+                                    <CheckBox
+                                        x:Name="NewFolderVaultCheck"
+                                        Grid.Column="2"
+                                        Content="Vault" />
+                                    <Button
+                                        x:Name="CreateFolderButton"
+                                        Grid.Column="3"
+                                        Style="{ThemeResource AccentButtonStyle}"
+                                        Content="Create"
+                                        Click="OnCreateFolderClick" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <ListView
+                            x:Name="FoldersListView"
+                            MaxHeight="170"
+                            SelectionMode="Single"
+                            SelectionChanged="OnFolderSelectionChanged" />
+
+                        <Border
+                            x:Name="EditFolderPanel"
+                            Padding="12"
+                            CornerRadius="6"
+                            BorderThickness="1"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            Background="{ThemeResource LayerFillColorDefaultBrush}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Edit Selected Folder" FontWeight="SemiBold" />
+                                <Grid ColumnSpacing="8" RowSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBox
+                                        x:Name="EditFolderNameBox"
+                                        Grid.Row="0"
+                                        Grid.Column="0"
+                                        Header="Name" />
+                                    <ComboBox
+                                        x:Name="EditFolderParentCombo"
+                                        Grid.Row="0"
+                                        Grid.Column="1"
+                                        HorizontalAlignment="Stretch"
+                                        Header="Parent Folder" />
+                                    <ComboBox
+                                        x:Name="EditFolderAiPolicyCombo"
+                                        Grid.Row="1"
+                                        Grid.Column="0"
+                                        HorizontalAlignment="Stretch"
+                                        Header="AI Indexing Policy">
+                                        <ComboBoxItem Content="Inherit Workspace Policy" Tag="inherit" />
+                                        <ComboBoxItem Content="Enabled" Tag="enabled" />
+                                        <ComboBoxItem Content="Disabled" Tag="disabled" />
+                                    </ComboBox>
+                                    <TextBox
+                                        x:Name="EditFolderIconBox"
+                                        Grid.Row="1"
+                                        Grid.Column="1"
+                                        Header="Icon (optional)"
+                                        PlaceholderText="folder" />
+                                </Grid>
+
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button
+                                        x:Name="SaveFolderButton"
+                                        Style="{ThemeResource AccentButtonStyle}"
+                                        Content="Save Folder"
+                                        Click="OnSaveFolderClick" />
+                                    <Button
+                                        x:Name="TrashFolderButton"
+                                        Content="Move to Trash"
+                                        Click="OnTrashFolderClick" />
+                                    <Button
+                                        x:Name="DeleteFolderForeverButton"
+                                        Content="Delete Forever"
+                                        Click="OnDeleteFolderForeverClick" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+
+            <PivotItem Header="Tags">
+                <ScrollViewer Padding="0,8,12,0">
+                    <StackPanel Spacing="12">
+                        <Border
+                            Padding="10"
+                            CornerRadius="6"
+                            BorderThickness="1"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            Background="{ThemeResource LayerFillColorDefaultBrush}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Create Tag" FontWeight="SemiBold" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="140" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox
+                                        x:Name="NewTagNameBox"
+                                        Grid.Column="0"
+                                        PlaceholderText="Tag name (e.g. research)" />
+                                    <TextBox
+                                        x:Name="NewTagColorBox"
+                                        Grid.Column="1"
+                                        PlaceholderText="#2563EB (optional)" />
+                                    <Button
+                                        x:Name="CreateTagButton"
+                                        Grid.Column="2"
+                                        Style="{ThemeResource AccentButtonStyle}"
+                                        Content="Create Tag"
+                                        Click="OnCreateTagClick" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <ListView
+                            x:Name="TagsListView"
+                            MaxHeight="230"
+                            SelectionMode="Single"
+                            SelectionChanged="OnTagSelectionChanged" />
+
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button
+                                x:Name="TrashTagButton"
+                                Content="Move Tag to Trash"
+                                Click="OnTrashTagClick" />
+                            <Button
+                                x:Name="DeleteTagForeverButton"
+                                Content="Delete Tag Forever"
+                                Click="OnDeleteTagForeverClick" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+        </Pivot>
+    </Grid>
+</UserControl>

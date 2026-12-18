@@ -15,11 +15,16 @@ public interface ITypicaItemViewerControl
         FfiResolvedTheme? theme,
         Action<string>? onWorkspaceCommand,
         Func<IntPtr>? hwndProvider,
-        FfiKeymapMode keymapMode = FfiKeymapMode.Default)
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null)
     {
     }
 
     void SetTheme(FfiResolvedTheme theme)
+    {
+    }
+
+    void SetKeymapConfig(FfiKeymapMode mode, string? overridesJson)
     {
     }
 }
@@ -68,6 +73,7 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
     private Action<string>? _onWorkspaceCommand;
     private Func<IntPtr>? _hwndProvider;
     private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
+    private string? _keymapOverridesJson;
     private Action<string>? _onDraftChanged;
 
     public MarkdownViewerAdapterControl()
@@ -79,7 +85,8 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         FfiResolvedTheme? theme,
         Action<string>? onWorkspaceCommand,
         Func<IntPtr>? hwndProvider,
-        FfiKeymapMode keymapMode = FfiKeymapMode.Default)
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null)
     {
         if (theme is not null)
         {
@@ -88,10 +95,15 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         _onWorkspaceCommand = onWorkspaceCommand;
         _hwndProvider = hwndProvider;
         _keymapMode = keymapMode;
+        _keymapOverridesJson = keymapOverridesJson;
 
-        if (_attached && theme is not null)
+        if (_attached)
         {
-            _editor.UpdateTheme(theme);
+            if (theme is not null)
+            {
+                _editor.UpdateTheme(theme);
+            }
+            _editor.UpdateKeymapConfig(keymapMode, keymapOverridesJson);
         }
     }
 
@@ -101,6 +113,16 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         if (_attached)
         {
             _editor.UpdateTheme(theme);
+        }
+    }
+
+    public void SetKeymapConfig(FfiKeymapMode mode, string? overridesJson)
+    {
+        _keymapMode = mode;
+        _keymapOverridesJson = overridesJson;
+        if (_attached)
+        {
+            _editor.UpdateKeymapConfig(mode, overridesJson);
         }
     }
 
@@ -115,7 +137,8 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
                 _keymapMode,
                 OnWorkspaceCommandInvoked,
                 OnEditorTextCommitted,
-                ResolveHwnd);
+                ResolveHwnd,
+                _keymapOverridesJson);
             _attached = true;
         }
         else if (_editor.HasActivePreedit)
@@ -272,6 +295,7 @@ public sealed class ViewerHostControl : UserControl
     private Action<string>? _onWorkspaceCommand;
     private Func<IntPtr>? _hwndProvider;
     private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
+    private string? _keymapOverridesJson;
     private Action<string>? _onDraftChanged;
 
     public ViewerHostControl()
@@ -296,7 +320,8 @@ public sealed class ViewerHostControl : UserControl
         FfiResolvedTheme? theme = null,
         Action<string>? onWorkspaceCommand = null,
         Func<IntPtr>? hwndProvider = null,
-        FfiKeymapMode keymapMode = FfiKeymapMode.Default)
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null)
     {
         if (theme is not null)
         {
@@ -305,13 +330,21 @@ public sealed class ViewerHostControl : UserControl
         _onWorkspaceCommand = onWorkspaceCommand;
         _hwndProvider = hwndProvider;
         _keymapMode = keymapMode;
-        _activeViewer?.ConfigureEditorHost(_activeTheme, _onWorkspaceCommand, _hwndProvider, _keymapMode);
+        _keymapOverridesJson = keymapOverridesJson;
+        _activeViewer?.ConfigureEditorHost(_activeTheme, _onWorkspaceCommand, _hwndProvider, _keymapMode, _keymapOverridesJson);
     }
 
     public void SetTheme(FfiResolvedTheme theme)
     {
         _activeTheme = theme ?? throw new ArgumentNullException(nameof(theme));
         _activeViewer?.SetTheme(theme);
+    }
+
+    public void SetKeymapConfig(FfiKeymapMode mode, string? overridesJson)
+    {
+        _keymapMode = mode;
+        _keymapOverridesJson = overridesJson;
+        _activeViewer?.SetKeymapConfig(mode, overridesJson);
     }
 
     public void DisplayItem(
@@ -340,7 +373,7 @@ public sealed class ViewerHostControl : UserControl
 
         DisposeActiveViewer();
         var viewer = _registry.CreateViewer(detail.Item.Kind);
-        viewer.ConfigureEditorHost(_activeTheme, _onWorkspaceCommand, _hwndProvider, _keymapMode);
+        viewer.ConfigureEditorHost(_activeTheme, _onWorkspaceCommand, _hwndProvider, _keymapMode, _keymapOverridesJson);
         _activeViewer = viewer;
         _activeItemId = detail.Item.Id;
         _activeItemKind = detail.Item.Kind;

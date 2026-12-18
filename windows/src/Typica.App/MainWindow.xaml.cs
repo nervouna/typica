@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Typica.App.Share;
+using Typica.App.Theme;
 using Typica.Core;
 using Typica.Core.Editor;
 using Typica.Core.Ffi;
@@ -29,6 +30,10 @@ public sealed partial class MainWindow : Window
     private ContentDialog? _activeModalDialog;
     private ContentDialog? _activeGraphDialog;
     private KnowledgeGraphControl? _activeGraphControl;
+    private ContentDialog? _activeOrganizationDialog;
+    private OrganizationControl? _activeOrganizationControl;
+    private ContentDialog? _activeKeymapStudioDialog;
+    private KeymapStudioControl? _activeKeymapStudioControl;
     private string? _lastAiInspectedItemId;
     private bool _lastAiInspectedSyncConfigured;
     private bool _lastAiInspectedGlobalPolicyEnabled = true;
@@ -78,11 +83,17 @@ public sealed partial class MainWindow : Window
         _store.SetUiDispatcher(DispatchToUiThread);
         _store.PropertyChanged += OnStorePropertyChanged;
         _store.FilterUpdated += OnStoreFilterUpdated;
+        _store.KeymapChanged += OnStoreKeymapChanged;
         _layout.PropertyChanged += OnLayoutPropertyChanged;
         Closed += OnWindowClosed;
 
         InitializeThemeSupport();
         InitializeSecuritySupport(securityConfigDirectory);
+        ContentViewerHost.ConfigureEditorHost(
+            onWorkspaceCommand: commandId => _ = _dispatcher.Execute(commandId),
+            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
+            keymapMode: _store.KeymapMode,
+            keymapOverridesJson: _store.KeymapOverridesJson);
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -256,8 +267,14 @@ public sealed partial class MainWindow : Window
     {
         _isClosed = true;
         _syncCoordinator.CancelWatchLoop();
+        _store.KeymapChanged -= OnStoreKeymapChanged;
         _store.SetUiDispatcher(null);
         ContentViewerHost.Clear();
+    }
+
+    private void OnStoreKeymapChanged(FfiKeymapMode mode, string? overridesJson)
+    {
+        DispatchToUiThread(() => ContentViewerHost.SetKeymapConfig(mode, overridesJson));
     }
 
     private void HandleStorePropertyChanged(string? propertyName)
@@ -382,6 +399,18 @@ public sealed partial class MainWindow : Window
         if (e.PropertyName == nameof(WorkspaceLayoutState.IsGraphDialogOpen) && _layout.IsGraphDialogOpen)
         {
             await ShowKnowledgeGraphDialogAsync();
+            return;
+        }
+
+        if (e.PropertyName == nameof(WorkspaceLayoutState.IsOrganizationDialogOpen) && _layout.IsOrganizationDialogOpen)
+        {
+            await ShowOrganizationDialogAsync();
+            return;
+        }
+
+        if (e.PropertyName == nameof(WorkspaceLayoutState.IsKeymapStudioDialogOpen) && _layout.IsKeymapStudioDialogOpen)
+        {
+            await ShowKeymapStudioDialogAsync();
         }
     }
 
@@ -427,6 +456,8 @@ public sealed partial class MainWindow : Window
             QuickCaptureButton.IsEnabled = !isLocked;
             ImportFileButton.IsEnabled = !isLocked;
             NewFolderButton.IsEnabled = !isLocked;
+            OrganizeButton.IsEnabled = !isLocked;
+            TrashFilterButton.IsEnabled = !isLocked;
             GraphButton.IsEnabled = !isLocked;
             CommandPaletteButton.IsEnabled = !isAppLocked;
             WatchButton.IsEnabled = !isAppLocked
@@ -435,6 +466,7 @@ public sealed partial class MainWindow : Window
                 && _syncCoordinator.CurrentConfiguration is not null;
             SyncButton.IsEnabled = !isAppLocked;
             ThemeStudioButton.IsEnabled = !isAppLocked;
+            KeymapStudioButton.IsEnabled = !isAppLocked;
             SecurityCenterButton.IsEnabled = !isAppLocked;
             LockWorkspaceButton.IsEnabled = !isAppLocked;
 
@@ -473,6 +505,21 @@ public sealed partial class MainWindow : Window
         foreach (var tag in _store.Tags)
         {
             TagsListView.Items.Add(new TagRow(tag));
+        }
+
+        if (_store.TrashOnlyFilter)
+        {
+            TrashSummaryText.Text =
+                $"Trash: {_store.Items.Count} item(s), {_store.DeletedFolders.Count} folder(s), {_store.DeletedTags.Count} tag(s)";
+            TrashSummaryBar.Visibility = Visibility.Visible;
+            PurgeTrashButton.IsEnabled = _store.Items.Count > 0
+                || _store.DeletedFolders.Count > 0
+                || _store.DeletedTags.Count > 0;
+        }
+        else
+        {
+            TrashSummaryBar.Visibility = Visibility.Collapsed;
+            TrashSummaryText.Text = string.Empty;
         }
     }
 
@@ -546,6 +593,10 @@ public sealed partial class MainWindow : Window
         }
 
         var isSearching = !string.IsNullOrWhiteSpace(_store.SearchQuery);
+        if (!isSearching && !string.IsNullOrEmpty(SearchBox.Text))
+        {
+            SearchBox.Text = string.Empty;
+        }
         ItemsListView.Visibility = isSearching ? Visibility.Collapsed : Visibility.Visible;
         SearchHitsListView.Visibility = isSearching ? Visibility.Visible : Visibility.Collapsed;
 
@@ -580,15 +631,23 @@ public sealed partial class MainWindow : Window
             TitleTextBox.IsEnabled = false;
             ContentViewerHost.Clear();
             ContentViewerHost.IsEnabled = false;
+            TrashItemBanner.Visibility = Visibility.Collapsed;
             SaveButton.IsEnabled = false;
             SaveButton.Content = "Save";
             PinButton.IsEnabled = false;
             PinButton.Content = "Pin";
             ShareButton.IsEnabled = false;
             DeleteButton.IsEnabled = false;
+            DeleteButton.Content = "Delete";
             InspectorKindText.Text = "Kind: --";
             InspectorRevisionText.Text = "Revision: --";
+            InspectorFolderCombo.Items.Clear();
+            InspectorFolderCombo.IsEnabled = false;
             InspectorTagsText.Text = "Tags: --";
+            InspectorTagChipsPanel.Children.Clear();
+            InspectorAddTagBox.Text = string.Empty;
+            InspectorAddTagBox.IsEnabled = false;
+            InspectorAddTagButton.IsEnabled = false;
             InspectorBacklinksText.Text = "Backlinks: 0";
             InspectorOutboxText.Text = "Outbox pending: --";
             ConflictInfoBar.IsOpen = false;
@@ -605,13 +664,18 @@ public sealed partial class MainWindow : Window
         }
 
         var hasItem = _store.SelectedItemDetail is not null;
-        TitleTextBox.IsEnabled = hasItem;
-        ContentViewerHost.IsEnabled = hasItem;
-        SaveButton.IsEnabled = hasItem;
+        var isTrashedItem = _store.SelectedItemDetail?.Item.DeletedAt is not null;
+        TitleTextBox.IsEnabled = hasItem && !isTrashedItem;
+        ContentViewerHost.IsEnabled = hasItem && !isTrashedItem;
+        TrashItemBanner.Visibility = isTrashedItem ? Visibility.Visible : Visibility.Collapsed;
+        SaveButton.IsEnabled = hasItem && !isTrashedItem;
         SaveButton.Content = _store.HasUnsavedChanges ? "Save*" : "Save";
-        PinButton.IsEnabled = hasItem;
-        ShareButton.IsEnabled = hasItem && _store.SelectedItemDetail?.Item.DecryptionLocked != true;
+        PinButton.IsEnabled = hasItem && !isTrashedItem;
+        ShareButton.IsEnabled = hasItem && !isTrashedItem && _store.SelectedItemDetail?.Item.DecryptionLocked != true;
         DeleteButton.IsEnabled = hasItem;
+        DeleteButton.Content = isTrashedItem ? "Purge" : "Delete";
+
+        PopulateInspectorFolderCombo(_store.SelectedItemDetail, isTrashedItem);
 
         if (_store.SelectedItemDetail is { } detail)
         {
@@ -626,6 +690,9 @@ public sealed partial class MainWindow : Window
                 ? "None"
                 : string.Join(", ", detail.Tags.Select(t => $"#{t.Name}"));
             InspectorTagsText.Text = $"Tags: {tagText}";
+            RebuildInspectorTagChips(detail, isTrashedItem);
+            InspectorAddTagBox.IsEnabled = !isTrashedItem;
+            InspectorAddTagButton.IsEnabled = !isTrashedItem;
             InspectorBacklinksText.Text = $"Backlinks: {detail.Backlinks.Count}";
             BacklinksRevisionsPanel.Visibility = Visibility.Visible;
             BacklinksRevisionsPanel.Refresh();
@@ -637,6 +704,9 @@ public sealed partial class MainWindow : Window
             InspectorKindText.Text = "Kind: --";
             InspectorRevisionText.Text = "Revision: --";
             InspectorTagsText.Text = "Tags: --";
+            InspectorTagChipsPanel.Children.Clear();
+            InspectorAddTagBox.IsEnabled = false;
+            InspectorAddTagButton.IsEnabled = false;
             InspectorBacklinksText.Text = "Backlinks: 0";
             BacklinksRevisionsPanel.Clear();
             BacklinksRevisionsPanel.Visibility = Visibility.Collapsed;
@@ -672,6 +742,7 @@ public sealed partial class MainWindow : Window
         {
             ScopeHeaderText.Text = _store.FilterMode switch
             {
+                SidebarFilterMode.Trash => "Trash",
                 SidebarFilterMode.Pinned => "Pinned",
                 SidebarFilterMode.Tag => $"#{_store.SelectedTagName}",
                 SidebarFilterMode.Folder => _store.Folders.FirstOrDefault(f => f.Id == _store.SelectedFolderId)?.Name ?? "Folder",
@@ -701,6 +772,12 @@ public sealed partial class MainWindow : Window
 
     private void OnNewFolderClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("folder.new");
+
+    private void OnOrganizeClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("folder.manage");
+
+    private void OnKeymapStudioClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("studio.keymap");
 
     private void OnGraphClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("graph.open");
@@ -827,8 +904,68 @@ public sealed partial class MainWindow : Window
     private void OnShareClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("item.share");
 
-    private void OnDeleteClick(object sender, RoutedEventArgs e) =>
+    private void OnDeleteClick(object sender, RoutedEventArgs e)
+    {
+        if (_store.SelectedItemDetail?.Item.DeletedAt is not null)
+        {
+            _store.DeleteSelectedItem(permanent: true);
+            return;
+        }
         _dispatcher.Execute("item.delete");
+    }
+
+    private void OnRestoreItemClick(object sender, RoutedEventArgs e)
+    {
+        if (!IsContentProtected && _store.SelectedItemDetail is { } detail)
+        {
+            _dispatcher.RestoreTrashedItem(detail.Item.Id);
+        }
+    }
+
+    private void OnPermanentDeleteItemClick(object sender, RoutedEventArgs e)
+    {
+        if (!IsContentProtected && _store.SelectedItemDetail is { } detail)
+        {
+            _store.DeleteItem(detail.Item.Id, permanent: true);
+        }
+    }
+
+    private void OnPurgeTrashClick(object sender, RoutedEventArgs e)
+    {
+        if (!IsContentProtected)
+        {
+            _store.PurgeTrash();
+        }
+    }
+
+    private void OnInspectorFolderChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isSyncingUi || IsContentProtected)
+        {
+            return;
+        }
+        if (InspectorFolderCombo.SelectedItem is InspectorFolderChoice choice)
+        {
+            _store.MoveSelectedItemToFolder(choice.FolderId);
+        }
+    }
+
+    private void OnAddItemTagClick(object sender, RoutedEventArgs e)
+    {
+        if (IsContentProtected)
+        {
+            return;
+        }
+        var rawTag = InspectorAddTagBox.Text?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(rawTag))
+        {
+            return;
+        }
+        if (_store.AddTagToSelectedItem(rawTag))
+        {
+            InspectorAddTagBox.Text = string.Empty;
+        }
+    }
 
     private void OnKeepConflictDraftClick(object sender, RoutedEventArgs e) =>
         _store.ResolveConflictKeepLocalDraft();
@@ -877,6 +1014,11 @@ public sealed partial class MainWindow : Window
     private void OnSelectPinnedClick(object sender, RoutedEventArgs e)
     {
         _dispatcher.SelectPinnedFilter();
+    }
+
+    private void OnSelectTrashClick(object sender, RoutedEventArgs e)
+    {
+        _dispatcher.SelectTrashFilter();
     }
 
     private void OnFolderSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1427,6 +1569,145 @@ public sealed partial class MainWindow : Window
             _layout.CloseNewFolderDialog();
             _dialogOpen = false;
         }
+    }
+
+    private async Task ShowOrganizationDialogAsync()
+    {
+        if (_dialogOpen || _isClosed || IsContentProtected || RootGrid.XamlRoot is null)
+        {
+            _layout.CloseOrganizationDialog();
+            return;
+        }
+
+        _dialogOpen = true;
+        OrganizationControl? control = null;
+        try
+        {
+            control = new OrganizationControl(_store);
+            var dialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = "Manage Folders & Tags",
+                Content = control,
+                CloseButtonText = "Done"
+            };
+            _activeOrganizationControl = control;
+            _activeOrganizationDialog = dialog;
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            control?.Detach();
+            _activeOrganizationControl = null;
+            _activeOrganizationDialog = null;
+            _layout.CloseOrganizationDialog();
+            _dialogOpen = false;
+            RefreshAllViews();
+        }
+    }
+
+    private async Task ShowKeymapStudioDialogAsync()
+    {
+        if (_dialogOpen || _isClosed || IsAppLocked || RootGrid.XamlRoot is null)
+        {
+            _layout.CloseKeymapStudioDialog();
+            return;
+        }
+
+        _dialogOpen = true;
+        KeymapStudioControl? control = null;
+        try
+        {
+            control = new KeymapStudioControl(_store);
+            var dialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = "Keymap & Overrides Studio",
+                Content = control,
+                CloseButtonText = "Done"
+            };
+            _activeKeymapStudioControl = control;
+            _activeKeymapStudioDialog = dialog;
+            _ = _store.RefreshKeymapConfigAsync();
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            control?.Detach();
+            _activeKeymapStudioControl = null;
+            _activeKeymapStudioDialog = null;
+            _layout.CloseKeymapStudioDialog();
+            _dialogOpen = false;
+        }
+    }
+
+    private void PopulateInspectorFolderCombo(FfiItemDetail? detail, bool isTrashedItem)
+    {
+        InspectorFolderCombo.Items.Clear();
+        InspectorFolderCombo.Items.Add(new InspectorFolderChoice(null, "(No Folder)"));
+
+        var selectedIdx = 0;
+        var currentFolderId = detail?.Item.FolderId;
+        foreach (var folder in _store.Folders)
+        {
+            var label = folder.IsVault ? $"{folder.Name} [Vault]" : folder.Name;
+            InspectorFolderCombo.Items.Add(new InspectorFolderChoice(folder.Id, label));
+            if (currentFolderId is not null && string.Equals(folder.Id, currentFolderId, StringComparison.Ordinal))
+            {
+                selectedIdx = InspectorFolderCombo.Items.Count - 1;
+            }
+        }
+
+        InspectorFolderCombo.SelectedIndex = selectedIdx;
+        InspectorFolderCombo.IsEnabled = detail is not null && !isTrashedItem;
+    }
+
+    private void RebuildInspectorTagChips(FfiItemDetail detail, bool isTrashedItem)
+    {
+        InspectorTagChipsPanel.Children.Clear();
+        if (detail.Tags.Count == 0)
+        {
+            return;
+        }
+
+        StackPanel? currentRow = null;
+        var countInRow = 0;
+        foreach (var tag in detail.Tags)
+        {
+            if (currentRow is null || countInRow >= 3)
+            {
+                currentRow = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 4
+                };
+                InspectorTagChipsPanel.Children.Add(currentRow);
+                countInRow = 0;
+            }
+
+            var tagName = tag.Name;
+            var chipButton = new Button
+            {
+                Content = isTrashedItem ? $"#{tagName}" : $"#{tagName} ×",
+                Padding = new Thickness(8, 3, 8, 3),
+                FontSize = 12,
+                IsEnabled = !isTrashedItem
+            };
+            chipButton.Click += (_, _) =>
+            {
+                if (!IsContentProtected)
+                {
+                    _store.RemoveTagFromSelectedItem(tagName);
+                }
+            };
+            currentRow.Children.Add(chipButton);
+            countInRow++;
+        }
+    }
+
+    private sealed record InspectorFolderChoice(string? FolderId, string Label)
+    {
+        public override string ToString() => Label;
     }
 
     private sealed record KindChoice(FfiItemKind? Kind, string Label)

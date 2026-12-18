@@ -17,6 +17,9 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     public const ulong DefaultBlobMaxBytes = 512UL * 1024UL * 1024UL;
     public const string DefaultActor = "windows-desktop";
     private const string AiGlobalEnabledConfigKey = "ai.global_enabled";
+    public const string KeymapModeConfigKey = "editor.keymap_mode";
+    public const string KeymapModeRemoteConfigKey = "keymap.mode";
+    public const string KeymapOverridesConfigKey = "keymap.overrides";
 
     private readonly record struct ConfigKeyOwnership(ulong MutationEpoch, ulong LastReadSeq, ulong StaleEpoch);
 
@@ -259,6 +262,14 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return _workspace.CreateFolder(name, parentId, isVault);
     }
 
+    public FfiFolder UpdateFolder(string id, FfiFolderPatch patch)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentNullException.ThrowIfNull(patch);
+        return _workspace.UpdateFolder(id, patch);
+    }
+
     public void DeleteFolder(string id, bool permanent = false)
     {
         ThrowIfDisposed();
@@ -275,6 +286,61 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     {
         ThrowIfDisposed();
         return _workspace.CreateTag(name, color);
+    }
+
+    public void DeleteTag(string id, bool permanent = false)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        _workspace.DeleteTag(id, permanent);
+    }
+
+    public IReadOnlyList<FfiItem> ListTrashedItems(uint maxResults = 200, uint pageSize = 200)
+    {
+        ThrowIfDisposed();
+        if (maxResults == 0 || pageSize == 0)
+        {
+            return [];
+        }
+
+        var trashed = new List<FfiItem>();
+        uint offset = 0;
+
+        while (trashed.Count < maxResults)
+        {
+            var page = _workspace.ListItems(new FfiItemFilter(
+                FolderId: null,
+                Kind: null,
+                PinnedOnly: false,
+                Archived: null,
+                IncludeDeleted: true,
+                Limit: pageSize,
+                Offset: offset));
+            if (page.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var item in page)
+            {
+                if (item.DeletedAt is not null)
+                {
+                    trashed.Add(item);
+                    if (trashed.Count >= maxResults)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (page.Count < pageSize)
+            {
+                break;
+            }
+            offset += pageSize;
+        }
+
+        return trashed;
     }
 
     public IReadOnlyList<FfiSearchHit> Search(
@@ -1127,6 +1193,85 @@ public sealed class TypicaWorkspaceBridge : IDisposable
 
     public static IReadOnlyList<FfiCommandDescriptor> ListKeymapCommands() =>
         TypicaFfiMethods.ListKeymapCommands();
+
+    public static void ValidateKeymapOverridesJson(string json)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        TypicaFfiMethods.ValidateKeymapOverridesJson(json);
+    }
+
+    public static FfiKeymapMode? ParseKeymapModeJson(string? valueJson)
+    {
+        if (string.IsNullOrWhiteSpace(valueJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            var raw = JsonSerializer.Deserialize<string>(valueJson);
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+            return raw.Trim().ToLowerInvariant() switch
+            {
+                "default" => FfiKeymapMode.Default,
+                "vim" => FfiKeymapMode.Vim,
+                "emacs" => FfiKeymapMode.Emacs,
+                _ => null
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static string SerializeKeymapModeJson(FfiKeymapMode mode) => mode switch
+    {
+        FfiKeymapMode.Vim => "\"vim\"",
+        FfiKeymapMode.Emacs => "\"emacs\"",
+        _ => "\"default\""
+    };
+
+    public FfiKeymapMode ResolveConfiguredKeymapMode(FfiKeymapMode fallback = FfiKeymapMode.Default)
+    {
+        ThrowIfDisposed();
+        foreach (var key in new[] { KeymapModeRemoteConfigKey, KeymapModeConfigKey })
+        {
+            var entry = GetCachedConfig(key);
+            if (entry is not null && ParseKeymapModeJson(entry.ValueJson) is { } mode)
+            {
+                return mode;
+            }
+        }
+        return fallback;
+    }
+
+    public string? ResolveConfiguredKeymapOverridesJson()
+    {
+        ThrowIfDisposed();
+        var entry = GetCachedConfig(KeymapOverridesConfigKey);
+        if (entry is null)
+        {
+            return null;
+        }
+        var trimmed = entry.ValueJson.Trim();
+        if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "null", StringComparison.Ordinal))
+        {
+            return null;
+        }
+        try
+        {
+            ValidateKeymapOverridesJson(trimmed);
+            return trimmed;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public static IReadOnlyList<FfiResolvedTheme> BuiltinThemePresets() =>
         TypicaFfiMethods.BuiltinThemePresets();
