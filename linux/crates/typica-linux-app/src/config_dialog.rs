@@ -1522,10 +1522,10 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
         let dirty = keymap_overrides_dirty.clone();
         let notice = keymap_local_notice.clone();
         keymap_approve_btn.connect_clicked(move |_| {
-            match ctx_ref
+            let res = ctx_ref
                 .borrow_mut()
-                .approve_pending_remote_keymap_overrides()
-            {
+                .approve_pending_remote_keymap_overrides();
+            match res {
                 Ok(Some(approved)) => {
                     dirty.set(false);
                     *notice.borrow_mut() = Some((
@@ -1555,10 +1555,10 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
         let dirty = keymap_overrides_dirty.clone();
         let notice = keymap_local_notice.clone();
         keymap_reject_btn.connect_clicked(move |_| {
-            match ctx_ref
+            let res = ctx_ref
                 .borrow_mut()
-                .reject_pending_remote_keymap_overrides()
-            {
+                .reject_pending_remote_keymap_overrides();
+            match res {
                 Ok(Some(rejected)) => {
                     dirty.set(false);
                     *notice.borrow_mut() = Some((
