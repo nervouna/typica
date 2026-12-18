@@ -591,4 +591,214 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
             Set(["initial", "follow-up"])
         )
     }
+
+    func testRemoteSensitiveKeymapOverridesRequireLocalApprovalAndPreservePriorOverrides() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_remote_keymap_approval")
+        defer { server.stop() }
+
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let coordinator = TypicaKeymapCoordinator(mode: .default)
+        coordinator.bind(to: ctx.store)
+        var dispatchedCommands: [String] = []
+        let executor = TypicaCommandExecutor(onWorkspaceCommand: { dispatchedCommands.append($0) })
+        let buffer = TestableTextBuffer(text: "")
+
+        try ctx.store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_remote_keymap_approval",
+                deviceId: "apple-approval-test"
+            )
+        )
+
+        let localBaselineJson = "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+b\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Local\",\"url\":\"https://local.example\"}},{\"keys\":\"Ctrl+Alt+s\",\"command\":\"item.save\"}]}"
+        let savedLocal = await ctx.store.saveKeymapOverrides(localBaselineJson)
+        XCTAssertNotNil(savedLocal)
+        XCTAssertNil(ctx.store.pendingRemoteKeymapOverrides)
+        XCTAssertEqual(ctx.store.keymapOverridesJson, savedLocal?.valueJson)
+        XCTAssertTrue(ctx.store.isActiveKeymapOverridesLocallyApproved)
+        XCTAssertEqual(coordinator.overridesJson, ctx.store.keymapOverridesJson)
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "s", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: buffer
+        )
+        XCTAssertTrue(dispatchedCommands.contains("item.save"))
+
+        server.setConfig(
+            key: "keymap.overrides",
+            value: [
+                "version": 1,
+                "imeAutoSwitch": true,
+                "disabled": [],
+                "global": [
+                    ["keys": "Ctrl+Alt+d", "command": "item.delete"],
+                    ["keys": "Ctrl+Alt+l", "command": "app.lock_vault"],
+                ],
+                "presets": [:]
+            ],
+            revision: 5,
+            updatedAt: 5_000
+        )
+
+        await ctx.store.fetchRemoteKeymapConfig()
+        XCTAssertEqual(ctx.store.keymapOverridesEntry?.revision, 5)
+        XCTAssertEqual(ctx.store.pendingRemoteKeymapOverrides?.revision, 5)
+        XCTAssertEqual(
+            ctx.store.pendingRemoteKeymapOverrides?.sensitiveCommands,
+            ["item.delete", "app.lock_vault"]
+        )
+        XCTAssertEqual(ctx.store.keymapOverridesJson, savedLocal?.valueJson)
+        XCTAssertEqual(coordinator.overridesJson, savedLocal?.valueJson)
+
+        dispatchedCommands.removeAll()
+        let unapprovedRemoteResult = try executor.handleKey(
+            HardwareKeyInput(key: "d", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: buffer
+        )
+        XCTAssertFalse(unapprovedRemoteResult.commands.contains("item.delete"))
+        XCTAssertFalse(dispatchedCommands.contains("item.delete"))
+
+        buffer.text = ""
+        buffer.selectedUTF16Range = NSRange(location: 0, length: 0)
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "b", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: buffer
+        )
+        XCTAssertEqual(buffer.text, "[Local](https://local.example)")
+
+        let reopenedBridge = try TypicaWorkspaceBridge(databaseURL: ctx.dbURL, blobsDirectoryURL: ctx.blobsURL)
+        let reopenedStore = TypicaWorkspaceStore(bridge: reopenedBridge)
+        try reopenedStore.bootstrapColdStart()
+        try reopenedStore.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_remote_keymap_approval",
+                deviceId: "apple-approval-test"
+            )
+        )
+        XCTAssertEqual(reopenedStore.pendingRemoteKeymapOverrides?.revision, 5)
+        XCTAssertEqual(
+            reopenedStore.pendingRemoteKeymapOverrides?.sensitiveCommands,
+            ["item.delete", "app.lock_vault"]
+        )
+        XCTAssertEqual(reopenedStore.keymapOverridesJson, savedLocal?.valueJson)
+
+        let rejected = reopenedStore.rejectPendingRemoteKeymapOverrides()
+        XCTAssertEqual(rejected?.revision, 5)
+        XCTAssertNil(reopenedStore.pendingRemoteKeymapOverrides)
+        XCTAssertEqual(reopenedStore.keymapOverridesJson, savedLocal?.valueJson)
+
+        await reopenedStore.fetchRemoteKeymapConfig()
+        XCTAssertNil(reopenedStore.pendingRemoteKeymapOverrides)
+        XCTAssertEqual(reopenedStore.keymapOverridesJson, savedLocal?.valueJson)
+
+        server.setConfig(
+            key: "keymap.overrides",
+            value: [
+                "version": 1,
+                "imeAutoSwitch": true,
+                "disabled": [],
+                "global": [
+                    ["keys": "Ctrl+Alt+r", "command": "sync.trigger"],
+                ],
+                "presets": [:]
+            ],
+            revision: 6,
+            updatedAt: 6_000
+        )
+
+        let reopenedCoordinator = TypicaKeymapCoordinator(mode: .default)
+        reopenedCoordinator.bind(to: reopenedStore)
+
+        await reopenedStore.triggerSync()
+        XCTAssertEqual(reopenedStore.pendingRemoteKeymapOverrides?.revision, 6)
+        XCTAssertEqual(reopenedStore.pendingRemoteKeymapOverrides?.sensitiveCommands, ["sync.trigger"])
+        XCTAssertEqual(reopenedStore.keymapOverridesJson, savedLocal?.valueJson)
+        XCTAssertEqual(reopenedCoordinator.overridesJson, savedLocal?.valueJson)
+
+        let vm = ThemeStudioViewModel(store: reopenedStore)
+        XCTAssertEqual(vm.pendingRemoteKeymapOverrides?.revision, 6)
+        let settingsView = ThemeStudioView(store: reopenedStore)
+        _ = settingsView.body
+        let workspaceView = TypicaWorkspaceView(store: reopenedStore, layout: ctx.layout)
+        _ = workspaceView.body
+
+        XCTAssertTrue(vm.approvePendingRemoteKeymapOverrides())
+        XCTAssertNil(reopenedStore.pendingRemoteKeymapOverrides)
+        XCTAssertNotNil(reopenedStore.keymapOverridesJson)
+        XCTAssertNotEqual(reopenedStore.keymapOverridesJson, savedLocal?.valueJson)
+        XCTAssertTrue(reopenedStore.isActiveKeymapOverridesLocallyApproved)
+        XCTAssertEqual(reopenedCoordinator.overridesJson, reopenedStore.keymapOverridesJson)
+
+        dispatchedCommands.removeAll()
+        let approvedTrigger = try executor.handleKey(
+            HardwareKeyInput(key: "r", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: reopenedCoordinator,
+            target: buffer
+        )
+        XCTAssertEqual(approvedTrigger.commands, ["sync.trigger"])
+        XCTAssertTrue(dispatchedCommands.contains("sync.trigger"))
+
+        let persistedBridge = try TypicaWorkspaceBridge(databaseURL: ctx.dbURL, blobsDirectoryURL: ctx.blobsURL)
+        let persistedStore = TypicaWorkspaceStore(bridge: persistedBridge)
+        try persistedStore.bootstrapColdStart()
+        XCTAssertNil(persistedStore.pendingRemoteKeymapOverrides)
+        XCTAssertEqual(persistedStore.keymapOverridesJson, reopenedStore.keymapOverridesJson)
+        XCTAssertTrue(persistedStore.isActiveKeymapOverridesLocallyApproved)
+
+        try persistedStore.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_remote_keymap_approval",
+                deviceId: "apple-approval-test-watch"
+            )
+        )
+        let watchTrigger = Task.detached {
+            for _ in 0..<100 {
+                if server.wsConnectionCount() >= 1 {
+                    break
+                }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            server.setConfig(
+                key: "keymap.overrides",
+                value: [
+                    "version": 1,
+                    "imeAutoSwitch": true,
+                    "disabled": [],
+                    "global": [
+                        ["keys": "Ctrl+Alt+x", "command": "item.export"],
+                    ],
+                    "presets": [:]
+                ],
+                revision: 7,
+                updatedAt: 7_000
+            )
+            server.broadcastWsConfigUpsert(seq: 3, key: "keymap.overrides")
+        }
+        let watchReport = await persistedStore.watchSyncOnce(maxEvents: 1, timeoutSecs: 5, pullOnly: true)
+        _ = try await watchTrigger.value
+        XCTAssertEqual(watchReport?.eventsReceived, 1)
+        XCTAssertEqual(persistedStore.pendingRemoteKeymapOverrides?.revision, 7)
+        XCTAssertEqual(persistedStore.pendingRemoteKeymapOverrides?.sensitiveCommands, ["item.export"])
+        XCTAssertEqual(persistedStore.keymapOverridesJson, reopenedStore.keymapOverridesJson)
+
+        let persistedVm = ThemeStudioViewModel(store: persistedStore)
+        persistedVm.keymapOverridesDraft = "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+n\",\"command\":\"item.new\"}]}"
+        let savedLocalBypass = await persistedVm.saveKeymapOverrides()
+        XCTAssertTrue(savedLocalBypass)
+        XCTAssertNil(persistedStore.pendingRemoteKeymapOverrides)
+        XCTAssertTrue(persistedStore.isActiveKeymapOverridesLocallyApproved)
+        XCTAssertTrue(persistedStore.keymapOverridesJson?.contains("item.new") == true)
+    }
 }

@@ -7,6 +7,19 @@ private struct PinRateLimitState: Codable {
     var lockedUntilEpochSeconds: TimeInterval?
 }
 
+private struct KeymapApprovalRecord: Codable, Equatable {
+    var revision: UInt64
+    var payloadDigest: String
+}
+
+private struct PersistedKeymapApprovalState: Codable {
+    var approved: KeymapApprovalRecord?
+    var rejected: KeymapApprovalRecord?
+    var approvedOverridesJson: String?
+    var activeOverridesLocallyApproved: Bool = false
+    var pendingLocalSavePayloadDigest: String?
+}
+
 @MainActor
 public protocol TypicaWorkspaceStoreObserver: AnyObject {
     func workspaceStore(
@@ -100,6 +113,8 @@ public final class TypicaWorkspaceStore {
     public private(set) var keymapModeEntry: WorkspaceConfigEntry?
     public private(set) var keymapOverridesJson: String?
     public private(set) var keymapOverridesEntry: WorkspaceConfigEntry?
+    public private(set) var pendingRemoteKeymapOverrides: PendingRemoteKeymapOverrides?
+    public private(set) var isActiveKeymapOverridesLocallyApproved: Bool = false
     public private(set) var keymapConfigIsCachedFallback: Bool = false
     public private(set) var isLoadingKeymapConfig: Bool = false
     public private(set) var isSavingKeymapConfig: Bool = false
@@ -1573,9 +1588,17 @@ public final class TypicaWorkspaceStore {
                 syncAiPolicyFromLocalCache(isCachedFallback: false)
             }
             if trimmed == TypicaWorkspaceBridge.keymapModeRemoteConfigKey
-                || trimmed == TypicaWorkspaceBridge.keymapModeConfigKey
-                || trimmed == TypicaWorkspaceBridge.keymapOverridesConfigKey {
-                syncKeymapFromLocalCache(fallbackMode: keymapMode, isCachedFallback: false)
+                || trimmed == TypicaWorkspaceBridge.keymapModeConfigKey {
+                keymapMode = bridge.resolveConfiguredKeymapMode(fallback: keymapMode)
+                keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+                keymapConfigIsCachedFallback = false
+                notifyKeymapUpdated()
+            } else if trimmed == TypicaWorkspaceBridge.keymapOverridesConfigKey {
+                keymapMode = bridge.resolveConfiguredKeymapMode(fallback: keymapMode)
+                keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+                let candidate = entry ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey))
+                applyKeymapOverridesEntry(candidate, isLocalSave: false)
+                keymapConfigIsCachedFallback = false
                 notifyKeymapUpdated()
             }
             return entry
@@ -1686,10 +1709,21 @@ public final class TypicaWorkspaceStore {
                 aiGlobalPolicyError = nil
             }
             if entry.key == TypicaWorkspaceBridge.keymapModeRemoteConfigKey
-                || entry.key == TypicaWorkspaceBridge.keymapModeConfigKey
-                || entry.key == TypicaWorkspaceBridge.keymapOverridesConfigKey {
+                || entry.key == TypicaWorkspaceBridge.keymapModeConfigKey {
                 keymapWriteStateVersion &+= 1
-                syncKeymapFromLocalCache(fallbackMode: keymapMode, isCachedFallback: false)
+                keymapMode = bridge.resolveConfiguredKeymapMode(fallback: keymapMode)
+                keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+                keymapConfigIsCachedFallback = false
+                keymapConfigConflict = nil
+                keymapConfigError = nil
+                notifyKeymapUpdated()
+            } else if entry.key == TypicaWorkspaceBridge.keymapOverridesConfigKey {
+                keymapWriteStateVersion &+= 1
+                keymapMode = bridge.resolveConfiguredKeymapMode(fallback: keymapMode)
+                keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
+                let isValidOverrides = (try? TypicaWorkspaceBridge.validateKeymapOverridesJSON(entry.valueJson)) != nil
+                applyKeymapOverridesEntry(entry, isLocalSave: isValidOverrides)
+                keymapConfigIsCachedFallback = false
                 keymapConfigConflict = nil
                 keymapConfigError = nil
                 notifyKeymapUpdated()
@@ -2598,8 +2632,13 @@ public final class TypicaWorkspaceStore {
                 }
                 keymapWriteStateVersion &+= 1
                 let savedEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey)
-                keymapOverridesEntry = savedEntry
-                keymapOverridesJson = savedEntry?.valueJson ?? normalizedJson
+                let localFallbackEntry = savedEntry ?? WorkspaceConfigEntry(
+                    key: TypicaWorkspaceBridge.keymapOverridesConfigKey,
+                    valueJson: normalizedJson,
+                    revision: (keymapOverridesEntry?.revision ?? 0) + 1,
+                    updatedAt: Int64(now().timeIntervalSince1970 * 1000)
+                )
+                applyKeymapOverridesEntry(localFallbackEntry, isLocalSave: true)
                 keymapConfigIsCachedFallback = true
                 keymapConfigStatusMessage = "Saved keymap.overrides locally (pending sync)."
                 refreshCachedConfigsQuietly()
@@ -2653,8 +2692,7 @@ public final class TypicaWorkspaceStore {
                 return nil
             }
             keymapWriteStateVersion &+= 1
-            keymapOverridesEntry = entry
-            keymapOverridesJson = bridge.resolveConfiguredKeymapOverridesJSON() ?? entry.valueJson
+            applyKeymapOverridesEntry(entry, isLocalSave: true)
             keymapConfigIsCachedFallback = false
             keymapConfigConflict = nil
             keymapConfigError = nil
@@ -2738,17 +2776,21 @@ public final class TypicaWorkspaceStore {
                 return
             }
             keymapModeEntry = remoteMode ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey))
-            keymapOverridesEntry = remoteOverrides ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey))
+            let resolvedOverridesEntry = remoteOverrides ?? (try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey))
             if let remoteMode, let parsedMode = Self.decodeKeymapMode(from: remoteMode.valueJson) {
                 keymapMode = parsedMode
             } else {
                 keymapMode = bridge.resolveConfiguredKeymapMode(fallback: keymapMode)
             }
-            keymapOverridesJson = bridge.resolveConfiguredKeymapOverridesJSON()
+            applyKeymapOverridesEntry(resolvedOverridesEntry, isLocalSave: false)
             keymapConfigIsCachedFallback = false
             keymapConfigError = nil
             keymapConfigConflict = nil
-            keymapConfigStatusMessage = "Synced keymap config."
+            if let pending = pendingRemoteKeymapOverrides {
+                keymapConfigStatusMessage = "Remote keymap.overrides (rev \(pending.revision)) requires local approval."
+            } else {
+                keymapConfigStatusMessage = "Synced keymap config."
+            }
             refreshCachedConfigsQuietly()
             notifyKeymapUpdated()
         } catch is CancellationError {
@@ -3244,6 +3286,8 @@ public final class TypicaWorkspaceStore {
             keymapModeEntry = nil
             keymapOverridesEntry = nil
             keymapOverridesJson = nil
+            pendingRemoteKeymapOverrides = nil
+            isActiveKeymapOverridesLocallyApproved = false
             keymapConfigIsCachedFallback = false
             cachedConfigs = []
         }
@@ -3271,8 +3315,8 @@ public final class TypicaWorkspaceStore {
         }
         keymapMode = bridge.resolveConfiguredKeymapMode(fallback: fallbackMode)
         keymapModeEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapModeRemoteConfigKey)
-        keymapOverridesEntry = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey)
-        keymapOverridesJson = bridge.resolveConfiguredKeymapOverridesJSON()
+        let cachedOverrides = try? bridge.getCachedConfig(key: TypicaWorkspaceBridge.keymapOverridesConfigKey)
+        applyKeymapOverridesEntry(cachedOverrides, isLocalSave: false)
         keymapConfigIsCachedFallback = isCachedFallback
     }
 
@@ -3543,5 +3587,216 @@ public final class TypicaWorkspaceStore {
         pinFailedAttempts = 0
         pinLockedUntil = nil
         defaults.removeObject(forKey: pinRateLimitDefaultsKey)
+    }
+
+    @discardableResult
+    public func approvePendingRemoteKeymapOverrides() throws -> PendingRemoteKeymapOverrides? {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        guard let pending = pendingRemoteKeymapOverrides else {
+            return nil
+        }
+        try TypicaWorkspaceBridge.validateRemoteKeymapOverridesJSON(
+            pending.valueJson,
+            locallyApproved: true
+        )
+        var state = loadPersistedKeymapApprovalState()
+        state.approved = KeymapApprovalRecord(
+            revision: pending.revision,
+            payloadDigest: pending.payloadDigest
+        )
+        state.rejected = nil
+        state.approvedOverridesJson = pending.valueJson
+        state.activeOverridesLocallyApproved = true
+        state.pendingLocalSavePayloadDigest = nil
+        savePersistedKeymapApprovalState(state)
+
+        pendingRemoteKeymapOverrides = nil
+        keymapOverridesJson = pending.valueJson
+        isActiveKeymapOverridesLocallyApproved = true
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+        keymapConfigStatusMessage = "Approved remote keymap.overrides (rev \(pending.revision))."
+        notifyKeymapUpdated()
+        return pending
+    }
+
+    @discardableResult
+    public func rejectPendingRemoteKeymapOverrides() -> PendingRemoteKeymapOverrides? {
+        guard !isAppLocked, let pending = pendingRemoteKeymapOverrides else {
+            return nil
+        }
+        var state = loadPersistedKeymapApprovalState()
+        state.rejected = KeymapApprovalRecord(
+            revision: pending.revision,
+            payloadDigest: pending.payloadDigest
+        )
+        savePersistedKeymapApprovalState(state)
+
+        pendingRemoteKeymapOverrides = nil
+        keymapOverridesJson = state.approvedOverridesJson
+        isActiveKeymapOverridesLocallyApproved = state.activeOverridesLocallyApproved
+        keymapConfigError = nil
+        keymapConfigConflict = nil
+        keymapConfigStatusMessage = "Rejected remote keymap.overrides (rev \(pending.revision)); keeping previous overrides."
+        notifyKeymapUpdated()
+        return pending
+    }
+
+    private var keymapApprovalDefaultsKey: String {
+        let digest = SHA256.hash(data: Data(bridge.localWorkspaceIdentifier.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "typica.keymap_approval.\(hex)"
+    }
+
+    private func loadPersistedKeymapApprovalState() -> PersistedKeymapApprovalState {
+        guard let data = defaults.data(forKey: keymapApprovalDefaultsKey),
+              let state = try? JSONDecoder().decode(PersistedKeymapApprovalState.self, from: data) else {
+            return PersistedKeymapApprovalState()
+        }
+        return state
+    }
+
+    private func savePersistedKeymapApprovalState(_ state: PersistedKeymapApprovalState) {
+        if let data = try? JSONEncoder().encode(state) {
+            defaults.set(data, forKey: keymapApprovalDefaultsKey)
+        }
+    }
+
+    private static func canonicalKeymapPayloadDigest(_ rawJson: String) -> String {
+        let trimmed = rawJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalBytes: Data
+        if let data = trimmed.data(using: .utf8),
+           let jsonObject = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
+           JSONSerialization.isValidJSONObject(jsonObject),
+           let sorted = try? JSONSerialization.data(withJSONObject: jsonObject, options: [.sortedKeys]) {
+            canonicalBytes = sorted
+        } else {
+            canonicalBytes = Data(trimmed.utf8)
+        }
+        let digest = SHA256.hash(data: canonicalBytes)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func applyKeymapOverridesEntry(_ entry: WorkspaceConfigEntry?, isLocalSave: Bool) {
+        keymapOverridesEntry = entry
+        var state = loadPersistedKeymapApprovalState()
+
+        guard let entry else {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = nil
+            isActiveKeymapOverridesLocallyApproved = false
+            state.approvedOverridesJson = nil
+            state.activeOverridesLocallyApproved = false
+            state.pendingLocalSavePayloadDigest = nil
+            savePersistedKeymapApprovalState(state)
+            return
+        }
+
+        let trimmed = entry.valueJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null" else {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = nil
+            isActiveKeymapOverridesLocallyApproved = false
+            state.approvedOverridesJson = nil
+            state.activeOverridesLocallyApproved = false
+            state.pendingLocalSavePayloadDigest = nil
+            savePersistedKeymapApprovalState(state)
+            return
+        }
+
+        guard (try? TypicaWorkspaceBridge.validateKeymapOverridesJSON(trimmed)) != nil else {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = state.approvedOverridesJson
+            isActiveKeymapOverridesLocallyApproved = state.activeOverridesLocallyApproved
+            return
+        }
+
+        let digest = Self.canonicalKeymapPayloadDigest(trimmed)
+        let record = KeymapApprovalRecord(revision: entry.revision, payloadDigest: digest)
+
+        if isLocalSave {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = trimmed
+            isActiveKeymapOverridesLocallyApproved = true
+            state.approved = record
+            state.rejected = nil
+            state.approvedOverridesJson = trimmed
+            state.activeOverridesLocallyApproved = true
+            state.pendingLocalSavePayloadDigest = syncStatus.isConfigured ? nil : digest
+            savePersistedKeymapApprovalState(state)
+            return
+        }
+
+        if state.pendingLocalSavePayloadDigest == digest {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = trimmed
+            isActiveKeymapOverridesLocallyApproved = true
+            state.approved = record
+            state.rejected = nil
+            state.approvedOverridesJson = trimmed
+            state.activeOverridesLocallyApproved = true
+            if (try? bridge.outboxPendingCount()) == 0 {
+                state.pendingLocalSavePayloadDigest = nil
+            }
+            savePersistedKeymapApprovalState(state)
+            return
+        }
+
+        let sensitiveCommands = (try? TypicaWorkspaceBridge.listSensitiveRemoteKeymapCommands(trimmed)) ?? []
+        let isRemoteValidUnapproved: Bool
+        do {
+            try TypicaWorkspaceBridge.validateRemoteKeymapOverridesJSON(trimmed, locallyApproved: false)
+            isRemoteValidUnapproved = true
+        } catch {
+            isRemoteValidUnapproved = false
+        }
+
+        if isRemoteValidUnapproved && sensitiveCommands.isEmpty {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = trimmed
+            isActiveKeymapOverridesLocallyApproved = false
+            state.approvedOverridesJson = trimmed
+            state.activeOverridesLocallyApproved = false
+            state.pendingLocalSavePayloadDigest = nil
+            savePersistedKeymapApprovalState(state)
+            return
+        }
+
+        if state.approved == record {
+            do {
+                try TypicaWorkspaceBridge.validateRemoteKeymapOverridesJSON(trimmed, locallyApproved: true)
+                pendingRemoteKeymapOverrides = nil
+                keymapOverridesJson = trimmed
+                isActiveKeymapOverridesLocallyApproved = true
+                state.approvedOverridesJson = trimmed
+                state.activeOverridesLocallyApproved = true
+                savePersistedKeymapApprovalState(state)
+                return
+            } catch {
+                pendingRemoteKeymapOverrides = nil
+                keymapOverridesJson = state.approvedOverridesJson
+                isActiveKeymapOverridesLocallyApproved = state.activeOverridesLocallyApproved
+                return
+            }
+        }
+
+        if state.rejected == record {
+            pendingRemoteKeymapOverrides = nil
+            keymapOverridesJson = state.approvedOverridesJson
+            isActiveKeymapOverridesLocallyApproved = state.activeOverridesLocallyApproved
+            return
+        }
+
+        pendingRemoteKeymapOverrides = PendingRemoteKeymapOverrides(
+            valueJson: trimmed,
+            revision: entry.revision,
+            updatedAt: entry.updatedAt,
+            payloadDigest: digest,
+            sensitiveCommands: sensitiveCommands
+        )
+        keymapOverridesJson = state.approvedOverridesJson
+        isActiveKeymapOverridesLocallyApproved = state.activeOverridesLocallyApproved
     }
 }

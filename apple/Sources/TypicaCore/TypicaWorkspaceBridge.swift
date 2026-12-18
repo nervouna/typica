@@ -875,6 +875,24 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public static func validateRemoteKeymapOverridesJSON(
+        _ json: String,
+        locallyApproved: Bool
+    ) throws {
+        try mapFfiCall {
+            try TypicaFFI.validateRemoteKeymapOverridesJson(
+                json: json,
+                locallyApproved: locallyApproved
+            )
+        }
+    }
+
+    public static func listSensitiveRemoteKeymapCommands(_ json: String) throws -> [String] {
+        try mapFfiCall {
+            try TypicaFFI.listSensitiveRemoteKeymapCommands(json: json)
+        }
+    }
+
     public func resolveConfiguredKeymapMode(fallback: KeymapMode) -> KeymapMode {
         for key in [Self.keymapModeRemoteConfigKey, Self.keymapModeConfigKey] {
             if let entry = try? getCachedConfig(key: key),

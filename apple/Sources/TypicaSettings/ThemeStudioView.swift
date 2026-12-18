@@ -519,6 +519,47 @@ public struct ThemeStudioView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
+            if let pending = store.pendingRemoteKeymapOverrides {
+                GroupBox("Pending Remote Keymap Overrides (rev \(pending.revision))") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label(
+                            "This synced keymap update binds sensitive commands and is held until you approve it. Current active overrides remain in effect.",
+                            systemImage: "exclamationmark.shield.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color(settingsHex: viewModel.resolvedPreviewTheme.tokens.warning))
+
+                        if !pending.sensitiveCommands.isEmpty {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Sensitive commands:")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Text(pending.sensitiveCommands.joined(separator: ", "))
+                                    .font(.caption2.monospaced())
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("Approve & Activate") {
+                                _ = viewModel.approvePendingRemoteKeymapOverrides()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .font(.caption)
+                            .disabled(store.isAppLocked)
+
+                            Button("Reject", role: .destructive) {
+                                _ = viewModel.rejectPendingRemoteKeymapOverrides()
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                            .disabled(store.isAppLocked)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
             GroupBox("Keymap Overrides JSON (keymap.overrides)") {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
