@@ -55,36 +55,48 @@ async fn push_outbox_once_internal(
     now_ms: i64,
 ) -> Result<OutboxPushReport, SyncError> {
     let limit = config.batch_size.clamp(1, 100);
-    let pending = storage.peek_outbox(limit, i64::MAX)?;
-    let due_len = pending
-        .iter()
-        .take_while(|entry| entry.next_retry_at <= now_ms)
-        .count();
-    if due_len == 0 {
+    let entries = storage.claim_due_outbox(limit, now_ms)?;
+    if entries.is_empty() {
         return Ok(OutboxPushReport::default());
     }
-    let entries = &pending[..due_len];
+    let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
 
-    if let Some(cache) = blob_cache {
-        upload_pending_blobs_for_entries(client, storage, cache, entries, now_ms, uploaded_blobs)
-            .await?;
+    if let Some(cache) = blob_cache
+        && let Err(err) = upload_pending_blobs_for_entries(
+            client,
+            storage,
+            cache,
+            &entries,
+            now_ms,
+            uploaded_blobs,
+        )
+        .await
+    {
+        let _ = storage.requeue_in_flight_ids(&ids, now_ms);
+        return Err(err);
     }
 
-    let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
-    storage.mark_outbox_in_flight(&ids, now_ms)?;
-
     let mut report = OutboxPushReport::default();
-    let should_fallback =
-        match push_single_batch(client, storage, config, entries, vmk, now_ms, &mut report).await {
-            Ok(fallback) => fallback,
-            Err(err) => {
-                let _ = storage.requeue_in_flight(now_ms);
-                return Err(err);
-            }
-        };
+    let should_fallback = match push_single_batch(
+        client,
+        storage,
+        config,
+        &entries,
+        vmk,
+        now_ms,
+        &mut report,
+    )
+    .await
+    {
+        Ok(fallback) => fallback,
+        Err(err) => {
+            let _ = storage.requeue_in_flight_with_error(Some(&ids), &err.to_string(), now_ms);
+            return Err(err);
+        }
+    };
 
     if should_fallback {
-        for entry in entries {
+        for entry in &entries {
             let prev_retried = report.retried_count;
             if let Err(err) = push_single_batch(
                 client,
@@ -97,11 +109,11 @@ async fn push_outbox_once_internal(
             )
             .await
             {
-                let _ = storage.requeue_in_flight(now_ms);
+                let _ = storage.requeue_in_flight_with_error(Some(&ids), &err.to_string(), now_ms);
                 return Err(err);
             }
             if report.retried_count > prev_retried {
-                storage.requeue_in_flight(now_ms)?;
+                storage.requeue_in_flight_ids(&ids, now_ms)?;
                 break;
             }
         }
@@ -233,7 +245,8 @@ async fn push_single_batch(
             Ok(false)
         }
         Err(err @ SyncError::Unauthorized { .. }) => {
-            storage.requeue_in_flight(now_ms)?;
+            let ids: Vec<i64> = entries.iter().map(|e| e.id).collect();
+            storage.requeue_in_flight_ids(&ids, now_ms)?;
             Err(err)
         }
         Err(SyncError::HttpStatus {

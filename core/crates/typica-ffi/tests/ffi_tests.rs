@@ -6351,7 +6351,11 @@ fn ffi_offline_plaintext_moved_to_vault_scrubs_outbox_and_revisions_before_first
     let outbox_data = outbox_for_item[0].data.as_ref().expect("outbox data");
     assert_eq!(outbox_data["encryption_mode"], "e2ee_v1");
     assert_eq!(outbox_data["title"], ENCRYPTED_TITLE_PLACEHOLDER);
-    assert!(outbox_data.get("extracted_text").is_some_and(Value::is_null));
+    assert!(
+        outbox_data
+            .get("extracted_text")
+            .is_some_and(Value::is_null)
+    );
 
     let raw_revs = storage
         .list_item_revisions(&created.item.id)
@@ -6437,10 +6441,7 @@ fn ffi_offline_plaintext_moved_to_vault_scrubs_outbox_and_revisions_before_first
         }
         assert_eq!(g.items[&created.item.id]["revision"], 1);
         assert_eq!(g.items[&created.item.id]["encryption_mode"], "e2ee_v1");
-        let remote_revs = g
-            .revisions
-            .get(&created.item.id)
-            .expect("remote revisions");
+        let remote_revs = g.revisions.get(&created.item.id).expect("remote revisions");
         assert_eq!(remote_revs.len(), 1);
         assert_eq!(remote_revs[0]["encryption_mode"], "e2ee_v1");
     }
@@ -6611,7 +6612,11 @@ fn ffi_synced_plaintext_moved_to_vault_scrubs_local_history_and_coalesces_offlin
         );
     }
     let parsed_outbox = outbox_rows[0].data.as_ref().expect("outbox data");
-    assert!(parsed_outbox.get("extracted_text").is_some_and(Value::is_null));
+    assert!(
+        parsed_outbox
+            .get("extracted_text")
+            .is_some_and(Value::is_null)
+    );
 
     let raw_revs = storage
         .list_item_revisions(&created.item.id)

@@ -3007,8 +3007,7 @@ fn list_configs_with_delete_epochs_reads_atomic_snapshot() {
 }
 
 #[test]
-fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_and_direct_patch()
-{
+fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_and_direct_patch() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("vault-scrub.db");
     let storage = Storage::open(&db_path).unwrap();
@@ -3111,7 +3110,11 @@ fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_
     );
     assert!(matches!(err, Err(StorageError::Conflict(_))));
     assert_eq!(
-        storage.get_item(&created.item.id).unwrap().unwrap().encryption_mode,
+        storage
+            .get_item(&created.item.id)
+            .unwrap()
+            .unwrap()
+            .encryption_mode,
         EncryptionMode::None
     );
 
@@ -3175,7 +3178,12 @@ fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_
     assert_eq!(moved.item.extracted_text, None);
     assert!(storage.get_outbox_entry("m-inflight-1").unwrap().is_none());
     assert!(storage.get_outbox_entry("m-acked-1").unwrap().is_none());
-    assert!(storage.get_outbox_entry("m-vault-move-2").unwrap().is_some());
+    assert!(
+        storage
+            .get_outbox_entry("m-vault-move-2")
+            .unwrap()
+            .is_some()
+    );
     let rev1 = storage
         .get_item_revision(&created.item.id, 1)
         .unwrap()
@@ -3231,7 +3239,9 @@ fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_
                 metadata: None,
                 extracted_text: Some(None),
                 encryption_mode: Some(EncryptionMode::E2eeV1),
-                encryption_meta: Some(Some(serde_json::to_value(&large_enc.encryption_meta).unwrap())),
+                encryption_meta: Some(Some(
+                    serde_json::to_value(&large_enc.encryption_meta).unwrap(),
+                )),
                 ai_index_status: Some(AiIndexStatus::Disabled),
                 pinned: None,
                 tags: None,
@@ -3247,7 +3257,10 @@ fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_
             },
         )
         .unwrap();
-    let large_rev1 = storage.get_item_revision(&large.item.id, 1).unwrap().unwrap();
+    let large_rev1 = storage
+        .get_item_revision(&large.item.id, 1)
+        .unwrap()
+        .unwrap();
     assert_eq!(large_rev1.encryption_mode, EncryptionMode::E2eeV1);
     assert_eq!(large_rev1.title, ENCRYPTED_TITLE_PLACEHOLDER);
     assert!(large_rev1.content_inline.is_none());
@@ -3351,6 +3364,237 @@ fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_
     assert_eq!(direct_rev1.title, ENCRYPTED_TITLE_PLACEHOLDER);
     assert!(direct_rev1.content_inline.is_none());
     assert_eq!(direct_rev1.metadata, json!({}));
-    assert!(storage.get_outgoing_links(&direct.item.id).unwrap().is_empty());
+    assert!(
+        storage
+            .get_outgoing_links(&direct.item.id)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(storage.raw_fts_count_for_item(&direct.item.id).unwrap(), 0);
+}
+
+#[test]
+fn vault_transition_rejects_attempted_or_interrupted_pending_mutations_until_reconciled() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("vault-attempted.db");
+    let storage = Storage::open(&db_path).unwrap();
+    let bundle = setup_vault_credentials("attempted-pass", KdfParams::interactive()).unwrap();
+    let vault = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("vault-attempted".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: None,
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let created = storage
+        .create_item(
+            ItemCreate {
+                id: Some("attempted-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("AttemptedTitle".to_owned()),
+                content_inline: Some("AttemptedBody".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    let entry = storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-attempted-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(created.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": created.item.id,
+                    "title": "AttemptedTitle",
+                    "content_inline": "AttemptedBody",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            110,
+        )
+        .unwrap();
+
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &created.item.id,
+        "AttemptedTitle",
+        Some("AttemptedBody"),
+    )
+    .unwrap();
+    let make_patch = || ItemPatch {
+        base_revision: 1,
+        folder_id: Some(Some(vault.id.clone())),
+        kind: None,
+        mime_type: None,
+        title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+        content_inline: Some(enc.content_inline.clone()),
+        blob_sha256: None,
+        metadata: None,
+        extracted_text: Some(None),
+        encryption_mode: Some(EncryptionMode::E2eeV1),
+        encryption_meta: Some(Some(serde_json::to_value(&enc.encryption_meta).unwrap())),
+        ai_index_status: Some(AiIndexStatus::Disabled),
+        pinned: None,
+        tags: None,
+        tag_ids: None,
+    };
+
+    let claimed = storage.claim_due_outbox(10, 115).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, entry.id);
+    assert_eq!(claimed[0].status, OutboxStatus::InFlight);
+    assert!(storage.claim_due_outbox(10, 116).unwrap().is_empty());
+
+    assert_eq!(
+        storage
+            .requeue_in_flight_with_error(Some(&[entry.id]), "interrupted while in flight", 118)
+            .unwrap(),
+        1
+    );
+    let interrupted = storage.patch_item_for_vault_transition(
+        &created.item.id,
+        make_patch(),
+        "owner",
+        120,
+        VaultTransitionOptions {
+            vmk: &bundle.vmk,
+            key_id: "vk_1",
+            client_mutation_id: "m-vault-move-interrupted",
+            fallback_base_revision: None,
+        },
+    );
+    assert!(matches!(interrupted, Err(StorageError::Conflict(_))));
+    assert!(storage.get_outbox_entry("m-attempted-1").unwrap().is_some());
+
+    let retried = storage
+        .mark_outbox_retry("m-attempted-1", "lost response", 125, 0)
+        .unwrap();
+    assert_eq!(retried.status, OutboxStatus::Pending);
+    assert_eq!(retried.attempt_count, 1);
+
+    let rejected = storage.patch_item_for_vault_transition(
+        &created.item.id,
+        make_patch(),
+        "owner",
+        130,
+        VaultTransitionOptions {
+            vmk: &bundle.vmk,
+            key_id: "vk_1",
+            client_mutation_id: "m-vault-move-attempted",
+            fallback_base_revision: None,
+        },
+    );
+    assert!(matches!(rejected, Err(StorageError::Conflict(_))));
+    assert_eq!(
+        storage
+            .get_item(&created.item.id)
+            .unwrap()
+            .unwrap()
+            .encryption_mode,
+        EncryptionMode::None
+    );
+
+    assert!(storage.mark_outbox_acked("m-attempted-1", 135).unwrap());
+    let moved = storage
+        .patch_item_for_vault_transition(
+            &created.item.id,
+            make_patch(),
+            "owner",
+            140,
+            VaultTransitionOptions {
+                vmk: &bundle.vmk,
+                key_id: "vk_1",
+                client_mutation_id: "m-vault-move-ok",
+                fallback_base_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(moved.item.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(moved.item.revision, 2);
+    assert!(storage.get_outbox_entry("m-attempted-1").unwrap().is_none());
+    let replacement = storage
+        .get_outbox_entry("m-vault-move-ok")
+        .unwrap()
+        .unwrap();
+    assert_eq!(replacement.base_revision, Some(1));
+}
+
+#[test]
+fn claim_due_outbox_preserves_head_of_line_order_and_requeues_ids_cleanly() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("claim-order.db");
+    let storage = Storage::open(&db_path).unwrap();
+
+    let first = storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-claim-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("claim-item".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({ "title": "First" })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+    let second = storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-claim-2".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("claim-item".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: Some(1),
+                permanent: None,
+                data: Some(json!({ "title": "Second" })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+    storage
+        .mark_outbox_retry("m-claim-1", "backoff", 100, 500)
+        .unwrap();
+
+    assert!(storage.claim_due_outbox(10, 599).unwrap().is_empty());
+    let claimed = storage.claim_due_outbox(10, 600).unwrap();
+    assert_eq!(
+        claimed.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![first.id, second.id]
+    );
+    assert_eq!(storage.requeue_in_flight_ids(&[second.id], 610).unwrap(), 1);
+    let second_after = storage.get_outbox_entry("m-claim-2").unwrap().unwrap();
+    assert_eq!(second_after.status, OutboxStatus::Pending);
+    assert_eq!(second_after.attempt_count, 0);
+    assert!(second_after.last_error.is_none());
+    let first_after = storage.get_outbox_entry("m-claim-1").unwrap().unwrap();
+    assert_eq!(first_after.status, OutboxStatus::InFlight);
 }

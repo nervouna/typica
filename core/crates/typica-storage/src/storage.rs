@@ -1061,7 +1061,7 @@ impl Storage {
         }
 
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let mut item = fetch_item_conn(&tx, id)?.ok_or_else(|| StorageError::NotFound {
             entity: "item",
@@ -1097,6 +1097,15 @@ impl Storage {
         if existing_outbox.iter().any(|row| row.status == "in_flight") {
             return Err(StorageError::Conflict(
                 "cannot move item into vault while a sync mutation is in flight".to_owned(),
+            ));
+        }
+        if existing_outbox
+            .iter()
+            .any(|row| row.status == "pending" && (row.attempt_count > 0 || row.has_last_error))
+        {
+            return Err(StorageError::Conflict(
+                "cannot move item into vault while a previously attempted sync mutation is pending; sync to reconcile first"
+                    .to_owned(),
             ));
         }
         let first_pending = existing_outbox.iter().find(|row| row.status == "pending");
@@ -2354,6 +2363,8 @@ pub struct VaultTransitionOptions<'a> {
 struct ItemOutboxRow {
     status: String,
     base_revision: Option<u64>,
+    attempt_count: u32,
+    has_last_error: bool,
 }
 
 struct PlaintextRevisionRow {
@@ -2429,16 +2440,20 @@ fn fetch_item_outbox_rows_tx(
     item_id: &str,
 ) -> Result<Vec<ItemOutboxRow>, StorageError> {
     let mut stmt = tx.prepare(
-        "SELECT status, base_revision
+        "SELECT status, base_revision, attempt_count, last_error IS NOT NULL
          FROM mutation_outbox
          WHERE entity_type = 'item' AND entity_id = ?1
          ORDER BY id ASC",
     )?;
     let rows = stmt.query_map([item_id], |row| {
         let base_rev: Option<i64> = row.get(1)?;
+        let attempt_count: i64 = row.get(2)?;
+        let has_last_error: bool = row.get(3)?;
         Ok(ItemOutboxRow {
             status: row.get(0)?,
             base_revision: base_rev.map(|v| v.max(0) as u64),
+            attempt_count: attempt_count.max(0) as u32,
+            has_last_error,
         })
     })?;
     let mut out = Vec::new();
