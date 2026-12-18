@@ -835,6 +835,127 @@ public struct TypicaWorkspaceView: View {
                         }
                     }
                 }
+                Section("Revisions") {
+                    let isVaultLockedForItem = detail.item.decryptionLocked
+                        || (store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked)
+                    if isVaultLockedForItem {
+                        Label(
+                            "Unlock the Privacy Vault to inspect and restore encrypted item revisions.",
+                            systemImage: "lock.shield"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                        HStack {
+                            Button("Unlock Privacy Vault...") {
+                                layout.isAuthPresented = true
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption)
+                            Spacer()
+                            Button("Restore") {}
+                                .buttonStyle(.bordered)
+                                .font(.caption)
+                                .disabled(true)
+                        }
+                    } else {
+                        if store.isLoadingItemRevisions && store.selectedItemRevisions.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading revisions...")
+                                    .font(.caption)
+                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                            }
+                        } else if let revError = store.itemRevisionsError {
+                            Text(revError)
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                        } else if store.selectedItemRevisions.isEmpty {
+                            Text("No saved revisions.")
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        } else {
+                            ForEach(store.selectedItemRevisions) { rev in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text("r\(rev.revision)")
+                                            .font(.caption.monospaced().weight(.semibold))
+                                        Text(rev.actor)
+                                            .font(.caption2)
+                                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                                        Spacer()
+                                        Text(
+                                            Date(timeIntervalSince1970: TimeInterval(rev.createdAt) / 1000.0)
+                                                .formatted(date: .abbreviated, time: .shortened)
+                                        )
+                                        .font(.caption2)
+                                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                                    }
+                                    if detail.item.encryptionMode == .e2eeV1 {
+                                        Text("Encrypted revision")
+                                            .font(.caption)
+                                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                                    } else {
+                                        Text(rev.title.isEmpty ? "Untitled" : rev.title)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        if let preview = rev.contentInline?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                           !preview.isEmpty {
+                                            Text(preview)
+                                                .font(.caption2)
+                                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    HStack {
+                                        if rev.revision == detail.item.revision {
+                                            Text("Current")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+                                        }
+                                        Spacer()
+                                        Button("Restore") {
+                                            _ = dispatcher.restoreItemRevision(
+                                                itemId: detail.item.id,
+                                                revision: rev.revision
+                                            )
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .font(.caption)
+                                        .disabled(
+                                            store.isAppLocked
+                                                || isVaultLockedForItem
+                                                || store.isRestoringItemRevision
+                                        )
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button {
+                                Task {
+                                    await store.refreshSelectedItemRevisions(for: detail.item.id)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(
+                                store.isAppLocked
+                                    || store.isLoadingItemRevisions
+                                    || store.isRestoringItemRevision
+                            )
+                        }
+                    }
+                }
+                .task(id: "\(detail.item.id)-\(detail.item.revision)-\(layout.isInspectorPresented)-\(store.vaultUnlocked)") {
+                    if layout.isInspectorPresented && !store.isAppLocked {
+                        await store.refreshSelectedItemRevisions(for: detail.item.id)
+                    }
+                }
                 Section("AI Index") {
                     if store.isItemVaultIsolated(detail.item) {
                         Label(

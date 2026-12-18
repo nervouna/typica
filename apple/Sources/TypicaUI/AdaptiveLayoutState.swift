@@ -248,6 +248,31 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         }
     }
 
+    public func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        prepareForRevisionRestoreOfItem itemId: String
+    ) throws {
+        guard selectedItemId == itemId,
+              let detail = store.selectedItemDetail,
+              detail.item.id == itemId else {
+            return
+        }
+        if detail.item.decryptionLocked || editorDraftLocked {
+            throw WorkspaceError.vaultLocked("Unlock Privacy Vault before restoring this item.")
+        }
+        guard isEditorDraftDirty else {
+            return
+        }
+        let updated = try store.updateSelectedItem(
+            title: editorTitleDraft,
+            content: editorContentDraft,
+            baseRevision: editorDraftBaseRevision ?? detail.item.revision
+        )
+        if let updated {
+            applyItemDetail(updated)
+        }
+    }
+
     public func workspaceStoreDidLockVault(_ store: TypicaWorkspaceStore) {
         if let detail = store.selectedItemDetail {
             if detail.item.decryptionLocked || detail.item.encryptionMode == .e2eeV1 {

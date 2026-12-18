@@ -22,6 +22,10 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         var aiRequests: [(method: String, itemId: String)] = []
         var configs: [String: [String: Any]] = [:]
         var configRequests: [(method: String, key: String)] = []
+        var vaultParams: [String: Any]?
+        var lastVaultSetupBody: [String: Any]?
+        var revisions: [String: [[String: Any]]] = [:]
+        var queuedPushResponses: [(status: Int, body: [String: Any])] = []
     }
 
     private let expectedToken: String
@@ -118,7 +122,8 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         mimeType: String = "text/markdown",
         title: String,
         contentInline: String?,
-        blobSha256: String? = nil
+        blobSha256: String? = nil,
+        revision: Int = 1
     ) -> UInt64 {
         let seq: UInt64 = lock.withLock {
             state.seq += 1
@@ -137,7 +142,7 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                 "byte_size": (contentInline?.utf8.count ?? 0),
                 "metadata": [String: Any](),
                 "pinned": false,
-                "revision": 1,
+                "revision": revision,
                 "created_at": 1_000,
                 "updated_at": 1_000,
                 "deleted_at": NSNull(),
@@ -282,6 +287,52 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
 
     func recordedConfigRequests() -> [(method: String, key: String)] {
         lock.withLock { state.configRequests }
+    }
+
+    func recordedRequests() -> [(method: String, path: String)] {
+        lock.withLock { state.requests }
+    }
+
+    func setVaultParams(
+        configured: Bool,
+        vaultKdfSalt: String?,
+        vaultKeyCheck: String?,
+        updatedAt: Int64 = 1_000
+    ) {
+        lock.withLock {
+            if configured {
+                state.vaultParams = [
+                    "configured": true,
+                    "vault_kdf_salt": vaultKdfSalt as Any,
+                    "vault_key_check": vaultKeyCheck as Any,
+                    "updated_at": updatedAt,
+                ]
+            } else {
+                state.vaultParams = nil
+            }
+        }
+    }
+
+    func currentVaultParams() -> [String: Any]? {
+        lock.withLock { state.vaultParams }
+    }
+
+    func lastVaultSetupBody() -> [String: Any]? {
+        lock.withLock { state.lastVaultSetupBody }
+    }
+
+    func enqueuePushResponse(status: Int, body: [String: Any]) {
+        lock.withLock {
+            state.queuedPushResponses.append((status: status, body: body))
+        }
+    }
+
+    func itemRecord(id: String) -> [String: Any]? {
+        lock.withLock { state.items[id] }
+    }
+
+    func itemRevisions(itemId: String) -> [[String: Any]] {
+        lock.withLock { state.revisions[itemId] ?? [] }
     }
 
     private func acceptConnection(_ conn: NWConnection) {
@@ -567,19 +618,85 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         }
 
         if method == "POST" && path == "/v1/sync/push" {
+            let queued: (status: Int, body: [String: Any])? = lock.withLock {
+                if state.queuedPushResponses.isEmpty {
+                    return nil
+                }
+                return state.queuedPushResponses.removeFirst()
+            }
+            if let queued {
+                return jsonResponse(status: queued.status, object: queued.body)
+            }
             let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
             let mutations = (parsed?["mutations"] as? [[String: Any]]) ?? []
             let responseObj: [String: Any] = lock.withLock {
                 var results: [[String: Any]] = []
+                var conflicts: [[String: Any]] = []
                 for m in mutations {
                     let cid = (m["client_mutation_id"] as? String) ?? ""
                     let etype = (m["entity_type"] as? String) ?? "item"
                     let eid = (m["entity_id"] as? String) ?? ""
                     let op = (m["op"] as? String) ?? "upsert"
-                    state.seq += 1
-                    let seq = state.seq
                     if etype == "item" && op == "upsert", let data = m["data"] as? [String: Any] {
+                        if let existing = state.items[eid] {
+                            let curRev = (existing["revision"] as? Int)
+                                ?? (existing["revision"] as? NSNumber)?.intValue
+                                ?? 1
+                            let baseRev = (m["base_revision"] as? Int)
+                                ?? (m["base_revision"] as? NSNumber)?.intValue
+                                ?? 0
+                            if baseRev != curRev {
+                                state.seq += 1
+                                let seq = state.seq
+                                let conflictId = "\(eid)-conflict-\(seq)"
+                                var conflictItem = existing
+                                conflictItem["id"] = conflictId
+                                conflictItem["revision"] = 1
+                                state.items[conflictId] = conflictItem
+                                state.syncLog.append([
+                                    "seq": seq,
+                                    "entity_type": "item",
+                                    "entity_id": conflictId,
+                                    "op": "upsert",
+                                    "payload": NSNull(),
+                                    "created_at": 1_000,
+                                ])
+                                let conflictResult: [String: Any] = [
+                                    "client_mutation_id": cid,
+                                    "status": "conflict",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": eid,
+                                    "op": "upsert",
+                                    "seq": seq,
+                                    "base_revision": baseRev,
+                                    "current_revision": curRev,
+                                    "conflict_item_id": conflictId,
+                                    "conflict_item": conflictItem,
+                                    "current_item": existing,
+                                    "conflict": [
+                                        "reason": "revision_mismatch",
+                                        "base_revision": baseRev,
+                                        "current_revision": curRev,
+                                        "conflict_item_id": conflictId,
+                                        "conflict_item": conflictItem,
+                                        "current_item": existing,
+                                    ],
+                                ]
+                                conflicts.append(conflictResult)
+                                results.append(conflictResult)
+                                continue
+                            }
+                        }
+                        state.seq += 1
+                        let seq = state.seq
+                        let existingRev = (state.items[eid]?["revision"] as? Int)
+                            ?? (state.items[eid]?["revision"] as? NSNumber)?.intValue
+                            ?? 0
+                        let nextRev = existingRev + 1
                         let blobSha = data["blob_sha256"]
+                        let encryptionMode = (data["encryption_mode"] as? String) ?? "none"
+                        let encryptionMeta = data["encryption_meta"] ?? NSNull()
                         let itemObj: [String: Any] = [
                             "id": eid,
                             "kind": data["kind"] ?? "markdown",
@@ -588,13 +705,13 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                             "content_inline": data["content_inline"] ?? NSNull(),
                             "blob_sha256": blobSha ?? NSNull(),
                             "folder_id": data["folder_id"] ?? NSNull(),
-                            "encryption_mode": data["encryption_mode"] ?? "none",
-                            "encryption_meta": data["encryption_meta"] ?? NSNull(),
+                            "encryption_mode": encryptionMode,
+                            "encryption_meta": encryptionMeta,
                             "ai_index_status": "pending",
                             "byte_size": 0,
                             "metadata": [String: Any](),
                             "pinned": data["pinned"] ?? false,
-                            "revision": 1,
+                            "revision": nextRev,
                             "created_at": 1_000,
                             "updated_at": 1_000,
                             "deleted_at": NSNull(),
@@ -603,6 +720,23 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                             "outgoing_links": [Any](),
                         ]
                         state.items[eid] = itemObj
+                        var revList = state.revisions[eid] ?? []
+                        revList.append([
+                            "id": "rev-\(eid)-\(nextRev)",
+                            "item_id": eid,
+                            "revision": nextRev,
+                            "kind": data["kind"] ?? "markdown",
+                            "mime_type": data["mime_type"] ?? "text/markdown",
+                            "title": data["title"] ?? "",
+                            "content_inline": data["content_inline"] ?? NSNull(),
+                            "blob_sha256": blobSha ?? NSNull(),
+                            "metadata": [String: Any](),
+                            "encryption_mode": encryptionMode,
+                            "encryption_meta": encryptionMeta,
+                            "actor": "sync",
+                            "created_at": 1_000,
+                        ])
+                        state.revisions[eid] = revList
                         state.syncLog.append([
                             "seq": seq,
                             "entity_type": "item",
@@ -619,10 +753,12 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                             "entity_id": eid,
                             "op": "upsert",
                             "seq": seq,
-                            "revision": 1,
+                            "revision": nextRev,
                             "item": itemObj,
                         ])
                     } else {
+                        state.seq += 1
+                        let seq = state.seq
                         results.append([
                             "client_mutation_id": cid,
                             "status": "applied",
@@ -636,7 +772,7 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                 }
                 return [
                     "results": results,
-                    "conflicts": [Any](),
+                    "conflicts": conflicts,
                     "latest_seq": state.seq,
                 ]
             }
@@ -998,6 +1134,93 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
             }
         }
 
+        if method == "GET" && path == "/v1/auth/vault/params" {
+            let params: [String: Any]? = lock.withLock { state.vaultParams }
+            if let params {
+                return jsonResponse(status: 200, object: params)
+            }
+            return jsonResponse(status: 200, object: [
+                "configured": false,
+                "vault_kdf_salt": NSNull(),
+                "vault_key_check": NSNull(),
+                "updated_at": NSNull(),
+            ])
+        }
+
+        if method == "PUT" && path == "/v1/auth/vault/setup" {
+            guard let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                return jsonResponse(status: 400, object: ["error": "Invalid JSON"])
+            }
+            let outcome: (status: Int, body: [String: Any]) = lock.withLock {
+                state.lastVaultSetupBody = parsed
+                let overwrite = (parsed["overwrite"] as? Bool) == true
+                if state.vaultParams != nil && !overwrite {
+                    return (409, ["error": "Vault is already configured"])
+                }
+                var rekeyedCount = 0
+                if let rekeyed = parsed["rekeyed_revisions"] as? [[String: Any]] {
+                    if !rekeyed.isEmpty && !overwrite {
+                        return (400, ["error": "rekeyed_revisions requires overwrite: true"])
+                    }
+                    for rr in rekeyed {
+                        guard let revId = rr["id"] as? String,
+                              let itemId = rr["item_id"] as? String,
+                              let revNum = (rr["revision"] as? Int) ?? (rr["revision"] as? NSNumber)?.intValue,
+                              let metaRaw = rr["encryption_meta_json"] as? String,
+                              let metaData = metaRaw.data(using: .utf8),
+                              let metaObj = try? JSONSerialization.jsonObject(with: metaData) else {
+                            continue
+                        }
+                        if var revs = state.revisions[itemId] {
+                            for idx in revs.indices {
+                                let rowRevNum = (revs[idx]["revision"] as? Int)
+                                    ?? (revs[idx]["revision"] as? NSNumber)?.intValue
+                                if revs[idx]["id"] as? String == revId,
+                                   rowRevNum == revNum,
+                                   revs[idx]["encryption_mode"] as? String == "e2ee_v1" {
+                                    revs[idx]["encryption_meta"] = metaObj
+                                    if let content = rr["content_inline"] as? String {
+                                        revs[idx]["content_inline"] = content
+                                    }
+                                    rekeyedCount += 1
+                                }
+                            }
+                            state.revisions[itemId] = revs
+                        }
+                    }
+                }
+                let stored: [String: Any] = [
+                    "configured": true,
+                    "vault_kdf_salt": parsed["vault_kdf_salt"] ?? "",
+                    "vault_key_check": parsed["vault_key_check"] ?? "",
+                    "updated_at": Int64(Date().timeIntervalSince1970 * 1000),
+                ]
+                state.vaultParams = stored
+                var resp = stored
+                resp["rekeyed_revisions"] = rekeyedCount
+                return (200, resp)
+            }
+            return jsonResponse(status: outcome.status, object: outcome.body)
+        }
+
+        if method == "GET" && path.hasPrefix("/v1/items/") && path.hasSuffix("/revisions") {
+            let trimmed = String(path.dropFirst("/v1/items/".count))
+            let itemId = String(trimmed.dropLast("/revisions".count))
+            let payload: [String: Any]? = lock.withLock {
+                if state.revisions[itemId] != nil || state.items[itemId] != nil {
+                    return [
+                        "item_id": itemId,
+                        "revisions": state.revisions[itemId] ?? [],
+                    ]
+                }
+                return nil
+            }
+            if let payload {
+                return jsonResponse(status: 200, object: payload)
+            }
+            return jsonResponse(status: 404, object: ["error": "Item not found"])
+        }
+
         return jsonResponse(status: 404, object: ["error": "Not found"])
     }
 
@@ -1015,6 +1238,7 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         case 401: reason = "Unauthorized"
         case 404: reason = "Not Found"
         case 409: reason = "Conflict"
+        case 503: reason = "Service Unavailable"
         default: reason = "Status"
         }
         var headerText = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\n"

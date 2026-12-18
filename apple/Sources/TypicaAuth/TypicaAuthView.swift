@@ -142,6 +142,10 @@ public struct TypicaAuthView: View {
     @State private var vaultPassphrase: String = ""
     @State private var vaultConfirmPassphrase: String = ""
     @State private var recoveryConfirmed: Bool = false
+    @State private var recoveryUnlockInput: String = ""
+    @State private var recoveryRotateInput: String = ""
+    @State private var rotatedPassphrase: String = ""
+    @State private var confirmRotatedPassphrase: String = ""
 
     public enum AuthSectionTab: String, CaseIterable, Identifiable {
         case account = "Account & Passkey"
@@ -560,6 +564,24 @@ public struct TypicaAuthView: View {
                 }
             }
 
+            if authStore.hasIncompleteRemoteRotationOutbox {
+                GroupBox("Pending Rekeyed Vault Sync") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Remote vault credentials rotated, but \(workspaceStore.syncStatus.outboxPending) rekeyed \(workspaceStore.syncStatus.outboxPending == 1 ? "item remains" : "items remain") in the outbox. Run Sync Now to finish uploading.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Button("Sync Now") {
+                            Task {
+                                await authStore.syncIncompleteVaultRotationOutbox()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(workspaceStore.syncStatus.isSyncing || authStore.isBusy)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
             if let recovery = authStore.pendingRecoverySetup {
                 GroupBox("24-Word Privacy Vault Recovery Key") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -585,6 +607,9 @@ public struct TypicaAuthView: View {
                         .disabled(!recoveryConfirmed)
                     }
                     .padding(.vertical, 4)
+                }
+                .onChange(of: recovery.recoveryKeyBase32) { _, _ in
+                    recoveryConfirmed = false
                 }
             }
 
@@ -666,6 +691,27 @@ public struct TypicaAuthView: View {
                     }
                     .padding(.vertical, 4)
                 }
+
+                GroupBox("Unlock with Recovery Key") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        SecureField("24-Word Mnemonic or Base32 Recovery Key", text: $recoveryUnlockInput)
+                            .textFieldStyle(.roundedBorder)
+                        Button("Unlock with Recovery Key") {
+                            do {
+                                if try authStore.unlockVaultWithRecoveryKey(recoveryInput: recoveryUnlockInput) {
+                                    recoveryUnlockInput = ""
+                                }
+                            } catch {
+                                authStore.errorMessage = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(recoveryUnlockInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || authStore.isBusy)
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                recoveryKeyRotationSection
             } else {
                 GroupBox("Privacy Vault Unlocked") {
                     VStack(alignment: .leading, spacing: 10) {
@@ -699,7 +745,53 @@ public struct TypicaAuthView: View {
                     }
                     .padding(.vertical, 4)
                 }
+
+                recoveryKeyRotationSection
             }
+        }
+    }
+
+    private var recoveryKeyRotationSection: some View {
+        GroupBox("Rotate Passphrase with Recovery Key") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Rotates the Privacy Vault passphrase and issues a new 24-word/Base32 recovery key.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                SecureField("Current 24-Word or Base32 Recovery Key", text: $recoveryRotateInput)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("New Vault Passphrase (8+ characters)", text: $rotatedPassphrase)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Confirm New Vault Passphrase", text: $confirmRotatedPassphrase)
+                    .textFieldStyle(.roundedBorder)
+                Button("Rotate Passphrase & Recovery Key") {
+                    guard rotatedPassphrase == confirmRotatedPassphrase else {
+                        authStore.errorMessage = "Vault passphrases do not match."
+                        return
+                    }
+                    Task {
+                        do {
+                            _ = try await authStore.recoverVaultWithRecoveryKey(
+                                recoveryInput: recoveryRotateInput,
+                                newPassphrase: rotatedPassphrase
+                            )
+                            recoveryRotateInput = ""
+                            rotatedPassphrase = ""
+                            confirmRotatedPassphrase = ""
+                            recoveryConfirmed = false
+                        } catch {
+                            authStore.errorMessage = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(
+                    recoveryRotateInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || rotatedPassphrase.isEmpty
+                        || confirmRotatedPassphrase.isEmpty
+                        || authStore.isBusy
+                )
+            }
+            .padding(.vertical, 4)
         }
     }
 }
