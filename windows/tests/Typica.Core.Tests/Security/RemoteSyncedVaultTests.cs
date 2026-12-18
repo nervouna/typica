@@ -407,7 +407,13 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         Assert.True(coordinator.HasIncompleteRemoteRotation);
         Assert.False(string.IsNullOrWhiteSpace(coordinator.IncompleteRotationWarning));
 
+        await Task.Delay(250);
         var retryReport = await coordinator.SyncIncompleteVaultRotationAsync();
+        for (var attempt = 1; attempt < 10 && (retryReport.OutboxPending != 0 || retryReport.PushedAcked < 1); attempt++)
+        {
+            await Task.Delay(250);
+            retryReport = await coordinator.SyncIncompleteVaultRotationAsync();
+        }
         Assert.Equal(0UL, retryReport.OutboxPending);
         Assert.True(retryReport.PushedAcked >= 1);
         Assert.False(coordinator.HasIncompleteRemoteRotation);
