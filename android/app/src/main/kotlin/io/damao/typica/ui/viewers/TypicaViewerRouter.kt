@@ -45,6 +45,7 @@ fun TypicaViewerRouter(
                 onFocusChanged = onFocusChanged,
                 onExecuteCommand = onExecuteCommand,
                 modifier = modifier,
+                keymapOverridesJson = state.keymapOverridesJson,
             )
         }
         FfiItemKind.JSON -> {

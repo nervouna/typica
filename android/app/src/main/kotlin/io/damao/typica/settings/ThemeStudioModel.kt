@@ -236,12 +236,28 @@ data class ThemeStudioUiState(
     val statusMessage: String? = null,
     val applyLiveToWorkspace: Boolean = true,
     val keymapMode: FfiKeymapMode = FfiKeymapMode.DEFAULT,
+    val keymapOverridesDraft: String = ThemeStudioController.DEFAULT_KEYMAP_OVERRIDES_TEMPLATE,
+    val keymapOverridesValidationError: String? = null,
+    val keymapOverridesIsValid: Boolean = true,
 )
 
 class ThemeStudioController(
     private val workspaceState: TypicaWorkspaceState,
 ) {
     companion object {
+        const val DEFAULT_KEYMAP_OVERRIDES_TEMPLATE =
+            "{\n" +
+                "  \"version\": 1,\n" +
+                "  \"imeAutoSwitch\": true,\n" +
+                "  \"disabled\": [],\n" +
+                "  \"global\": [],\n" +
+                "  \"presets\": {\n" +
+                "    \"default\": { \"bindings\": [] },\n" +
+                "    \"vim\": { \"normal\": [] },\n" +
+                "    \"emacs\": { \"bindings\": [] }\n" +
+                "  }\n" +
+                "}"
+
         val RECOMMENDED_PROSE_FONTS = listOf(
             "New York, Charter, Georgia, serif",
             "Charter, Georgia, serif",
@@ -275,6 +291,8 @@ class ThemeStudioController(
         val active = ws.activeTheme ?: presets.first()
         val initialDraft = CustomThemeDraft.fromTheme(active)
         val initialJson = runCatching { initialDraft.toThemeInputJson() }.getOrDefault("{}")
+        val overridesDraft = formatOverridesJson(ws.keymapOverridesJson) ?: DEFAULT_KEYMAP_OVERRIDES_TEMPLATE
+        val overridesErr = workspaceState.validateKeymapOverridesJson(overridesDraft.trim().ifEmpty { "{\"version\":1}" })
         return ThemeStudioUiState(
             builtinPresets = presets,
             customThemes = ws.customThemes,
@@ -282,6 +300,9 @@ class ThemeStudioController(
             resolvedPreviewTheme = active,
             rawThemeJson = initialJson,
             keymapMode = ws.keymapMode,
+            keymapOverridesDraft = overridesDraft,
+            keymapOverridesValidationError = overridesErr,
+            keymapOverridesIsValid = overridesErr == null,
         )
     }
 
@@ -427,6 +448,119 @@ class ThemeStudioController(
                 statusMessage = "Keymap mode set to ${mode.name.lowercase()}",
             )
         }
+    }
+
+    fun updateKeymapOverridesDraft(json: String) {
+        val candidate = json.trim().ifEmpty { "{\"version\":1}" }
+        val err = workspaceState.validateKeymapOverridesJson(candidate)
+        _state.update {
+            it.copy(
+                keymapOverridesDraft = json,
+                keymapOverridesValidationError = err,
+                keymapOverridesIsValid = err == null,
+                statusMessage = null,
+            )
+        }
+    }
+
+    fun validateKeymapOverridesDraft(): Boolean {
+        val candidate = _state.value.keymapOverridesDraft.trim().ifEmpty { "{\"version\":1}" }
+        val err = workspaceState.validateKeymapOverridesJson(candidate)
+        _state.update {
+            it.copy(
+                keymapOverridesValidationError = err,
+                keymapOverridesIsValid = err == null,
+            )
+        }
+        return err == null
+    }
+
+    fun resetKeymapOverridesDraftToDefault() {
+        val err = workspaceState.validateKeymapOverridesJson(DEFAULT_KEYMAP_OVERRIDES_TEMPLATE)
+        _state.update {
+            it.copy(
+                keymapOverridesDraft = DEFAULT_KEYMAP_OVERRIDES_TEMPLATE,
+                keymapOverridesValidationError = err,
+                keymapOverridesIsValid = err == null,
+                statusMessage = "Reset keymap overrides draft to default template",
+            )
+        }
+    }
+
+    fun refreshKeymapFromState() {
+        val ws = workspaceState.uiState.value
+        val nextDraft = formatOverridesJson(ws.keymapOverridesJson) ?: if (ws.keymapOverridesJson == null) {
+            DEFAULT_KEYMAP_OVERRIDES_TEMPLATE
+        } else {
+            _state.value.keymapOverridesDraft
+        }
+        val err = workspaceState.validateKeymapOverridesJson(nextDraft.trim().ifEmpty { "{\"version\":1}" })
+        _state.update {
+            it.copy(
+                keymapMode = ws.keymapMode,
+                keymapOverridesDraft = nextDraft,
+                keymapOverridesValidationError = err,
+                keymapOverridesIsValid = err == null,
+            )
+        }
+    }
+
+    suspend fun fetchRemoteKeymapConfig() {
+        workspaceState.fetchRemoteKeymapConfigNow()
+        refreshKeymapFromState()
+        val ws = workspaceState.uiState.value
+        _state.update {
+            it.copy(
+                validationError = ws.keymapConfigError,
+                statusMessage = if (ws.keymapConfigError == null) ws.keymapConfigStatusMessage else it.statusMessage,
+            )
+        }
+    }
+
+    suspend fun saveKeymapMode(mode: FfiKeymapMode) {
+        val saved = workspaceState.saveKeymapModeNow(mode)
+        val ws = workspaceState.uiState.value
+        _state.update {
+            it.copy(
+                keymapMode = saved ?: ws.keymapMode,
+                validationError = ws.keymapConfigError,
+                statusMessage = if (saved != null) {
+                    ws.keymapConfigStatusMessage ?: "Keymap mode set to ${saved.name.lowercase()}"
+                } else {
+                    it.statusMessage
+                },
+            )
+        }
+    }
+
+    suspend fun saveKeymapOverrides(): Boolean {
+        if (!validateKeymapOverridesDraft()) {
+            _state.update { it.copy(validationError = it.keymapOverridesValidationError) }
+            return false
+        }
+        val saved = workspaceState.saveKeymapOverridesNow(_state.value.keymapOverridesDraft)
+        val ws = workspaceState.uiState.value
+        refreshKeymapFromState()
+        return if (saved != null && ws.keymapConfigError == null) {
+            _state.update {
+                it.copy(
+                    validationError = null,
+                    statusMessage = ws.keymapConfigStatusMessage ?: "Saved keymap.overrides",
+                )
+            }
+            true
+        } else {
+            _state.update {
+                it.copy(validationError = ws.keymapConfigError)
+            }
+            false
+        }
+    }
+
+    private fun formatOverridesJson(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: return null
+        val parsed = runCatching { TypicaJsonCodec.parse(trimmed) }.getOrNull() ?: return trimmed
+        return TypicaJsonCodec.encode(parsed, pretty = true)
     }
 
     fun resetDraftToActiveTheme() {

@@ -113,10 +113,13 @@ data class KeymapInterceptResult(
 
 class AndroidKeymapBridge(
     initialMode: FfiKeymapMode = FfiKeymapMode.DEFAULT,
+    initialOverridesJson: String? = null,
 ) : AutoCloseable {
     private val engine = FfiKeymapEngine(initialMode)
 
     var keymapMode: FfiKeymapMode = initialMode
+        private set
+    var overridesJson: String? = null
         private set
     var vimMode: FfiVimMode = engine.vimMode()
         private set
@@ -124,8 +127,14 @@ class AndroidKeymapBridge(
         private set
     var commandBuffer: String = engine.commandBuffer()
         private set
-    var preferredAsciiIme: Boolean = false
+    var preferredAsciiIme: Boolean = initialMode == FfiKeymapMode.VIM && vimMode != FfiVimMode.INSERT
         private set
+
+    init {
+        if (initialOverridesJson != null) {
+            applyOverridesJson(initialOverridesJson)
+        }
+    }
 
     fun setMode(mode: FfiKeymapMode) {
         if (keymapMode == mode) {
@@ -141,6 +150,35 @@ class AndroidKeymapBridge(
 
     fun setOverridesJson(json: String) {
         engine.setOverridesJson(json)
+        overridesJson = normalizeOverridesJson(json)
+    }
+
+    fun applyOverridesJson(json: String?) {
+        val normalized = normalizeOverridesJson(json)
+        if (normalized == overridesJson) {
+            return
+        }
+        if (normalized != null) {
+            engine.setOverridesJson(normalized)
+            overridesJson = normalized
+        } else {
+            engine.setOverridesJson(EMPTY_OVERRIDES_JSON)
+            overridesJson = null
+        }
+    }
+
+    fun applyConfig(mode: FfiKeymapMode, overridesJson: String?) {
+        setMode(mode)
+        applyOverridesJson(overridesJson)
+    }
+
+    companion object {
+        private const val EMPTY_OVERRIDES_JSON = "{\"version\":1}"
+
+        fun normalizeOverridesJson(raw: String?): String? {
+            val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: return null
+            return if (trimmed == EMPTY_OVERRIDES_JSON) null else trimmed
+        }
     }
 
     fun processKey(

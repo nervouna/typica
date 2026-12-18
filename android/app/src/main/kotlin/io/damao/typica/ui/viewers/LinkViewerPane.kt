@@ -167,12 +167,18 @@ fun LinkViewerPane(
                             singleLine = true,
                             modifier = Modifier.weight(1f),
                         )
-                        Button(onClick = {
-                            model.addTag(newTagInput)
-                            newTagInput = ""
-                            onUpdateTags(model.tags)
-                            version += 1
-                        }) {
+                        Button(
+                            enabled = newTagInput.trim().isNotEmpty(),
+                            onClick = {
+                                val trimmed = newTagInput.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    model.addTag(trimmed)
+                                    newTagInput = ""
+                                    onUpdateTags(model.tags)
+                                    version += 1
+                                }
+                            },
+                        ) {
                             Text("Add")
                         }
                     }

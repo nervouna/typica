@@ -49,6 +49,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.damao.typica.data.JsonValue
+import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.ExternalSyncDecision
 import io.damao.typica.editor.HardwareKeyInput
@@ -267,6 +269,17 @@ internal object KeymapInvocationDispatcher {
                 val lineStart = lineStartIndex(state.text, cursor)
                 val updated = StringBuilder(state.text).insert(lineStart, '\n').toString()
                 ApplyOutcome(TextBufferState(updated, lineStart), handled = true)
+            }
+            "editor.insert_link" -> {
+                val parsedArgs = invocation.argsJson?.let { raw ->
+                    runCatching { TypicaJsonCodec.parse(raw) as? JsonValue.Object }.getOrNull()
+                }
+                val linkText = TypicaJsonCodec.asString(parsedArgs?.entries?.get("text"))?.ifBlank { null } ?: "link"
+                val linkUrl = TypicaJsonCodec.asString(parsedArgs?.entries?.get("url"))?.ifBlank { null } ?: "https://"
+                val snippet = "[$linkText]($linkUrl)"
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val updated = StringBuilder(state.text).insert(cursor, snippet).toString()
+                ApplyOutcome(TextBufferState(updated, cursor + snippet.length), handled = true)
             }
             else -> ApplyOutcome(state, handled = false)
         }
@@ -910,9 +923,17 @@ fun TypicaMarkdownImeEditor(
     onFocusChanged: (Boolean) -> Unit,
     onExecuteCommand: (String) -> Unit,
     modifier: Modifier = Modifier,
+    keymapOverridesJson: String? = null,
 ) {
     val colors = LocalTypicaColors.current
-    val keymapBridge = remember { AndroidKeymapBridge(keymapMode) }
+    val keymapBridge = remember {
+        AndroidKeymapBridge(
+            initialMode = keymapMode,
+            initialOverridesJson = runCatching {
+                keymapOverridesJson?.let { AndroidKeymapBridge.normalizeOverridesJson(it) }
+            }.getOrNull(),
+        )
+    }
     var vimModeBadge by remember { mutableStateOf(keymapBridge.vimMode) }
     var pendingHint by remember { mutableStateOf<String?>(null) }
     var commandBuffer by remember { mutableStateOf("") }
@@ -924,8 +945,9 @@ fun TypicaMarkdownImeEditor(
         }
     }
 
-    if (keymapBridge.keymapMode != keymapMode) {
-        keymapBridge.setMode(keymapMode)
+    val normalizedIncomingOverrides = AndroidKeymapBridge.normalizeOverridesJson(keymapOverridesJson)
+    if (keymapBridge.keymapMode != keymapMode || keymapBridge.overridesJson != normalizedIncomingOverrides) {
+        runCatching { keymapBridge.applyConfig(keymapMode, normalizedIncomingOverrides) }
         vimModeBadge = keymapBridge.vimMode
         pendingHint = keymapBridge.pendingHint
         commandBuffer = keymapBridge.commandBuffer

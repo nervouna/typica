@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -29,10 +30,12 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.Refresh
@@ -42,8 +45,11 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -72,16 +78,76 @@ import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.data.SearchMode
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
+import io.damao.typica.ui.theme.parseHexColor
 import io.damao.typica.ui.viewers.TypicaViewerRouter
 import kotlinx.coroutines.flow.distinctUntilChanged
 import uniffi.typica_ffi.FfiAiIndexStatus
 import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiEncryptionMode
+import uniffi.typica_ffi.FfiFolder
+import uniffi.typica_ffi.FfiFolderAiPolicy
+import uniffi.typica_ffi.FfiFolderPatch
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiKeymapMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private data class OrderedFolderRow(
+    val folder: FfiFolder,
+    val depth: Int,
+)
+
+private fun orderedFolders(folders: List<FfiFolder>): List<OrderedFolderRow> {
+    val result = mutableListOf<OrderedFolderRow>()
+    val visited = linkedSetOf<String>()
+    val folderIds = folders.mapTo(mutableSetOf()) { it.id }
+
+    fun appendChildren(parentId: String?, depth: Int) {
+        val children = folders
+            .filter { it.parentId == parentId }
+            .sortedWith(compareBy<FfiFolder> { it.sortOrder }.thenBy { it.name.lowercase() })
+        for (child in children) {
+            if (visited.add(child.id)) {
+                result.add(OrderedFolderRow(child, depth))
+                appendChildren(child.id, depth + 1)
+            }
+        }
+    }
+
+    appendChildren(null, 0)
+    for (orphan in folders) {
+        val pid = orphan.parentId
+        if (pid != null && pid !in folderIds && visited.add(orphan.id)) {
+            result.add(OrderedFolderRow(orphan, 0))
+            appendChildren(orphan.id, 1)
+        }
+    }
+    return result
+}
+
+private fun validParentFoldersFor(folders: List<FfiFolder>, folderId: String): List<FfiFolder> {
+    val excluded = linkedSetOf(folderId)
+    val queue = ArrayDeque<String>()
+    queue.addLast(folderId)
+    while (queue.isNotEmpty()) {
+        val cur = queue.removeFirst()
+        for (f in folders) {
+            if (f.parentId == cur && excluded.add(f.id)) {
+                queue.addLast(f.id)
+            }
+        }
+    }
+    return folders.filterNot { it.id in excluded }
+}
+
+private fun folderAiPolicyLabel(policy: FfiFolderAiPolicy): String {
+    return when (policy) {
+        FfiFolderAiPolicy.INHERIT -> "Inherit"
+        FfiFolderAiPolicy.ENABLED -> "AI On"
+        FfiFolderAiPolicy.DISABLED -> "AI Off"
+    }
+}
 
 @Composable
 fun SidebarPane(
@@ -97,11 +163,30 @@ fun SidebarPane(
     onOpenConfigSheet: () -> Unit = {},
     onOpenAuthSheet: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onSelectTrash: () -> Unit = {},
+    onCreateFolderWithParent: ((String, String?, Boolean) -> Unit)? = null,
+    onUpdateFolder: (String, FfiFolderPatch) -> Unit = { _, _ -> },
+    onDeleteFolder: (String, Boolean) -> Unit = { _, _ -> },
+    onCreateTag: (String, String?) -> Unit = { _, _ -> },
+    onDeleteTag: (String, Boolean) -> Unit = { _, _ -> },
 ) {
     val colors = LocalTypicaColors.current
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
+    var newFolderParentId by remember { mutableStateOf<String?>(null) }
     var newFolderIsVault by remember { mutableStateOf(false) }
+    var editingFolder by remember { mutableStateOf<FfiFolder?>(null) }
+    var folderEditName by remember { mutableStateOf("") }
+    var folderEditParentId by remember { mutableStateOf<String?>(null) }
+    var folderEditIcon by remember { mutableStateOf("") }
+    var folderEditAiPolicy by remember { mutableStateOf(FfiFolderAiPolicy.INHERIT) }
+    var confirmPermanentDeleteFolder by remember { mutableStateOf<FfiFolder?>(null) }
+    var showNewTagDialog by remember { mutableStateOf(false) }
+    var newTagName by remember { mutableStateOf("") }
+    var newTagColor by remember { mutableStateOf("") }
+    var confirmPermanentDeleteTagId by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val orderedFolderRows = remember(state.folders) { orderedFolders(state.folders) }
 
     Column(
         modifier = modifier
@@ -122,20 +207,34 @@ fun SidebarPane(
                 fontWeight = FontWeight.SemiBold,
                 color = colors.fgPrimary,
             )
-            IconButton(onClick = { showNewFolderDialog = true }) {
+            IconButton(onClick = {
+                newFolderParentId = null
+                newFolderName = ""
+                newFolderIsVault = false
+                showNewFolderDialog = true
+            }) {
                 Icon(Icons.Default.Add, contentDescription = "New Folder", tint = colors.fgPrimary)
             }
         }
 
         SidebarRow(
             label = "All Items",
-            selected = !state.isGraphVisible && state.selectedFolderId == null && state.selectedTagName == null && !state.pinnedOnly,
+            selected = !state.isGraphVisible &&
+                !state.trashOnly &&
+                state.selectedFolderId == null &&
+                state.selectedTagName == null &&
+                !state.pinnedOnly,
             onClick = onSelectAll,
         )
         SidebarRow(
             label = "Pinned",
-            selected = !state.isGraphVisible && state.pinnedOnly,
+            selected = !state.isGraphVisible && !state.trashOnly && state.pinnedOnly,
             onClick = onSelectPinned,
+        )
+        SidebarRow(
+            label = "Trash",
+            selected = !state.isGraphVisible && state.trashOnly,
+            onClick = onSelectTrash,
         )
         Row(
             modifier = Modifier
@@ -169,28 +268,188 @@ fun SidebarPane(
             style = MaterialTheme.typography.labelSmall,
             color = colors.fgMuted,
         )
-        state.folders.forEach { folder ->
-            val prefix = if (folder.isVault) "[Vault] " else ""
-            SidebarRow(
-                label = "$prefix${folder.name}",
-                selected = state.selectedFolderId == folder.id,
-                onClick = { onSelectFolder(folder.id) },
-            )
+        orderedFolderRows.forEach { row ->
+            val folder = row.folder
+            var menuExpanded by remember(folder.id) { mutableStateOf(false) }
+            val selected = !state.isGraphVisible && !state.trashOnly && state.selectedFolderId == folder.id
+            val label = buildString {
+                if (folder.isVault) append("[Vault] ")
+                append(folder.name)
+                if (folder.aiIndexPolicy != FfiFolderAiPolicy.INHERIT) {
+                    append(" (${folderAiPolicyLabel(folder.aiIndexPolicy)})")
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (row.depth * 12).dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) colors.bgSelection else colors.bgSecondary)
+                    .clickable { onSelectFolder(folder.id) }
+                    .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (selected) colors.accent else colors.fgPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Folder Actions",
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("New Subfolder...") },
+                            onClick = {
+                                menuExpanded = false
+                                newFolderParentId = folder.id
+                                newFolderName = ""
+                                newFolderIsVault = folder.isVault
+                                showNewFolderDialog = true
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Edit Folder / AI Policy...") },
+                            onClick = {
+                                menuExpanded = false
+                                editingFolder = folder
+                                folderEditName = folder.name
+                                folderEditParentId = folder.parentId
+                                folderEditIcon = folder.icon.orEmpty()
+                                folderEditAiPolicy = folder.aiIndexPolicy
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Trash") },
+                            onClick = {
+                                menuExpanded = false
+                                onDeleteFolder(folder.id, false)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete Permanently", color = colors.error) },
+                            onClick = {
+                                menuExpanded = false
+                                confirmPermanentDeleteFolder = folder
+                            },
+                        )
+                    }
+                }
+            }
         }
 
-        if (state.tags.isNotEmpty()) {
-            HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
+        HorizontalDivider(color = colors.border, modifier = Modifier.padding(vertical = 4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = "Tags",
                 style = MaterialTheme.typography.labelSmall,
                 color = colors.fgMuted,
             )
-            state.tags.forEach { tag ->
-                SidebarRow(
-                    label = "#${tag.name}",
-                    selected = state.selectedTagName == tag.name,
-                    onClick = { onSelectTag(tag.name) },
+            IconButton(
+                onClick = {
+                    newTagName = ""
+                    newTagColor = ""
+                    showNewTagDialog = true
+                },
+                modifier = Modifier.size(24.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = "New Tag",
+                    tint = colors.fgMuted,
+                    modifier = Modifier.size(16.dp),
                 )
+            }
+        }
+        state.tags.forEach { tag ->
+            var tagMenuExpanded by remember(tag.id) { mutableStateOf(false) }
+            val selected = !state.isGraphVisible && !state.trashOnly && state.selectedTagName == tag.name
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) colors.bgSelection else colors.bgSecondary)
+                    .clickable { onSelectTag(tag.name) }
+                    .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                tag.color?.takeIf { it.isNotBlank() }?.let { hex ->
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(parseHexColor(hex, colors.accent)),
+                    )
+                }
+                Text(
+                    text = "#${tag.name}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (selected) colors.accent else colors.fgPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Box {
+                    IconButton(
+                        onClick = { tagMenuExpanded = true },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MoreVert,
+                            contentDescription = "Tag Actions",
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = tagMenuExpanded,
+                        onDismissRequest = { tagMenuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Filter by Tag") },
+                            onClick = {
+                                tagMenuExpanded = false
+                                onSelectTag(tag.name)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Move to Trash") },
+                            onClick = {
+                                tagMenuExpanded = false
+                                onDeleteTag(tag.id, false)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Delete Permanently", color = colors.error) },
+                            onClick = {
+                                tagMenuExpanded = false
+                                confirmPermanentDeleteTagId = tag.id to tag.name
+                            },
+                        )
+                    }
+                }
             }
         }
 
@@ -286,6 +545,7 @@ fun SidebarPane(
         AlertDialog(
             onDismissRequest = {
                 showNewFolderDialog = false
+                newFolderParentId = null
                 newFolderIsVault = false
             },
             title = { Text("Create Folder") },
@@ -297,6 +557,28 @@ fun SidebarPane(
                         label = { Text("Folder name") },
                         singleLine = true,
                     )
+                    if (state.folders.isNotEmpty()) {
+                        Text("Parent Folder", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            FilterChip(
+                                selected = newFolderParentId == null,
+                                onClick = { newFolderParentId = null },
+                                label = { Text("Root") },
+                            )
+                            state.folders.forEach { candidate ->
+                                FilterChip(
+                                    selected = newFolderParentId == candidate.id,
+                                    onClick = { newFolderParentId = candidate.id },
+                                    label = { Text(candidate.name, maxLines = 1) },
+                                )
+                            }
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -312,12 +594,18 @@ fun SidebarPane(
             },
             confirmButton = {
                 Button(
+                    enabled = newFolderName.trim().isNotEmpty(),
                     onClick = {
-                        onCreateFolder(newFolderName, newFolderIsVault)
+                        if (onCreateFolderWithParent != null) {
+                            onCreateFolderWithParent(newFolderName, newFolderParentId, newFolderIsVault)
+                        } else {
+                            onCreateFolder(newFolderName, newFolderIsVault)
+                        }
                         newFolderName = ""
+                        newFolderParentId = null
                         newFolderIsVault = false
                         showNewFolderDialog = false
-                    }
+                    },
                 ) {
                     Text("Create")
                 }
@@ -326,9 +614,233 @@ fun SidebarPane(
                 TextButton(
                     onClick = {
                         showNewFolderDialog = false
+                        newFolderParentId = null
                         newFolderIsVault = false
-                    }
+                    },
                 ) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    editingFolder?.let { folder ->
+        val validParents = remember(state.folders, folder.id) {
+            validParentFoldersFor(state.folders, folder.id)
+        }
+        AlertDialog(
+            onDismissRequest = { editingFolder = null },
+            title = { Text("Edit Folder") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = folderEditName,
+                        onValueChange = { folderEditName = it },
+                        label = { Text("Folder name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = folderEditIcon,
+                        onValueChange = { folderEditIcon = it },
+                        label = { Text("Icon (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text("Parent Folder", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FilterChip(
+                            selected = folderEditParentId == null,
+                            onClick = { folderEditParentId = null },
+                            label = { Text("Root") },
+                        )
+                        validParents.forEach { parent ->
+                            FilterChip(
+                                selected = folderEditParentId == parent.id,
+                                onClick = { folderEditParentId = parent.id },
+                                label = { Text(parent.name, maxLines = 1) },
+                            )
+                        }
+                    }
+                    Text("AI Index Policy", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        FfiFolderAiPolicy.entries.forEach { policy ->
+                            FilterChip(
+                                selected = folderEditAiPolicy == policy,
+                                onClick = { folderEditAiPolicy = policy },
+                                label = { Text(folderAiPolicyLabel(policy)) },
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onDeleteFolder(folder.id, false)
+                                editingFolder = null
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Trash")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                editingFolder = null
+                                confirmPermanentDeleteFolder = folder
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Delete", color = colors.error)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = folderEditName.trim().isNotEmpty(),
+                    onClick = {
+                        val trimmedName = folderEditName.trim()
+                        val trimmedIcon = folderEditIcon.trim()
+                        onUpdateFolder(
+                            folder.id,
+                            FfiFolderPatch(
+                                name = trimmedName,
+                                parentId = folderEditParentId,
+                                clearParent = folderEditParentId == null,
+                                icon = trimmedIcon.ifEmpty { null },
+                                clearIcon = trimmedIcon.isEmpty(),
+                                sortOrder = null,
+                                aiIndexPolicy = folderEditAiPolicy,
+                            ),
+                        )
+                        editingFolder = null
+                    },
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingFolder = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    confirmPermanentDeleteFolder?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { confirmPermanentDeleteFolder = null },
+            title = { Text("Delete Folder Permanently?") },
+            text = {
+                Text("Permanently delete \"${folder.name}\"? This action cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteFolder(folder.id, true)
+                        confirmPermanentDeleteFolder = null
+                    },
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentDeleteFolder = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    if (showNewTagDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showNewTagDialog = false
+                newTagName = ""
+                newTagColor = ""
+            },
+            title = { Text("Create Tag") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = newTagName,
+                        onValueChange = { newTagName = it },
+                        label = { Text("Tag name") },
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = newTagColor,
+                        onValueChange = { newTagColor = it },
+                        label = { Text("Hex color (optional, e.g. #2563EB)") },
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newTagName.trim().isNotEmpty(),
+                    onClick = {
+                        val trimmedName = newTagName.trim()
+                        val trimmedColor = newTagColor.trim().ifEmpty { null }
+                        if (trimmedName.isNotEmpty()) {
+                            onCreateTag(trimmedName, trimmedColor)
+                        }
+                        newTagName = ""
+                        newTagColor = ""
+                        showNewTagDialog = false
+                    },
+                ) {
+                    Text("Create")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showNewTagDialog = false
+                        newTagName = ""
+                        newTagColor = ""
+                    },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    confirmPermanentDeleteTagId?.let { (tagId, tagName) ->
+        AlertDialog(
+            onDismissRequest = { confirmPermanentDeleteTagId = null },
+            title = { Text("Delete Tag Permanently?") },
+            text = {
+                Text("Permanently delete tag \"#$tagName\"? This action cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTag(tagId, true)
+                        confirmPermanentDeleteTagId = null
+                    },
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentDeleteTagId = null }) {
                     Text("Cancel")
                 }
             },
@@ -373,12 +885,22 @@ fun ItemListPane(
     onCreateNote: () -> Unit,
     onListScrollChanged: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
+    onRestoreTrashedItem: (String) -> Unit = {},
+    onDeleteItemPermanently: (String) -> Unit = {},
+    onDeleteFolderPermanently: (String) -> Unit = {},
+    onDeleteTagPermanently: (String) -> Unit = {},
+    onPurgeTrash: () -> Unit = {},
 ) {
     val colors = LocalTypicaColors.current
+    var confirmEmptyTrash by remember { mutableStateOf(false) }
+    var confirmPermanentItemId by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmPermanentFolderId by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var confirmPermanentTagId by remember { mutableStateOf<Pair<String, String>?>(null) }
     val listState = remember(
         state.selectedFolderId,
         state.selectedTagName,
         state.pinnedOnly,
+        state.trashOnly,
         state.selectedKindFilter,
     ) {
         LazyListState(
@@ -418,12 +940,52 @@ fun ItemListPane(
                         }
                     }
                 },
-                placeholder = { Text("Search notes & media") },
+                placeholder = { Text(if (state.trashOnly) "Search Trash" else "Search notes & media") },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = onCreateNote) {
-                Icon(Icons.Default.Add, contentDescription = "New Note", tint = colors.accent)
+            if (!state.trashOnly) {
+                IconButton(onClick = onCreateNote) {
+                    Icon(Icons.Default.Add, contentDescription = "New Note", tint = colors.accent)
+                }
+            }
+        }
+
+        if (state.trashOnly) {
+            Surface(
+                color = colors.bgSecondary,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "Trash",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.fgPrimary,
+                        )
+                        Text(
+                            text = "${state.items.size} items · ${state.deletedFolders.size} folders · ${state.deletedTags.size} tags",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.fgMuted,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { confirmEmptyTrash = true },
+                        enabled = state.items.isNotEmpty() || state.deletedFolders.isNotEmpty() || state.deletedTags.isNotEmpty(),
+                    ) {
+                        Text("Empty Trash", color = colors.error)
+                    }
+                }
             }
         }
 
@@ -550,18 +1112,202 @@ fun ItemListPane(
             } else {
                 items(state.items, key = { it.id }) { item ->
                     val selected = state.selectedItemId == item.id
-                    ItemRowCard(
-                        title = item.title.ifBlank { "Untitled" },
-                        subtitle = item.contentInline?.lineSequence()?.firstOrNull().orEmpty(),
-                        kindLabel = item.kind.name.lowercase(),
-                        isPinned = item.pinned,
-                        isLocked = item.decryptionLocked,
-                        selected = selected,
-                        onClick = { onSelectItem(item.id) },
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ItemRowCard(
+                            title = item.title.ifBlank { "Untitled" },
+                            subtitle = item.contentInline?.lineSequence()?.firstOrNull().orEmpty(),
+                            kindLabel = item.kind.name.lowercase(),
+                            isPinned = item.pinned,
+                            isLocked = item.decryptionLocked,
+                            selected = selected,
+                            onClick = { onSelectItem(item.id) },
+                        )
+                        if (state.trashOnly && item.deletedAt != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(onClick = { onRestoreTrashedItem(item.id) }) {
+                                    Text("Restore")
+                                }
+                                TextButton(
+                                    onClick = {
+                                        confirmPermanentItemId = item.id to item.title.ifBlank { "Untitled" }
+                                    },
+                                ) {
+                                    Text("Delete Permanently", color = colors.error)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (state.trashOnly && state.deletedFolders.isNotEmpty()) {
+                    item(key = "trash-deleted-folders-header") {
+                        Text(
+                            text = "Deleted Folders",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.fgMuted,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    items(state.deletedFolders, key = { "deleted-folder-${it.id}" }) { folder ->
+                        Surface(
+                            color = colors.bgSecondary,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = folder.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fgPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { confirmPermanentFolderId = folder.id to folder.name },
+                                ) {
+                                    Text("Purge", color = colors.error)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (state.trashOnly && state.deletedTags.isNotEmpty()) {
+                    item(key = "trash-deleted-tags-header") {
+                        Text(
+                            text = "Deleted Tags",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.fgMuted,
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                    items(state.deletedTags, key = { "deleted-tag-${it.id}" }) { tag ->
+                        Surface(
+                            color = colors.bgSecondary,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "#${tag.name}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fgPrimary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { confirmPermanentTagId = tag.id to tag.name },
+                                ) {
+                                    Text("Purge", color = colors.error)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    if (confirmEmptyTrash) {
+        AlertDialog(
+            onDismissRequest = { confirmEmptyTrash = false },
+            title = { Text("Empty Trash?") },
+            text = {
+                Text("Permanently delete all trashed items, folders, and tags? This action cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onPurgeTrash()
+                        confirmEmptyTrash = false
+                    },
+                ) {
+                    Text("Empty Trash")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmEmptyTrash = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    confirmPermanentItemId?.let { (itemId, itemTitle) ->
+        AlertDialog(
+            onDismissRequest = { confirmPermanentItemId = null },
+            title = { Text("Delete Permanently?") },
+            text = { Text("Permanently delete \"$itemTitle\"? This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteItemPermanently(itemId)
+                        confirmPermanentItemId = null
+                    },
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentItemId = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    confirmPermanentFolderId?.let { (folderId, folderName) ->
+        AlertDialog(
+            onDismissRequest = { confirmPermanentFolderId = null },
+            title = { Text("Delete Folder Permanently?") },
+            text = { Text("Permanently delete folder \"$folderName\"? This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteFolderPermanently(folderId)
+                        confirmPermanentFolderId = null
+                    },
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentFolderId = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    confirmPermanentTagId?.let { (tagId, tagName) ->
+        AlertDialog(
+            onDismissRequest = { confirmPermanentTagId = null },
+            title = { Text("Delete Tag Permanently?") },
+            text = { Text("Permanently delete tag \"#$tagName\"? This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteTagPermanently(tagId)
+                        confirmPermanentTagId = null
+                    },
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentTagId = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -658,9 +1404,25 @@ fun EditorPane(
     modifier: Modifier = Modifier,
     thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
     remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
+    onMoveToFolder: (String?) -> Unit = {},
+    onAddTag: (String) -> Unit = {},
+    onRemoveTag: (String) -> Unit = {},
+    onRestoreTrashedItem: (String) -> Unit = {},
+    onDeleteItemPermanently: (String) -> Unit = {},
 ) {
     val colors = LocalTypicaColors.current
     val draft = state.editorDraft
+    val detail = state.selectedItemDetail
+    var folderMenuExpanded by remember { mutableStateOf(false) }
+    var showAddTagDialog by remember(draft.itemId) { mutableStateOf(false) }
+    var newTagInput by remember(draft.itemId) { mutableStateOf("") }
+    var confirmPermanentDelete by remember(draft.itemId) { mutableStateOf(false) }
+
+    LaunchedEffect(state.tags) {
+        if (newTagInput.isBlank()) {
+            newTagInput = ""
+        }
+    }
 
     Column(
         modifier = modifier
@@ -730,6 +1492,38 @@ fun EditorPane(
             }
         }
 
+        if (detail?.item?.deletedAt != null) {
+            Surface(
+                color = colors.warning.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "This item is in Trash.",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.fgPrimary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(onClick = { onRestoreTrashedItem(detail.item.id) }) {
+                            Text("Restore")
+                        }
+                        Button(onClick = { confirmPermanentDelete = true }) {
+                            Text("Delete Permanently")
+                        }
+                    }
+                }
+            }
+        }
+
         if (draft.isLocked) {
             Box(
                 modifier = Modifier
@@ -762,8 +1556,79 @@ fun EditorPane(
             onValueChange = onTitleChange,
             label = { Text("Title") },
             singleLine = true,
+            enabled = detail?.item?.deletedAt == null,
             modifier = Modifier.fillMaxWidth(),
         )
+
+        if (detail != null && detail.item.deletedAt == null) {
+            val currentFolderName = detail.item.folderId?.let { fid ->
+                state.folders.firstOrNull { it.id == fid }?.name
+            } ?: "Root"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box {
+                    AssistChip(
+                        onClick = { folderMenuExpanded = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Folder,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text(currentFolderName, maxLines = 1) },
+                    )
+                    DropdownMenu(
+                        expanded = folderMenuExpanded,
+                        onDismissRequest = { folderMenuExpanded = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Root (No Folder)") },
+                            onClick = {
+                                folderMenuExpanded = false
+                                onMoveToFolder(null)
+                            },
+                        )
+                        state.folders.forEach { folder ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (folder.isVault) "[Vault] ${folder.name}" else folder.name)
+                                },
+                                onClick = {
+                                    folderMenuExpanded = false
+                                    onMoveToFolder(folder.id)
+                                },
+                            )
+                        }
+                    }
+                }
+                detail.tags.forEach { tag ->
+                    AssistChip(
+                        onClick = { onRemoveTag(tag.name) },
+                        label = { Text("#${tag.name} ×", maxLines = 1) },
+                    )
+                }
+                AssistChip(
+                    onClick = {
+                        newTagInput = ""
+                        showAddTagDialog = true
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Add,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = { Text("Tag") },
+                )
+            }
+        }
 
         TypicaViewerRouter(
             state = state,
@@ -783,6 +1648,98 @@ fun EditorPane(
             remoteBlobFetcher = remoteBlobFetcher,
         )
     }
+
+    if (showAddTagDialog) {
+        val currentTagNames = detail?.tags?.map { it.name.lowercase() }?.toSet().orEmpty()
+        val quickTags = state.tags.filterNot { it.name.lowercase() in currentTagNames }
+        AlertDialog(
+            onDismissRequest = {
+                showAddTagDialog = false
+                newTagInput = ""
+            },
+            title = { Text("Add Tag") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = newTagInput,
+                        onValueChange = { newTagInput = it },
+                        label = { Text("Tag name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (quickTags.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            quickTags.forEach { tag ->
+                                AssistChip(
+                                    onClick = {
+                                        onAddTag(tag.name)
+                                        showAddTagDialog = false
+                                        newTagInput = ""
+                                    },
+                                    label = { Text("#${tag.name}") },
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = newTagInput.trim().isNotEmpty(),
+                    onClick = {
+                        val trimmed = newTagInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onAddTag(trimmed)
+                        }
+                        newTagInput = ""
+                        showAddTagDialog = false
+                    },
+                ) {
+                    Text("Add")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAddTagDialog = false
+                        newTagInput = ""
+                    },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    if (confirmPermanentDelete && detail != null) {
+        AlertDialog(
+            onDismissRequest = { confirmPermanentDelete = false },
+            title = { Text("Delete Permanently?") },
+            text = {
+                Text("Permanently delete \"${detail.item.title.ifBlank { "Untitled" }}\"? This action cannot be undone.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteItemPermanently(detail.item.id)
+                        confirmPermanentDelete = false
+                    },
+                ) {
+                    Text("Delete Permanently")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPermanentDelete = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -797,9 +1754,14 @@ fun InspectorPane(
     onRefreshRevisions: () -> Unit = {},
     onOpenVaultUnlock: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onMoveToFolder: (String?) -> Unit = {},
+    onAddTag: (String) -> Unit = {},
+    onRemoveTag: (String) -> Unit = {},
 ) {
     val colors = LocalTypicaColors.current
     val detail = state.selectedItemDetail
+    var inspectorFolderMenuExpanded by remember { mutableStateOf(false) }
+    var inspectorTagInput by remember(detail?.item?.id) { mutableStateOf("") }
     Column(
         modifier = modifier
             .fillMaxHeight()
@@ -826,6 +1788,38 @@ fun InspectorPane(
             color = colors.fgSecondary,
         )
         Text("Revision: ${detail.item.revision}", style = MaterialTheme.typography.bodySmall, color = colors.fgSecondary)
+        val inspectorFolderName = detail.item.folderId?.let { fid ->
+            state.folders.firstOrNull { it.id == fid }?.name
+        } ?: "Root"
+        Box {
+            OutlinedButton(
+                onClick = { inspectorFolderMenuExpanded = true },
+                enabled = !state.isAppLocked && !detail.item.decryptionLocked && detail.item.deletedAt == null,
+            ) {
+                Text("Folder: $inspectorFolderName", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            DropdownMenu(
+                expanded = inspectorFolderMenuExpanded,
+                onDismissRequest = { inspectorFolderMenuExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("Root (No Folder)") },
+                    onClick = {
+                        inspectorFolderMenuExpanded = false
+                        onMoveToFolder(null)
+                    },
+                )
+                state.folders.forEach { folder ->
+                    DropdownMenuItem(
+                        text = { Text(if (folder.isVault) "[Vault] ${folder.name}" else folder.name) },
+                        onClick = {
+                            inspectorFolderMenuExpanded = false
+                            onMoveToFolder(folder.id)
+                        },
+                    )
+                }
+            }
+        }
 
         HorizontalDivider(color = colors.border)
         Text("AI Indexing", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
@@ -1011,11 +2005,71 @@ fun InspectorPane(
             }
         }
 
-        if (detail.tags.isNotEmpty()) {
-            HorizontalDivider(color = colors.border)
-            Text("Tags", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
-            detail.tags.forEach { tag ->
-                Text("#${tag.name}", style = MaterialTheme.typography.bodySmall, color = colors.accent)
+        HorizontalDivider(color = colors.border)
+        Text("Tags", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+        if (detail.tags.isEmpty()) {
+            Text("No tags", style = MaterialTheme.typography.bodySmall, color = colors.fgMuted)
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                detail.tags.forEach { tag ->
+                    AssistChip(
+                        onClick = {
+                            if (!state.isAppLocked && !detail.item.decryptionLocked && detail.item.deletedAt == null) {
+                                onRemoveTag(tag.name)
+                            }
+                        },
+                        label = { Text("#${tag.name} ×", maxLines = 1) },
+                    )
+                }
+            }
+        }
+        if (!detail.item.decryptionLocked && detail.item.deletedAt == null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = inspectorTagInput,
+                    onValueChange = { inspectorTagInput = it },
+                    label = { Text("Add tag") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    enabled = inspectorTagInput.trim().isNotEmpty(),
+                    onClick = {
+                        val trimmed = inspectorTagInput.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onAddTag(trimmed)
+                            inspectorTagInput = ""
+                        }
+                    },
+                ) {
+                    Text("Add")
+                }
+            }
+            val currentNames = detail.tags.map { it.name.lowercase() }.toSet()
+            val availableTags = state.tags.filterNot { it.name.lowercase() in currentNames }
+            if (availableTags.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    availableTags.forEach { tag ->
+                        AssistChip(
+                            onClick = { onAddTag(tag.name) },
+                            label = { Text("+ #${tag.name}", maxLines = 1) },
+                        )
+                    }
+                }
             }
         }
 

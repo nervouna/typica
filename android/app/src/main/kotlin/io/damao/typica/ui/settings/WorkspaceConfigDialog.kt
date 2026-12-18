@@ -55,12 +55,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.data.canSaveRemoteConfig
 import io.damao.typica.data.validateConfigBaseRevisionInput
+import io.damao.typica.settings.ThemeStudioController
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.TypicaColors
+import uniffi.typica_ffi.FfiKeymapMode
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,18 +77,38 @@ fun WorkspaceConfigDialog(
     var configKeyInput by remember { mutableStateOf("theme.active") }
     var configValueJsonInput by remember { mutableStateOf("\"dark\"") }
     var configBaseRevisionInput by remember { mutableStateOf("") }
+    var keymapOverridesDraft by remember {
+        mutableStateOf(
+            formatKeymapOverridesForEditor(state.keymapOverridesJson)
+                ?: ThemeStudioController.DEFAULT_KEYMAP_OVERRIDES_TEMPLATE
+        )
+    }
 
     val baseRevisionValidation = remember(configBaseRevisionInput) {
         validateConfigBaseRevisionInput(configBaseRevisionInput)
+    }
+    val keymapOverridesValidationError = remember(keymapOverridesDraft) {
+        val candidate = keymapOverridesDraft.trim().ifEmpty { "{\"version\":1}" }
+        workspaceState.validateKeymapOverridesJson(candidate)
     }
 
     LaunchedEffect(workspaceState, state.syncConfigured, state.isAppLocked) {
         if (!state.isAppLocked) {
             workspaceState.refreshAiGlobalPolicy()
+            workspaceState.refreshRemoteKeymapConfig()
             val trimmed = configKeyInput.trim()
             if (trimmed.isNotEmpty()) {
                 workspaceState.refreshRemoteConfig(trimmed)
             }
+        }
+    }
+
+    LaunchedEffect(state.keymapOverridesJson) {
+        val formatted = formatKeymapOverridesForEditor(state.keymapOverridesJson)
+        if (formatted != null) {
+            keymapOverridesDraft = formatted
+        } else if (state.keymapOverridesJson == null) {
+            keymapOverridesDraft = ThemeStudioController.DEFAULT_KEYMAP_OVERRIDES_TEMPLATE
         }
     }
 
@@ -317,6 +340,173 @@ fun WorkspaceConfigDialog(
                     )
                 }
 
+                ConfigGroupCard(title = "Keymap Mode & Overrides (keymap.mode / keymap.overrides)", colors = colors) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            FfiKeymapMode.DEFAULT to "Default",
+                            FfiKeymapMode.VIM to "Vim",
+                            FfiKeymapMode.EMACS to "Emacs",
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = state.keymapMode == mode,
+                                onClick = { workspaceState.saveKeymapMode(mode) },
+                                enabled = !state.isAppLocked && !state.isSavingKeymapConfig,
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = state.keymapModeEntry?.let { "rev ${it.revision}" } ?: "local",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = colors.fgMuted,
+                        )
+                        if (state.keymapConfigIsCachedFallback) {
+                            PolicyBadge(
+                                label = "Cached (Offline)",
+                                bg = colors.warning.copy(alpha = 0.16f),
+                                fg = colors.warning,
+                            )
+                        } else if (state.syncConfigured) {
+                            PolicyBadge(
+                                label = "Synced",
+                                bg = colors.success.copy(alpha = 0.16f),
+                                fg = colors.success,
+                            )
+                        } else {
+                            PolicyBadge(
+                                label = "Local",
+                                bg = colors.bgSecondary,
+                                fg = colors.fgMuted,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (state.isLoadingKeymapConfig || state.isSavingKeymapConfig) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                IconButton(
+                                    onClick = { workspaceState.refreshRemoteKeymapConfig() },
+                                    enabled = !state.isAppLocked,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Refresh Keymap Config",
+                                        tint = colors.accent,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = keymapOverridesDraft,
+                        onValueChange = { keymapOverridesDraft = it },
+                        label = { Text("Keymap Overrides JSON (keymap.overrides)") },
+                        isError = keymapOverridesValidationError != null,
+                        supportingText = keymapOverridesValidationError?.let { err ->
+                            { Text(text = err, color = colors.error) }
+                        },
+                        textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp),
+                        minLines = 5,
+                        maxLines = 12,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                keymapOverridesDraft = ThemeStudioController.DEFAULT_KEYMAP_OVERRIDES_TEMPLATE
+                            },
+                            enabled = !state.isAppLocked && !state.isSavingKeymapConfig,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Reset Template")
+                        }
+                        Button(
+                            onClick = { workspaceState.saveKeymapOverrides(keymapOverridesDraft) },
+                            enabled = !state.isAppLocked &&
+                                !state.isSavingKeymapConfig &&
+                                keymapOverridesValidationError == null,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(if (state.isSavingKeymapConfig) "Saving..." else "Save Overrides")
+                        }
+                    }
+
+                    state.keymapConfigConflict?.let { conflict ->
+                        Surface(
+                            color = colors.error.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "Revision Conflict (409): $conflict",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.error,
+                                )
+                                OutlinedButton(
+                                    onClick = { workspaceState.refreshRemoteKeymapConfig() },
+                                    enabled = !state.isAppLocked && !state.isLoadingKeymapConfig,
+                                ) {
+                                    Text("Reload Latest Keymap")
+                                }
+                            }
+                        }
+                    } ?: state.keymapConfigError?.let { error ->
+                        Surface(
+                            color = colors.error.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = workspaceState::clearKeymapConfigError) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    } ?: state.keymapConfigStatusMessage?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.fgSecondary,
+                        )
+                    }
+                }
+
                 ConfigGroupCard(title = "Remote Config Entry (/v1/config/:key)", colors = colors) {
                     Row(
                         modifier = Modifier
@@ -327,7 +517,8 @@ fun WorkspaceConfigDialog(
                         listOf(
                             TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY,
                             TypicaRepository.ACTIVE_THEME_CONFIG_KEY,
-                            TypicaRepository.KEYMAP_MODE_CONFIG_KEY,
+                            TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY,
+                            TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY,
                         ).forEach { presetKey ->
                             FilterChip(
                                 selected = configKeyInput.trim() == presetKey,
@@ -604,4 +795,10 @@ private fun ConfigGroupCard(
             content()
         }
     }
+}
+
+internal fun formatKeymapOverridesForEditor(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: return null
+    val parsed = runCatching { TypicaJsonCodec.parse(trimmed) }.getOrNull() ?: return trimmed
+    return TypicaJsonCodec.encode(parsed, pretty = true)
 }

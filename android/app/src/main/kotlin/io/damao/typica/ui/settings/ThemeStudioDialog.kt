@@ -43,9 +43,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +70,7 @@ import io.damao.typica.ui.theme.TypicaColors
 import io.damao.typica.ui.theme.parseHexColor
 import io.damao.typica.ui.theme.toTypicaColors
 import io.damao.typica.ui.theme.toTypicaTypography
+import kotlinx.coroutines.launch
 import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiResolvedTheme
 import uniffi.typica_ffi.FfiThemeAppearance
@@ -78,6 +81,7 @@ private enum class ThemeStudioSection(val title: String) {
     PRESETS("Presets"),
     TYPOGRAPHY("Typography"),
     COLORS("Colors"),
+    KEYMAP("Keymap"),
     JSON("JSON"),
 }
 
@@ -97,8 +101,14 @@ fun ThemeStudioDialog(
 ) {
     val controller = remember(workspaceState) { ThemeStudioController(workspaceState) }
     val studioState by controller.state.collectAsStateWithLifecycle()
+    val workspaceUi by workspaceState.uiState.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
     val previewColors = studioState.resolvedPreviewTheme.toTypicaColors()
     var selectedSection by remember { mutableStateOf(ThemeStudioSection.TYPOGRAPHY) }
+
+    LaunchedEffect(workspaceUi.keymapMode, workspaceUi.keymapOverridesJson) {
+        controller.refreshKeymapFromState()
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -169,10 +179,14 @@ fun ThemeStudioDialog(
                         Row(modifier = Modifier.fillMaxSize()) {
                             StudioControlsPane(
                                 studioState = studioState,
+                                workspaceState = workspaceState,
                                 previewColors = previewColors,
                                 selectedSection = selectedSection,
                                 controller = controller,
                                 onSelectSection = { selectedSection = it },
+                                onSaveKeymapMode = { mode -> scope.launch { controller.saveKeymapMode(mode) } },
+                                onSaveKeymapOverrides = { scope.launch { controller.saveKeymapOverrides() } },
+                                onRefreshKeymapConfig = { scope.launch { controller.fetchRemoteKeymapConfig() } },
                                 modifier = Modifier
                                     .weight(0.5f)
                                     .fillMaxHeight(),
@@ -190,10 +204,14 @@ fun ThemeStudioDialog(
                         Column(modifier = Modifier.fillMaxSize()) {
                             StudioControlsPane(
                                 studioState = studioState,
+                                workspaceState = workspaceState,
                                 previewColors = previewColors,
                                 selectedSection = selectedSection,
                                 controller = controller,
                                 onSelectSection = { selectedSection = it },
+                                onSaveKeymapMode = { mode -> scope.launch { controller.saveKeymapMode(mode) } },
+                                onSaveKeymapOverrides = { scope.launch { controller.saveKeymapOverrides() } },
+                                onRefreshKeymapConfig = { scope.launch { controller.fetchRemoteKeymapConfig() } },
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(0.58f),
@@ -217,10 +235,14 @@ fun ThemeStudioDialog(
 @Composable
 private fun StudioControlsPane(
     studioState: ThemeStudioUiState,
+    workspaceState: TypicaWorkspaceState,
     previewColors: TypicaColors,
     selectedSection: ThemeStudioSection,
     controller: ThemeStudioController,
     onSelectSection: (ThemeStudioSection) -> Unit,
+    onSaveKeymapMode: (FfiKeymapMode) -> Unit,
+    onSaveKeymapOverrides: () -> Unit,
+    onRefreshKeymapConfig: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -276,6 +298,15 @@ private fun StudioControlsPane(
                 draft = studioState.draft,
                 previewColors = previewColors,
                 controller = controller,
+            )
+            ThemeStudioSection.KEYMAP -> KeymapStudioSection(
+                studioState = studioState,
+                workspaceState = workspaceState,
+                previewColors = previewColors,
+                controller = controller,
+                onSaveKeymapMode = onSaveKeymapMode,
+                onSaveKeymapOverrides = onSaveKeymapOverrides,
+                onRefreshKeymapConfig = onRefreshKeymapConfig,
             )
             ThemeStudioSection.JSON -> JsonSection(
                 rawThemeJson = studioState.rawThemeJson,
@@ -758,6 +789,97 @@ private fun StudioLivePreviewPane(
             SwatchBadge("Success", previewColors.success, Color.White)
             SwatchBadge("Warning", previewColors.warning, Color.White)
             SwatchBadge("Error", previewColors.error, Color.White)
+        }
+    }
+}
+
+@Composable
+private fun KeymapStudioSection(
+    studioState: ThemeStudioUiState,
+    workspaceState: TypicaWorkspaceState,
+    previewColors: TypicaColors,
+    controller: ThemeStudioController,
+    onSaveKeymapMode: (FfiKeymapMode) -> Unit,
+    onSaveKeymapOverrides: () -> Unit,
+    onRefreshKeymapConfig: () -> Unit,
+) {
+    val ws by workspaceState.uiState.collectAsStateWithLifecycle()
+    StudioGroupCard(title = "Preset Mode (keymap.mode)", colors = previewColors) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                FfiKeymapMode.DEFAULT to "Default",
+                FfiKeymapMode.VIM to "Vim",
+                FfiKeymapMode.EMACS to "Emacs",
+            ).forEach { (mode, label) ->
+                FilterChip(
+                    selected = studioState.keymapMode == mode,
+                    onClick = { onSaveKeymapMode(mode) },
+                    enabled = !ws.isAppLocked && !ws.isSavingKeymapConfig,
+                    label = { Text(label) },
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = ws.keymapModeEntry?.let { "rev ${it.revision}" } ?: "local",
+                style = MaterialTheme.typography.labelSmall,
+                color = previewColors.fgMuted,
+            )
+            OutlinedButton(
+                onClick = onRefreshKeymapConfig,
+                enabled = !ws.isAppLocked && !ws.isLoadingKeymapConfig,
+            ) {
+                Text(if (ws.isLoadingKeymapConfig) "Loading..." else "Refresh Remote")
+            }
+        }
+    }
+
+    StudioGroupCard(title = "Keymap Overrides JSON (keymap.overrides)", colors = previewColors) {
+        OutlinedTextField(
+            value = studioState.keymapOverridesDraft,
+            onValueChange = controller::updateKeymapOverridesDraft,
+            isError = !studioState.keymapOverridesIsValid,
+            supportingText = studioState.keymapOverridesValidationError?.let { err ->
+                { Text(text = err, color = previewColors.error) }
+            },
+            minLines = 6,
+            maxLines = 14,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = controller::resetKeymapOverridesDraftToDefault,
+                enabled = !ws.isAppLocked && !ws.isSavingKeymapConfig,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Reset Template")
+            }
+            Button(
+                onClick = onSaveKeymapOverrides,
+                enabled = !ws.isAppLocked && !ws.isSavingKeymapConfig && studioState.keymapOverridesIsValid,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(if (ws.isSavingKeymapConfig) "Saving..." else "Save Overrides")
+            }
+        }
+        ws.keymapConfigConflict?.let { conflict ->
+            Text(
+                text = "Revision Conflict (409): $conflict",
+                style = MaterialTheme.typography.bodySmall,
+                color = previewColors.error,
+            )
         }
     }
 }
