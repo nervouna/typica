@@ -353,13 +353,30 @@ public struct WorkspaceItemDetail: Hashable, Sendable {
     }
 }
 
-public struct WorkspaceItemRevision: Hashable, Sendable {
+public struct WorkspaceItemRevision: Identifiable, Hashable, Sendable {
+    public var id: String { "\(itemId)@\(revision)" }
     public let itemId: String
     public let revision: UInt64
     public let actor: String
     public let title: String
     public let contentInline: String?
     public let createdAt: Int64
+
+    public init(
+        itemId: String,
+        revision: UInt64,
+        actor: String,
+        title: String,
+        contentInline: String? = nil,
+        createdAt: Int64
+    ) {
+        self.itemId = itemId
+        self.revision = revision
+        self.actor = actor
+        self.title = title
+        self.contentInline = contentInline
+        self.createdAt = createdAt
+    }
 
     init(ffi: FfiItemRevision) {
         self.itemId = ffi.itemId

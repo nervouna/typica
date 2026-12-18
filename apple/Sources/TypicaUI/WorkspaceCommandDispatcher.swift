@@ -81,6 +81,19 @@ public struct WorkspaceCommandDispatcher {
     }
 
     @discardableResult
+    public func restoreItemRevision(itemId: String, revision: UInt64) -> WorkspaceItemDetail? {
+        guard !store.isAppLocked else {
+            return nil
+        }
+        do {
+            return try store.restoreItemRevision(itemId: itemId, revision: revision)
+        } catch {
+            store.lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
     public func selectItem(_ itemId: String?) -> Bool {
         guard !store.isAppLocked else {
             return false

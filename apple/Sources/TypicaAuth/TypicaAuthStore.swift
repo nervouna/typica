@@ -13,6 +13,7 @@ public final class TypicaAuthStore {
         static let vaultServerSyncPending = "typica.auth.vault_server_sync_pending"
         static let pendingVaultSalt = "typica.auth.pending_vault_salt"
         static let pendingVaultKeyCheck = "typica.auth.pending_vault_key_check"
+        static let pendingVaultOverwrite = "typica.auth.pending_vault_overwrite"
     }
 
     public let workspaceStore: TypicaWorkspaceStore
@@ -376,6 +377,7 @@ public final class TypicaAuthStore {
               let resolvedCheck, !resolvedCheck.isEmpty else {
             throw AuthFlowError.invalidInput("No pending Privacy Vault parameters to sync.")
         }
+        let overwrite = defaults.bool(forKey: DefaultsKeys.pendingVaultOverwrite)
         isBusy = true
         defer { isBusy = false }
         do {
@@ -384,7 +386,7 @@ public final class TypicaAuthStore {
                 token: token,
                 vaultKdfSalt: resolvedSalt,
                 vaultKeyCheck: resolvedCheck,
-                overwrite: false
+                overwrite: overwrite
             )
             setVaultServerSyncPending(false)
             statusMessage = "Synced Privacy Vault parameters to server."
@@ -434,6 +436,126 @@ public final class TypicaAuthStore {
             errorMessage = nil
         }
         return ok
+    }
+
+    public func unlockVaultWithRecoveryKey(recoveryInput: String) throws -> Bool {
+        let trimmed = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let error = AuthFlowError.invalidInput("Recovery key must not be empty.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        do {
+            let ok = try workspaceStore.unlockVaultWithRecoveryKey(recoveryInput: trimmed)
+            if !ok {
+                errorMessage = "Incorrect Privacy Vault recovery key."
+            } else {
+                statusMessage = "Privacy Vault unlocked with recovery key."
+                errorMessage = nil
+            }
+            return ok
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func recoverVaultWithRecoveryKey(
+        recoveryInput: String,
+        newPassphrase: String,
+        syncToServer: Bool = true
+    ) async throws -> WorkspaceVaultSetup {
+        let trimmedRecovery = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRecovery.isEmpty else {
+            let error = AuthFlowError.invalidInput("Recovery key must not be empty.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        guard newPassphrase.count >= 8 else {
+            let error = AuthFlowError.invalidInput("Vault passphrase must be at least 8 characters.")
+            errorMessage = error.localizedDescription
+            throw error
+        }
+        isBusy = true
+        defer { isBusy = false }
+
+        let syncCredentials: (endpoint: URL, token: String)?
+        if syncToServer {
+            if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
+               let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
+               !token.isEmpty {
+                syncCredentials = (endpoint, token)
+            } else if isSignedIn {
+                let authError = AuthFlowError.notSignedIn
+                errorMessage = authError.localizedDescription
+                throw authError
+            } else {
+                syncCredentials = nil
+            }
+        } else {
+            syncCredentials = nil
+        }
+
+        let setup: WorkspaceVaultSetup
+        do {
+            setup = try workspaceStore.recoverVaultWithRecoveryKey(
+                recoveryInput: trimmedRecovery,
+                newPassphrase: newPassphrase
+            )
+        } catch {
+            errorMessage = error.localizedDescription
+            throw error
+        }
+
+        pendingRecoverySetup = setup
+        if biometricVaultUnlockEnabled {
+            if biometrics.canEvaluateBiometrics() {
+                do {
+                    try keychain.saveString(
+                        newPassphrase,
+                        account: TypicaKeychainAccounts.vaultPassphrase,
+                        requireBiometry: true
+                    )
+                } catch {
+                    try? keychain.deleteSecret(account: TypicaKeychainAccounts.vaultPassphrase)
+                    biometricVaultUnlockEnabled = false
+                    defaults.set(false, forKey: DefaultsKeys.biometricVaultUnlock)
+                }
+            } else {
+                try? keychain.deleteSecret(account: TypicaKeychainAccounts.vaultPassphrase)
+                biometricVaultUnlockEnabled = false
+                defaults.set(false, forKey: DefaultsKeys.biometricVaultUnlock)
+            }
+        }
+
+        if let syncCredentials {
+            setVaultServerSyncPending(
+                true,
+                salt: setup.vaultKdfSalt,
+                check: setup.vaultKeyCheck,
+                overwrite: true
+            )
+            do {
+                _ = try await apiClient.setupVaultParams(
+                    endpoint: syncCredentials.endpoint,
+                    token: syncCredentials.token,
+                    vaultKdfSalt: setup.vaultKdfSalt,
+                    vaultKeyCheck: setup.vaultKeyCheck,
+                    overwrite: true
+                )
+                setVaultServerSyncPending(false)
+            } catch {
+                errorMessage = error.localizedDescription
+                throw error
+            }
+        } else {
+            setVaultServerSyncPending(false)
+        }
+
+        statusMessage = "Privacy Vault passphrase rotated. Save your new 24-word recovery key."
+        errorMessage = nil
+        return setup
     }
 
     public func enableBiometricVaultUnlock(passphrase: String) throws {
@@ -500,11 +622,13 @@ public final class TypicaAuthStore {
     private func setVaultServerSyncPending(
         _ pending: Bool,
         salt: String? = nil,
-        check: String? = nil
+        check: String? = nil,
+        overwrite: Bool = false
     ) {
         vaultServerSyncPending = pending
         defaults.set(pending, forKey: DefaultsKeys.vaultServerSyncPending)
         if pending {
+            defaults.set(overwrite, forKey: DefaultsKeys.pendingVaultOverwrite)
             if let salt, !salt.isEmpty {
                 defaults.set(salt, forKey: DefaultsKeys.pendingVaultSalt)
             }
@@ -514,6 +638,7 @@ public final class TypicaAuthStore {
         } else {
             defaults.removeObject(forKey: DefaultsKeys.pendingVaultSalt)
             defaults.removeObject(forKey: DefaultsKeys.pendingVaultKeyCheck)
+            defaults.removeObject(forKey: DefaultsKeys.pendingVaultOverwrite)
         }
     }
 

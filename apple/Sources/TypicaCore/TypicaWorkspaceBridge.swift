@@ -324,6 +324,25 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public func unlockVaultWithRecoveryKey(recoveryInput: String) throws -> Bool {
+        try Self.mapFfiCall {
+            try workspace.unlockVaultWithRecoveryKey(recoveryInput: recoveryInput)
+        }
+    }
+
+    public func recoverVaultWithRecoveryKey(
+        recoveryInput: String,
+        newPassphrase: String
+    ) throws -> WorkspaceVaultSetup {
+        let result = try Self.mapFfiCall {
+            try workspace.recoverVaultWithRecoveryKey(
+                recoveryInput: recoveryInput,
+                newPassphrase: newPassphrase
+            )
+        }
+        return WorkspaceVaultSetup(ffi: result)
+    }
+
     public func lockVault() {
         workspace.lockVault()
     }
@@ -748,6 +767,12 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     ) async throws -> WorkspaceAiGlobalPolicy {
         try await Task.detached(priority: .userInitiated) {
             try self.setAiGlobalEnabled(enabled, baseRevision: baseRevision)
+        }.value
+    }
+
+    public func listItemRevisionsAsync(itemId: String) async throws -> [WorkspaceItemRevision] {
+        try await Task.detached(priority: .userInitiated) {
+            try self.listItemRevisions(itemId: itemId)
         }.value
     }
 
