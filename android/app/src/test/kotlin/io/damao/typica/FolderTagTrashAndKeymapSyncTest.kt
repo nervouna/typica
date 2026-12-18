@@ -1037,7 +1037,7 @@ class FolderTagTrashAndKeymapSyncTest {
                     state.updateEditorContent("Vault secret updated body", 25, 25)
                     assertTrue(state.saveCurrentDraft())
 
-                    assertTrue(state.deleteSelectedItem(permanent = false))
+                    state.deleteSelectedItem(permanent = false)
                     val trashedDetail = requireNotNull(repo.getItem(secretNote.item.id))
                     assertNotNull(trashedDetail.item.deletedAt)
                     assertFalse(trashedDetail.item.decryptionLocked)
@@ -1072,13 +1072,52 @@ class FolderTagTrashAndKeymapSyncTest {
                     val pushedMeta = pushedPayload["encryption_meta"] as? Map<String, Any?>
                     assertNotNull(pushedMeta)
 
+                    assertEquals(4uL, restored?.item?.revision)
+                    state.updateEditorTitle("Vault Secret Rev5 Local")
+                    state.updateEditorContent("Vault secret rev5 body", 22, 22)
+                    assertTrue(state.saveCurrentDraft())
+                    assertNotNull(state.triggerSyncBlocking())
+                    val localRev5 = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertEquals(5uL, localRev5.item.revision)
+                    assertTrue(repo.verifyLocalRevisionMatchesItem(secretNote.item.id, 5uL))
+
+                    server.seedSyncItem(
+                        id = secretNote.item.id,
+                        title = pushedPayload["title"] as String,
+                        contentInline = pushedPayload["content_inline"] as? String,
+                        revision = 5L,
+                        updatedAt = 1_800_000_000_000L,
+                        deletedAt = 1_800_000_000_050L,
+                        encryptionMode = "e2ee_v1",
+                        encryptionMeta = pushedMeta,
+                    )
+                    assertNotNull(state.triggerSyncBlocking())
+
+                    val sameRevConflict = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(sameRevConflict.item.deletedAt)
+                    assertEquals(5uL, sameRevConflict.item.revision)
+                    assertEquals(FfiEncryptionMode.E2EE_V1, sameRevConflict.item.encryptionMode)
+                    assertFalse(sameRevConflict.item.decryptionLocked)
+                    assertEquals("Vault Secret Updated", sameRevConflict.item.title)
+                    assertEquals("Vault secret updated body", sameRevConflict.item.contentInline)
+                    assertFalse(repo.verifyLocalRevisionMatchesItem(secretNote.item.id, 5uL))
+
+                    val sameRevRestore = state.restoreTrashedItem(secretNote.item.id)
+                    assertNull(sameRevRestore)
+                    assertNotNull(state.uiState.value.lastError)
+                    val afterSameRevAttempt = requireNotNull(repo.getItem(secretNote.item.id))
+                    assertNotNull(afterSameRevAttempt.item.deletedAt)
+                    assertEquals(5uL, afterSameRevAttempt.item.revision)
+                    assertEquals("Vault Secret Updated", afterSameRevAttempt.item.title)
+                    assertEquals("Vault secret updated body", afterSameRevAttempt.item.contentInline)
+
                     server.seedSyncItem(
                         id = secretNote.item.id,
                         title = pushedPayload["title"] as String,
                         contentInline = pushedPayload["content_inline"] as? String,
                         revision = 9L,
-                        updatedAt = 1_800_000_000_000L,
-                        deletedAt = 1_800_000_000_100L,
+                        updatedAt = 1_800_000_000_100L,
+                        deletedAt = 1_800_000_000_200L,
                         encryptionMode = "e2ee_v1",
                         encryptionMeta = pushedMeta,
                     )

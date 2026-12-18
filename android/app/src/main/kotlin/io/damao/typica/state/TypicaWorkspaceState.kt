@@ -1830,10 +1830,8 @@ class TypicaWorkspaceState(
         revisions: List<FfiItemRevision>,
     ): FfiItemRevision? {
         return revisions.firstOrNull { revision ->
-            revision.revision == item.revision && (
-                item.encryptionMode == FfiEncryptionMode.E2EE_V1 ||
-                    (revision.title == item.title && revision.contentInline == item.contentInline)
-                )
+            revision.revision == item.revision &&
+                repository.verifyLocalRevisionMatchesItem(item.id, revision.revision)
         }
     }
 

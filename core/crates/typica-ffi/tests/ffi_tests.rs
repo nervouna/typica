@@ -6756,3 +6756,234 @@ fn ffi_synced_plaintext_moved_to_vault_scrubs_local_history_and_coalesces_offlin
 
     server.shutdown();
 }
+
+#[test]
+fn verify_local_revision_matches_item_checks_e2ee_decrypted_content_and_rejects_same_rev_conflict()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("verify-rev.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+
+    let ws =
+        TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    let setup = ws
+        .setup_vault("verify-rev-pass".to_string())
+        .expect("setup vault");
+    let vmk = typica_crypto::derive_vault_master_key("verify-rev-pass", &setup.vault_kdf_salt)
+        .expect("derive vmk");
+
+    let created = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("e2ee-verify-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Initial Secret".to_string(),
+                content_inline: Some("Initial body".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "android".to_string(),
+        )
+        .expect("create e2ee item");
+    let updated = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: Some("Local Secret V2".to_string()),
+                content_inline: Some("Local secret body V2".to_string()),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: created.item.revision,
+            },
+            "android".to_string(),
+        )
+        .expect("update e2ee item");
+    assert_eq!(updated.item.revision, 2);
+
+    ws.delete_item(created.item.id.clone(), false, "android".to_string())
+        .expect("trash e2ee item");
+
+    assert!(
+        ws.verify_local_revision_matches_item(created.item.id.clone(), 3)
+            .expect("verify matching unlocked e2ee rev")
+    );
+    assert!(
+        !ws.verify_local_revision_matches_item(created.item.id.clone(), 2)
+            .expect("verify older e2ee rev")
+    );
+    assert!(
+        !ws.verify_local_revision_matches_item(created.item.id.clone(), 99)
+            .expect("verify missing e2ee rev")
+    );
+
+    ws.lock_vault();
+    let locked_err = ws
+        .verify_local_revision_matches_item(created.item.id.clone(), 3)
+        .expect_err("locked vault must reject verification");
+    assert!(matches!(locked_err, FfiError::VaultLocked { .. }));
+
+    assert!(
+        ws.unlock_vault("verify-rev-pass".to_string())
+            .expect("unlock vault")
+    );
+    let restored = ws
+        .restore_item_revision(created.item.id.clone(), 3, "android".to_string())
+        .expect("restore matching unlocked e2ee item");
+    assert!(restored.item.deleted_at.is_none());
+    assert_eq!(restored.item.title, "Local Secret V2");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("Local secret body V2")
+    );
+    assert_eq!(restored.item.revision, 4);
+    assert!(
+        ws.verify_local_revision_matches_item(created.item.id.clone(), 4)
+            .expect("verify restored rev")
+    );
+
+    let storage = Storage::open(&db_path).expect("reopen storage");
+    let mut conflicting_detail = storage
+        .get_item_detail(&created.item.id)
+        .expect("load detail")
+        .expect("detail exists");
+    let enc_conflict = encrypt_inline_item(
+        &vmk,
+        "vk_1",
+        &created.item.id,
+        "Remote Conflict Title",
+        Some("Remote conflict body"),
+    )
+    .expect("encrypt conflict payload");
+    conflicting_detail.item.title = ENCRYPTED_TITLE_PLACEHOLDER.to_string();
+    conflicting_detail.item.content_inline = enc_conflict.content_inline;
+    conflicting_detail.item.encryption_meta = Some(
+        serde_json::to_value(enc_conflict.encryption_meta).expect("serialize encryption meta"),
+    );
+    conflicting_detail.item.deleted_at = Some(1_800_000_000_500);
+    storage
+        .upsert_item(&conflicting_detail.item, &[], &[])
+        .expect("overwrite item at same revision");
+
+    assert!(
+        !ws.verify_local_revision_matches_item(created.item.id.clone(), 4)
+            .expect("same-revision e2ee conflict must return false")
+    );
+
+    let plain = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("plain-verify-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Plain Title".to_string(),
+                content_inline: Some("Plain body".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "android".to_string(),
+        )
+        .expect("create plain item");
+    assert!(
+        ws.verify_local_revision_matches_item(plain.item.id.clone(), 1)
+            .expect("verify matching plain rev")
+    );
+
+    let mut plain_detail = storage
+        .get_item_detail(&plain.item.id)
+        .expect("load plain detail")
+        .expect("plain detail exists");
+    plain_detail.item.kind = ItemKind::Plaintext;
+    storage
+        .upsert_item(&plain_detail.item, &[], &[])
+        .expect("change kind at same revision");
+    assert!(
+        !ws.verify_local_revision_matches_item(plain.item.id.clone(), 1)
+            .expect("mismatched kind must return false")
+    );
+
+    let mut plain_blob = storage
+        .get_item_detail(&plain.item.id)
+        .expect("load plain detail")
+        .expect("plain detail exists");
+    plain_blob.item.kind = ItemKind::Markdown;
+    let sha = ws
+        .register_local_blob("text/plain".to_string(), b"blob payload".to_vec(), false)
+        .expect("register blob");
+    plain_blob.item.blob_sha256 = Some(sha);
+    storage
+        .upsert_item(&plain_blob.item, &[], &[])
+        .expect("change blob_sha256 at same revision");
+    assert!(
+        !ws.verify_local_revision_matches_item(plain.item.id.clone(), 1)
+            .expect("mismatched blob_sha256 must return false")
+    );
+    let mut plain_mode = storage
+        .get_item_detail(&plain.item.id)
+        .expect("load plain detail")
+        .expect("plain detail exists");
+    plain_mode.item.blob_sha256 = None;
+    plain_mode.item.encryption_mode = EncryptionMode::E2eeV1;
+    storage
+        .upsert_item(&plain_mode.item, &[], &[])
+        .expect("change encryption_mode at same revision");
+    assert!(
+        !ws.verify_local_revision_matches_item(plain.item.id.clone(), 1)
+            .expect("mismatched encryption_mode must return false")
+    );
+    let mut plain_restored = storage
+        .get_item_detail(&plain.item.id)
+        .expect("load plain detail")
+        .expect("plain detail exists");
+    plain_restored.item.encryption_mode = EncryptionMode::None;
+    plain_restored.item.content_inline = Some("Different plain body".to_string());
+    storage
+        .upsert_item(&plain_restored.item, &[], &[])
+        .expect("change content at same revision");
+    assert!(
+        !ws.verify_local_revision_matches_item(plain.item.id.clone(), 1)
+            .expect("mismatched plain content must return false")
+    );
+
+    let vault_folder = ws
+        .create_folder("Secret Vault".to_string(), None, true)
+        .expect("create vault folder");
+    let vault_plain = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("vault-plain-verify".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Vault Item".to_string(),
+                content_inline: Some("Body".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "android".to_string(),
+        )
+        .expect("create plain item for vault folder");
+    let mut moved_plain = storage
+        .get_item_detail(&vault_plain.item.id)
+        .expect("load detail")
+        .expect("exists");
+    moved_plain.item.folder_id = Some(vault_folder.id);
+    storage
+        .upsert_item(&moved_plain.item, &[], &[])
+        .expect("place plain item in vault folder");
+    ws.lock_vault();
+    let vault_folder_err = ws
+        .verify_local_revision_matches_item(vault_plain.item.id, 1)
+        .expect_err("vault folder item must require unlocked vault");
+    assert!(matches!(vault_folder_err, FfiError::VaultLocked { .. }));
+}
