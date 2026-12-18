@@ -8,9 +8,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_conflict_copy_inline_item,
-    decrypt_item_blob, encrypt_inline_item, hash_pin, setup_vault_credentials, unwrap_dek,
-    unwrap_vmk_with_recovery_key, verify_pin, verify_vault_key_check, wrap_dek,
+    EncryptionMeta, KdfParams, VaultMasterKey, decrypt_item_blob, hash_pin,
+    setup_vault_credentials, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
+    verify_vault_key_check,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Item,
@@ -21,8 +21,9 @@ use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
 use typica_sync::{
-    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, RemoteSearchMode, RemoteSearchRequest, SyncClientConfig,
-    SyncEngine, SyncEngineConfig, SyncHttpClient, SyncNotification, WatchOptions,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, IncompleteVaultRotation, RemoteSearchMode,
+    RemoteSearchRequest, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient,
+    SyncNotification, WatchOptions, rotate_vault_local, rotate_vault_with_remote_sync,
 };
 
 use crate::config::{
@@ -2845,159 +2846,70 @@ async fn cmd_auth(
                 resolved_recovery.as_deref(),
             )?;
 
-            if sync_remote {
-                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
-                verify_remote_vault_params_match_local(&client, &base, &storage, &old_vmk).await?;
-
-                let engine = build_sync_engine(
-                    storage.clone(),
-                    blobs_dir,
-                    server.as_deref(),
-                    token.as_deref(),
-                    256,
-                )?;
-                engine.set_vault_master_key(Some(old_vmk.clone()));
-                let pre_sync = engine.sync_now().await?;
-                let pre_pending = storage.count_outbox_pending()?;
-                if pre_sync.push.conflict_count > 0
-                    || pre_sync.push.failed_count > 0
-                    || pre_sync.push.retried_count > 0
-                    || pre_pending > 0
-                {
-                    return Err(CliError::Conflict(format!(
-                        "pre-rotation sync did not complete cleanly (conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); resolve and run `typica sync` before rotating",
-                        pre_sync.push.conflict_count,
-                        pre_sync.push.failed_count,
-                        pre_sync.push.retried_count,
-                        pre_pending
-                    )));
-                }
-
-                verify_remote_vault_params_match_local(&client, &base, &storage, &old_vmk).await?;
-            }
-
-            storage.verify_vault_rekeyable(&old_vmk)?;
-
             let params = if interactive_kdf {
                 KdfParams::interactive()
             } else {
                 KdfParams::default()
             };
-            let bundle = setup_vault_credentials(&new_passphrase, params)?;
-            let recovery_key_mnemonic = bundle.recovery_key.to_mnemonic()?;
-            let recovery_key_base32 = bundle.recovery_key.to_base32_grouped();
-
-            if sync_remote {
-                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
-                let rekeyed_revisions = collect_rekeyed_remote_revisions(
-                    &client,
-                    &base,
-                    &storage,
-                    &old_vmk,
-                    &bundle.vmk,
-                )
-                .await?;
-                let mut setup_body = json!({
-                    "vault_kdf_salt": bundle.vault_kdf_salt,
-                    "vault_key_check": bundle.vault_key_check,
-                    "overwrite": true
-                });
-                if !rekeyed_revisions.is_empty() {
-                    setup_body["rekeyed_revisions"] = Value::Array(rekeyed_revisions);
-                }
-                let resp = client
-                    .put(format!("{base}/v1/auth/vault/setup"))
-                    .json(&setup_body)
-                    .send()
-                    .await?;
-                let _ = parse_json_response(resp).await?;
-            }
-
             let actor = saved_cfg.username.as_deref().unwrap_or("cli");
-            let rekeyed_items = storage.rotate_vault_key_and_credentials(
-                &old_vmk,
-                &bundle.vmk,
-                &[
-                    (SYNC_STATE_VAULT_SALT, bundle.vault_kdf_salt.as_str()),
-                    (SYNC_STATE_VAULT_CHECK, bundle.vault_key_check.as_str()),
-                    (
-                        SYNC_STATE_VAULT_WRAPPED_RECOVERY,
-                        bundle.wrapped_vmk_by_recovery.as_str(),
-                    ),
-                ],
-                actor,
-                now_ms(),
-            )?;
-            let _ = VaultSearchIndex::unlock_from_storage(&storage, &bundle.vmk)?;
 
-            let mut pushed_acked = 0usize;
-            if sync_remote {
-                let engine = build_sync_engine(
+            let report = if sync_remote {
+                let engine = build_authed_sync_engine(
                     storage.clone(),
                     blobs_dir,
                     server.as_deref(),
                     token.as_deref(),
                     256,
                 )?;
-                engine.set_vault_master_key(Some(bundle.vmk.clone()));
-                match engine.push_now().await {
-                    Ok(push_rep) => {
-                        let post_pending = storage.count_outbox_pending()?;
-                        if push_rep.conflict_count > 0
-                            || push_rep.failed_count > 0
-                            || push_rep.retried_count > 0
-                            || post_pending > 0
-                        {
-                            let payload = build_incomplete_rotation_payload(
-                                rekeyed_items,
-                                post_pending,
-                                &bundle.vault_kdf_salt,
-                                &bundle.vault_key_check,
-                                &bundle.wrapped_vmk_by_recovery,
-                                &recovery_key_mnemonic,
-                                &recovery_key_base32,
-                            );
-                            println!("{}", serde_json::to_string_pretty(&payload)?);
-                            return Err(CliError::Conflict(format!(
-                                "local vault rotation succeeded, but remote rotation is incomplete (applied: {}, conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation",
-                                push_rep.applied_count,
-                                push_rep.conflict_count,
-                                push_rep.failed_count,
-                                push_rep.retried_count,
-                                post_pending
-                            )));
-                        }
-                        pushed_acked = push_rep.applied_count;
-                    }
-                    Err(err) => {
-                        let post_pending = storage.count_outbox_pending().unwrap_or(0);
-                        let payload = build_incomplete_rotation_payload(
-                            rekeyed_items,
-                            post_pending,
-                            &bundle.vault_kdf_salt,
-                            &bundle.vault_key_check,
-                            &bundle.wrapped_vmk_by_recovery,
-                            &recovery_key_mnemonic,
-                            &recovery_key_base32,
-                        );
+                match rotate_vault_with_remote_sync(
+                    &engine,
+                    &old_vmk,
+                    &new_passphrase,
+                    params,
+                    actor,
+                )
+                .await
+                {
+                    Ok(rep) => rep,
+                    Err(SyncError::IncompleteVaultRotation(info)) => {
+                        let _ = VaultSearchIndex::unlock_from_storage(&storage, &info.new_vmk);
+                        let payload = build_incomplete_rotation_payload(&info);
                         println!("{}", serde_json::to_string_pretty(&payload)?);
-                        return Err(CliError::Conflict(format!(
-                            "local vault rotation succeeded, but post-rotation push failed ({err}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation"
-                        )));
+                        let msg = if let Some(ref cause) = info.cause {
+                            format!(
+                                "local vault rotation succeeded, but post-rotation push failed ({cause}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation"
+                            )
+                        } else {
+                            format!(
+                                "local vault rotation succeeded, but remote rotation is incomplete (applied: {}, conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); rekey mutations remain queued in outbox, run `typica sync` to complete remote rotation",
+                                info.applied_count,
+                                info.conflict_count,
+                                info.failed_count,
+                                info.retried_count,
+                                info.pending_outbox
+                            )
+                        };
+                        return Err(CliError::Conflict(msg));
                     }
+                    Err(err) => return Err(err.into()),
                 }
-            }
+            } else {
+                rotate_vault_local(&storage, &old_vmk, &new_passphrase, params, actor)?
+            };
+
+            let _ = VaultSearchIndex::unlock_from_storage(&storage, &report.new_vmk)?;
 
             Ok(json!({
                 "rotated": true,
-                "rekeyed_items": rekeyed_items,
-                "synced_remote": sync_remote,
-                "pushed_acked": pushed_acked,
-                "vault_kdf_salt": bundle.vault_kdf_salt,
-                "vault_key_check": bundle.vault_key_check,
-                "wrapped_vmk_by_recovery": bundle.wrapped_vmk_by_recovery,
-                "recovery_key_mnemonic": recovery_key_mnemonic,
-                "recovery_key_base32": recovery_key_base32
+                "rekeyed_items": report.rekeyed_items,
+                "rekeyed_revisions_count": report.rekeyed_revisions_count,
+                "synced_remote": report.synced_remote,
+                "pushed_acked": report.pushed_acked,
+                "vault_kdf_salt": report.vault_kdf_salt,
+                "vault_key_check": report.vault_key_check,
+                "wrapped_vmk_by_recovery": report.wrapped_vmk_by_recovery,
+                "recovery_key_mnemonic": report.recovery_key_mnemonic,
+                "recovery_key_base32": report.recovery_key_base32
             }))
         }
         AuthCommand::SetPin { pin } => {
@@ -3015,197 +2927,19 @@ async fn cmd_auth(
     }
 }
 
-async fn verify_remote_vault_params_match_local(
-    client: &reqwest::Client,
-    base: &str,
-    storage: &Storage,
-    old_vmk: &VaultMasterKey,
-) -> Result<(), CliError> {
-    let resp = client
-        .get(format!("{base}/v1/auth/vault/params"))
-        .send()
-        .await?;
-    let payload = parse_json_response(resp).await?;
-    match payload["configured"].as_bool() {
-        Some(false) => return Ok(()),
-        Some(true) => {}
-        None => {
-            return Err(CliError::Conflict(
-                "unexpected response from /v1/auth/vault/params".to_string(),
-            ));
-        }
-    }
-    let remote_salt = payload["vault_kdf_salt"].as_str().ok_or_else(|| {
-        CliError::Conflict("remote vault parameters are missing vault_kdf_salt".to_string())
-    })?;
-    let remote_check = payload["vault_key_check"].as_str().ok_or_else(|| {
-        CliError::Conflict("remote vault parameters are missing vault_key_check".to_string())
-    })?;
-    let local_salt = storage.get_sync_state(SYNC_STATE_VAULT_SALT)?;
-    let local_check = storage.get_sync_state(SYNC_STATE_VAULT_CHECK)?;
-    if local_salt.as_deref() != Some(remote_salt)
-        || local_check.as_deref() != Some(remote_check)
-        || !verify_vault_key_check(old_vmk, remote_check)?
-    {
-        return Err(CliError::Conflict(
-            "remote vault parameters do not match local vault credentials; run `typica auth vault-sync` and `typica sync` before rotating"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
-async fn collect_rekeyed_remote_revisions(
-    client: &reqwest::Client,
-    base: &str,
-    storage: &Storage,
-    old_vmk: &VaultMasterKey,
-    new_vmk: &VaultMasterKey,
-) -> Result<Vec<Value>, CliError> {
-    let e2ee_items = list_all_items(
-        storage,
-        ItemFilter {
-            encryption_mode: Some(EncryptionMode::E2eeV1),
-            include_deleted: true,
-            ..Default::default()
-        },
-    )?;
-    let mut rekeyed = Vec::new();
-    for item in e2ee_items {
-        let resp = client
-            .get(format!("{base}/v1/items/{}/revisions", item.id))
-            .send()
-            .await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            continue;
-        }
-        let payload = parse_json_response(resp).await?;
-        let revisions = payload["revisions"].as_array().ok_or_else(|| {
-            CliError::Conflict(format!(
-                "unexpected response from /v1/items/{}/revisions",
-                item.id
-            ))
-        })?;
-        for rev in revisions {
-            if rev["encryption_mode"].as_str() != Some("e2ee_v1") {
-                continue;
-            }
-            let rev_id = rev["id"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    CliError::Conflict(format!(
-                        "remote encrypted revision for {} is missing id",
-                        item.id
-                    ))
-                })?;
-            let rev_item_id = rev["item_id"].as_str().ok_or_else(|| {
-                CliError::Conflict(format!(
-                    "remote encrypted revision {rev_id} is missing item_id"
-                ))
-            })?;
-            if rev_item_id != item.id {
-                return Err(CliError::Conflict(format!(
-                    "remote encrypted revision {rev_id} item_id mismatch ({rev_item_id} != {})",
-                    item.id
-                )));
-            }
-            let rev_num = rev["revision"]
-                .as_u64()
-                .filter(|&n| n >= 1)
-                .ok_or_else(|| {
-                    CliError::Conflict(format!(
-                        "remote encrypted revision {rev_id} ({}) has invalid revision",
-                        item.id
-                    ))
-                })?;
-            let raw_meta = rev.get("encryption_meta").cloned().unwrap_or(Value::Null);
-            let mut meta: EncryptionMeta = serde_json::from_value(raw_meta).map_err(|_| {
-                CliError::Conflict(format!(
-                    "remote encrypted revision {rev_id} ({}) is missing valid encryption_meta",
-                    item.id
-                ))
-            })?;
-            if let Some(src) = meta.source_item_id.as_deref()
-                && src != item.id
-            {
-                if rev.get("blob_sha256").and_then(Value::as_str).is_some() {
-                    return Err(CliError::Conflict(format!(
-                        "remote blob-backed encrypted conflict revision {rev_id} ({}) cannot be rekeyed",
-                        item.id
-                    )));
-                }
-                let content_inline = rev.get("content_inline").and_then(Value::as_str);
-                let decrypted = decrypt_conflict_copy_inline_item(
-                    old_vmk,
-                    &item.id,
-                    src,
-                    content_inline,
-                    &meta,
-                )
-                .map_err(|_| {
-                    CliError::Conflict(format!(
-                        "remote encrypted conflict revision {rev_id} ({}) cannot be decrypted with current vault key",
-                        item.id
-                    ))
-                })?;
-                let reencrypted = encrypt_inline_item(
-                    new_vmk,
-                    &meta.key_id,
-                    &item.id,
-                    &decrypted.title,
-                    decrypted.content_inline.as_deref(),
-                )?;
-                let meta_json = serde_json::to_string(&reencrypted.encryption_meta)?;
-                rekeyed.push(json!({
-                    "id": rev_id,
-                    "item_id": item.id,
-                    "revision": rev_num,
-                    "encryption_meta_json": meta_json,
-                    "content_inline": reencrypted.content_inline
-                }));
-            } else {
-                let dek = unwrap_dek(old_vmk, &meta.wrapped_dek, &item.id).map_err(|_| {
-                    CliError::Conflict(format!(
-                        "remote encrypted revision {rev_id} ({}) cannot be unwrapped with current vault key",
-                        item.id
-                    ))
-                })?;
-                meta.wrapped_dek = wrap_dek(new_vmk, &dek, &item.id)?;
-                meta.source_item_id = None;
-                let meta_json = serde_json::to_string(&meta)?;
-                rekeyed.push(json!({
-                    "id": rev_id,
-                    "item_id": item.id,
-                    "revision": rev_num,
-                    "encryption_meta_json": meta_json
-                }));
-            }
-        }
-    }
-    Ok(rekeyed)
-}
-
-fn build_incomplete_rotation_payload(
-    rekeyed_items: usize,
-    pending_outbox: usize,
-    vault_kdf_salt: &str,
-    vault_key_check: &str,
-    wrapped_vmk_by_recovery: &str,
-    recovery_key_mnemonic: &str,
-    recovery_key_base32: &str,
-) -> Value {
+fn build_incomplete_rotation_payload(info: &IncompleteVaultRotation) -> Value {
     json!({
         "rotated": true,
         "local_rotated": true,
         "synced_remote": false,
         "incomplete_remote_rotation": true,
-        "rekeyed_items": rekeyed_items,
-        "pending_outbox": pending_outbox,
-        "vault_kdf_salt": vault_kdf_salt,
-        "vault_key_check": vault_key_check,
-        "wrapped_vmk_by_recovery": wrapped_vmk_by_recovery,
-        "recovery_key_mnemonic": recovery_key_mnemonic,
-        "recovery_key_base32": recovery_key_base32
+        "rekeyed_items": info.rekeyed_items,
+        "rekeyed_revisions_count": info.rekeyed_revisions_count,
+        "pending_outbox": info.pending_outbox,
+        "vault_kdf_salt": info.vault_kdf_salt,
+        "vault_key_check": info.vault_key_check,
+        "wrapped_vmk_by_recovery": info.wrapped_vmk_by_recovery,
+        "recovery_key_mnemonic": info.recovery_key_mnemonic,
+        "recovery_key_base32": info.recovery_key_base32
     })
 }

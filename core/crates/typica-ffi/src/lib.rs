@@ -29,6 +29,7 @@ pub use types::{
     FfiGraphSnapshot, FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind,
     FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision, FfiLinkType, FfiLinkedItemSummary,
     FfiRemoteSearchHit, FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig,
-    FfiSyncReport, FfiTag, FfiTagSummary, FfiVaultSetupResult, FfiWatchReport,
+    FfiSyncReport, FfiTag, FfiTagSummary, FfiVaultRotationResult, FfiVaultSetupResult,
+    FfiWatchReport,
 };
 pub use workspace::TypicaWorkspace;

@@ -15,7 +15,9 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
-use typica_crypto::{KdfParams, decrypt_inline_item, encrypt_inline_item, setup_vault_credentials};
+use typica_crypto::{
+    KdfParams, decrypt_inline_item, encrypt_inline_item, setup_vault_credentials, unwrap_dek,
+};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
     EncryptionMode, Folder, Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor,
@@ -27,11 +29,13 @@ use typica_storage::{BlobCache, LocalSearchQuery, OutboxStatus, Storage};
 use typica_sync::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse, ByteRange,
     ContentRange, DeltaPullConfig, GraphSnapshot, OutboxPushConfig, PushOutcomeKind,
-    RemoteSearchMode, RemoteSearchRequest, RemoteSearchResponse, SyncClientConfig, SyncEngine,
+    RemoteSearchMode, RemoteSearchRequest, RemoteSearchResponse, SYNC_STATE_VAULT_CHECK,
+    SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY, SyncClientConfig, SyncEngine,
     SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent, SyncWsMessage,
     UploadThumbnailResponse, WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page,
-    apply_delta_page_with_vmk, pull_delta_all, pull_delta_all_with_vmk, pull_delta_once,
-    push_outbox_all, push_outbox_once, sha256_hex,
+    apply_delta_page_with_vmk, collect_rekeyed_remote_revisions, pull_delta_all,
+    pull_delta_all_with_vmk, pull_delta_once, push_outbox_all, push_outbox_once,
+    rotate_vault_with_remote_sync, sha256_hex, verify_remote_vault_params_match_local,
 };
 
 struct PrefixedStream {
@@ -153,6 +157,9 @@ struct MockState {
     ai_reindex_overrides: HashMap<String, MockHttpResponse>,
     folder_scoped_token: Option<String>,
     config_conflict_etag_only: bool,
+    vault_params: Option<Value>,
+    revisions: HashMap<String, Vec<Value>>,
+    last_vault_setup_body: Option<Value>,
 }
 
 impl MockState {
@@ -194,6 +201,9 @@ impl MockState {
             ai_reindex_overrides: HashMap::new(),
             folder_scoped_token: None,
             config_conflict_etag_only: false,
+            vault_params: None,
+            revisions: HashMap::new(),
+            last_vault_setup_body: None,
         }
     }
 
@@ -574,6 +584,110 @@ fn dispatch_http_request(state: &Arc<Mutex<MockState>>, req: RecordedRequest) ->
             let key = path.trim_start_matches("/v1/config/");
             handle_config_put(&mut guard, key, &req.body)
         }
+        ("GET", "/v1/auth/vault/params") => {
+            if is_folder_scoped {
+                return MockHttpResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Owner scope required"
+                    }),
+                );
+            }
+            match &guard.vault_params {
+                Some(params) => MockHttpResponse::json(200, params),
+                None => MockHttpResponse::json(
+                    200,
+                    &json!({
+                        "configured": false,
+                        "vault_kdf_salt": null,
+                        "vault_key_check": null,
+                        "updated_at": null
+                    }),
+                ),
+            }
+        }
+        ("PUT", "/v1/auth/vault/setup") => {
+            if is_folder_scoped {
+                return MockHttpResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Owner scope required"
+                    }),
+                );
+            }
+            let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            guard.last_vault_setup_body = Some(parsed.clone());
+            let overwrite = parsed["overwrite"].as_bool() == Some(true);
+            if guard.vault_params.is_some() && !overwrite {
+                return MockHttpResponse::json(
+                    409,
+                    &json!({ "error": "Vault is already configured" }),
+                );
+            }
+            let mut rekeyed_count = 0usize;
+            if let Some(rekeyed) = parsed["rekeyed_revisions"].as_array() {
+                if !rekeyed.is_empty() && !overwrite {
+                    return MockHttpResponse::json(
+                        400,
+                        &json!({ "error": "rekeyed_revisions requires overwrite: true" }),
+                    );
+                }
+                for rr in rekeyed {
+                    let Some(rev_id) = rr["id"].as_str() else {
+                        continue;
+                    };
+                    let Some(item_id) = rr["item_id"].as_str() else {
+                        continue;
+                    };
+                    let Some(rev_num) = rr["revision"].as_u64() else {
+                        continue;
+                    };
+                    let Some(meta_raw) = rr["encryption_meta_json"].as_str() else {
+                        continue;
+                    };
+                    let Ok(meta_val) = serde_json::from_str::<Value>(meta_raw) else {
+                        continue;
+                    };
+                    if let Some(revs) = guard.revisions.get_mut(item_id) {
+                        for rev_row in revs.iter_mut() {
+                            if rev_row["id"].as_str() == Some(rev_id)
+                                && rev_row["revision"].as_u64() == Some(rev_num)
+                                && rev_row["encryption_mode"].as_str() == Some("e2ee_v1")
+                            {
+                                rev_row["encryption_meta"] = meta_val.clone();
+                                if let Some(content) = rr["content_inline"].as_str() {
+                                    rev_row["content_inline"] = json!(content);
+                                }
+                                rekeyed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let stored = json!({
+                "configured": true,
+                "vault_kdf_salt": parsed["vault_kdf_salt"],
+                "vault_key_check": parsed["vault_key_check"],
+                "updated_at": 1_700_000_000_000_i64
+            });
+            guard.vault_params = Some(stored.clone());
+            let mut resp = stored;
+            resp["rekeyed_revisions"] = json!(rekeyed_count);
+            MockHttpResponse::json(200, &resp)
+        }
+        ("GET", path) if path.starts_with("/v1/items/") && path.ends_with("/revisions") => {
+            let item_id = path
+                .trim_start_matches("/v1/items/")
+                .trim_end_matches("/revisions");
+            if guard.revisions.contains_key(item_id) || guard.items.contains_key(item_id) {
+                let revs = guard.revisions.get(item_id).cloned().unwrap_or_default();
+                MockHttpResponse::json(200, &json!({ "item_id": item_id, "revisions": revs }))
+            } else {
+                MockHttpResponse::json(404, &json!({ "error": "Item not found" }))
+            }
+        }
         _ => MockHttpResponse::json(404, &json!({ "error": "Not found" })),
     }
 }
@@ -912,6 +1026,25 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         updated.item.updated_at = 4_000;
                         let seq = state.next_seq();
                         state.items.insert(entity_id.clone(), updated.clone());
+                        state
+                            .revisions
+                            .entry(entity_id.clone())
+                            .or_default()
+                            .push(json!({
+                                "id": format!("rev-{entity_id}-{}", updated.item.revision),
+                                "item_id": entity_id,
+                                "revision": updated.item.revision,
+                                "kind": updated.item.kind,
+                                "mime_type": updated.item.mime_type,
+                                "title": updated.item.title,
+                                "content_inline": updated.item.content_inline,
+                                "blob_sha256": updated.item.blob_sha256,
+                                "metadata": updated.item.metadata,
+                                "encryption_mode": updated.item.encryption_mode,
+                                "encryption_meta": updated.item.encryption_meta,
+                                "actor": "sync",
+                                "created_at": 4_000
+                            }));
                         state.sync_log.push(SyncLogEntry {
                             seq,
                             entity_type: SyncEntityType::Item,
@@ -989,6 +1122,19 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         .unwrap_or_else(|| kind.default_mime_type().to_owned());
                     let byte_size = blob_byte_size
                         .unwrap_or_else(|| content_inline.as_deref().map_or(0, str::len) as u64);
+                    let encryption_mode = data
+                        .get("encryption_mode")
+                        .and_then(|v| serde_json::from_value::<EncryptionMode>(v.clone()).ok())
+                        .unwrap_or(EncryptionMode::None);
+                    let encryption_meta = data
+                        .get("encryption_meta")
+                        .and_then(|v| if v.is_null() { None } else { Some(v.clone()) });
+                    let ai_index_status = data
+                        .get("ai_index_status")
+                        .and_then(|v| serde_json::from_value::<AiIndexStatus>(v.clone()).ok())
+                        .unwrap_or(AiIndexStatus::Pending);
+                    let metadata = data.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                    let pinned = data.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                     let created = ItemDetail {
                         item: Item {
                             id: entity_id.clone(),
@@ -1000,13 +1146,13 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                             blob_sha256,
                             blob_url: None,
                             byte_size,
-                            metadata: json!({}),
+                            metadata,
                             extracted_text: None,
-                            encryption_mode: EncryptionMode::None,
-                            encryption_meta: None,
-                            ai_index_status: AiIndexStatus::Pending,
+                            encryption_mode,
+                            encryption_meta,
+                            ai_index_status,
                             revision: 1,
-                            pinned: false,
+                            pinned,
                             created_at: 1_000,
                             updated_at: 1_000,
                             deleted_at: None,
@@ -1017,6 +1163,25 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                     };
                     let seq = state.next_seq();
                     state.items.insert(entity_id.clone(), created.clone());
+                    state
+                        .revisions
+                        .entry(entity_id.clone())
+                        .or_default()
+                        .push(json!({
+                            "id": format!("rev-{entity_id}-1"),
+                            "item_id": entity_id,
+                            "revision": 1,
+                            "kind": created.item.kind,
+                            "mime_type": created.item.mime_type,
+                            "title": created.item.title,
+                            "content_inline": created.item.content_inline,
+                            "blob_sha256": created.item.blob_sha256,
+                            "metadata": created.item.metadata,
+                            "encryption_mode": created.item.encryption_mode,
+                            "encryption_meta": created.item.encryption_meta,
+                            "actor": "sync",
+                            "created_at": 1_000
+                        }));
                     state.sync_log.push(SyncLogEntry {
                         seq,
                         entity_type: SyncEntityType::Item,
@@ -7349,6 +7514,394 @@ async fn delta_pull_carries_config_deletion_and_recreation_evidence_across_pages
             .copied(),
         Some(2)
     );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn verify_remote_vault_params_and_collect_rekeyed_revisions_enforce_consistency() {
+    let server = MockServer::start("test-token").await;
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let old_bundle = setup_vault_credentials("OldPass!123", KdfParams::interactive()).unwrap();
+    let new_bundle = setup_vault_credentials("NewPass!456", KdfParams::interactive()).unwrap();
+    let other_bundle = setup_vault_credentials("OtherPass!789", KdfParams::interactive()).unwrap();
+
+    verify_remote_vault_params_match_local(&client, &storage, &old_bundle.vmk)
+        .await
+        .expect("unconfigured remote vault should allow rotation");
+
+    storage
+        .set_sync_state(SYNC_STATE_VAULT_SALT, &old_bundle.vault_kdf_salt, 100)
+        .unwrap();
+    storage
+        .set_sync_state(SYNC_STATE_VAULT_CHECK, &old_bundle.vault_key_check, 100)
+        .unwrap();
+    storage
+        .set_sync_state(
+            SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+            &old_bundle.wrapped_vmk_by_recovery,
+            100,
+        )
+        .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": old_bundle.vault_kdf_salt,
+            "vault_key_check": old_bundle.vault_key_check,
+            "updated_at": 1_000
+        }));
+    }
+
+    verify_remote_vault_params_match_local(&client, &storage, &old_bundle.vmk)
+        .await
+        .expect("matching local and remote vault params should pass");
+
+    let wrong_vmk_err =
+        verify_remote_vault_params_match_local(&client, &storage, &other_bundle.vmk)
+            .await
+            .unwrap_err();
+    assert!(matches!(wrong_vmk_err, SyncError::VaultParamsMismatch(_)));
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": other_bundle.vault_kdf_salt,
+            "vault_key_check": other_bundle.vault_key_check,
+            "updated_at": 2_000
+        }));
+    }
+    let mismatch_err = verify_remote_vault_params_match_local(&client, &storage, &old_bundle.vmk)
+        .await
+        .unwrap_err();
+    assert!(matches!(mismatch_err, SyncError::VaultParamsMismatch(_)));
+
+    let enc1 = encrypt_inline_item(
+        &old_bundle.vmk,
+        "vk_1",
+        "sync-vault-item-1",
+        "Title 1",
+        Some("Body 1"),
+    )
+    .unwrap();
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("sync-vault-item-1".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: Some("text/markdown".to_owned()),
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: enc1.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc1.encryption_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+
+    let enc_src = encrypt_inline_item(
+        &old_bundle.vmk,
+        "vk_1",
+        "source-item-id",
+        "Conflict Title",
+        Some("Conflict Body"),
+    )
+    .unwrap();
+    let mut conflict_meta = enc_src.encryption_meta.clone();
+    conflict_meta.source_item_id = Some("source-item-id".to_owned());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("sync-conflict-item-1".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: Some("text/markdown".to_owned()),
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: enc_src.content_inline.clone(),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_meta).unwrap()),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            1_000,
+        )
+        .unwrap();
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.revisions.insert(
+            "sync-vault-item-1".to_owned(),
+            vec![
+                json!({
+                    "id": "rev-norm-1",
+                    "item_id": "sync-vault-item-1",
+                    "revision": 1,
+                    "encryption_mode": "e2ee_v1",
+                    "encryption_meta": serde_json::to_value(&enc1.encryption_meta).unwrap(),
+                    "content_inline": enc1.content_inline,
+                }),
+                json!({
+                    "id": "rev-plain-2",
+                    "item_id": "sync-vault-item-1",
+                    "revision": 2,
+                    "encryption_mode": "none",
+                    "encryption_meta": null,
+                    "content_inline": "plain",
+                }),
+            ],
+        );
+        s.revisions.insert(
+            "sync-conflict-item-1".to_owned(),
+            vec![json!({
+                "id": "rev-conflict-1",
+                "item_id": "sync-conflict-item-1",
+                "revision": 1,
+                "encryption_mode": "e2ee_v1",
+                "encryption_meta": serde_json::to_value(&conflict_meta).unwrap(),
+                "content_inline": enc_src.content_inline,
+            })],
+        );
+    }
+
+    let collected =
+        collect_rekeyed_remote_revisions(&client, &storage, &old_bundle.vmk, &new_bundle.vmk)
+            .await
+            .unwrap();
+    assert_eq!(collected.len(), 2);
+    let norm = collected.iter().find(|r| r.id == "rev-norm-1").unwrap();
+    assert!(norm.content_inline.is_none());
+    let norm_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_str(&norm.encryption_meta_json).unwrap();
+    assert!(unwrap_dek(&new_bundle.vmk, &norm_meta.wrapped_dek, "sync-vault-item-1").is_ok());
+
+    let conf = collected.iter().find(|r| r.id == "rev-conflict-1").unwrap();
+    assert!(conf.content_inline.is_some());
+    let conf_meta: typica_crypto::EncryptionMeta =
+        serde_json::from_str(&conf.encryption_meta_json).unwrap();
+    assert!(conf_meta.source_item_id.is_none());
+    let dec_conf = decrypt_inline_item(
+        &new_bundle.vmk,
+        "sync-conflict-item-1",
+        conf.content_inline.as_deref(),
+        &conf_meta,
+    )
+    .unwrap();
+    assert_eq!(dec_conf.title, "Conflict Title");
+    assert_eq!(dec_conf.content_inline.as_deref(), Some("Conflict Body"));
+
+    {
+        let mut s = server.state.lock().unwrap();
+        let bad_enc = encrypt_inline_item(
+            &other_bundle.vmk,
+            "vk_1",
+            "sync-vault-item-1",
+            "Bad",
+            Some("BadBody"),
+        )
+        .unwrap();
+        s.revisions
+            .get_mut("sync-vault-item-1")
+            .unwrap()
+            .push(json!({
+                "id": "rev-corrupt-remote",
+                "item_id": "sync-vault-item-1",
+                "revision": 3,
+                "encryption_mode": "e2ee_v1",
+                "encryption_meta": serde_json::to_value(&bad_enc.encryption_meta).unwrap(),
+                "content_inline": bad_enc.content_inline,
+            }));
+    }
+
+    let err = collect_rekeyed_remote_revisions(&client, &storage, &old_bundle.vmk, &new_bundle.vmk)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SyncError::VaultConflict(_)));
+    assert!(err.to_string().contains("rev-corrupt-remote"));
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn rotate_vault_with_remote_sync_handles_pre_sync_rekeyed_revisions_and_incomplete_push() {
+    let server = MockServer::start("test-token").await;
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(Storage::open(dir.path().join("sync-rotate.db")).unwrap());
+    let engine = SyncEngine::new(
+        client.clone(),
+        Arc::clone(&storage),
+        SyncEngineConfig::default(),
+    )
+    .unwrap();
+
+    let bundle1 = setup_vault_credentials("PassOne!123", KdfParams::interactive()).unwrap();
+    storage
+        .set_sync_state(SYNC_STATE_VAULT_SALT, &bundle1.vault_kdf_salt, 100)
+        .unwrap();
+    storage
+        .set_sync_state(SYNC_STATE_VAULT_CHECK, &bundle1.vault_key_check, 100)
+        .unwrap();
+    storage
+        .set_sync_state(
+            SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+            &bundle1.wrapped_vmk_by_recovery,
+            100,
+        )
+        .unwrap();
+
+    let remote_enc = encrypt_inline_item(
+        &bundle1.vmk,
+        "vk_1",
+        "remote-e2ee-1",
+        "Remote Secret",
+        Some("Remote Secret Body"),
+    )
+    .unwrap();
+    {
+        let mut s = server.state.lock().unwrap();
+        s.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": bundle1.vault_kdf_salt,
+            "vault_key_check": bundle1.vault_key_check,
+            "updated_at": 100
+        }));
+        let detail = ItemDetail {
+            item: Item {
+                id: "remote-e2ee-1".to_owned(),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: "text/markdown".to_owned(),
+                title: ENCRYPTED_TITLE_PLACEHOLDER.to_owned(),
+                content_inline: remote_enc.content_inline.clone(),
+                blob_sha256: None,
+                blob_url: None,
+                byte_size: 20,
+                metadata: json!({}),
+                extracted_text: None,
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&remote_enc.encryption_meta).unwrap()),
+                ai_index_status: AiIndexStatus::Disabled,
+                revision: 1,
+                pinned: false,
+                created_at: 100,
+                updated_at: 100,
+                deleted_at: None,
+            },
+            tags: Vec::new(),
+            backlinks: Vec::new(),
+            outgoing_links: Vec::new(),
+        };
+        let seq = s.next_seq();
+        s.items.insert("remote-e2ee-1".to_owned(), detail);
+        s.sync_log.push(SyncLogEntry {
+            seq,
+            entity_type: SyncEntityType::Item,
+            entity_id: "remote-e2ee-1".to_owned(),
+            op: SyncOp::Upsert,
+            payload: None,
+            created_at: 100,
+        });
+        s.revisions.insert(
+            "remote-e2ee-1".to_owned(),
+            vec![json!({
+                "id": "rev-remote-1",
+                "item_id": "remote-e2ee-1",
+                "revision": 1,
+                "encryption_mode": "e2ee_v1",
+                "encryption_meta": serde_json::to_value(&remote_enc.encryption_meta).unwrap(),
+                "content_inline": remote_enc.content_inline,
+            })],
+        );
+    }
+
+    let report = rotate_vault_with_remote_sync(
+        &engine,
+        &bundle1.vmk,
+        "PassTwo!456",
+        KdfParams::interactive(),
+        "sync-test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.rekeyed_items, 1);
+    assert_eq!(report.rekeyed_revisions_count, 1);
+    assert!(report.synced_remote);
+    assert_eq!(report.pushed_acked, 1);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+
+    {
+        let s = server.state.lock().unwrap();
+        let setup_req = s.last_vault_setup_body.as_ref().unwrap();
+        assert_eq!(setup_req["overwrite"], true);
+        assert_eq!(setup_req["rekeyed_revisions"].as_array().unwrap().len(), 1);
+        let rev_meta: typica_crypto::EncryptionMeta =
+            serde_json::from_value(s.revisions["remote-e2ee-1"][0]["encryption_meta"].clone())
+                .unwrap();
+        assert!(unwrap_dek(&report.new_vmk, &rev_meta.wrapped_dek, "remote-e2ee-1").is_ok());
+        let item_meta: typica_crypto::EncryptionMeta = serde_json::from_value(
+            s.items["remote-e2ee-1"]
+                .item
+                .encryption_meta
+                .clone()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(unwrap_dek(&report.new_vmk, &item_meta.wrapped_dek, "remote-e2ee-1").is_ok());
+    }
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_push_failures
+            .push_back(MockHttpResponse::json(503, &json!({ "error": "busy" })));
+    }
+    let incomplete = rotate_vault_with_remote_sync(
+        &engine,
+        &report.new_vmk,
+        "PassThree!789",
+        KdfParams::interactive(),
+        "sync-test",
+    )
+    .await
+    .unwrap_err();
+    match incomplete {
+        SyncError::IncompleteVaultRotation(info) => {
+            assert_eq!(info.rekeyed_items, 1);
+            assert_eq!(info.rekeyed_revisions_count, 2);
+            assert_eq!(info.retried_count, 1);
+            assert_eq!(info.pending_outbox, 1);
+            assert_eq!(storage.count_outbox_pending().unwrap(), 1);
+            engine.set_vault_master_key(Some(info.new_vmk.clone()));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let push = engine.push_now().await.unwrap();
+            assert_eq!(push.applied_count, 1);
+            assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+        }
+        other => panic!("expected IncompleteVaultRotation, got {other:?}"),
+    }
 
     server.shutdown();
 }

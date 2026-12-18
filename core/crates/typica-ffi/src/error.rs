@@ -74,7 +74,11 @@ impl From<typica_sync::SyncError> for FfiError {
             } => Self::Auth { message },
             typica_sync::SyncError::HttpStatus { status: 404, .. } => Self::NotFound { message },
             typica_sync::SyncError::ConfigConflict { .. }
-            | typica_sync::SyncError::HttpStatus { status: 409, .. } => Self::Conflict { message },
+            | typica_sync::SyncError::HttpStatus { status: 409, .. }
+            | typica_sync::SyncError::VaultParamsMismatch(_)
+            | typica_sync::SyncError::VaultConflict(_)
+            | typica_sync::SyncError::IncompleteVaultRotation(_) => Self::Conflict { message },
+            typica_sync::SyncError::Crypto(crypto_err) => crypto_err.into(),
             typica_sync::SyncError::HttpStatus {
                 status: 400 | 413 | 416 | 422,
                 ..
