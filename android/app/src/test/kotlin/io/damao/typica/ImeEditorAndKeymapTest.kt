@@ -22,7 +22,9 @@ import uniffi.typica_ffi.FfiImeSignal
 import uniffi.typica_ffi.FfiKeymapMode
 import uniffi.typica_ffi.FfiVimMode
 import uniffi.typica_ffi.FfiVimMotion
+import uniffi.typica_ffi.listSensitiveRemoteKeymapCommands
 import uniffi.typica_ffi.resolveTheme
+import uniffi.typica_ffi.validateRemoteKeymapOverridesJson
 
 class ImeEditorAndKeymapTest {
 
@@ -606,5 +608,63 @@ class ImeEditorAndKeymapTest {
         assertEquals(0, buffer.cursor)
 
         bridge.close()
+    }
+
+    @Test
+    fun remoteKeymapOverridesRejectsUnapprovedSensitiveCommandsAndPreservesPriorOverrides() {
+        val safeOverrides =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+p\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Prior\",\"url\":\"https://prior.example\"}}]}"
+        val sensitiveOverrides =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"},{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}]}"
+
+        assertEquals(emptyList<String>(), listSensitiveRemoteKeymapCommands(safeOverrides))
+        assertEquals(
+            listOf("item.delete", "app.lock_vault"),
+            listSensitiveRemoteKeymapCommands(sensitiveOverrides),
+        )
+        validateRemoteKeymapOverridesJson(safeOverrides, locallyApproved = false)
+        assertTrue(
+            runCatching {
+                validateRemoteKeymapOverridesJson(sensitiveOverrides, locallyApproved = false)
+            }.isFailure
+        )
+        validateRemoteKeymapOverridesJson(sensitiveOverrides, locallyApproved = true)
+
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.DEFAULT)
+        try {
+            bridge.setRemoteOverridesJson(safeOverrides, locallyApproved = false)
+            assertEquals(safeOverrides, bridge.overridesJson)
+            assertFalse(bridge.overridesAreLocallyApproved)
+
+            val priorHit = bridge.processKey(HardwareKeyInput("p", ctrl = true, alt = true), hasActiveComposition = false)
+            assertTrue(priorHit.consumed)
+            assertEquals(listOf("editor.insert_link"), priorHit.commands)
+            val priorBuf = KeymapInvocationDispatcher.dispatch(TextBufferState("", 0), priorHit)
+            assertEquals("[Prior](https://prior.example)", priorBuf.text)
+
+            assertTrue(
+                runCatching {
+                    bridge.setRemoteOverridesJson(sensitiveOverrides, locallyApproved = false)
+                }.isFailure
+            )
+            assertEquals(safeOverrides, bridge.overridesJson)
+            assertFalse(bridge.overridesAreLocallyApproved)
+
+            val priorStillActive = bridge.processKey(HardwareKeyInput("p", ctrl = true, alt = true), hasActiveComposition = false)
+            assertTrue(priorStillActive.consumed)
+            assertEquals(listOf("editor.insert_link"), priorStillActive.commands)
+            val blockedDelete = bridge.processKey(HardwareKeyInput("d", ctrl = true, alt = true), hasActiveComposition = false)
+            assertFalse(blockedDelete.commands.contains("item.delete"))
+
+            bridge.setRemoteOverridesJson(sensitiveOverrides, locallyApproved = true)
+            assertEquals(sensitiveOverrides, bridge.overridesJson)
+            assertTrue(bridge.overridesAreLocallyApproved)
+
+            val approvedDelete = bridge.processKey(HardwareKeyInput("d", ctrl = true, alt = true), hasActiveComposition = false)
+            assertTrue(approvedDelete.consumed)
+            assertEquals(listOf("item.delete"), approvedDelete.commands)
+        } finally {
+            bridge.close()
+        }
     }
 }

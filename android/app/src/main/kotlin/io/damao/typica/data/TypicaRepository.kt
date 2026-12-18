@@ -35,15 +35,32 @@ import uniffi.typica_ffi.FfiWatchReport
 import uniffi.typica_ffi.TypicaWorkspace
 import uniffi.typica_ffi.builtinThemePresets
 import uniffi.typica_ffi.listKeymapCommands
+import uniffi.typica_ffi.listSensitiveRemoteKeymapCommands as ffiListSensitiveRemoteKeymapCommands
 import uniffi.typica_ffi.resolveCustomThemeJson
 import uniffi.typica_ffi.resolveTheme
 import uniffi.typica_ffi.validateKeymapOverridesJson as ffiValidateKeymapOverridesJson
+import uniffi.typica_ffi.validateRemoteKeymapOverridesJson as ffiValidateRemoteKeymapOverridesJson
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 data class ColdStartLoadResult(
     val snapshot: FfiColdStartSnapshot,
     val elapsedMs: Double,
+)
+
+data class KeymapApprovalRecord(
+    val revision: ULong,
+    val payloadDigest: String,
+)
+
+data class PersistedKeymapApprovalState(
+    val approved: KeymapApprovalRecord? = null,
+    val rejected: KeymapApprovalRecord? = null,
+    val approvedOverridesJson: String? = null,
+    val activeOverridesLocallyApproved: Boolean = false,
+    val pendingLocalSavePayloadDigest: String? = null,
 )
 
 data class BlobThumbnailLoadResult(
@@ -87,6 +104,9 @@ class TypicaRepository(
     private val configEndpointGeneration = AtomicLong(0L)
     private val staleConfigMutationEpoch = AtomicLong(0L)
     private val endpointConfigCacheFile: File? = resolveEndpointConfigCacheFile(workspaceIdentifier)
+    private val keymapApprovalStateFile: File? = resolveKeymapApprovalStateFile(workspaceIdentifier)
+    private val keymapApprovalStateLock = Any()
+    private var inMemoryKeymapApprovalState: PersistedKeymapApprovalState = PersistedKeymapApprovalState()
 
     init {
         synchronized(configCacheLock) {
@@ -107,6 +127,36 @@ class TypicaRepository(
         val DEFAULT_BLOB_CACHE_BYTES: ULong = 128UL * 1024UL * 1024UL
 
         fun customThemeConfigKey(id: String): String = "theme.custom.$id"
+
+        fun canonicalKeymapPayloadDigest(rawJson: String): String {
+            val trimmed = rawJson.trim()
+            val canonicalBytes = runCatching {
+                val parsed = TypicaJsonCodec.parse(trimmed)
+                val canonical = canonicalizeJsonValue(parsed)
+                TypicaJsonCodec.encode(canonical, pretty = false).toByteArray(Charsets.UTF_8)
+            }.getOrElse {
+                trimmed.toByteArray(Charsets.UTF_8)
+            }
+            val digest = MessageDigest.getInstance("SHA-256").digest(canonicalBytes)
+            return digest.joinToString(separator = "") { byte ->
+                String.format(Locale.US, "%02x", byte.toInt() and 0xff)
+            }
+        }
+
+        private fun canonicalizeJsonValue(value: JsonValue): JsonValue {
+            return when (value) {
+                is JsonValue.Object -> {
+                    val sorted = linkedMapOf<String, JsonValue>()
+                    for (key in value.entries.keys.sorted()) {
+                        val child = value.entries[key] ?: continue
+                        sorted[key] = canonicalizeJsonValue(child)
+                    }
+                    JsonValue.Object(sorted)
+                }
+                is JsonValue.Array -> JsonValue.Array(value.elements.map { canonicalizeJsonValue(it) })
+                else -> value
+            }
+        }
 
         fun normalizeEndpointCacheKey(raw: String): String? {
             val uri = EndpointValidator.normalizedEndpointUrl(raw) ?: return null
@@ -1285,6 +1335,49 @@ class TypicaRepository(
         ffiValidateKeymapOverridesJson(json)
     }
 
+    fun validateRemoteKeymapOverridesJson(json: String, locallyApproved: Boolean) {
+        ffiValidateRemoteKeymapOverridesJson(json, locallyApproved)
+    }
+
+    fun listSensitiveRemoteKeymapCommands(json: String): List<String> {
+        return ffiListSensitiveRemoteKeymapCommands(json)
+    }
+
+    fun loadKeymapApprovalState(): PersistedKeymapApprovalState {
+        synchronized(keymapApprovalStateLock) {
+            val file = keymapApprovalStateFile ?: return inMemoryKeymapApprovalState
+            if (!file.isFile) {
+                return inMemoryKeymapApprovalState
+            }
+            val parsed = runCatching {
+                TypicaJsonCodec.parse(file.readText(Charsets.UTF_8)) as? JsonValue.Object
+            }.getOrNull() ?: return PersistedKeymapApprovalState()
+            val loaded = decodeKeymapApprovalState(parsed)
+            inMemoryKeymapApprovalState = loaded
+            return loaded
+        }
+    }
+
+    fun saveKeymapApprovalState(state: PersistedKeymapApprovalState) {
+        synchronized(keymapApprovalStateLock) {
+            inMemoryKeymapApprovalState = state
+            val file = keymapApprovalStateFile ?: return
+            val payload = encodeKeymapApprovalState(state)
+            runCatching {
+                val parent = file.parentFile
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs()
+                }
+                val tmp = File(parent, "${file.name}.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(payload, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
     fun encodeKeymapModeJson(mode: FfiKeymapMode): String {
         return when (mode) {
             FfiKeymapMode.DEFAULT -> "\"default\""
@@ -1666,13 +1759,64 @@ class TypicaRepository(
     }
 
     private fun resolveEndpointConfigCacheFile(workspaceId: String): File? {
+        return resolveWorkspaceSidecarFile(workspaceId, "endpoint-config-cache.json")
+    }
+
+    private fun resolveKeymapApprovalStateFile(workspaceId: String): File? {
+        return resolveWorkspaceSidecarFile(workspaceId, "keymap-approval.json")
+    }
+
+    private fun resolveWorkspaceSidecarFile(workspaceId: String, suffix: String): File? {
         val trimmed = workspaceId.trim()
         if (trimmed.isEmpty() || trimmed == "in-memory" || trimmed.startsWith("in-memory:")) {
             return null
         }
         val dbFile = runCatching { File(trimmed).canonicalFile }.getOrElse { File(trimmed).absoluteFile }
         val parent = dbFile.parentFile ?: return null
-        return File(parent, "${dbFile.name}.endpoint-config-cache.json")
+        return File(parent, "${dbFile.name}.$suffix")
+    }
+
+    private fun encodeKeymapApprovalRecord(record: KeymapApprovalRecord?): JsonValue {
+        if (record == null) {
+            return JsonValue.Null
+        }
+        return JsonValue.Object(
+            linkedMapOf(
+                "revision" to JsonValue.Num(record.revision.toString()),
+                "payload_digest" to JsonValue.Str(record.payloadDigest),
+            )
+        )
+    }
+
+    private fun decodeKeymapApprovalRecord(raw: JsonValue?): KeymapApprovalRecord? {
+        val obj = raw as? JsonValue.Object ?: return null
+        val revision = (obj.entries["revision"] as? JsonValue.Num)?.raw?.toULongOrNull() ?: return null
+        val digest = TypicaJsonCodec.asString(obj.entries["payload_digest"])?.takeIf { it.isNotEmpty() } ?: return null
+        return KeymapApprovalRecord(revision = revision, payloadDigest = digest)
+    }
+
+    private fun encodeKeymapApprovalState(state: PersistedKeymapApprovalState): String {
+        val root = linkedMapOf<String, JsonValue>(
+            "version" to JsonValue.Num("1"),
+            "approved" to encodeKeymapApprovalRecord(state.approved),
+            "rejected" to encodeKeymapApprovalRecord(state.rejected),
+            "approved_overrides_json" to (state.approvedOverridesJson?.let { JsonValue.Str(it) } ?: JsonValue.Null),
+            "active_overrides_locally_approved" to JsonValue.Bool(state.activeOverridesLocallyApproved),
+            "pending_local_save_payload_digest" to (
+                state.pendingLocalSavePayloadDigest?.let { JsonValue.Str(it) } ?: JsonValue.Null
+            ),
+        )
+        return TypicaJsonCodec.encode(JsonValue.Object(root), pretty = false)
+    }
+
+    private fun decodeKeymapApprovalState(obj: JsonValue.Object): PersistedKeymapApprovalState {
+        return PersistedKeymapApprovalState(
+            approved = decodeKeymapApprovalRecord(obj.entries["approved"]),
+            rejected = decodeKeymapApprovalRecord(obj.entries["rejected"]),
+            approvedOverridesJson = TypicaJsonCodec.asString(obj.entries["approved_overrides_json"]),
+            activeOverridesLocallyApproved = TypicaJsonCodec.asBoolean(obj.entries["active_overrides_locally_approved"]) ?: false,
+            pendingLocalSavePayloadDigest = TypicaJsonCodec.asString(obj.entries["pending_local_save_payload_digest"]),
+        )
     }
 
     private fun loadPersistedEndpointConfigCachesLocked() {

@@ -54,6 +54,7 @@ fun TypicaViewerRouter(
                 onExecuteCommand = onExecuteCommand,
                 modifier = modifier,
                 keymapOverridesJson = state.keymapOverridesJson,
+                keymapOverridesLocallyApproved = state.isActiveKeymapOverridesLocallyApproved,
             )
         }
         FfiItemKind.JSON -> {
