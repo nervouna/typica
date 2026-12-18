@@ -79,6 +79,7 @@ fun ImageViewerPane(
     sourceText: String,
     cachedBlobBytes: ByteArray?,
     onSourceChange: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
     thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
     remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
@@ -266,27 +267,36 @@ fun ImageViewerPane(
         OutlinedTextField(
             value = caption,
             onValueChange = {
-                caption = it
-                syncSidecar()
+                if (!readOnly) {
+                    caption = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Caption") },
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = altText,
             onValueChange = {
-                altText = it
-                syncSidecar()
+                if (!readOnly) {
+                    altText = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Alt Text") },
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = ocrText,
             onValueChange = {
-                ocrText = it
-                syncSidecar()
+                if (!readOnly) {
+                    ocrText = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Extracted OCR Text") },
             modifier = Modifier.fillMaxWidth(),
         )
@@ -299,6 +309,7 @@ fun MediaViewerPane(
     sourceText: String,
     cachedBlobBytes: ByteArray?,
     onSourceChange: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
     thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
     remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
@@ -609,18 +620,24 @@ fun MediaViewerPane(
         OutlinedTextField(
             value = transcript,
             onValueChange = {
-                transcript = it
-                syncSidecar()
+                if (!readOnly) {
+                    transcript = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Timestamped Transcript") },
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = notes,
             onValueChange = {
-                notes = it
-                syncSidecar()
+                if (!readOnly) {
+                    notes = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Notes") },
             modifier = Modifier.fillMaxWidth(),
         )
@@ -633,6 +650,7 @@ fun FileViewerPane(
     sourceText: String,
     cachedBlobBytes: ByteArray?,
     onSourceChange: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
     remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
 ) {
@@ -673,9 +691,12 @@ fun FileViewerPane(
         OutlinedTextField(
             value = filename,
             onValueChange = {
-                filename = it
-                syncSidecar()
+                if (!readOnly) {
+                    filename = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Filename") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
@@ -777,9 +798,12 @@ fun FileViewerPane(
         OutlinedTextField(
             value = notes,
             onValueChange = {
-                notes = it
-                syncSidecar()
+                if (!readOnly) {
+                    notes = it
+                    syncSidecar()
+                }
             },
+            readOnly = readOnly,
             label = { Text("Notes") },
             modifier = Modifier.fillMaxWidth(),
         )

@@ -27,14 +27,22 @@ fun TypicaViewerRouter(
     val detail = state.selectedItemDetail ?: return
     val item = detail.item
     val draft = state.editorDraft
+    val isReadOnly = item.deletedAt != null || draft.isReadOnly
     val replaceContent: (String) -> Unit = { updated ->
-        onContentChange(updated, updated.length, updated.length, null, null)
+        if (!isReadOnly) {
+            onContentChange(updated, updated.length, updated.length, null, null)
+        }
+    }
+    val guardedUpdateTags: (List<String>) -> Unit = { tags ->
+        if (!isReadOnly) {
+            onUpdateTags(tags)
+        }
     }
 
     when (item.kind) {
         FfiItemKind.MARKDOWN, FfiItemKind.PLAINTEXT -> {
             TypicaMarkdownImeEditor(
-                draft = draft,
+                draft = if (isReadOnly && !draft.isReadOnly) draft.copy(isReadOnly = true) else draft,
                 isMarkdown = item.kind == FfiItemKind.MARKDOWN,
                 keymapMode = state.keymapMode,
                 theme = state.activeTheme,
@@ -45,6 +53,7 @@ fun TypicaViewerRouter(
                 onFocusChanged = onFocusChanged,
                 onExecuteCommand = onExecuteCommand,
                 modifier = modifier,
+                keymapOverridesJson = state.keymapOverridesJson,
             )
         }
         FfiItemKind.JSON -> {
@@ -52,6 +61,7 @@ fun TypicaViewerRouter(
                 itemId = item.id,
                 sourceText = draft.content,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
             )
         }
@@ -60,6 +70,7 @@ fun TypicaViewerRouter(
                 itemId = item.id,
                 sourceText = draft.content,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
             )
         }
@@ -69,6 +80,7 @@ fun TypicaViewerRouter(
                 mimeType = item.mimeType,
                 sourceText = draft.content,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
             )
         }
@@ -77,6 +89,7 @@ fun TypicaViewerRouter(
                 itemId = item.id,
                 sourceText = draft.content,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
             )
         }
@@ -86,8 +99,9 @@ fun TypicaViewerRouter(
                 sourceText = draft.content,
                 itemTags = detail.tags.map { it.name },
                 onSourceChange = replaceContent,
-                onUpdateTags = onUpdateTags,
+                onUpdateTags = guardedUpdateTags,
                 onOpenLinkedItem = onOpenLinkedItem,
+                readOnly = isReadOnly,
                 modifier = modifier,
             )
         }
@@ -98,6 +112,7 @@ fun TypicaViewerRouter(
                 sourceText = draft.content,
                 cachedBlobBytes = bytes,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
                 thumbnailLoader = thumbnailLoader,
                 remoteBlobFetcher = remoteBlobFetcher,
@@ -110,6 +125,7 @@ fun TypicaViewerRouter(
                 sourceText = draft.content,
                 cachedBlobBytes = bytes,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
                 thumbnailLoader = thumbnailLoader,
                 remoteBlobFetcher = remoteBlobFetcher,
@@ -122,6 +138,7 @@ fun TypicaViewerRouter(
                 sourceText = draft.content,
                 cachedBlobBytes = bytes,
                 onSourceChange = replaceContent,
+                readOnly = isReadOnly,
                 modifier = modifier,
                 remoteBlobFetcher = remoteBlobFetcher,
             )

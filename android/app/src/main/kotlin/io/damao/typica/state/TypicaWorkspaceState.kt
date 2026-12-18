@@ -12,6 +12,7 @@ import io.damao.typica.data.TypicaRepository
 import io.damao.typica.data.WorkspaceSearchResult
 import io.damao.typica.data.defaultAiGlobalPolicy
 import io.damao.typica.data.unwrapFfiErrorMessage
+import io.damao.typica.editor.AndroidKeymapBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +39,8 @@ import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiFolder
+import uniffi.typica_ffi.FfiFolderAiPolicy
+import uniffi.typica_ffi.FfiFolderPatch
 import uniffi.typica_ffi.FfiGraphSnapshot
 import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemDetail
@@ -78,18 +81,22 @@ data class EditorDraftState(
     val scrollOffsetPx: Int = 0,
     val isFocused: Boolean = false,
     val isLocked: Boolean = false,
+    val isReadOnly: Boolean = false,
 ) {
     val isDirty: Boolean
-        get() = itemId != null && !isLocked && (title != cleanTitle || content != cleanContent)
+        get() = itemId != null && !isLocked && !isReadOnly && (title != cleanTitle || content != cleanContent)
 }
 
 data class WorkspaceUiState(
     val folders: List<FfiFolder> = emptyList(),
     val tags: List<FfiTag> = emptyList(),
     val items: List<FfiItem> = emptyList(),
+    val deletedFolders: List<FfiFolder> = emptyList(),
+    val deletedTags: List<FfiTag> = emptyList(),
     val selectedFolderId: String? = null,
     val selectedTagName: String? = null,
     val pinnedOnly: Boolean = false,
+    val trashOnly: Boolean = false,
     val selectedKindFilter: FfiItemKind? = null,
     val selectedItemId: String? = null,
     val selectedItemDetail: FfiItemDetail? = null,
@@ -151,6 +158,15 @@ data class WorkspaceUiState(
     val themePresets: List<FfiResolvedTheme> = emptyList(),
     val customThemes: List<FfiResolvedTheme> = emptyList(),
     val keymapMode: FfiKeymapMode = FfiKeymapMode.DEFAULT,
+    val keymapModeEntry: FfiConfigEntry? = null,
+    val keymapOverridesJson: String? = null,
+    val keymapOverridesEntry: FfiConfigEntry? = null,
+    val keymapConfigIsCachedFallback: Boolean = false,
+    val isLoadingKeymapConfig: Boolean = false,
+    val isSavingKeymapConfig: Boolean = false,
+    val keymapConfigStatusMessage: String? = null,
+    val keymapConfigError: String? = null,
+    val keymapConfigConflict: String? = null,
     val commands: List<FfiCommandDescriptor> = emptyList(),
     val isSidebarVisible: Boolean = true,
     val isInspectorVisible: Boolean = false,
@@ -211,6 +227,8 @@ class TypicaWorkspaceState(
     private val activeAiGlobalPolicyWriteJob = AtomicReference<Job?>(null)
     private val activeConfigReadJob = AtomicReference<Job?>(null)
     private val activeConfigWriteJob = AtomicReference<Job?>(null)
+    private val activeKeymapReadJob = AtomicReference<Job?>(null)
+    private val activeKeymapWriteJob = AtomicReference<Job?>(null)
     private val activeRevisionsJob = AtomicReference<Job?>(null)
     private val searchGeneration = AtomicLong(0L)
     private val graphGeneration = AtomicLong(0L)
@@ -224,11 +242,16 @@ class TypicaWorkspaceState(
     private val configReadGeneration = AtomicLong(0L)
     private val configWriteGeneration = AtomicLong(0L)
     private val configWriteStateVersion = AtomicLong(0L)
+    private val keymapReadGeneration = AtomicLong(0L)
+    private val keymapWriteGeneration = AtomicLong(0L)
+    private val keymapWriteStateVersion = AtomicLong(0L)
     private val syncEndpointEpoch = AtomicLong(0L)
     private val appLockEpoch = AtomicLong(0L)
     private val watchCycleMutex = Mutex()
     private val syncExecutionLock = Any()
     private val editorDraftLock = Any()
+    private val keymapBridgesLock = Any()
+    private val boundKeymapBridges = linkedSetOf<AndroidKeymapBridge>()
     private val detailSyncCounter = AtomicLong(0L)
     private var configuredSyncEndpointKey: String? = null
     private var lastConfiguredSyncEndpointKey: String? = null
@@ -297,9 +320,12 @@ class TypicaWorkspaceState(
                         folders = emptyList(),
                         tags = emptyList(),
                         items = emptyList(),
+                        deletedFolders = emptyList(),
+                        deletedTags = emptyList(),
                         selectedFolderId = null,
                         selectedTagName = null,
                         pinnedOnly = false,
+                        trashOnly = false,
                         selectedKindFilter = null,
                         selectedItemId = null,
                         selectedItemDetail = null,
@@ -354,6 +380,15 @@ class TypicaWorkspaceState(
                         themePresets = presets,
                         customThemes = customThemes,
                         keymapMode = snap.keymapMode,
+                        keymapModeEntry = null,
+                        keymapOverridesJson = null,
+                        keymapOverridesEntry = null,
+                        keymapConfigIsCachedFallback = false,
+                        isLoadingKeymapConfig = false,
+                        isSavingKeymapConfig = false,
+                        keymapConfigStatusMessage = null,
+                        keymapConfigError = null,
+                        keymapConfigConflict = null,
                         commands = commands,
                         isCommandPaletteVisible = false,
                         isThemeStudioVisible = false,
@@ -372,6 +407,7 @@ class TypicaWorkspaceState(
                         lastError = null,
                     )
                 }
+                notifyKeymapBridges(FfiKeymapMode.DEFAULT, null)
                 return
             }
 
@@ -380,6 +416,10 @@ class TypicaWorkspaceState(
             val initialDraft = draftFromDetail(lastDetail)
             val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
             val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+            val resolvedKeymapMode = repository.resolveConfiguredKeymapMode(snap.keymapMode)
+            val resolvedKeymapOverrides = repository.resolveConfiguredKeymapOverridesJson()
+            val keymapModeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+            val keymapOverridesEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
             val outboxPending = runCatching { repository.outboxPendingCount() }.getOrDefault(snap.outboxPending)
             _uiState.update { current ->
                 val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
@@ -396,6 +436,8 @@ class TypicaWorkspaceState(
                     folders = snap.folders,
                     tags = snap.tags,
                     items = snap.recentItems,
+                    deletedFolders = emptyList(),
+                    deletedTags = emptyList(),
                     selectedItemId = snap.lastOpenItemId,
                     selectedItemDetail = lastDetail,
                     selectedRevisions = emptyList(),
@@ -409,7 +451,11 @@ class TypicaWorkspaceState(
                     activeTheme = resolvedActiveTheme,
                     themePresets = presets,
                     customThemes = customThemes,
-                    keymapMode = snap.keymapMode,
+                    keymapMode = resolvedKeymapMode,
+                    keymapModeEntry = keymapModeEntry,
+                    keymapOverridesJson = resolvedKeymapOverrides,
+                    keymapOverridesEntry = keymapOverridesEntry,
+                    keymapConfigIsCachedFallback = false,
                     commands = commands,
                     isSidebarVisible = nextSidebarVisible,
                     coldStartLatencyMs = loaded.elapsedMs,
@@ -425,6 +471,7 @@ class TypicaWorkspaceState(
                     lastError = null,
                 )
             }
+            notifyKeymapBridges(resolvedKeymapMode, resolvedKeymapOverrides)
             if (lastDetail != null) {
                 launchRevisionsLoad(lastDetail.item.id)
             } else {
@@ -486,6 +533,7 @@ class TypicaWorkspaceState(
             folderId = folderId,
             tagName = null,
             pinnedOnly = false,
+            trashOnly = false,
             kind = _uiState.value.selectedKindFilter,
             navigateToListOnCompact = true,
         )
@@ -499,6 +547,7 @@ class TypicaWorkspaceState(
             folderId = null,
             tagName = tagName,
             pinnedOnly = false,
+            trashOnly = false,
             kind = _uiState.value.selectedKindFilter,
             navigateToListOnCompact = true,
         )
@@ -512,6 +561,36 @@ class TypicaWorkspaceState(
             folderId = null,
             tagName = null,
             pinnedOnly = true,
+            trashOnly = false,
+            kind = _uiState.value.selectedKindFilter,
+            navigateToListOnCompact = true,
+        )
+    }
+
+    fun selectTrash() {
+        if (_uiState.value.isAppLocked) {
+            return
+        }
+        activeSearchJob.getAndSet(null)?.cancel()
+        searchGeneration.incrementAndGet()
+        _uiState.update {
+            it.copy(
+                searchQuery = "",
+                searchHits = emptyList(),
+                remoteSearchHits = emptyMap(),
+                searchModeUsed = null,
+                searchDegraded = false,
+                searchFellBackToLocal = false,
+                searchTotal = 0uL,
+                isSearchingRemote = false,
+                searchStatusMessage = null,
+            )
+        }
+        applyScopeFilter(
+            folderId = null,
+            tagName = null,
+            pinnedOnly = false,
+            trashOnly = true,
             kind = _uiState.value.selectedKindFilter,
             navigateToListOnCompact = true,
         )
@@ -526,6 +605,7 @@ class TypicaWorkspaceState(
             folderId = current.selectedFolderId,
             tagName = current.selectedTagName,
             pinnedOnly = current.pinnedOnly,
+            trashOnly = current.trashOnly,
             kind = kind,
             navigateToListOnCompact = false,
         )
@@ -855,8 +935,261 @@ class TypicaWorkspaceState(
                 }
                 created
             } catch (err: Throwable) {
-                _uiState.update { it.copy(lastError = err.message ?: "Failed to create folder") }
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
                 null
+            }
+        }
+    }
+
+    fun updateFolder(id: String, patch: FfiFolderPatch): FfiFolder? {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return null
+            }
+            if (rejectIfVaultRotating()) {
+                return null
+            }
+            return try {
+                val updated = repository.updateFolder(id, patch)
+                val folders = repository.listFolders()
+                val current = _uiState.value
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val deletedFolders = if (current.trashOnly) {
+                    repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val refreshedDetail = current.selectedItemId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+                val outbox = repository.outboxPendingCount()
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    state.copy(
+                        folders = folders,
+                        deletedFolders = deletedFolders,
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemDetail = refreshedDetail ?: state.selectedItemDetail,
+                        aiExcludedByVault = if (refreshedDetail != null) isDetailVaultExcluded(refreshedDetail) else state.aiExcludedByVault,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                updated
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                null
+            }
+        }
+    }
+
+    fun deleteFolder(id: String, permanent: Boolean = false): Boolean {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            return try {
+                repository.deleteFolder(id, permanent)
+                val folders = repository.listFolders()
+                val current = _uiState.value
+                val nextFolderId = if (current.selectedFolderId == id) null else current.selectedFolderId
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = nextFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val deletedFolders = if (current.trashOnly) {
+                    repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val refreshedDetail = current.selectedItemId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+                val outbox = repository.outboxPendingCount()
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    state.copy(
+                        folders = folders,
+                        deletedFolders = deletedFolders,
+                        selectedFolderId = nextFolderId,
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemDetail = refreshedDetail,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                true
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                false
+            }
+        }
+    }
+
+    fun descendantFolderIds(folderId: String): Set<String> {
+        val folders = _uiState.value.folders
+        val visited = linkedSetOf(folderId)
+        val queue = ArrayDeque<String>()
+        queue.addLast(folderId)
+        while (queue.isNotEmpty()) {
+            val currentId = queue.removeFirst()
+            for (folder in folders) {
+                if (folder.parentId == currentId && visited.add(folder.id)) {
+                    queue.addLast(folder.id)
+                }
+            }
+        }
+        return visited
+    }
+
+    fun validParentFolders(forFolderId: String): List<FfiFolder> {
+        val excluded = descendantFolderIds(forFolderId)
+        return _uiState.value.folders.filterNot { it.id in excluded }
+    }
+
+    fun createTag(name: String, color: String? = null): FfiTag? {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return null
+            }
+            if (rejectIfVaultRotating()) {
+                return null
+            }
+            val trimmed = name.trim()
+            if (trimmed.isEmpty()) {
+                return null
+            }
+            val trimmedColor = color?.trim()?.takeIf { it.isNotEmpty() }
+            return try {
+                val created = repository.createTag(trimmed, trimmedColor)
+                val refreshedTags = repository.listTags()
+                val outbox = repository.outboxPendingCount()
+                _uiState.update {
+                    it.copy(
+                        tags = refreshedTags,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                created
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                null
+            }
+        }
+    }
+
+    fun deleteTag(id: String, permanent: Boolean = false): Boolean {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            return try {
+                val current = _uiState.value
+                val targetName = current.tags.firstOrNull { it.id == id }?.name
+                    ?: current.deletedTags.firstOrNull { it.id == id }?.name
+                repository.deleteTag(id, permanent)
+                val refreshedTags = repository.listTags()
+                val nextTagName = if (targetName != null && current.selectedTagName == targetName) {
+                    null
+                } else {
+                    current.selectedTagName
+                }
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = nextTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val deletedTags = if (current.trashOnly) {
+                    repository.listTags(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val refreshedDetail = current.selectedItemId?.let { runCatching { repository.getItem(it) }.getOrNull() }
+                val outbox = repository.outboxPendingCount()
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    state.copy(
+                        tags = refreshedTags,
+                        deletedTags = deletedTags,
+                        selectedTagName = nextTagName,
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemDetail = refreshedDetail,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                true
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                false
             }
         }
     }
@@ -892,10 +1225,12 @@ class TypicaWorkspaceState(
                 )
                 repository.setLastOpenItemId(created.item.id)
                 val current = _uiState.value
+                val nextTrashOnly = false
                 val refresh = refreshItemsAndModeAwareSearch(
                     folderId = current.selectedFolderId,
                     tagName = current.selectedTagName,
                     pinnedOnly = current.pinnedOnly,
+                    trashOnly = nextTrashOnly,
                     kind = current.selectedKindFilter,
                     searchQuery = current.searchQuery,
                     searchMode = current.searchMode,
@@ -924,6 +1259,9 @@ class TypicaWorkspaceState(
                     cancelAiOperations()
                     state.copy(
                         items = refresh.items,
+                        deletedFolders = emptyList(),
+                        deletedTags = emptyList(),
+                        trashOnly = false,
                         searchHits = nextHits,
                         searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
                             nextHits.size.toULong()
@@ -980,7 +1318,11 @@ class TypicaWorkspaceState(
                 return
             }
             _uiState.update { current ->
-                if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
+                if (current.editorDraft.isLocked ||
+                    current.editorDraft.isReadOnly ||
+                    current.editorDraft.itemId == null ||
+                    current.selectedItemDetail?.item?.deletedAt != null
+                ) {
                     return@update current
                 }
                 current.copy(editorDraft = current.editorDraft.copy(title = title))
@@ -1000,7 +1342,11 @@ class TypicaWorkspaceState(
                 return
             }
             _uiState.update { current ->
-                if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
+                if (current.editorDraft.isLocked ||
+                    current.editorDraft.isReadOnly ||
+                    current.editorDraft.itemId == null ||
+                    current.selectedItemDetail?.item?.deletedAt != null
+                ) {
                     return@update current
                 }
                 val maxLen = content.length
@@ -1092,6 +1438,9 @@ class TypicaWorkspaceState(
             }
             val draft = current.editorDraft
             val itemId = draft.itemId ?: return true
+            if (draft.isLocked || draft.isReadOnly || current.selectedItemDetail?.item?.deletedAt != null) {
+                return true
+            }
             val baseRev = draft.baseRevision ?: current.selectedItemDetail?.item?.revision ?: return true
             if (!draft.isDirty) {
                 return true
@@ -1107,6 +1456,7 @@ class TypicaWorkspaceState(
                     folderId = current.selectedFolderId,
                     tagName = current.selectedTagName,
                     pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
                     kind = current.selectedKindFilter,
                     searchQuery = current.searchQuery,
                     searchMode = current.searchMode,
@@ -1198,6 +1548,9 @@ class TypicaWorkspaceState(
                 return
             }
             val detail = _uiState.value.selectedItemDetail ?: return
+            if (detail.item.deletedAt != null) {
+                return
+            }
             if (!saveCurrentDraft()) {
                 return
             }
@@ -1213,6 +1566,7 @@ class TypicaWorkspaceState(
                     folderId = current.selectedFolderId,
                     tagName = current.selectedTagName,
                     pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
                     kind = current.selectedKindFilter,
                     searchQuery = current.searchQuery,
                     searchMode = current.searchMode,
@@ -1249,29 +1603,56 @@ class TypicaWorkspaceState(
         }
     }
 
-    fun deleteSelectedItem() {
+    fun deleteSelectedItem(permanent: Boolean = false) {
+        val itemId = _uiState.value.selectedItemId ?: return
+        deleteItem(itemId = itemId, permanent = permanent)
+    }
+
+    fun deleteItem(itemId: String, permanent: Boolean = false): Boolean {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
-                return
+                return false
             }
             if (rejectIfVaultRotating()) {
-                return
+                return false
             }
-            val itemId = _uiState.value.selectedItemId ?: return
-            try {
-                repository.deleteItem(itemId)
-                repository.setLastOpenItemId(null)
+            val currentBefore = _uiState.value
+            if (itemId == currentBefore.selectedItemId &&
+                !permanent &&
+                currentBefore.selectedItemDetail?.item?.deletedAt == null
+            ) {
+                if (!saveCurrentDraft()) {
+                    return false
+                }
+            }
+            return try {
+                repository.deleteItem(itemId, permanent = permanent)
+                if (_uiState.value.selectedItemId == itemId) {
+                    repository.setLastOpenItemId(null)
+                }
                 val current = _uiState.value
                 val refresh = refreshItemsAndModeAwareSearch(
                     folderId = current.selectedFolderId,
                     tagName = current.selectedTagName,
                     pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
                     kind = current.selectedKindFilter,
                     searchQuery = current.searchQuery,
                     searchMode = current.searchMode,
                     currentHits = current.searchHits,
                 )
+                val deletedFolders = if (current.trashOnly) {
+                    repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val deletedTags = if (current.trashOnly) {
+                    repository.listTags(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
                 val outbox = repository.outboxPendingCount()
+                val clearedSelection = current.selectedItemId == itemId
                 _uiState.update { state ->
                     val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
                         state.searchMode != SearchMode.LOCAL &&
@@ -1293,38 +1674,42 @@ class TypicaWorkspaceState(
                             nextHits.size.toULong()
                         else -> state.searchTotal
                     }
-                    val nextRoute = if (state.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                    val nextRoute = if (clearedSelection && state.layoutMode == AdaptiveLayoutMode.COMPACT) {
                         CompactRoute.ITEM_LIST
                     } else {
                         state.compactRoute
                     }
-                    cancelRemoteItemResolution()
-                    cancelRevisionsLoad()
-                    cancelAiOperations()
+                    if (clearedSelection) {
+                        cancelRemoteItemResolution()
+                        cancelRevisionsLoad()
+                        cancelAiOperations()
+                    }
                     state.copy(
                         items = refresh.items,
+                        deletedFolders = deletedFolders,
+                        deletedTags = deletedTags,
                         searchHits = nextHits,
                         remoteSearchHits = nextRemoteHits,
                         searchTotal = nextTotal,
                         isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
-                        isOpeningRemoteItem = false,
-                        selectedItemId = null,
-                        selectedItemDetail = null,
-                        selectedRevisions = emptyList(),
-                        isLoadingRevisions = false,
-                        isRestoringRevision = false,
-                        revisionError = null,
-                        editorDraft = EditorDraftState(detailSyncToken = nextDetailSyncToken()),
+                        isOpeningRemoteItem = if (clearedSelection) false else state.isOpeningRemoteItem,
+                        selectedItemId = if (clearedSelection) null else state.selectedItemId,
+                        selectedItemDetail = if (clearedSelection) null else state.selectedItemDetail,
+                        selectedRevisions = if (clearedSelection) emptyList() else state.selectedRevisions,
+                        isLoadingRevisions = if (clearedSelection) false else state.isLoadingRevisions,
+                        isRestoringRevision = if (clearedSelection) false else state.isRestoringRevision,
+                        revisionError = if (clearedSelection) null else state.revisionError,
+                        editorDraft = if (clearedSelection) EditorDraftState(detailSyncToken = nextDetailSyncToken()) else state.editorDraft,
                         outboxPending = outbox,
                         compactRoute = nextRoute,
-                        isShareSheetVisible = false,
-                        aiIndexStatus = null,
-                        lastAiReindexResult = null,
-                        isAiStatusLoading = false,
-                        isAiReindexing = false,
-                        aiExcludedByVault = false,
-                        aiStatusOfflineFallback = false,
-                        aiStatusMessage = null,
+                        isShareSheetVisible = if (clearedSelection) false else state.isShareSheetVisible,
+                        aiIndexStatus = if (clearedSelection) null else state.aiIndexStatus,
+                        lastAiReindexResult = if (clearedSelection) null else state.lastAiReindexResult,
+                        isAiStatusLoading = if (clearedSelection) false else state.isAiStatusLoading,
+                        isAiReindexing = if (clearedSelection) false else state.isAiReindexing,
+                        aiExcludedByVault = if (clearedSelection) false else state.aiExcludedByVault,
+                        aiStatusOfflineFallback = if (clearedSelection) false else state.aiStatusOfflineFallback,
+                        aiStatusMessage = if (clearedSelection) null else state.aiStatusMessage,
                         lastError = null,
                     )
                 }
@@ -1334,8 +1719,268 @@ class TypicaWorkspaceState(
                 if (refresh.shouldTriggerRemoteSearch) {
                     launchSearch()
                 }
+                true
             } catch (err: Throwable) {
-                _uiState.update { it.copy(lastError = err.message ?: "Failed to delete item") }
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                false
+            }
+        }
+    }
+
+    fun restoreTrashedItem(itemId: String): FfiItemDetail? {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return null
+            }
+            if (rejectIfVaultRotating()) {
+                return null
+            }
+            return try {
+                val currentItem = repository.getItem(itemId)
+                if (currentItem == null || currentItem.item.deletedAt == null) {
+                    _uiState.update {
+                        it.copy(lastError = "Trashed item was not found or is no longer in Trash.")
+                    }
+                    return null
+                }
+                val revisions = repository.listItemRevisions(itemId)
+                val latestRev = revisions.firstOrNull()
+                val matchesCurrentState = latestRev != null &&
+                    latestRev.revision == currentItem.item.revision &&
+                    latestRev.title == currentItem.item.title &&
+                    latestRev.contentInline == currentItem.item.contentInline
+                if (!matchesCurrentState) {
+                    _uiState.update {
+                        it.copy(
+                            lastError = "No local revision matches the current trashed state; cannot restore safely without risking content rollback.",
+                        )
+                    }
+                    return null
+                }
+                val restored = repository.restoreItemRevision(itemId, latestRev.revision, "android")
+                val current = _uiState.value
+                val isSelected = current.selectedItemId == itemId
+                val refreshedRevisions = if (isSelected) repository.listItemRevisions(itemId) else current.selectedRevisions
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val refreshedTags = repository.listTags()
+                val deletedFolders = if (current.trashOnly) {
+                    repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val deletedTags = if (current.trashOnly) {
+                    repository.listTags(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val outbox = repository.outboxPendingCount()
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    state.copy(
+                        items = refresh.items,
+                        deletedFolders = deletedFolders,
+                        deletedTags = deletedTags,
+                        tags = refreshedTags,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemDetail = if (isSelected) restored else state.selectedItemDetail,
+                        selectedRevisions = if (isSelected) refreshedRevisions else state.selectedRevisions,
+                        editorDraft = if (isSelected) draftFromDetail(restored) else state.editorDraft,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                restored
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                null
+            }
+        }
+    }
+
+    fun purgeTrash(): Boolean {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            return try {
+                val current = _uiState.value
+                val trashedItems = repository.listTrashedItems(limit = 10_000u)
+                var clearedSelection = false
+                for (item in trashedItems) {
+                    repository.deleteItem(item.id, permanent = true)
+                    if (current.selectedItemId == item.id) {
+                        repository.setLastOpenItemId(null)
+                        clearedSelection = true
+                    }
+                }
+                val deletedFolders = repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+                for (folder in deletedFolders) {
+                    repository.deleteFolder(folder.id, permanent = true)
+                }
+                val deletedTags = repository.listTags(includeDeleted = true).filter { it.deletedAt != null }
+                for (tag in deletedTags) {
+                    repository.deleteTag(tag.id, permanent = true)
+                }
+                val folders = repository.listFolders()
+                val tags = repository.listTags()
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val outbox = repository.outboxPendingCount()
+                if (clearedSelection) {
+                    cancelRemoteItemResolution()
+                    cancelRevisionsLoad()
+                    cancelAiOperations()
+                }
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    state.copy(
+                        folders = folders,
+                        tags = tags,
+                        items = refresh.items,
+                        deletedFolders = emptyList(),
+                        deletedTags = emptyList(),
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemId = if (clearedSelection) null else state.selectedItemId,
+                        selectedItemDetail = if (clearedSelection) null else state.selectedItemDetail,
+                        selectedRevisions = if (clearedSelection) emptyList() else state.selectedRevisions,
+                        isLoadingRevisions = if (clearedSelection) false else state.isLoadingRevisions,
+                        editorDraft = if (clearedSelection) EditorDraftState(detailSyncToken = nextDetailSyncToken()) else state.editorDraft,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                true
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                false
+            }
+        }
+    }
+
+    fun moveSelectedItemToFolder(folderId: String?): Boolean {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            val detail = _uiState.value.selectedItemDetail ?: return false
+            if (detail.item.deletedAt != null) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            val latest = repository.getItem(detail.item.id) ?: detail
+            if (latest.item.folderId == folderId) {
+                return true
+            }
+            return try {
+                val updated = repository.patchItem(
+                    id = latest.item.id,
+                    baseRevision = latest.item.revision,
+                    folderId = folderId,
+                    clearFolder = folderId == null,
+                )
+                val current = _uiState.value
+                val refresh = refreshItemsAndModeAwareSearch(
+                    folderId = current.selectedFolderId,
+                    tagName = current.selectedTagName,
+                    pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
+                    kind = current.selectedKindFilter,
+                    searchQuery = current.searchQuery,
+                    searchMode = current.searchMode,
+                    currentHits = current.searchHits,
+                )
+                val outbox = repository.outboxPendingCount()
+                val isVaultExcluded = isDetailVaultExcluded(updated)
+                _uiState.update { state ->
+                    val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                        state.searchMode != SearchMode.LOCAL &&
+                        state.searchQuery.isNotBlank()
+                    val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                    state.copy(
+                        items = refresh.items,
+                        searchHits = nextHits,
+                        searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                            nextHits.size.toULong()
+                        } else {
+                            state.searchTotal
+                        },
+                        isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                        selectedItemDetail = updated,
+                        editorDraft = state.editorDraft.copy(
+                            baseRevision = updated.item.revision,
+                            isLocked = updated.item.decryptionLocked,
+                        ),
+                        aiExcludedByVault = isVaultExcluded,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                if (current.isGraphVisible) {
+                    refreshGraphViewAfterMutation()
+                }
+                if (refresh.shouldTriggerRemoteSearch) {
+                    launchSearch()
+                }
+                launchRevisionsLoad(updated.item.id)
+                true
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+                false
             }
         }
     }
@@ -1359,13 +2004,15 @@ class TypicaWorkspaceState(
                 searchDegraded = false,
                 searchFellBackToLocal = false,
                 searchTotal = 0uL,
-                isSearchingRemote = mode != SearchMode.LOCAL && trimmed.isNotEmpty(),
+                isSearchingRemote = !current.trashOnly && mode != SearchMode.LOCAL && trimmed.isNotEmpty(),
                 searchStatusMessage = null,
                 lastError = null,
             )
         }
         if (trimmed.isNotEmpty()) {
-            if (mode == SearchMode.LOCAL) {
+            if (current.trashOnly) {
+                runTrashSearchSync(_uiState.value.searchQuery)
+            } else if (mode == SearchMode.LOCAL) {
                 runLocalSearchSync(_uiState.value.searchQuery)
             } else {
                 launchSearch()
@@ -1395,6 +2042,10 @@ class TypicaWorkspaceState(
                     lastError = null,
                 )
             }
+            return
+        }
+        if (_uiState.value.trashOnly) {
+            runTrashSearchSync(query)
             return
         }
         if (_uiState.value.searchMode == SearchMode.LOCAL) {
@@ -1435,6 +2086,16 @@ class TypicaWorkspaceState(
                 )
             }
             return null
+        }
+        if (_uiState.value.trashOnly) {
+            runTrashSearchSync(query)
+            val current = _uiState.value
+            return WorkspaceSearchResult(
+                modeRequested = SearchMode.LOCAL,
+                modeUsed = "trash_local",
+                hits = current.searchHits,
+                total = current.searchTotal,
+            )
         }
         activeSearchJob.getAndSet(null)?.cancel()
         val gen = searchGeneration.incrementAndGet()
@@ -1489,7 +2150,78 @@ class TypicaWorkspaceState(
         }
     }
 
+    private fun runTrashSearchSync(query: String) {
+        val trimmed = query.trim()
+        try {
+            val current = _uiState.value
+            val trashed = repository.listTrashedItems(kind = current.selectedKindFilter)
+            val hits = searchTrashedItems(trashed, trimmed)
+            _uiState.update {
+                it.copy(
+                    searchQuery = query,
+                    items = trashed,
+                    searchHits = hits,
+                    remoteSearchHits = emptyMap(),
+                    searchModeUsed = "trash_local",
+                    searchDegraded = false,
+                    searchFellBackToLocal = false,
+                    searchTotal = hits.size.toULong(),
+                    isSearchingRemote = false,
+                    searchStatusMessage = null,
+                    lastError = null,
+                )
+            }
+        } catch (err: Throwable) {
+            _uiState.update {
+                it.copy(
+                    searchQuery = query,
+                    isSearchingRemote = false,
+                    lastError = unwrapFfiErrorMessage(err),
+                )
+            }
+        }
+    }
+
+    private fun searchTrashedItems(
+        trashedItems: List<FfiItem>,
+        trimmedQuery: String,
+    ): List<FfiSearchHit> {
+        if (trimmedQuery.isEmpty()) {
+            return emptyList()
+        }
+        val folderNamesById = runCatching {
+            repository.listFolders(includeDeleted = true).associate { it.id to it.name }
+        }.getOrDefault(emptyMap())
+        return trashedItems.mapNotNull { item ->
+            val titleMatch = item.title.contains(trimmedQuery, ignoreCase = true)
+            val body = item.contentInline.orEmpty()
+            val bodyMatch = body.contains(trimmedQuery, ignoreCase = true)
+            val folderName = item.folderId?.let { folderNamesById[it] }
+            val folderMatch = folderName?.contains(trimmedQuery, ignoreCase = true) == true
+            if (!titleMatch && !bodyMatch && !folderMatch) {
+                return@mapNotNull null
+            }
+            FfiSearchHit(
+                itemId = item.id,
+                title = item.title,
+                kind = item.kind,
+                folderId = item.folderId,
+                snippet = body.lineSequence().firstOrNull().orEmpty(),
+                score = when {
+                    titleMatch -> 2.0
+                    bodyMatch -> 1.0
+                    else -> 0.5
+                },
+                fromVault = item.encryptionMode == FfiEncryptionMode.E2EE_V1,
+            )
+        }.sortedByDescending { it.score }
+    }
+
     private fun runLocalSearchSync(query: String) {
+        if (_uiState.value.trashOnly) {
+            runTrashSearchSync(query)
+            return
+        }
         val trimmed = query.trim()
         try {
             val current = _uiState.value
@@ -1527,6 +2259,10 @@ class TypicaWorkspaceState(
 
     private fun launchSearch(clearErrorOnSuccess: Boolean = true): Job? {
         if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (_uiState.value.trashOnly) {
+            runTrashSearchSync(_uiState.value.searchQuery)
             return null
         }
         activeSearchJob.getAndSet(null)?.cancel()
@@ -2957,23 +3693,284 @@ class TypicaWorkspaceState(
         return saved
     }
 
+    fun bindKeymapBridge(bridge: AndroidKeymapBridge) {
+        val current = _uiState.value
+        val mode = if (current.isAppLocked) FfiKeymapMode.DEFAULT else current.keymapMode
+        val overrides = if (current.isAppLocked) null else current.keymapOverridesJson
+        synchronized(keymapBridgesLock) {
+            boundKeymapBridges.add(bridge)
+        }
+        runCatching { bridge.applyConfig(mode, overrides) }
+    }
+
+    fun unbindKeymapBridge(bridge: AndroidKeymapBridge) {
+        synchronized(keymapBridgesLock) {
+            boundKeymapBridges.remove(bridge)
+        }
+    }
+
+    private fun notifyKeymapBridges(mode: FfiKeymapMode, overridesJson: String?) {
+        val snapshot = synchronized(keymapBridgesLock) { boundKeymapBridges.toList() }
+        for (bridge in snapshot) {
+            runCatching { bridge.applyConfig(mode, overridesJson) }
+        }
+    }
+
+    fun validateKeymapOverridesJson(json: String): String? {
+        return try {
+            repository.validateKeymapOverridesJson(json)
+            null
+        } catch (err: Throwable) {
+            unwrapFfiErrorMessage(err)
+        }
+    }
+
+    fun clearKeymapConfigError() {
+        _uiState.update {
+            it.copy(
+                keymapConfigError = null,
+                keymapConfigConflict = null,
+            )
+        }
+    }
+
     fun setKeymapMode(mode: FfiKeymapMode) {
         if (_uiState.value.isAppLocked) {
             return
         }
         try {
             val applied = repository.setKeymapMode(mode)
+            val entry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
             val outbox = repository.outboxPendingCount()
+            keymapWriteGeneration.incrementAndGet()
+            keymapWriteStateVersion.incrementAndGet()
+            val overridesJson = _uiState.value.keymapOverridesJson
             _uiState.update {
                 it.copy(
                     keymapMode = applied,
+                    keymapModeEntry = entry,
+                    keymapConfigError = null,
+                    keymapConfigConflict = null,
+                    cachedConfigs = entries,
                     outboxPending = outbox,
                     lastError = null,
                 )
             }
+            notifyKeymapBridges(applied, overridesJson)
         } catch (err: Throwable) {
             _uiState.update { it.copy(lastError = err.message ?: "Failed to update keymap mode") }
         }
+    }
+
+    fun refreshRemoteKeymapConfig(): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        val prep = prepareKeymapConfigRead() ?: return null
+        if (!prep.syncConfigured) {
+            loadCachedKeymapFallback(
+                notice = "Sync not configured — using cached keymap config.",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+            return null
+        }
+        val job = stateScope.launch {
+            executeGetRemoteKeymapConfig(prep)
+        }
+        job.invokeOnCompletion {
+            activeKeymapReadJob.compareAndSet(job, null)
+            if (keymapReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingKeymapConfig = false) }
+            }
+        }
+        if (!activeKeymapReadJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || keymapReadGeneration.get() != prep.readGen) {
+            activeKeymapReadJob.compareAndSet(job, null)
+            if (keymapReadGeneration.get() != prep.readGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun fetchRemoteKeymapConfigNow() {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return
+        }
+        val prep = prepareKeymapConfigRead() ?: return
+        if (!prep.syncConfigured) {
+            loadCachedKeymapFallback(
+                notice = "Sync not configured — using cached keymap config.",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+            return
+        }
+        try {
+            executeGetRemoteKeymapConfig(prep)
+        } finally {
+            if (keymapReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingKeymapConfig = false) }
+            }
+        }
+    }
+
+    fun saveKeymapMode(
+        mode: FfiKeymapMode,
+        baseRevision: ULong? = null,
+    ): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(keymapConfigError = "Base revision must be at least 1.") }
+            return null
+        }
+        val prep = prepareKeymapConfigWrite(baseRevision) ?: return null
+        val job = stateScope.launch {
+            executeSaveKeymapMode(mode, prep)
+        }
+        job.invokeOnCompletion {
+            activeKeymapWriteJob.compareAndSet(job, null)
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+        }
+        if (!activeKeymapWriteJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || keymapWriteGeneration.get() != prep.writeGen) {
+            activeKeymapWriteJob.compareAndSet(job, null)
+            if (keymapWriteGeneration.get() != prep.writeGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun saveKeymapModeNow(
+        mode: FfiKeymapMode,
+        baseRevision: ULong? = null,
+    ): FfiKeymapMode? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(keymapConfigError = "Base revision must be at least 1.") }
+            return null
+        }
+        val prep = prepareKeymapConfigWrite(baseRevision) ?: return null
+        return try {
+            executeSaveKeymapMode(mode, prep)
+        } finally {
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+        }
+    }
+
+    fun saveKeymapOverrides(
+        rawJson: String,
+        baseRevision: ULong? = null,
+    ): Job? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(keymapConfigError = "Base revision must be at least 1.") }
+            return null
+        }
+        val normalizedJson = normalizeKeymapOverridesInput(rawJson)
+        val validationError = validateKeymapOverridesJson(normalizedJson)
+        if (validationError != null) {
+            _uiState.update {
+                it.copy(
+                    keymapConfigConflict = null,
+                    keymapConfigError = validationError,
+                )
+            }
+            return null
+        }
+        val prep = prepareKeymapConfigWrite(baseRevision) ?: return null
+        val job = stateScope.launch {
+            executeSaveKeymapOverrides(normalizedJson, prep)
+        }
+        job.invokeOnCompletion {
+            activeKeymapWriteJob.compareAndSet(job, null)
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+        }
+        if (!activeKeymapWriteJob.compareAndSet(null, job)) {
+            job.cancel()
+        } else if (job.isCompleted || keymapWriteGeneration.get() != prep.writeGen) {
+            activeKeymapWriteJob.compareAndSet(job, null)
+            if (keymapWriteGeneration.get() != prep.writeGen) {
+                job.cancel()
+            }
+        }
+        return job
+    }
+
+    suspend fun saveKeymapOverridesNow(
+        rawJson: String,
+        baseRevision: ULong? = null,
+    ): FfiConfigEntry? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        if (baseRevision == 0uL) {
+            _uiState.update { it.copy(keymapConfigError = "Base revision must be at least 1.") }
+            return null
+        }
+        val normalizedJson = normalizeKeymapOverridesInput(rawJson)
+        val validationError = validateKeymapOverridesJson(normalizedJson)
+        if (validationError != null) {
+            _uiState.update {
+                it.copy(
+                    keymapConfigConflict = null,
+                    keymapConfigError = validationError,
+                )
+            }
+            return null
+        }
+        val prep = prepareKeymapConfigWrite(baseRevision) ?: return null
+        return try {
+            executeSaveKeymapOverrides(normalizedJson, prep)
+        } finally {
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+        }
+    }
+
+    private fun normalizeKeymapOverridesInput(rawJson: String): String {
+        val trimmed = rawJson.trim()
+        return if (trimmed.isEmpty()) "{\"version\":1}" else trimmed
     }
 
     fun setLocalPin(pin: String) {
@@ -3098,9 +4095,12 @@ class TypicaWorkspaceState(
                     folders = emptyList(),
                     tags = emptyList(),
                     items = emptyList(),
+                    deletedFolders = emptyList(),
+                    deletedTags = emptyList(),
                     selectedFolderId = null,
                     selectedTagName = null,
                     pinnedOnly = false,
+                    trashOnly = false,
                     selectedKindFilter = null,
                     selectedItemId = null,
                     selectedItemDetail = null,
@@ -3162,6 +4162,7 @@ class TypicaWorkspaceState(
                     lastError = null,
                 )
             }
+            notifyKeymapBridges(FfiKeymapMode.DEFAULT, null)
         }
     }
 
@@ -3307,6 +4308,7 @@ class TypicaWorkspaceState(
                 folderId = current.selectedFolderId,
                 tagName = current.selectedTagName,
                 pinnedOnly = current.pinnedOnly,
+                trashOnly = current.trashOnly,
                 kind = current.selectedKindFilter,
                 searchQuery = current.searchQuery,
                 searchMode = current.searchMode,
@@ -3387,6 +4389,7 @@ class TypicaWorkspaceState(
                     folderId = current.selectedFolderId,
                     tagName = current.selectedTagName,
                     pinnedOnly = current.pinnedOnly,
+                    trashOnly = current.trashOnly,
                     kind = current.selectedKindFilter,
                 )
             }.getOrElse {
@@ -3502,6 +4505,15 @@ class TypicaWorkspaceState(
                     configStatusMessage = null,
                     configError = null,
                     configConflict = null,
+                    keymapModeEntry = null,
+                    keymapOverridesJson = null,
+                    keymapOverridesEntry = null,
+                    keymapConfigIsCachedFallback = false,
+                    isLoadingKeymapConfig = false,
+                    isSavingKeymapConfig = false,
+                    keymapConfigStatusMessage = null,
+                    keymapConfigError = null,
+                    keymapConfigConflict = null,
                 )
             } else {
                 it.copy(
@@ -3542,6 +4554,15 @@ class TypicaWorkspaceState(
                 configStatusMessage = null,
                 configError = null,
                 configConflict = null,
+                keymapModeEntry = null,
+                keymapOverridesJson = null,
+                keymapOverridesEntry = null,
+                keymapConfigIsCachedFallback = false,
+                isLoadingKeymapConfig = false,
+                isSavingKeymapConfig = false,
+                keymapConfigStatusMessage = null,
+                keymapConfigError = null,
+                keymapConfigConflict = null,
             )
         }
         if (!_uiState.value.isAppLocked) {
@@ -3781,6 +4802,7 @@ class TypicaWorkspaceState(
                 folderId = current.selectedFolderId,
                 tagName = current.selectedTagName,
                 pinnedOnly = current.pinnedOnly,
+                trashOnly = current.trashOnly,
                 kind = current.selectedKindFilter,
                 searchQuery = current.searchQuery,
                 searchMode = current.searchMode,
@@ -3799,10 +4821,26 @@ class TypicaWorkspaceState(
                 null
             }
             val snap = repository.loadColdStartSnapshot().snapshot
+            val deletedFolders = if (current.trashOnly) {
+                repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+            } else {
+                emptyList()
+            }
+            val deletedTags = if (current.trashOnly) {
+                repository.listTags(includeDeleted = true).filter { it.deletedAt != null }
+            } else {
+                emptyList()
+            }
             val resolvedTheme = repository.resolveConfiguredActiveTheme(snap.theme)
             val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
             val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
             val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrNull()
+            val resolvedKeymapMode = repository.resolveConfiguredKeymapMode(snap.keymapMode)
+            val resolvedKeymapOverrides = repository.resolveConfiguredKeymapOverridesJson()
+            val keymapModeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+            val keymapOverridesEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
+            var appliedKeymapMode = resolvedKeymapMode
+            var appliedKeymapOverrides = resolvedKeymapOverrides
             _uiState.update { latest ->
                 if (isClosed.get() || latest.isAppLocked) {
                     return@update if (clearSyncing) latest.copy(isSyncing = false) else latest
@@ -3817,10 +4855,14 @@ class TypicaWorkspaceState(
                     latest.editorDraft.itemId == selectedId &&
                     latest.editorDraft.baseRevision == current.editorDraft.baseRevision &&
                     latest.editorDraft.detailSyncToken == current.editorDraft.detailSyncToken
+                appliedKeymapMode = if (latest.isSavingKeymapConfig) latest.keymapMode else resolvedKeymapMode
+                appliedKeymapOverrides = if (latest.isSavingKeymapConfig) latest.keymapOverridesJson else resolvedKeymapOverrides
                 latest.copy(
                     folders = snap.folders,
                     tags = snap.tags,
                     items = refresh.items,
+                    deletedFolders = deletedFolders,
+                    deletedTags = deletedTags,
                     searchHits = nextHits,
                     searchTotal = if (!preserveRemoteHits && latest.searchMode == SearchMode.LOCAL && latest.searchQuery.isNotBlank()) {
                         nextHits.size.toULong()
@@ -3859,12 +4901,19 @@ class TypicaWorkspaceState(
                     cachedConfigs = cachedConfigs,
                     activeTheme = resolvedTheme,
                     customThemes = customThemes,
-                    keymapMode = snap.keymapMode,
+                    keymapMode = appliedKeymapMode,
+                    keymapModeEntry = if (latest.isSavingKeymapConfig) latest.keymapModeEntry else keymapModeEntry,
+                    keymapOverridesJson = appliedKeymapOverrides,
+                    keymapOverridesEntry = if (latest.isSavingKeymapConfig) latest.keymapOverridesEntry else keymapOverridesEntry,
+                    keymapConfigIsCachedFallback = if (latest.isSavingKeymapConfig) latest.keymapConfigIsCachedFallback else false,
                     outboxPending = outboxPending,
                     lastSyncedSeq = lastSyncedSeq,
                     isSyncing = if (clearSyncing) false else latest.isSyncing,
                     syncError = null,
                 )
+            }
+            if (!isClosed.get() && !_uiState.value.isAppLocked) {
+                notifyKeymapBridges(appliedKeymapMode, appliedKeymapOverrides)
             }
             if (selectedId != null && !isClosed.get() && !_uiState.value.isAppLocked) {
                 if (refreshedDetail != null && _uiState.value.selectedItemId == selectedId) {
@@ -3879,6 +4928,59 @@ class TypicaWorkspaceState(
         }
     }
 
+    fun addTagToSelectedItem(rawTagName: String): Boolean {
+        val trimmed = rawTagName.trim()
+        if (trimmed.isEmpty()) {
+            return false
+        }
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            val detail = _uiState.value.selectedItemDetail ?: return false
+            if (detail.item.deletedAt != null) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            val latest = repository.getItem(detail.item.id) ?: detail
+            if (latest.tags.any { it.name.equals(trimmed, ignoreCase = true) }) {
+                return true
+            }
+            val nextTags = latest.tags.map { it.name } + trimmed
+            return applySelectedItemTagsLocked(latest, nextTags)
+        }
+    }
+
+    fun removeTagFromSelectedItem(tagName: String): Boolean {
+        val trimmed = tagName.trim()
+        if (trimmed.isEmpty()) {
+            return false
+        }
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            val detail = _uiState.value.selectedItemDetail ?: return false
+            if (detail.item.deletedAt != null) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            val latest = repository.getItem(detail.item.id) ?: detail
+            val nextTags = latest.tags.map { it.name }.filterNot { it.equals(trimmed, ignoreCase = true) }
+            return applySelectedItemTagsLocked(latest, nextTags)
+        }
+    }
+
     fun updateSelectedItemTags(tagNames: List<String>) {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
@@ -3888,31 +4990,67 @@ class TypicaWorkspaceState(
                 return
             }
             val detail = _uiState.value.selectedItemDetail ?: return
+            if (detail.item.deletedAt != null) {
+                return
+            }
             if (!saveCurrentDraft()) {
                 return
             }
             val latest = repository.getItem(detail.item.id) ?: detail
-            try {
-                val updated = repository.patchItem(
-                    id = latest.item.id,
-                    baseRevision = latest.item.revision,
-                    tagNames = tagNames,
+            val sanitized = tagNames.mapNotNull { it.trim().takeIf { name -> name.isNotEmpty() } }.distinct()
+            applySelectedItemTagsLocked(latest, sanitized)
+        }
+    }
+
+    private fun applySelectedItemTagsLocked(latest: FfiItemDetail, tagNames: List<String>): Boolean {
+        return try {
+            val updated = repository.patchItem(
+                id = latest.item.id,
+                baseRevision = latest.item.revision,
+                tagNames = tagNames,
+            )
+            val refreshedTags = repository.listTags()
+            val current = _uiState.value
+            val refresh = refreshItemsAndModeAwareSearch(
+                folderId = current.selectedFolderId,
+                tagName = current.selectedTagName,
+                pinnedOnly = current.pinnedOnly,
+                trashOnly = current.trashOnly,
+                kind = current.selectedKindFilter,
+                searchQuery = current.searchQuery,
+                searchMode = current.searchMode,
+                currentHits = current.searchHits,
+            )
+            val outbox = repository.outboxPendingCount()
+            _uiState.update { state ->
+                val preserveRemoteHits = refresh.shouldTriggerRemoteSearch &&
+                    state.searchMode != SearchMode.LOCAL &&
+                    state.searchQuery.isNotBlank()
+                val nextHits = if (preserveRemoteHits) state.searchHits else refresh.hits
+                state.copy(
+                    tags = refreshedTags,
+                    items = refresh.items,
+                    searchHits = nextHits,
+                    searchTotal = if (!preserveRemoteHits && state.searchMode == SearchMode.LOCAL && state.searchQuery.isNotBlank()) {
+                        nextHits.size.toULong()
+                    } else {
+                        state.searchTotal
+                    },
+                    isSearchingRemote = if (preserveRemoteHits) true else state.isSearchingRemote,
+                    selectedItemDetail = updated,
+                    editorDraft = state.editorDraft.copy(baseRevision = updated.item.revision),
+                    outboxPending = outbox,
+                    lastError = null,
                 )
-                val refreshedTags = repository.listTags()
-                val outbox = repository.outboxPendingCount()
-                _uiState.update {
-                    it.copy(
-                        tags = refreshedTags,
-                        selectedItemDetail = updated,
-                        editorDraft = it.editorDraft.copy(baseRevision = updated.item.revision),
-                        outboxPending = outbox,
-                        lastError = null,
-                    )
-                }
-                launchRevisionsLoad(updated.item.id)
-            } catch (err: Throwable) {
-                _uiState.update { it.copy(lastError = err.message ?: "Failed to update tags") }
             }
+            if (refresh.shouldTriggerRemoteSearch) {
+                launchSearch()
+            }
+            launchRevisionsLoad(updated.item.id)
+            true
+        } catch (err: Throwable) {
+            _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
+            false
         }
     }
 
@@ -3948,6 +5086,10 @@ class TypicaWorkspaceState(
             val customThemes = runCatching { repository.loadCustomThemes() }.getOrDefault(emptyList())
             val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
             val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+            val resolvedKeymapMode = repository.resolveConfiguredKeymapMode(snap.keymapMode)
+            val resolvedKeymapOverrides = repository.resolveConfiguredKeymapOverridesJson()
+            val keymapModeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+            val keymapOverridesEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
             val lastDetail = snap.lastOpenItemId?.let { repository.getItem(it) } ?: snap.lastOpenItem
             val savedPendingDraft = pendingUnsavedDraftBeforeLock
             val savedPendingError = pendingLockSaveError
@@ -3977,6 +5119,9 @@ class TypicaWorkspaceState(
                     folders = snap.folders,
                     tags = snap.tags,
                     items = snap.recentItems,
+                    deletedFolders = emptyList(),
+                    deletedTags = emptyList(),
+                    trashOnly = false,
                     selectedItemId = snap.lastOpenItemId,
                     selectedItemDetail = lastDetail,
                     selectedRevisions = emptyList(),
@@ -3989,7 +5134,11 @@ class TypicaWorkspaceState(
                     cachedConfigs = cachedConfigs,
                     activeTheme = resolvedTheme,
                     customThemes = customThemes,
-                    keymapMode = snap.keymapMode,
+                    keymapMode = resolvedKeymapMode,
+                    keymapModeEntry = keymapModeEntry,
+                    keymapOverridesJson = resolvedKeymapOverrides,
+                    keymapOverridesEntry = keymapOverridesEntry,
+                    keymapConfigIsCachedFallback = false,
                     isSidebarVisible = nextSidebarVisible,
                     outboxPending = runCatching { repository.outboxPendingCount() }.getOrDefault(snap.outboxPending),
                     lastSyncedSeq = snap.lastSyncedSeq,
@@ -4003,6 +5152,7 @@ class TypicaWorkspaceState(
                     lastError = restoredError,
                 )
             }
+            notifyKeymapBridges(resolvedKeymapMode, resolvedKeymapOverrides)
             if (lastDetail != null) {
                 launchRevisionsLoad(lastDetail.item.id)
             } else {
@@ -4021,16 +5171,18 @@ class TypicaWorkspaceState(
         folderId: String?,
         tagName: String?,
         pinnedOnly: Boolean,
+        trashOnly: Boolean = false,
         kind: FfiItemKind?,
         searchQuery: String,
         searchMode: SearchMode,
         currentHits: List<FfiSearchHit>,
     ): ModeAwareListRefresh {
-        return if (searchMode == SearchMode.LOCAL || searchQuery.isBlank()) {
+        return if (trashOnly || searchMode == SearchMode.LOCAL || searchQuery.isBlank()) {
             val (items, hits) = queryFilteredItemsAndSearch(
                 folderId = folderId,
                 tagName = tagName,
                 pinnedOnly = pinnedOnly,
+                trashOnly = trashOnly,
                 kind = kind,
                 searchQuery = searchQuery,
             )
@@ -4044,6 +5196,7 @@ class TypicaWorkspaceState(
                 folderId = folderId,
                 tagName = tagName,
                 pinnedOnly = pinnedOnly,
+                trashOnly = false,
                 kind = kind,
             )
             ModeAwareListRefresh(
@@ -4058,6 +5211,7 @@ class TypicaWorkspaceState(
         folderId: String?,
         tagName: String?,
         pinnedOnly: Boolean,
+        trashOnly: Boolean = false,
         kind: FfiItemKind?,
         navigateToListOnCompact: Boolean,
     ) {
@@ -4068,11 +5222,22 @@ class TypicaWorkspaceState(
                     folderId = folderId,
                     tagName = tagName,
                     pinnedOnly = pinnedOnly,
+                    trashOnly = trashOnly,
                     kind = kind,
                     searchQuery = current.searchQuery,
                     searchMode = current.searchMode,
                     currentHits = current.searchHits,
                 )
+                val deletedFolders = if (trashOnly) {
+                    repository.listFolders(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
+                val deletedTags = if (trashOnly) {
+                    repository.listTags(includeDeleted = true).filter { it.deletedAt != null }
+                } else {
+                    emptyList()
+                }
                 shouldTriggerRemoteSearch = refresh.shouldTriggerRemoteSearch
                 val nextRoute = if (navigateToListOnCompact && current.layoutMode == AdaptiveLayoutMode.COMPACT) {
                     CompactRoute.ITEM_LIST
@@ -4083,10 +5248,13 @@ class TypicaWorkspaceState(
                     selectedFolderId = folderId,
                     selectedTagName = tagName,
                     pinnedOnly = pinnedOnly,
+                    trashOnly = trashOnly,
                     selectedKindFilter = kind,
                     items = refresh.items,
+                    deletedFolders = deletedFolders,
+                    deletedTags = deletedTags,
                     searchHits = refresh.hits,
-                    searchTotal = if (!shouldTriggerRemoteSearch && current.searchMode == SearchMode.LOCAL && current.searchQuery.isNotBlank()) {
+                    searchTotal = if (!shouldTriggerRemoteSearch && (trashOnly || current.searchMode == SearchMode.LOCAL) && current.searchQuery.isNotBlank()) {
                         refresh.hits.size.toULong()
                     } else {
                         current.searchTotal
@@ -4111,6 +5279,7 @@ class TypicaWorkspaceState(
         folderId: String?,
         tagName: String?,
         pinnedOnly: Boolean,
+        trashOnly: Boolean = false,
         kind: FfiItemKind?,
         searchQuery: String,
     ): Pair<List<FfiItem>, List<FfiSearchHit>> {
@@ -4118,11 +5287,14 @@ class TypicaWorkspaceState(
             folderId = folderId,
             tagName = tagName,
             pinnedOnly = pinnedOnly,
+            trashOnly = trashOnly,
             kind = kind,
         )
         val trimmed = searchQuery.trim()
         val hits = if (trimmed.isEmpty()) {
             emptyList()
+        } else if (trashOnly) {
+            searchTrashedItems(items, trimmed)
         } else {
             repository.search(
                 query = trimmed,
@@ -4139,12 +5311,13 @@ class TypicaWorkspaceState(
         folderId: String?,
         tagName: String?,
         pinnedOnly: Boolean,
+        trashOnly: Boolean = false,
         kind: FfiItemKind?,
     ): List<FfiItem> {
-        return if (tagName != null) {
-            repository.listItemsByTag(tagName, kind = kind)
-        } else {
-            repository.listItems(
+        return when {
+            trashOnly -> repository.listTrashedItems(kind = kind)
+            tagName != null -> repository.listItemsByTag(tagName, kind = kind)
+            else -> repository.listItems(
                 folderId = folderId,
                 kind = kind,
                 pinnedOnly = pinnedOnly,
@@ -4157,12 +5330,14 @@ class TypicaWorkspaceState(
         if (detail == null) {
             return EditorDraftState(detailSyncToken = syncToken)
         }
+        val isReadOnly = detail.item.deletedAt != null
         if (detail.item.decryptionLocked) {
             return EditorDraftState(
                 itemId = detail.item.id,
                 baseRevision = detail.item.revision,
                 detailSyncToken = syncToken,
                 isLocked = true,
+                isReadOnly = isReadOnly,
             )
         }
         val title = detail.item.title
@@ -4176,6 +5351,7 @@ class TypicaWorkspaceState(
             baseRevision = detail.item.revision,
             detailSyncToken = syncToken,
             isLocked = false,
+            isReadOnly = isReadOnly,
         )
     }
 
@@ -4300,6 +5476,7 @@ class TypicaWorkspaceState(
                     folderId = latestState.selectedFolderId,
                     tagName = latestState.selectedTagName,
                     pinnedOnly = latestState.pinnedOnly,
+                    trashOnly = latestState.trashOnly,
                     kind = latestState.selectedKindFilter,
                     searchQuery = latestState.searchQuery,
                     searchMode = latestState.searchMode,
@@ -4453,7 +5630,12 @@ class TypicaWorkspaceState(
         activeAiGlobalPolicyWriteJob.getAndSet(null)?.cancel()
         activeConfigReadJob.getAndSet(null)?.cancel()
         activeConfigWriteJob.getAndSet(null)?.cancel()
+        activeKeymapReadJob.getAndSet(null)?.cancel()
+        activeKeymapWriteJob.getAndSet(null)?.cancel()
         activeRevisionsJob.getAndSet(null)?.cancel()
+        synchronized(keymapBridgesLock) {
+            boundKeymapBridges.clear()
+        }
         pendingUnsavedDraftBeforeLock = null
         pendingLockSaveError = null
         repository.close()
@@ -4897,7 +6079,44 @@ class TypicaWorkspaceState(
             } else {
                 null
             }
+            val isKeymapKey = prep.trimmedKey == TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY ||
+                prep.trimmedKey == TypicaRepository.KEYMAP_MODE_CONFIG_KEY ||
+                prep.trimmedKey == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY
+            val nextKeymapMode = if (isKeymapKey && !_uiState.value.isSavingKeymapConfig) {
+                if ((prep.trimmedKey == TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY ||
+                        prep.trimmedKey == TypicaRepository.KEYMAP_MODE_CONFIG_KEY) &&
+                    entry != null
+                ) {
+                    repository.parseKeymapModeJson(entry.valueJson)
+                        ?: repository.resolveConfiguredKeymapMode(_uiState.value.keymapMode)
+                } else {
+                    repository.resolveConfiguredKeymapMode(_uiState.value.keymapMode)
+                }
+            } else {
+                null
+            }
+            val nextKeymapOverrides = if (isKeymapKey && !_uiState.value.isSavingKeymapConfig) {
+                if (prep.trimmedKey == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) {
+                    entry?.valueJson?.trim()?.takeIf {
+                        it.isNotEmpty() && it != "null" && validateKeymapOverridesJson(it) == null
+                    }
+                } else {
+                    repository.resolveConfiguredKeymapOverridesJson()
+                }
+            } else {
+                null
+            }
+            var notifyMode: FfiKeymapMode? = null
+            var notifyOverrides: String? = null
             _uiState.update { current ->
+                if (isKeymapKey && !current.isSavingKeymapConfig) {
+                    notifyMode = nextKeymapMode ?: current.keymapMode
+                    notifyOverrides = if (prep.trimmedKey == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) {
+                        nextKeymapOverrides
+                    } else {
+                        current.keymapOverridesJson
+                    }
+                }
                 current.copy(
                     isLoadingConfig = false,
                     inspectedConfigEntry = entry,
@@ -4912,7 +6131,22 @@ class TypicaWorkspaceState(
                     cachedConfigs = entries,
                     aiGlobalPolicy = nextPolicy ?: current.aiGlobalPolicy,
                     aiGlobalPolicyIsCachedFallback = if (nextPolicy != null) false else current.aiGlobalPolicyIsCachedFallback,
+                    keymapMode = notifyMode ?: current.keymapMode,
+                    keymapModeEntry = if (prep.trimmedKey == TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY && !current.isSavingKeymapConfig) {
+                        entry
+                    } else {
+                        current.keymapModeEntry
+                    },
+                    keymapOverridesJson = if (isKeymapKey && !current.isSavingKeymapConfig) notifyOverrides else current.keymapOverridesJson,
+                    keymapOverridesEntry = if (prep.trimmedKey == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY && !current.isSavingKeymapConfig) {
+                        entry
+                    } else {
+                        current.keymapOverridesEntry
+                    },
                 )
+            }
+            if (notifyMode != null) {
+                notifyKeymapBridges(notifyMode!!, notifyOverrides)
             }
             entry
         } catch (err: CancellationException) {
@@ -5045,7 +6279,31 @@ class TypicaWorkspaceState(
             } else {
                 null
             }
+            val isKeymapKey = entry.key == TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY ||
+                entry.key == TypicaRepository.KEYMAP_MODE_CONFIG_KEY ||
+                entry.key == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY
+            var notifyMode: FfiKeymapMode? = null
+            var notifyOverrides: String? = null
+            if (isKeymapKey) {
+                keymapWriteStateVersion.incrementAndGet()
+            }
             _uiState.update { current ->
+                val resolvedMode = when (entry.key) {
+                    TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY, TypicaRepository.KEYMAP_MODE_CONFIG_KEY ->
+                        repository.parseKeymapModeJson(entry.valueJson) ?: current.keymapMode
+                    else -> current.keymapMode
+                }
+                val resolvedOverrides = if (entry.key == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) {
+                    entry.valueJson.trim().takeIf {
+                        it.isNotEmpty() && it != "null" && validateKeymapOverridesJson(it) == null
+                    }
+                } else {
+                    current.keymapOverridesJson
+                }
+                if (isKeymapKey) {
+                    notifyMode = resolvedMode
+                    notifyOverrides = resolvedOverrides
+                }
                 current.copy(
                     isSavingConfig = false,
                     inspectedConfigEntry = entry,
@@ -5059,7 +6317,16 @@ class TypicaWorkspaceState(
                     aiGlobalPolicyIsCachedFallback = if (isPolicyKey) false else current.aiGlobalPolicyIsCachedFallback,
                     aiGlobalPolicyConflict = if (isPolicyKey) null else current.aiGlobalPolicyConflict,
                     aiGlobalPolicyError = if (isPolicyKey) null else current.aiGlobalPolicyError,
+                    keymapMode = if (isKeymapKey) resolvedMode else current.keymapMode,
+                    keymapModeEntry = if (entry.key == TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) entry else current.keymapModeEntry,
+                    keymapOverridesJson = if (isKeymapKey) resolvedOverrides else current.keymapOverridesJson,
+                    keymapOverridesEntry = if (entry.key == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) entry else current.keymapOverridesEntry,
+                    keymapConfigConflict = if (isKeymapKey) null else current.keymapConfigConflict,
+                    keymapConfigError = if (isKeymapKey) null else current.keymapConfigError,
                 )
+            }
+            if (notifyMode != null) {
+                notifyKeymapBridges(notifyMode!!, notifyOverrides)
             }
             entry
         } catch (err: CancellationException) {
@@ -5204,12 +6471,22 @@ class TypicaWorkspaceState(
         }
         val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
         val policy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+        val modeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+        val overridesEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
+        val resolvedMode = repository.resolveConfiguredKeymapMode(_uiState.value.keymapMode)
+        val resolvedOverrides = repository.resolveConfiguredKeymapOverridesJson()
         val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+        var notifyMode: FfiKeymapMode? = null
+        var notifyOverrides: String? = null
         _uiState.update { current ->
             if (isClosed.get() || current.isAppLocked) {
                 return@update current
             }
             val nextPolicy = if (current.isUpdatingAiGlobalPolicy) current.aiGlobalPolicy else policy
+            val nextMode = if (current.isSavingKeymapConfig) current.keymapMode else resolvedMode
+            val nextOverrides = if (current.isSavingKeymapConfig) current.keymapOverridesJson else resolvedOverrides
+            notifyMode = nextMode
+            notifyOverrides = nextOverrides
             current.copy(
                 aiGlobalPolicy = nextPolicy,
                 aiGlobalPolicyIsCachedFallback = if (markCachedFallbackIfConfigured) {
@@ -5217,9 +6494,21 @@ class TypicaWorkspaceState(
                 } else {
                     current.aiGlobalPolicyIsCachedFallback
                 },
+                keymapMode = nextMode,
+                keymapModeEntry = if (current.isSavingKeymapConfig) current.keymapModeEntry else modeEntry,
+                keymapOverridesJson = nextOverrides,
+                keymapOverridesEntry = if (current.isSavingKeymapConfig) current.keymapOverridesEntry else overridesEntry,
+                keymapConfigIsCachedFallback = if (markCachedFallbackIfConfigured) {
+                    modeEntry != null || overridesEntry != null
+                } else {
+                    current.keymapConfigIsCachedFallback
+                },
                 cachedConfigs = entries,
                 outboxPending = outbox,
             )
+        }
+        if (notifyMode != null) {
+            notifyKeymapBridges(notifyMode!!, notifyOverrides)
         }
     }
 
@@ -5230,10 +6519,15 @@ class TypicaWorkspaceState(
         configReadGeneration.incrementAndGet()
         configWriteGeneration.incrementAndGet()
         configWriteStateVersion.incrementAndGet()
+        keymapReadGeneration.incrementAndGet()
+        keymapWriteGeneration.incrementAndGet()
+        keymapWriteStateVersion.incrementAndGet()
         activeAiGlobalPolicyReadJob.getAndSet(null)?.cancel()
         activeAiGlobalPolicyWriteJob.getAndSet(null)?.cancel()
         activeConfigReadJob.getAndSet(null)?.cancel()
         activeConfigWriteJob.getAndSet(null)?.cancel()
+        activeKeymapReadJob.getAndSet(null)?.cancel()
+        activeKeymapWriteJob.getAndSet(null)?.cancel()
         if (resetPolicyToDefault) {
             _uiState.update {
                 it.copy(
@@ -5252,7 +6546,532 @@ class TypicaWorkspaceState(
                     configStatusMessage = null,
                     configError = null,
                     configConflict = null,
+                    keymapModeEntry = null,
+                    keymapOverridesJson = null,
+                    keymapOverridesEntry = null,
+                    keymapConfigIsCachedFallback = false,
+                    isLoadingKeymapConfig = false,
+                    isSavingKeymapConfig = false,
+                    keymapConfigStatusMessage = null,
+                    keymapConfigError = null,
+                    keymapConfigConflict = null,
                 )
+            }
+        }
+    }
+
+    private data class PreparedKeymapRead(
+        val readGen: Long,
+        val writeStateAtStart: Long,
+        val endpointEpoch: Long,
+        val lockEpoch: Long,
+        val syncConfigured: Boolean,
+    )
+
+    private data class PreparedKeymapWrite(
+        val writeGen: Long,
+        val endpointEpoch: Long,
+        val lockEpoch: Long,
+        val syncConfigured: Boolean,
+        val baseRevision: ULong?,
+    )
+
+    private fun prepareKeymapConfigRead(): PreparedKeymapRead? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        activeKeymapReadJob.getAndSet(null)?.cancel()
+        val readGen = keymapReadGeneration.incrementAndGet()
+        val writeStateAtStart = keymapWriteStateVersion.get()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val syncConfigured = _uiState.value.syncConfigured
+        _uiState.update { current ->
+            if (isClosed.get() || current.isAppLocked) {
+                return@update current
+            }
+            val cleared = if (!current.isSavingKeymapConfig) {
+                current.copy(
+                    keymapConfigError = null,
+                    keymapConfigConflict = null,
+                    keymapConfigStatusMessage = null,
+                )
+            } else {
+                current
+            }
+            if (syncConfigured) cleared.copy(isLoadingKeymapConfig = true) else cleared
+        }
+        return PreparedKeymapRead(
+            readGen = readGen,
+            writeStateAtStart = writeStateAtStart,
+            endpointEpoch = endpointEpoch,
+            lockEpoch = lockEpoch,
+            syncConfigured = syncConfigured,
+        )
+    }
+
+    private suspend fun executeGetRemoteKeymapConfig(prep: PreparedKeymapRead) {
+        try {
+            val remoteMode = withContext(ioDispatcher) {
+                remoteConfigFetchExecutor?.invoke(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY)
+                    ?: repository.getRemoteConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY)
+            }
+            val remoteOverrides = withContext(ioDispatcher) {
+                remoteConfigFetchExecutor?.invoke(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY)
+                    ?: repository.getRemoteConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY)
+            }
+            if (keymapReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingKeymapConfig = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                keymapReadGeneration.get() != prep.readGen ||
+                keymapWriteStateVersion.get() != prep.writeStateAtStart ||
+                _uiState.value.isSavingKeymapConfig ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return
+            }
+            val cachedModeEntry = remoteMode
+                ?: runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+            val cachedOverridesEntry = remoteOverrides
+                ?: runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
+            val resolvedMode = remoteMode?.let { repository.parseKeymapModeJson(it.valueJson) }
+                ?: repository.resolveConfiguredKeymapMode(_uiState.value.keymapMode)
+            val resolvedOverrides = remoteOverrides?.valueJson?.trim()?.takeIf {
+                it.isNotEmpty() && it != "null" && validateKeymapOverridesJson(it) == null
+            } ?: repository.resolveConfiguredKeymapOverridesJson()
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            _uiState.update {
+                it.copy(
+                    keymapMode = resolvedMode,
+                    keymapModeEntry = cachedModeEntry,
+                    keymapOverridesJson = resolvedOverrides,
+                    keymapOverridesEntry = cachedOverridesEntry,
+                    keymapConfigIsCachedFallback = false,
+                    isLoadingKeymapConfig = false,
+                    keymapConfigError = null,
+                    keymapConfigConflict = null,
+                    keymapConfigStatusMessage = "Synced keymap config.",
+                    cachedConfigs = entries,
+                )
+            }
+            notifyKeymapBridges(resolvedMode, resolvedOverrides)
+        } catch (err: CancellationException) {
+            if (keymapReadGeneration.get() == prep.readGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isLoadingKeymapConfig = false) }
+            }
+            throw err
+        } catch (err: FfiException.Auth) {
+            handleKeymapReadError(prep, unwrapFfiErrorMessage(err), isConflict = false)
+        } catch (err: FfiException.InvalidInput) {
+            handleKeymapReadError(prep, unwrapFfiErrorMessage(err), isConflict = false)
+        } catch (err: FfiException.Conflict) {
+            handleKeymapReadError(prep, unwrapFfiErrorMessage(err), isConflict = true)
+        } catch (_: Throwable) {
+            loadCachedKeymapFallback(
+                notice = "Remote keymap config unavailable — using cached local config.",
+                readGeneration = prep.readGen,
+                writeStateAtStart = prep.writeStateAtStart,
+                endpointEpoch = prep.endpointEpoch,
+                lockEpoch = prep.lockEpoch,
+            )
+        }
+    }
+
+    private fun handleKeymapReadError(
+        prep: PreparedKeymapRead,
+        message: String,
+        isConflict: Boolean,
+    ) {
+        if (keymapReadGeneration.get() == prep.readGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            _uiState.update { it.copy(isLoadingKeymapConfig = false) }
+        }
+        if (isClosed.get() ||
+            _uiState.value.isAppLocked ||
+            keymapReadGeneration.get() != prep.readGen ||
+            keymapWriteStateVersion.get() != prep.writeStateAtStart ||
+            _uiState.value.isSavingKeymapConfig ||
+            syncEndpointEpoch.get() != prep.endpointEpoch ||
+            appLockEpoch.get() != prep.lockEpoch
+        ) {
+            return
+        }
+        _uiState.update {
+            it.copy(
+                keymapConfigConflict = if (isConflict) message else it.keymapConfigConflict,
+                keymapConfigError = message,
+            )
+        }
+    }
+
+    private fun loadCachedKeymapFallback(
+        notice: String,
+        readGeneration: Long,
+        writeStateAtStart: Long,
+        endpointEpoch: Long,
+        lockEpoch: Long,
+    ) {
+        if (keymapReadGeneration.get() == readGeneration &&
+            syncEndpointEpoch.get() == endpointEpoch &&
+            appLockEpoch.get() == lockEpoch
+        ) {
+            _uiState.update { it.copy(isLoadingKeymapConfig = false) }
+        }
+        if (isClosed.get() ||
+            _uiState.value.isAppLocked ||
+            keymapReadGeneration.get() != readGeneration ||
+            keymapWriteStateVersion.get() != writeStateAtStart ||
+            _uiState.value.isSavingKeymapConfig ||
+            syncEndpointEpoch.get() != endpointEpoch ||
+            appLockEpoch.get() != lockEpoch
+        ) {
+            return
+        }
+        val modeEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY) }.getOrNull()
+        val overridesEntry = runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
+        val resolvedMode = repository.resolveConfiguredKeymapMode(_uiState.value.keymapMode)
+        val resolvedOverrides = repository.resolveConfiguredKeymapOverridesJson()
+        val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+        _uiState.update {
+            it.copy(
+                keymapMode = resolvedMode,
+                keymapModeEntry = modeEntry,
+                keymapOverridesJson = resolvedOverrides,
+                keymapOverridesEntry = overridesEntry,
+                keymapConfigIsCachedFallback = true,
+                isLoadingKeymapConfig = false,
+                keymapConfigError = null,
+                keymapConfigConflict = null,
+                keymapConfigStatusMessage = notice,
+                cachedConfigs = entries,
+            )
+        }
+        notifyKeymapBridges(resolvedMode, resolvedOverrides)
+    }
+
+    private fun prepareKeymapConfigWrite(baseRevision: ULong?): PreparedKeymapWrite? {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return null
+        }
+        activeKeymapWriteJob.getAndSet(null)?.cancel()
+        val writeGen = keymapWriteGeneration.incrementAndGet()
+        keymapWriteStateVersion.incrementAndGet()
+        val endpointEpoch = syncEndpointEpoch.get()
+        val lockEpoch = appLockEpoch.get()
+        val syncConfigured = _uiState.value.syncConfigured
+        _uiState.update { current ->
+            if (isClosed.get() || current.isAppLocked) {
+                return@update current
+            }
+            current.copy(
+                isSavingKeymapConfig = syncConfigured,
+                keymapConfigError = null,
+                keymapConfigConflict = null,
+                keymapConfigStatusMessage = null,
+            )
+        }
+        return PreparedKeymapWrite(
+            writeGen = writeGen,
+            endpointEpoch = endpointEpoch,
+            lockEpoch = lockEpoch,
+            syncConfigured = syncConfigured,
+            baseRevision = baseRevision,
+        )
+    }
+
+    private suspend fun executeSaveKeymapMode(
+        mode: FfiKeymapMode,
+        prep: PreparedKeymapWrite,
+    ): FfiKeymapMode? {
+        val encoded = repository.encodeKeymapModeJson(mode)
+        if (!prep.syncConfigured) {
+            return try {
+                val effectiveBase = prep.baseRevision ?: _uiState.value.keymapModeEntry?.revision
+                val updatedEntry = withContext(ioDispatcher) {
+                    repository.setConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY, encoded, effectiveBase)
+                    repository.setConfig(TypicaRepository.KEYMAP_MODE_CONFIG_KEY, encoded, null)
+                    repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY)
+                }
+                if (isClosed.get() ||
+                    _uiState.value.isAppLocked ||
+                    keymapWriteGeneration.get() != prep.writeGen ||
+                    syncEndpointEpoch.get() != prep.endpointEpoch ||
+                    appLockEpoch.get() != prep.lockEpoch
+                ) {
+                    return null
+                }
+                keymapWriteStateVersion.incrementAndGet()
+                val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+                val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+                val currentOverrides = _uiState.value.keymapOverridesJson
+                _uiState.update {
+                    it.copy(
+                        keymapMode = mode,
+                        keymapModeEntry = updatedEntry,
+                        keymapConfigIsCachedFallback = true,
+                        isSavingKeymapConfig = false,
+                        keymapConfigConflict = null,
+                        keymapConfigError = null,
+                        keymapConfigStatusMessage = "Saved keymap.mode locally (pending sync).",
+                        cachedConfigs = entries,
+                        outboxPending = outbox,
+                    )
+                }
+                notifyKeymapBridges(mode, currentOverrides)
+                mode
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: FfiException.Conflict) {
+                handleKeymapWriteConflict(prep, unwrapFfiErrorMessage(err))
+                null
+            } catch (err: Throwable) {
+                handleKeymapWriteError(prep, unwrapFfiErrorMessage(err))
+                null
+            }
+        }
+
+        val effectiveBaseRevision = prep.baseRevision
+            ?: _uiState.value.keymapModeEntry?.revision
+            ?: runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY)?.revision }.getOrNull()
+        return try {
+            val entry = withContext(ioDispatcher) {
+                remoteConfigPutExecutor?.invoke(
+                    TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY,
+                    encoded,
+                    effectiveBaseRevision,
+                ) ?: repository.putRemoteConfig(
+                    TypicaRepository.KEYMAP_MODE_REMOTE_CONFIG_KEY,
+                    encoded,
+                    effectiveBaseRevision,
+                )
+            }
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                keymapWriteGeneration.get() != prep.writeGen ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return null
+            }
+            keymapWriteStateVersion.incrementAndGet()
+            val appliedMode = repository.parseKeymapModeJson(entry.valueJson) ?: mode
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+            val currentOverrides = _uiState.value.keymapOverridesJson
+            _uiState.update {
+                it.copy(
+                    keymapMode = appliedMode,
+                    keymapModeEntry = entry,
+                    keymapConfigIsCachedFallback = false,
+                    isSavingKeymapConfig = false,
+                    keymapConfigConflict = null,
+                    keymapConfigError = null,
+                    keymapConfigStatusMessage = "Saved keymap.mode (rev ${entry.revision}).",
+                    cachedConfigs = entries,
+                    outboxPending = outbox,
+                )
+            }
+            notifyKeymapBridges(appliedMode, currentOverrides)
+            appliedMode
+        } catch (err: CancellationException) {
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+            throw err
+        } catch (err: FfiException.Conflict) {
+            handleKeymapWriteConflict(prep, unwrapFfiErrorMessage(err))
+            null
+        } catch (err: Throwable) {
+            handleKeymapWriteError(prep, unwrapFfiErrorMessage(err))
+            null
+        }
+    }
+
+    private suspend fun executeSaveKeymapOverrides(
+        normalizedJson: String,
+        prep: PreparedKeymapWrite,
+    ): FfiConfigEntry? {
+        if (!prep.syncConfigured) {
+            return try {
+                val effectiveBase = prep.baseRevision ?: _uiState.value.keymapOverridesEntry?.revision
+                val savedEntry = withContext(ioDispatcher) {
+                    repository.setConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY, normalizedJson, effectiveBase)
+                    repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY)
+                }
+                if (isClosed.get() ||
+                    _uiState.value.isAppLocked ||
+                    keymapWriteGeneration.get() != prep.writeGen ||
+                    syncEndpointEpoch.get() != prep.endpointEpoch ||
+                    appLockEpoch.get() != prep.lockEpoch
+                ) {
+                    return null
+                }
+                keymapWriteStateVersion.incrementAndGet()
+                val appliedOverrides = savedEntry?.valueJson?.trim()?.takeIf {
+                    it.isNotEmpty() && it != "null"
+                } ?: normalizedJson
+                val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+                val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+                val currentMode = _uiState.value.keymapMode
+                _uiState.update {
+                    it.copy(
+                        keymapOverridesEntry = savedEntry,
+                        keymapOverridesJson = appliedOverrides,
+                        keymapConfigIsCachedFallback = true,
+                        isSavingKeymapConfig = false,
+                        keymapConfigConflict = null,
+                        keymapConfigError = null,
+                        keymapConfigStatusMessage = "Saved keymap.overrides locally (pending sync).",
+                        cachedConfigs = entries,
+                        outboxPending = outbox,
+                    )
+                }
+                notifyKeymapBridges(currentMode, appliedOverrides)
+                savedEntry
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: FfiException.Conflict) {
+                handleKeymapWriteConflict(prep, unwrapFfiErrorMessage(err))
+                null
+            } catch (err: Throwable) {
+                handleKeymapWriteError(prep, unwrapFfiErrorMessage(err))
+                null
+            }
+        }
+
+        val effectiveBaseRevision = prep.baseRevision
+            ?: _uiState.value.keymapOverridesEntry?.revision
+            ?: runCatching { repository.getCachedConfig(TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY)?.revision }.getOrNull()
+        return try {
+            val entry = withContext(ioDispatcher) {
+                remoteConfigPutExecutor?.invoke(
+                    TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY,
+                    normalizedJson,
+                    effectiveBaseRevision,
+                ) ?: repository.putRemoteConfig(
+                    TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY,
+                    normalizedJson,
+                    effectiveBaseRevision,
+                )
+            }
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+            if (isClosed.get() ||
+                _uiState.value.isAppLocked ||
+                keymapWriteGeneration.get() != prep.writeGen ||
+                syncEndpointEpoch.get() != prep.endpointEpoch ||
+                appLockEpoch.get() != prep.lockEpoch
+            ) {
+                return null
+            }
+            keymapWriteStateVersion.incrementAndGet()
+            val appliedOverrides = entry.valueJson.trim().takeIf {
+                it.isNotEmpty() && it != "null" && validateKeymapOverridesJson(it) == null
+            } ?: repository.resolveConfiguredKeymapOverridesJson() ?: normalizedJson
+            val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
+            val currentMode = _uiState.value.keymapMode
+            _uiState.update {
+                it.copy(
+                    keymapOverridesEntry = entry,
+                    keymapOverridesJson = appliedOverrides,
+                    keymapConfigIsCachedFallback = false,
+                    isSavingKeymapConfig = false,
+                    keymapConfigConflict = null,
+                    keymapConfigError = null,
+                    keymapConfigStatusMessage = "Saved keymap.overrides (rev ${entry.revision}).",
+                    cachedConfigs = entries,
+                    outboxPending = outbox,
+                )
+            }
+            notifyKeymapBridges(currentMode, appliedOverrides)
+            entry
+        } catch (err: CancellationException) {
+            if (keymapWriteGeneration.get() == prep.writeGen &&
+                syncEndpointEpoch.get() == prep.endpointEpoch &&
+                appLockEpoch.get() == prep.lockEpoch
+            ) {
+                _uiState.update { it.copy(isSavingKeymapConfig = false) }
+            }
+            throw err
+        } catch (err: FfiException.Conflict) {
+            handleKeymapWriteConflict(prep, unwrapFfiErrorMessage(err))
+            null
+        } catch (err: Throwable) {
+            handleKeymapWriteError(prep, unwrapFfiErrorMessage(err))
+            null
+        }
+    }
+
+    private fun handleKeymapWriteConflict(
+        prep: PreparedKeymapWrite,
+        message: String,
+    ) {
+        if (keymapWriteGeneration.get() == prep.writeGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            _uiState.update { it.copy(isSavingKeymapConfig = false) }
+        }
+        if (!isClosed.get() &&
+            !_uiState.value.isAppLocked &&
+            keymapWriteGeneration.get() == prep.writeGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            keymapWriteStateVersion.incrementAndGet()
+            _uiState.update {
+                it.copy(
+                    keymapConfigConflict = message,
+                    keymapConfigError = message,
+                )
+            }
+        }
+    }
+
+    private fun handleKeymapWriteError(
+        prep: PreparedKeymapWrite,
+        message: String,
+    ) {
+        if (keymapWriteGeneration.get() == prep.writeGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            _uiState.update { it.copy(isSavingKeymapConfig = false) }
+        }
+        if (!isClosed.get() &&
+            !_uiState.value.isAppLocked &&
+            keymapWriteGeneration.get() == prep.writeGen &&
+            syncEndpointEpoch.get() == prep.endpointEpoch &&
+            appLockEpoch.get() == prep.lockEpoch
+        ) {
+            keymapWriteStateVersion.incrementAndGet()
+            _uiState.update {
+                it.copy(keymapConfigError = message)
             }
         }
     }
