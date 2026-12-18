@@ -63,6 +63,28 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
     public sealed record RecordedConfigCall(string Method, string Key);
 
+    public sealed record RecordedHttpRequest(string Method, string Path, string Query, string Body);
+
+    public sealed record SeededVaultParams(
+        bool Configured,
+        string? VaultKdfSalt,
+        string? VaultKeyCheck,
+        long UpdatedAt = 1700000000000L);
+
+    public sealed record SeededItemRevision(
+        string Id,
+        string ItemId,
+        long Revision,
+        string Kind,
+        string MimeType,
+        string? Title,
+        string? ContentInline,
+        string? BlobSha256,
+        string EncryptionMode,
+        string? EncryptionMetaJson,
+        string Actor = "owner",
+        long CreatedAt = 1700000000000L);
+
     private sealed class MultipartSession
     {
         public required string UploadId { get; init; }
@@ -107,6 +129,13 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _aiReindexGate;
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _configGetGate;
     private (TaskCompletionSource Arrival, TaskCompletionSource Release)? _configPutGate;
+    private readonly List<RecordedHttpRequest> _recordedHttpRequests = [];
+    private readonly Dictionary<string, (string Mode, string? MetaJson)> _itemEncryption = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<SeededItemRevision>> _itemRevisions = new(StringComparer.Ordinal);
+    private readonly Queue<(int StatusCode, string JsonBody)> _queuedPushResponses = new();
+    private readonly Dictionary<string, string> _conflictPushItems = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (TaskCompletionSource Arrival, TaskCompletionSource Release)> _requestGates = new(StringComparer.Ordinal);
+    private SeededVaultParams _vaultParams = new(false, null, null, 1700000000000L);
     private long _latestSeq;
     private bool _disposed;
 
@@ -341,6 +370,81 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         return item;
     }
 
+    public void SetVaultParams(bool configured, string? vaultKdfSalt, string? vaultKeyCheck)
+    {
+        lock (_syncGate)
+        {
+            _configClock++;
+            _vaultParams = new SeededVaultParams(configured, vaultKdfSalt, vaultKeyCheck, _configClock);
+        }
+    }
+
+    public SeededVaultParams CurrentVaultParams()
+    {
+        lock (_syncGate)
+        {
+            return _vaultParams;
+        }
+    }
+
+    public IReadOnlyList<RecordedHttpRequest> RecordedHttpRequests()
+    {
+        lock (_syncGate)
+        {
+            return _recordedHttpRequests.ToList();
+        }
+    }
+
+    public IReadOnlyList<SeededItemRevision> RevisionsForItem(string itemId)
+    {
+        lock (_syncGate)
+        {
+            return _itemRevisions.TryGetValue(itemId, out var list)
+                ? list.ToList()
+                : [];
+        }
+    }
+
+    public void EnqueuePushHttpResponse(int statusCode, string jsonBody)
+    {
+        lock (_syncGate)
+        {
+            _queuedPushResponses.Enqueue((statusCode, jsonBody));
+        }
+    }
+
+    public void FailNextPushWithConflict(string entityId, string reason = "revision_mismatch")
+    {
+        lock (_syncGate)
+        {
+            _conflictPushItems[entityId] = reason;
+        }
+    }
+
+    public void SetRequestGate(string methodAndPath, TaskCompletionSource arrival, TaskCompletionSource release)
+    {
+        var gateKey = NormalizeRequestGateKey(methodAndPath);
+        lock (_syncGate)
+        {
+            _requestGates[gateKey] = (arrival, release);
+        }
+    }
+
+    private static string NormalizeRequestGateKey(string methodAndPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(methodAndPath);
+        var trimmed = methodAndPath.Trim();
+        var spaceIndex = trimmed.IndexOf(' ');
+        if (spaceIndex <= 0 || spaceIndex == trimmed.Length - 1)
+        {
+            throw new ArgumentException("Request gate key must be formatted as '<METHOD> <path>'.", nameof(methodAndPath));
+        }
+
+        var method = trimmed[..spaceIndex].ToUpperInvariant();
+        var path = trimmed[(spaceIndex + 1)..].TrimStart();
+        return $"{method} {path}";
+    }
+
     public async Task<bool> WaitForWebSocketClientAsync(TimeSpan timeout, CancellationToken ct = default)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -504,6 +608,24 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         byte[] body,
         CancellationToken ct)
     {
+        var bodyText = body.Length > 0 ? Encoding.UTF8.GetString(body) : string.Empty;
+        (TaskCompletionSource Arrival, TaskCompletionSource Release)? namedGate = null;
+        lock (_syncGate)
+        {
+            _recordedHttpRequests.Add(new RecordedHttpRequest(method.ToUpperInvariant(), path, query, bodyText));
+            var gateKey = NormalizeRequestGateKey($"{method} {path}");
+            if (_requestGates.TryGetValue(gateKey, out var registeredGate))
+            {
+                namedGate = registeredGate;
+                _requestGates.Remove(gateKey);
+            }
+        }
+        if (namedGate is { } ng)
+        {
+            ng.Arrival.TrySetResult();
+            await ng.Release.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+
         if (method == "GET" && path == "/v1/sync/delta")
         {
             (TaskCompletionSource Arrival, TaskCompletionSource Release)? deltaGate;
@@ -565,32 +687,46 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                     .Select(x => x.Entry)
                     .ToList();
                 items = deltaItems
-                    .Select(i => (object)new
+                    .Select(i =>
                     {
-                        id = i.Id,
-                        folder_id = i.FolderId,
-                        kind = i.Kind,
-                        mime_type = i.MimeType,
-                        title = i.Title,
-                        content_inline = i.ContentInline,
-                        blob_sha256 = i.BlobSha256,
-                        blob_url = (string?)null,
-                        byte_size = i.BlobSha256 is not null && _blobs.TryGetValue(i.BlobSha256, out var b)
-                            ? b.Bytes.Length
-                            : (i.ContentInline is not null ? Encoding.UTF8.GetByteCount(i.ContentInline) : 0),
-                        metadata = new { },
-                        extracted_text = (string?)null,
-                        encryption_mode = "none",
-                        encryption_meta = (object?)null,
-                        ai_index_status = "pending",
-                        revision = i.Revision,
-                        pinned = false,
-                        created_at = 1700000000000L + i.Seq,
-                        updated_at = 1700000000000L + i.Seq,
-                        deleted_at = (long?)null,
-                        tags = Array.Empty<object>(),
-                        backlinks = Array.Empty<object>(),
-                        outgoing_links = Array.Empty<object>()
+                        var encryptionMode = "none";
+                        object? encryptionMeta = null;
+                        if (_itemEncryption.TryGetValue(i.Id, out var enc))
+                        {
+                            encryptionMode = enc.Mode;
+                            if (!string.IsNullOrWhiteSpace(enc.MetaJson))
+                            {
+                                using var metaDoc = JsonDocument.Parse(enc.MetaJson);
+                                encryptionMeta = metaDoc.RootElement.Clone();
+                            }
+                        }
+                        return (object)new
+                        {
+                            id = i.Id,
+                            folder_id = i.FolderId,
+                            kind = i.Kind,
+                            mime_type = i.MimeType,
+                            title = i.Title,
+                            content_inline = i.ContentInline,
+                            blob_sha256 = i.BlobSha256,
+                            blob_url = (string?)null,
+                            byte_size = i.BlobSha256 is not null && _blobs.TryGetValue(i.BlobSha256, out var b)
+                                ? b.Bytes.Length
+                                : (i.ContentInline is not null ? Encoding.UTF8.GetByteCount(i.ContentInline) : 0),
+                            metadata = new { },
+                            extracted_text = (string?)null,
+                            encryption_mode = encryptionMode,
+                            encryption_meta = encryptionMeta,
+                            ai_index_status = "pending",
+                            revision = i.Revision,
+                            pinned = false,
+                            created_at = 1700000000000L + i.Seq,
+                            updated_at = 1700000000000L + i.Seq,
+                            deleted_at = (long?)null,
+                            tags = Array.Empty<object>(),
+                            backlinks = Array.Empty<object>(),
+                            outgoing_links = Array.Empty<object>()
+                        };
                     })
                     .ToList();
                 configs = deltaConfigs
@@ -629,6 +765,20 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
         if (method == "POST" && path == "/v1/sync/push")
         {
+            (int StatusCode, string JsonBody)? queuedFailure = null;
+            lock (_syncGate)
+            {
+                if (_queuedPushResponses.Count > 0)
+                {
+                    queuedFailure = _queuedPushResponses.Dequeue();
+                }
+            }
+            if (queuedFailure is { } failure)
+            {
+                await WriteJsonResponseAsync(stream, failure.StatusCode, failure.JsonBody, ct).ConfigureAwait(false);
+                return;
+            }
+
             using var doc = JsonDocument.Parse(body);
             var results = new List<object>();
             if (doc.RootElement.TryGetProperty("mutations", out var muts))
@@ -636,17 +786,145 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                 foreach (var mut in muts.EnumerateArray())
                 {
                     var mutId = mut.GetProperty("client_mutation_id").GetString() ?? Guid.NewGuid().ToString("D");
-                    var entityId = mut.TryGetProperty("entity_id", out var eid) ? eid.GetString() : null;
+                    var entityType = mut.TryGetProperty("entity_type", out var et) ? et.GetString() ?? "item" : "item";
+                    var entityId = mut.TryGetProperty("entity_id", out var eid) ? eid.GetString() ?? string.Empty : string.Empty;
+                    var op = mut.TryGetProperty("op", out var opProp) ? opProp.GetString() ?? "upsert" : "upsert";
+                    long? baseRevision = mut.TryGetProperty("base_revision", out var baseRevProp) && baseRevProp.ValueKind == JsonValueKind.Number
+                        ? baseRevProp.GetInt64()
+                        : null;
+
                     lock (_syncGate)
                     {
+                        if (!string.IsNullOrWhiteSpace(entityId) && _conflictPushItems.Remove(entityId, out var conflictReason))
+                        {
+                            var currentRev = _items.FirstOrDefault(x => x.Id == entityId)?.Revision ?? baseRevision ?? 1;
+                            results.Add(new
+                            {
+                                client_mutation_id = mutId,
+                                status = "conflict",
+                                entity_type = entityType,
+                                entity_id = entityId,
+                                op,
+                                conflict = new
+                                {
+                                    reason = conflictReason,
+                                    base_revision = baseRevision,
+                                    current_revision = currentRev
+                                }
+                            });
+                            continue;
+                        }
+
                         _latestSeq++;
+                        long itemRevision = 1;
+                        if (string.Equals(entityType, "item", StringComparison.Ordinal)
+                            && string.Equals(op, "upsert", StringComparison.Ordinal)
+                            && !string.IsNullOrWhiteSpace(entityId))
+                        {
+                            var dataObj = default(JsonElement);
+                            var hasDataObj = (mut.TryGetProperty("data", out var dataProp) && dataProp.ValueKind == JsonValueKind.Object && (dataObj = dataProp).ValueKind == JsonValueKind.Object)
+                                || (mut.TryGetProperty("payload", out var payloadProp) && payloadProp.ValueKind == JsonValueKind.Object && (dataObj = payloadProp).ValueKind == JsonValueKind.Object);
+
+                            var existingIdx = _items.FindIndex(x => string.Equals(x.Id, entityId, StringComparison.Ordinal));
+                            var existing = existingIdx >= 0 ? _items[existingIdx] : null;
+                            itemRevision = existing is null
+                                ? 1
+                                : (baseRevision.HasValue && baseRevision.Value >= existing.Revision ? baseRevision.Value + 1 : existing.Revision + 1);
+
+                            var kind = existing?.Kind ?? "note";
+                            var mimeType = existing?.MimeType ?? "text/markdown";
+                            var title = existing?.Title ?? string.Empty;
+                            var contentInline = existing?.ContentInline;
+                            var blobSha256 = existing?.BlobSha256;
+                            var folderId = existing?.FolderId;
+                            var hasPrevEnc = _itemEncryption.TryGetValue(entityId, out var prevEnc);
+                            var encMode = hasPrevEnc ? prevEnc.Mode : "none";
+                            var encMetaJson = hasPrevEnc ? prevEnc.MetaJson : null;
+
+                            if (hasDataObj)
+                            {
+                                if (dataObj.TryGetProperty("kind", out var p) && p.ValueKind == JsonValueKind.String)
+                                {
+                                    kind = p.GetString() ?? kind;
+                                }
+                                if (dataObj.TryGetProperty("mime_type", out var pm) && pm.ValueKind == JsonValueKind.String)
+                                {
+                                    mimeType = pm.GetString() ?? mimeType;
+                                }
+                                if (dataObj.TryGetProperty("title", out var pt) && pt.ValueKind == JsonValueKind.String)
+                                {
+                                    title = pt.GetString() ?? title;
+                                }
+                                if (dataObj.TryGetProperty("content_inline", out var pc))
+                                {
+                                    contentInline = pc.ValueKind == JsonValueKind.Null ? null : pc.GetString();
+                                }
+                                if (dataObj.TryGetProperty("blob_sha256", out var pb))
+                                {
+                                    blobSha256 = pb.ValueKind == JsonValueKind.Null ? null : pb.GetString();
+                                }
+                                if (dataObj.TryGetProperty("folder_id", out var pf))
+                                {
+                                    folderId = pf.ValueKind == JsonValueKind.Null ? null : pf.GetString();
+                                }
+                                if (dataObj.TryGetProperty("encryption_mode", out var pem) && pem.ValueKind == JsonValueKind.String)
+                                {
+                                    encMode = pem.GetString() ?? encMode;
+                                }
+                                if (dataObj.TryGetProperty("encryption_meta", out var pemeta))
+                                {
+                                    encMetaJson = pemeta.ValueKind == JsonValueKind.Null ? null : pemeta.GetRawText();
+                                }
+                            }
+
+                            var updatedItem = new SeededItem(
+                                entityId,
+                                kind,
+                                mimeType,
+                                title,
+                                contentInline,
+                                blobSha256,
+                                folderId,
+                                itemRevision,
+                                _latestSeq);
+                            if (existingIdx >= 0)
+                            {
+                                _items[existingIdx] = updatedItem;
+                            }
+                            else
+                            {
+                                _items.Add(updatedItem);
+                            }
+                            _itemEncryption[entityId] = (encMode, encMetaJson);
+                            if (!_itemRevisions.TryGetValue(entityId, out var revList))
+                            {
+                                revList = [];
+                                _itemRevisions[entityId] = revList;
+                            }
+                            revList.Add(new SeededItemRevision(
+                                Id: $"rev_{entityId}_{itemRevision}",
+                                ItemId: entityId,
+                                Revision: itemRevision,
+                                Kind: kind,
+                                MimeType: mimeType,
+                                Title: title,
+                                ContentInline: contentInline,
+                                BlobSha256: blobSha256,
+                                EncryptionMode: encMode,
+                                EncryptionMetaJson: encMetaJson,
+                                Actor: "owner",
+                                CreatedAt: 1700000000000L + _latestSeq));
+                        }
+
                         results.Add(new
                         {
                             client_mutation_id = mutId,
                             status = "applied",
                             seq = _latestSeq,
+                            entity_type = entityType,
                             entity_id = entityId,
-                            revision = 1
+                            op,
+                            revision = itemRevision
                         });
                     }
                 }
@@ -659,6 +937,175 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             var json = JsonSerializer.Serialize(new { latest_seq = seq, results });
             await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
             return;
+        }
+
+        if (method == "GET" && path == "/v1/auth/vault/params")
+        {
+            SeededVaultParams vaultParams;
+            lock (_syncGate)
+            {
+                vaultParams = _vaultParams;
+            }
+            var json = JsonSerializer.Serialize(new
+            {
+                configured = vaultParams.Configured,
+                vault_kdf_salt = vaultParams.VaultKdfSalt,
+                vault_key_check = vaultParams.VaultKeyCheck,
+                updated_at = vaultParams.UpdatedAt
+            });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "PUT" && path == "/v1/auth/vault/setup")
+        {
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("vault_kdf_salt", out var saltProp)
+                || saltProp.ValueKind != JsonValueKind.String
+                || !root.TryGetProperty("vault_key_check", out var checkProp)
+                || checkProp.ValueKind != JsonValueKind.String)
+            {
+                await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Missing vault setup parameters\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            var salt = saltProp.GetString()!;
+            var keyCheck = checkProp.GetString()!;
+            var overwrite = root.TryGetProperty("overwrite", out var overwriteProp)
+                && overwriteProp.ValueKind == JsonValueKind.True;
+            var hasRekeyedRevisions = root.TryGetProperty("rekeyed_revisions", out var revProp)
+                && revProp.ValueKind == JsonValueKind.Array
+                && revProp.GetArrayLength() > 0;
+            if (hasRekeyedRevisions && !overwrite)
+            {
+                await WriteJsonResponseAsync(stream, 400, "{\"error\":\"rekeyed_revisions requires overwrite: true\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            long rekeyedCount = 0;
+            long updatedAt;
+            lock (_syncGate)
+            {
+                if (!overwrite && _vaultParams.Configured)
+                {
+                    updatedAt = _vaultParams.UpdatedAt;
+                    rekeyedCount = -1;
+                }
+                else
+                {
+                    _configClock++;
+                    updatedAt = _configClock;
+                    _vaultParams = new SeededVaultParams(true, salt, keyCheck, updatedAt);
+                    if (hasRekeyedRevisions)
+                    {
+                        foreach (var rekey in revProp.EnumerateArray())
+                        {
+                            var id = rekey.TryGetProperty("id", out var idP) ? idP.GetString() : null;
+                            var itemId = rekey.TryGetProperty("item_id", out var itemIdP) ? itemIdP.GetString() : null;
+                            var revNum = rekey.TryGetProperty("revision", out var revNumP) && revNumP.ValueKind == JsonValueKind.Number
+                                ? revNumP.GetInt64()
+                                : 0L;
+                            var metaJson = rekey.TryGetProperty("encryption_meta_json", out var metaP) ? metaP.GetString() : null;
+                            var contentInline = rekey.TryGetProperty("content_inline", out var contentP) && contentP.ValueKind == JsonValueKind.String
+                                ? contentP.GetString()
+                                : null;
+                            if (string.IsNullOrWhiteSpace(id)
+                                || string.IsNullOrWhiteSpace(itemId)
+                                || revNum < 1
+                                || string.IsNullOrWhiteSpace(metaJson)
+                                || !_itemRevisions.TryGetValue(itemId, out var revs))
+                            {
+                                continue;
+                            }
+                            for (var idx = 0; idx < revs.Count; idx++)
+                            {
+                                var existingRev = revs[idx];
+                                if (string.Equals(existingRev.Id, id, StringComparison.Ordinal)
+                                    && existingRev.Revision == revNum
+                                    && string.Equals(existingRev.EncryptionMode, "e2ee_v1", StringComparison.Ordinal))
+                                {
+                                    revs[idx] = existingRev with
+                                    {
+                                        EncryptionMetaJson = metaJson,
+                                        ContentInline = contentInline ?? existingRev.ContentInline
+                                    };
+                                    rekeyedCount++;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (rekeyedCount < 0)
+            {
+                await WriteJsonResponseAsync(stream, 409, "{\"error\":\"Vault is already configured\"}", ct).ConfigureAwait(false);
+                return;
+            }
+            var json = JsonSerializer.Serialize(new
+            {
+                configured = true,
+                vault_kdf_salt = salt,
+                vault_key_check = keyCheck,
+                updated_at = updatedAt,
+                rekeyed_revisions = rekeyedCount
+            });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "GET"
+            && path.StartsWith("/v1/items/", StringComparison.Ordinal)
+            && path.EndsWith("/revisions", StringComparison.Ordinal))
+        {
+            var inner = path["/v1/items/".Length..^"/revisions".Length];
+            if (!string.IsNullOrWhiteSpace(inner) && !inner.Contains('/'))
+            {
+                var itemId = Uri.UnescapeDataString(inner);
+                List<SeededItemRevision>? revsCopy = null;
+                bool exists;
+                lock (_syncGate)
+                {
+                    exists = _items.Any(i => string.Equals(i.Id, itemId, StringComparison.Ordinal));
+                    if (_itemRevisions.TryGetValue(itemId, out var list))
+                    {
+                        revsCopy = list.OrderByDescending(r => r.Revision).ToList();
+                    }
+                }
+                if (!exists && (revsCopy is null || revsCopy.Count == 0))
+                {
+                    await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Item not found\"}", ct).ConfigureAwait(false);
+                    return;
+                }
+                var revPayload = (revsCopy ?? []).Select(r =>
+                {
+                    object? encMeta = null;
+                    if (!string.IsNullOrWhiteSpace(r.EncryptionMetaJson))
+                    {
+                        using var metaDoc = JsonDocument.Parse(r.EncryptionMetaJson);
+                        encMeta = metaDoc.RootElement.Clone();
+                    }
+                    return new
+                    {
+                        id = r.Id,
+                        item_id = r.ItemId,
+                        revision = r.Revision,
+                        kind = r.Kind,
+                        mime_type = r.MimeType,
+                        title = r.Title,
+                        content_inline = r.ContentInline,
+                        blob_sha256 = r.BlobSha256,
+                        metadata = new { },
+                        encryption_mode = r.EncryptionMode,
+                        encryption_meta = encMeta,
+                        actor = r.Actor,
+                        created_at = r.CreatedAt
+                    };
+                }).ToList();
+                var json = JsonSerializer.Serialize(new { item_id = itemId, revisions = revPayload });
+                await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+                return;
+            }
         }
 
         if (method == "POST" && path == "/v1/auth/logout")

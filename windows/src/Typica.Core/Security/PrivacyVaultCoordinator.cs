@@ -268,17 +268,37 @@ public sealed record PrivacyVaultSetupOutcome(
     string RecoveryKeyBase32,
     string KeyId);
 
+public sealed record PrivacyVaultRotationOutcome(
+    string VaultKdfSalt,
+    string VaultKeyCheck,
+    string RecoveryKeyMnemonic,
+    string RecoveryKeyBase32,
+    string KeyId,
+    ulong RekeyedItems,
+    ulong RekeyedRevisionsCount,
+    bool SyncedRemote,
+    ulong PushedAcked,
+    ulong PendingOutbox,
+    bool IncompleteRemoteRotation,
+    string? PushError)
+{
+    public PrivacyVaultSetupOutcome ToSetupOutcome() =>
+        new(VaultKdfSalt, VaultKeyCheck, RecoveryKeyMnemonic, RecoveryKeyBase32, KeyId);
+}
+
 public sealed class PrivacyVaultCoordinator : IDisposable
 {
     private static readonly byte[] BridgeSecretAad = Encoding.ASCII.GetBytes("typica:bridge-secret:v1");
     private static readonly byte[] SealedDraftAad = Encoding.ASCII.GetBytes("typica:sealed-draft:v1");
 
+    private readonly object _lockGate = new();
     private readonly TypicaWorkspaceBridge _bridge;
     private readonly IVaultRecoveryStateStore _recoveryStore;
     private readonly IVaultEnvelopeStore _envelopeStore;
     private byte[]? _activeVmk;
     private string? _sealedDraftToken;
     private PersistedVaultRecoveryState? _cachedState;
+    private long _lockEpoch;
 
     public PrivacyVaultCoordinator(
         TypicaWorkspaceBridge bridge,
@@ -291,10 +311,41 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         _cachedState = _recoveryStore.Load();
     }
 
-    public bool IsVaultUnlocked => _bridge.IsVaultUnlocked() && _activeVmk is not null;
-    public bool HasSealedPendingDraft => !string.IsNullOrEmpty(_sealedDraftToken);
+    public bool IsVaultUnlocked
+    {
+        get
+        {
+            lock (_lockGate)
+            {
+                return _activeVmk is not null && _bridge.IsVaultUnlocked();
+            }
+        }
+    }
+
+    public bool HasSealedPendingDraft
+    {
+        get
+        {
+            lock (_lockGate)
+            {
+                return !string.IsNullOrEmpty(_sealedDraftToken);
+            }
+        }
+    }
+
     public string ActiveKeyId => (_cachedState ?? _recoveryStore.Load())?.ActiveKeyId ?? "vk_1";
     public IVaultEnvelopeStore EnvelopeStore => _envelopeStore;
+
+    internal long LockEpoch
+    {
+        get
+        {
+            lock (_lockGate)
+            {
+                return _lockEpoch;
+            }
+        }
+    }
 
     public PrivacyVaultSetupOutcome SetupVault(string passphrase)
     {
@@ -454,50 +505,154 @@ public sealed class PrivacyVaultCoordinator : IDisposable
     public void SealPendingDraft(SealedPendingDraft draft)
     {
         ArgumentNullException.ThrowIfNull(draft);
-        if (_activeVmk is null)
+        lock (_lockGate)
         {
-            throw new CryptographicVaultException("Cannot seal pending vault draft while vault master key is unavailable.");
-        }
+            if (_activeVmk is null)
+            {
+                throw new CryptographicVaultException("Cannot seal pending vault draft while vault master key is unavailable.");
+            }
 
-        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(draft);
+            var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(draft);
+            try
+            {
+                _sealedDraftToken = E2eeVaultCrypto.SealVersionedToken(_activeVmk, jsonBytes, SealedDraftAad);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(jsonBytes);
+            }
+        }
+    }
+
+    internal void SealPendingDraftWithPassphrase(SealedPendingDraft draft, string passphrase, string vaultKdfSalt)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        ArgumentException.ThrowIfNullOrEmpty(passphrase);
+        ArgumentException.ThrowIfNullOrWhiteSpace(vaultKdfSalt);
+
+        byte[]? vmk = null;
+        byte[]? jsonBytes = null;
         try
         {
-            _sealedDraftToken = E2eeVaultCrypto.SealVersionedToken(_activeVmk, jsonBytes, SealedDraftAad);
+            vmk = E2eeVaultCrypto.DeriveVaultMasterKey(passphrase, vaultKdfSalt);
+            jsonBytes = JsonSerializer.SerializeToUtf8Bytes(draft);
+            lock (_lockGate)
+            {
+                _sealedDraftToken = E2eeVaultCrypto.SealVersionedToken(vmk, jsonBytes, SealedDraftAad);
+            }
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(jsonBytes);
+            ZeroAndClear(ref vmk);
+            ZeroAndClear(ref jsonBytes);
         }
     }
 
     public SealedPendingDraft? ConsumeUnsealedPendingDraft()
     {
-        if (string.IsNullOrEmpty(_sealedDraftToken) || _activeVmk is null)
+        lock (_lockGate)
         {
-            return null;
-        }
+            if (string.IsNullOrEmpty(_sealedDraftToken) || _activeVmk is null)
+            {
+                return null;
+            }
 
-        var token = _sealedDraftToken;
-        var plainBytes = E2eeVaultCrypto.OpenVersionedToken(_activeVmk, token, SealedDraftAad);
-        try
-        {
-            var draft = JsonSerializer.Deserialize<SealedPendingDraft>(plainBytes);
-            _sealedDraftToken = null;
-            return draft;
-        }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(plainBytes);
+            var token = _sealedDraftToken;
+            var plainBytes = E2eeVaultCrypto.OpenVersionedToken(_activeVmk, token, SealedDraftAad);
+            try
+            {
+                var draft = JsonSerializer.Deserialize<SealedPendingDraft>(plainBytes);
+                _sealedDraftToken = null;
+                return draft;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(plainBytes);
+            }
         }
     }
 
     public void LockVault()
     {
-        ZeroActiveVmk();
+        lock (_lockGate)
+        {
+            _lockEpoch++;
+            ZeroActiveVmk();
+        }
         _bridge.LockVault();
     }
 
     public PrivacyVaultSetupOutcome RecoverAndRotateVaultPassphrase(string recoveryKeyInput, string newPassphrase)
+    {
+        using var pre = PrepareRotationPreState(recoveryKeyInput, newPassphrase);
+        var rotated = _bridge.RecoverVaultWithRecoveryKey(recoveryKeyInput, newPassphrase);
+        return CommitRotationResult(
+            pre,
+            newPassphrase,
+            rotated.VaultKdfSalt,
+            rotated.VaultKeyCheck,
+            rotated.RecoveryKeyMnemonic,
+            rotated.RecoveryKeyBase32,
+            rekeyedItems: (ulong)pre.DecryptedItems.Count,
+            rekeyedRevisionsCount: (ulong)pre.DecryptedRevisions.Count,
+            syncedRemote: false,
+            pushedAcked: 0,
+            pendingOutbox: 0,
+            incompleteRemoteRotation: false,
+            pushError: null).ToSetupOutcome();
+    }
+
+    public async Task<PrivacyVaultRotationOutcome> RecoverVaultWithRemoteSyncAsync(
+        string recoveryKeyInput,
+        string newPassphrase,
+        bool syncToRemote = true,
+        string actor = TypicaWorkspaceBridge.DefaultActor,
+        CancellationToken cancellationToken = default)
+    {
+        using var pre = PrepareRotationPreState(recoveryKeyInput, newPassphrase);
+
+        if (syncToRemote && _bridge.IsSyncConfigured)
+        {
+            var rotated = await _bridge.RecoverVaultWithRemoteSyncAsync(
+                recoveryKeyInput,
+                newPassphrase,
+                actor,
+                cancellationToken).ConfigureAwait(false);
+
+            return CommitRotationResult(
+                pre,
+                newPassphrase,
+                rotated.VaultKdfSalt,
+                rotated.VaultKeyCheck,
+                rotated.RecoveryKeyMnemonic,
+                rotated.RecoveryKeyBase32,
+                rekeyedItems: rotated.RekeyedItems,
+                rekeyedRevisionsCount: rotated.RekeyedRevisionsCount,
+                syncedRemote: rotated.SyncedRemote,
+                pushedAcked: rotated.PushedAcked,
+                pendingOutbox: rotated.PendingOutbox,
+                incompleteRemoteRotation: rotated.IncompleteRemoteRotation,
+                pushError: rotated.PushError);
+        }
+
+        var local = _bridge.RecoverVaultWithRecoveryKey(recoveryKeyInput, newPassphrase);
+        return CommitRotationResult(
+            pre,
+            newPassphrase,
+            local.VaultKdfSalt,
+            local.VaultKeyCheck,
+            local.RecoveryKeyMnemonic,
+            local.RecoveryKeyBase32,
+            rekeyedItems: (ulong)pre.DecryptedItems.Count,
+            rekeyedRevisionsCount: (ulong)pre.DecryptedRevisions.Count,
+            syncedRemote: false,
+            pushedAcked: 0,
+            pendingOutbox: 0,
+            incompleteRemoteRotation: false,
+            pushError: null);
+    }
+
+    private RotationPreState PrepareRotationPreState(string recoveryKeyInput, string newPassphrase)
     {
         if (string.IsNullOrEmpty(newPassphrase))
         {
@@ -508,19 +663,34 @@ public sealed class PrivacyVaultCoordinator : IDisposable
             throw new ArgumentException("Recovery key must not be empty.", nameof(recoveryKeyInput));
         }
 
-        var currentState = _recoveryStore.Load() ?? _cachedState;
-        var existingItems = _envelopeStore.ListEncryptedItems();
-        if (currentState is null && (existingItems.Count > 0 || !string.IsNullOrEmpty(_sealedDraftToken)))
+        PersistedVaultRecoveryState? currentState;
+        string? sealedDraftSnapshot;
+        byte[]? activeDraftKeyCopy = null;
+        long startLockEpoch;
+        long startBridgeEpoch;
+
+        lock (_lockGate)
         {
+            startLockEpoch = _lockEpoch;
+            startBridgeEpoch = _bridge.VaultLockEpoch;
+            currentState = _recoveryStore.Load() ?? _cachedState;
+            sealedDraftSnapshot = _sealedDraftToken;
+            if (currentState is null && _activeVmk is not null)
+            {
+                activeDraftKeyCopy = _activeVmk.ToArray();
+            }
+        }
+
+        var existingItems = _envelopeStore.ListEncryptedItems();
+        if (currentState is null && (existingItems.Count > 0 || (!string.IsNullOrEmpty(sealedDraftSnapshot) && activeDraftKeyCopy is null)))
+        {
+            ZeroAndClear(ref activeDraftKeyCopy);
             throw new CryptographicVaultException("Privacy Vault recovery credentials have not been configured.");
         }
 
         byte[]? oldRecoveryBytes = null;
         byte[]? oldVmk = null;
-        byte[]? newVmk = null;
-        byte[]? newRecoveryBytes = null;
         byte[]? plainDraftBytes = null;
-        byte[]? newPassphraseBytes = null;
 
         try
         {
@@ -548,87 +718,194 @@ public sealed class PrivacyVaultCoordinator : IDisposable
                     }
                 }
 
-                if (!string.IsNullOrEmpty(_sealedDraftToken))
+                if (!string.IsNullOrEmpty(sealedDraftSnapshot))
                 {
-                    plainDraftBytes = E2eeVaultCrypto.OpenVersionedToken(oldVmk, _sealedDraftToken, SealedDraftAad);
+                    plainDraftBytes = E2eeVaultCrypto.OpenVersionedToken(oldVmk, sealedDraftSnapshot, SealedDraftAad);
                 }
             }
-
-            var rotated = _bridge.RecoverVaultWithRecoveryKey(recoveryKeyInput, newPassphrase);
-            var nextKeyId = currentState is not null ? NextKeyId(currentState.ActiveKeyId) : "vk_2";
-
-            newVmk = E2eeVaultCrypto.DeriveVaultMasterKey(newPassphrase, rotated.VaultKdfSalt);
-            newRecoveryBytes = RecoveryKeyCodec.Parse(rotated.RecoveryKeyBase32);
-            var newWrappedVmkByRecovery = E2eeVaultCrypto.WrapVmkWithRecoveryKey(newRecoveryBytes, newVmk);
-            newPassphraseBytes = Encoding.UTF8.GetBytes(newPassphrase);
-            var newWrappedBridgeSecret = E2eeVaultCrypto.SealVersionedToken(newVmk, newPassphraseBytes, BridgeSecretAad);
-
-            if (decryptedItems.Count > 0 || decryptedRevisions.Count > 0)
+            else if (!string.IsNullOrEmpty(sealedDraftSnapshot) && activeDraftKeyCopy is not null)
             {
-                var rekeyedItems = new List<VaultEnvelopeItem>(decryptedItems.Count);
-                foreach (var (item, dec) in decryptedItems)
-                {
-                    var enc = E2eeVaultCrypto.EncryptInlineItem(newVmk, nextKeyId, item.Id, dec.Title, dec.ContentInline);
-                    rekeyedItems.Add(item with
-                    {
-                        ContentInline = enc.ContentInline,
-                        EncryptionMeta = enc.EncryptionMeta
-                    });
-                }
-
-                var rekeyedRevisions = new List<VaultEnvelopeRevision>(decryptedRevisions.Count);
-                foreach (var (rev, dec) in decryptedRevisions)
-                {
-                    var enc = E2eeVaultCrypto.EncryptInlineItem(newVmk, nextKeyId, rev.ItemId, dec.Title, dec.ContentInline);
-                    rekeyedRevisions.Add(rev with
-                    {
-                        ContentInline = enc.ContentInline,
-                        EncryptionMeta = enc.EncryptionMeta
-                    });
-                }
-
-                _envelopeStore.ReplaceAllTransactional(rekeyedItems, rekeyedRevisions);
+                plainDraftBytes = E2eeVaultCrypto.OpenVersionedToken(activeDraftKeyCopy, sealedDraftSnapshot, SealedDraftAad);
             }
 
-            string? rekeyedDraftToken = _sealedDraftToken;
-            if (plainDraftBytes is not null)
+            var state = new RotationPreState(
+                CurrentState: currentState,
+                DecryptedItems: decryptedItems,
+                DecryptedRevisions: decryptedRevisions,
+                StartLockEpoch: startLockEpoch,
+                StartBridgeEpoch: startBridgeEpoch,
+                SealedDraftSnapshot: sealedDraftSnapshot,
+                OldVmk: oldVmk ?? activeDraftKeyCopy,
+                PlainDraftBytes: plainDraftBytes);
+            if (oldVmk is not null)
             {
-                rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, plainDraftBytes, SealedDraftAad);
+                ZeroAndClear(ref activeDraftKeyCopy);
             }
-
-            var nextState = new PersistedVaultRecoveryState(
-                Version: "e2ee_v1",
-                ActiveKeyId: nextKeyId,
-                VaultKdfSalt: rotated.VaultKdfSalt,
-                VaultKeyCheck: rotated.VaultKeyCheck,
-                WrappedVmkByRecovery: newWrappedVmkByRecovery,
-                WrappedBridgeSecretByVmk: newWrappedBridgeSecret);
-            _recoveryStore.Save(nextState);
-            _cachedState = nextState;
-            _sealedDraftToken = rekeyedDraftToken;
-
-            SetActiveVmk(newVmk);
-            newVmk = null;
-
-            return new PrivacyVaultSetupOutcome(
-                rotated.VaultKdfSalt,
-                rotated.VaultKeyCheck,
-                rotated.RecoveryKeyMnemonic,
-                rotated.RecoveryKeyBase32,
-                nextKeyId);
-        }
-        catch
-        {
-            ZeroAndClear(ref newVmk);
-            throw;
+            oldVmk = null;
+            activeDraftKeyCopy = null;
+            plainDraftBytes = null;
+            return state;
         }
         finally
         {
             ZeroAndClear(ref oldRecoveryBytes);
             ZeroAndClear(ref oldVmk);
-            ZeroAndClear(ref newRecoveryBytes);
+            ZeroAndClear(ref activeDraftKeyCopy);
             ZeroAndClear(ref plainDraftBytes);
+        }
+    }
+
+    private PrivacyVaultRotationOutcome CommitRotationResult(
+        RotationPreState pre,
+        string newPassphrase,
+        string vaultKdfSalt,
+        string vaultKeyCheck,
+        string recoveryKeyMnemonic,
+        string recoveryKeyBase32,
+        ulong rekeyedItems,
+        ulong rekeyedRevisionsCount,
+        bool syncedRemote,
+        ulong pushedAcked,
+        ulong pendingOutbox,
+        bool incompleteRemoteRotation,
+        string? pushError)
+    {
+        byte[]? newVmk = null;
+        byte[]? newRecoveryBytes = null;
+        byte[]? newPassphraseBytes = null;
+        byte[]? midFlightDraftBytes = null;
+        bool wasConcurrentlyLocked = false;
+
+        try
+        {
+            var nextKeyId = pre.CurrentState is not null ? NextKeyId(pre.CurrentState.ActiveKeyId) : "vk_2";
+
+            newVmk = E2eeVaultCrypto.DeriveVaultMasterKey(newPassphrase, vaultKdfSalt);
+            newRecoveryBytes = RecoveryKeyCodec.Parse(recoveryKeyBase32);
+            var newWrappedVmkByRecovery = E2eeVaultCrypto.WrapVmkWithRecoveryKey(newRecoveryBytes, newVmk);
+            newPassphraseBytes = Encoding.UTF8.GetBytes(newPassphrase);
+            var newWrappedBridgeSecret = E2eeVaultCrypto.SealVersionedToken(newVmk, newPassphraseBytes, BridgeSecretAad);
+
+            if (pre.DecryptedItems.Count > 0 || pre.DecryptedRevisions.Count > 0)
+            {
+                var rekeyedEnvItems = new List<VaultEnvelopeItem>(pre.DecryptedItems.Count);
+                foreach (var (item, dec) in pre.DecryptedItems)
+                {
+                    var enc = E2eeVaultCrypto.EncryptInlineItem(newVmk, nextKeyId, item.Id, dec.Title, dec.ContentInline);
+                    rekeyedEnvItems.Add(item with
+                    {
+                        ContentInline = enc.ContentInline,
+                        EncryptionMeta = enc.EncryptionMeta
+                    });
+                }
+
+                var rekeyedEnvRevisions = new List<VaultEnvelopeRevision>(pre.DecryptedRevisions.Count);
+                foreach (var (rev, dec) in pre.DecryptedRevisions)
+                {
+                    var enc = E2eeVaultCrypto.EncryptInlineItem(newVmk, nextKeyId, rev.ItemId, dec.Title, dec.ContentInline);
+                    rekeyedEnvRevisions.Add(rev with
+                    {
+                        ContentInline = enc.ContentInline,
+                        EncryptionMeta = enc.EncryptionMeta
+                    });
+                }
+
+                _envelopeStore.ReplaceAllTransactional(rekeyedEnvItems, rekeyedEnvRevisions);
+            }
+
+            lock (_lockGate)
+            {
+                wasConcurrentlyLocked = _lockEpoch != pre.StartLockEpoch || _bridge.VaultLockEpoch != pre.StartBridgeEpoch;
+
+                string? rekeyedDraftToken = _sealedDraftToken;
+                if (!string.IsNullOrEmpty(_sealedDraftToken)
+                    && !string.Equals(_sealedDraftToken, pre.SealedDraftSnapshot, StringComparison.Ordinal)
+                    && pre.OldVmk is not null)
+                {
+                    midFlightDraftBytes = E2eeVaultCrypto.OpenVersionedToken(pre.OldVmk, _sealedDraftToken, SealedDraftAad);
+                    rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, midFlightDraftBytes, SealedDraftAad);
+                }
+                else if (!string.IsNullOrEmpty(_sealedDraftToken) && pre.PlainDraftBytes is not null)
+                {
+                    rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, pre.PlainDraftBytes, SealedDraftAad);
+                }
+
+                var nextState = new PersistedVaultRecoveryState(
+                    Version: "e2ee_v1",
+                    ActiveKeyId: nextKeyId,
+                    VaultKdfSalt: vaultKdfSalt,
+                    VaultKeyCheck: vaultKeyCheck,
+                    WrappedVmkByRecovery: newWrappedVmkByRecovery,
+                    WrappedBridgeSecretByVmk: newWrappedBridgeSecret);
+                _recoveryStore.Save(nextState);
+                _cachedState = nextState;
+                _sealedDraftToken = rekeyedDraftToken;
+
+                if (wasConcurrentlyLocked)
+                {
+                    ZeroActiveVmk();
+                }
+                else
+                {
+                    SetActiveVmk(newVmk);
+                    newVmk = null;
+                }
+            }
+
+            if (wasConcurrentlyLocked)
+            {
+                _bridge.LockVault();
+            }
+
+            return new PrivacyVaultRotationOutcome(
+                VaultKdfSalt: vaultKdfSalt,
+                VaultKeyCheck: vaultKeyCheck,
+                RecoveryKeyMnemonic: recoveryKeyMnemonic,
+                RecoveryKeyBase32: recoveryKeyBase32,
+                KeyId: nextKeyId,
+                RekeyedItems: rekeyedItems,
+                RekeyedRevisionsCount: rekeyedRevisionsCount,
+                SyncedRemote: syncedRemote,
+                PushedAcked: pushedAcked,
+                PendingOutbox: pendingOutbox,
+                IncompleteRemoteRotation: incompleteRemoteRotation,
+                PushError: pushError);
+        }
+        finally
+        {
+            ZeroAndClear(ref newVmk);
+            ZeroAndClear(ref newRecoveryBytes);
             ZeroAndClear(ref newPassphraseBytes);
+            ZeroAndClear(ref midFlightDraftBytes);
+        }
+    }
+
+    private sealed class RotationPreState(
+        PersistedVaultRecoveryState? CurrentState,
+        List<(VaultEnvelopeItem Item, DecryptedInlineItemResult Decrypted)> DecryptedItems,
+        List<(VaultEnvelopeRevision Revision, DecryptedInlineItemResult Decrypted)> DecryptedRevisions,
+        long StartLockEpoch,
+        long StartBridgeEpoch,
+        string? SealedDraftSnapshot,
+        byte[]? OldVmk,
+        byte[]? PlainDraftBytes) : IDisposable
+    {
+        private byte[]? _oldVmk = OldVmk;
+        private byte[]? _plainDraftBytes = PlainDraftBytes;
+
+        public PersistedVaultRecoveryState? CurrentState { get; } = CurrentState;
+        public List<(VaultEnvelopeItem Item, DecryptedInlineItemResult Decrypted)> DecryptedItems { get; } = DecryptedItems;
+        public List<(VaultEnvelopeRevision Revision, DecryptedInlineItemResult Decrypted)> DecryptedRevisions { get; } = DecryptedRevisions;
+        public long StartLockEpoch { get; } = StartLockEpoch;
+        public long StartBridgeEpoch { get; } = StartBridgeEpoch;
+        public string? SealedDraftSnapshot { get; } = SealedDraftSnapshot;
+        public byte[]? OldVmk => _oldVmk;
+        public byte[]? PlainDraftBytes => _plainDraftBytes;
+
+        public void Dispose()
+        {
+            ZeroAndClear(ref _oldVmk);
+            ZeroAndClear(ref _plainDraftBytes);
         }
     }
 
@@ -659,13 +936,19 @@ public sealed class PrivacyVaultCoordinator : IDisposable
 
     private void SetActiveVmk(byte[] vmk)
     {
-        ZeroActiveVmk();
-        _activeVmk = vmk;
+        lock (_lockGate)
+        {
+            ZeroActiveVmk();
+            _activeVmk = vmk;
+        }
     }
 
     private void ZeroActiveVmk()
     {
-        ZeroAndClear(ref _activeVmk);
+        lock (_lockGate)
+        {
+            ZeroAndClear(ref _activeVmk);
+        }
     }
 
     private static void ZeroAndClear(ref byte[]? buffer)

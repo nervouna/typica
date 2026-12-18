@@ -172,6 +172,7 @@ public sealed partial class MainWindow
         finally
         {
             control?.ClearSensitiveState();
+            control?.Detach();
             _securityCoordinator?.ClearLastCreatedRawToken();
             _activeSecurityCenterControl = null;
             _activeSecurityCenterDialog = null;
@@ -184,6 +185,7 @@ public sealed partial class MainWindow
     private void DismissDialogsOnLock()
     {
         _activeSecurityCenterControl?.ClearSensitiveState();
+        _activeSecurityCenterControl?.Detach();
         _activeShareControl?.Detach();
         _activeGraphControl?.Detach();
         _store.CancelGraphLoad(resetSnapshot: true);
