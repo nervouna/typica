@@ -6453,11 +6453,13 @@ class TypicaWorkspaceState(
             var notifyOverrides: String? = null
             var notifyLocallyApproved = false
             val evaluatedPutOverrides = if (entry.key == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY) {
-                val trimmedOverrides = entry.valueJson.trim()
-                val isValidOverrides = trimmedOverrides.isNotEmpty() &&
-                    trimmedOverrides != "null" &&
-                    validateKeymapOverridesJson(trimmedOverrides) == null
-                evaluateKeymapOverridesEntry(entry, isLocalSave = isValidOverrides)
+                val isMatchedLocalOverridesSave =
+                    prep.trimmedKey == TypicaRepository.KEYMAP_OVERRIDES_CONFIG_KEY &&
+                        doesReturnedKeymapOverridesMatchSubmitted(
+                            submittedJson = valueJson,
+                            returnedValueJson = entry.valueJson,
+                        )
+                evaluateKeymapOverridesEntry(entry, isLocalSave = isMatchedLocalOverridesSave)
             } else {
                 null
             }
@@ -6491,7 +6493,11 @@ class TypicaWorkspaceState(
                     inspectedConfigIsCachedFallback = false,
                     configConflict = null,
                     configError = null,
-                    configStatusMessage = "Saved '${entry.key}' (rev ${entry.revision}).",
+                    configStatusMessage = if (evaluatedPutOverrides?.pendingRemote != null) {
+                        "Saved '${entry.key}' (rev ${entry.revision}); remote keymap.overrides requires local approval."
+                    } else {
+                        "Saved '${entry.key}' (rev ${entry.revision})."
+                    },
                     cachedConfigs = entries,
                     outboxPending = outbox,
                     aiGlobalPolicy = updatedPolicy ?: current.aiGlobalPolicy,
@@ -6511,6 +6517,11 @@ class TypicaWorkspaceState(
                         resolvedLocallyApproved
                     } else {
                         current.isActiveKeymapOverridesLocallyApproved
+                    },
+                    keymapConfigStatusMessage = if (evaluatedPutOverrides?.pendingRemote != null) {
+                        "Remote keymap.overrides (rev ${entry.revision}) requires local approval."
+                    } else {
+                        current.keymapConfigStatusMessage
                     },
                     keymapConfigConflict = if (isKeymapKey) null else current.keymapConfigConflict,
                     keymapConfigError = if (isKeymapKey) null else current.keymapConfigError,
@@ -7232,10 +7243,25 @@ class TypicaWorkspaceState(
                 return null
             }
             keymapWriteStateVersion.incrementAndGet()
-            val evaluatedOverrides = evaluateKeymapOverridesEntry(entry, isLocalSave = true)
+            val matchesSubmittedPayload = doesReturnedKeymapOverridesMatchSubmitted(
+                submittedJson = normalizedJson,
+                returnedValueJson = entry.valueJson,
+            )
+            val evaluatedOverrides = evaluateKeymapOverridesEntry(
+                entry,
+                isLocalSave = matchesSubmittedPayload,
+            )
             val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
             val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
             val currentMode = _uiState.value.keymapMode
+            val statusMessage = when {
+                evaluatedOverrides.pendingRemote != null ->
+                    "Remote keymap.overrides (rev ${entry.revision}) requires local approval."
+                !matchesSubmittedPayload ->
+                    "Remote keymap.overrides (rev ${entry.revision}) differed from submitted payload."
+                else ->
+                    "Saved keymap.overrides (rev ${entry.revision})."
+            }
             _uiState.update {
                 it.copy(
                     keymapOverridesEntry = entry,
@@ -7246,7 +7272,7 @@ class TypicaWorkspaceState(
                     isSavingKeymapConfig = false,
                     keymapConfigConflict = null,
                     keymapConfigError = null,
-                    keymapConfigStatusMessage = "Saved keymap.overrides (rev ${entry.revision}).",
+                    keymapConfigStatusMessage = statusMessage,
                     cachedConfigs = entries,
                     outboxPending = outbox,
                 )
@@ -7338,6 +7364,28 @@ class TypicaWorkspaceState(
             revision = 0uL,
             updatedAt = 0L,
         )
+    }
+
+    private fun doesReturnedKeymapOverridesMatchSubmitted(
+        submittedJson: String,
+        returnedValueJson: String,
+    ): Boolean {
+        val submittedTrimmed = submittedJson.trim()
+        val returnedTrimmed = returnedValueJson.trim()
+        if (submittedTrimmed.isEmpty() ||
+            submittedTrimmed == "null" ||
+            returnedTrimmed.isEmpty() ||
+            returnedTrimmed == "null"
+        ) {
+            return false
+        }
+        if (validateKeymapOverridesJson(submittedTrimmed) != null ||
+            validateKeymapOverridesJson(returnedTrimmed) != null
+        ) {
+            return false
+        }
+        return TypicaRepository.canonicalKeymapPayloadDigest(returnedTrimmed) ==
+            TypicaRepository.canonicalKeymapPayloadDigest(submittedTrimmed)
     }
 
     private fun evaluateKeymapOverridesEntry(
