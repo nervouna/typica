@@ -430,11 +430,15 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         secondStore.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_incomplete_push", "win-inc-2"));
         await secondSync.TriggerSyncAsync();
 
-        Assert.True(secondBridge.UnlockVaultWithRecoveryKey(rotation.RecoveryKeyBase32));
+        Assert.False(secondBridge.UnlockVault("incomplete-old-pass"));
+        Assert.True(secondBridge.UnlockVault("incomplete-new-pass"));
         var detail = secondBridge.GetItem(created.Item.Id);
         Assert.NotNull(detail);
         Assert.Equal("Incomplete Push Note", detail.Item.Title);
         Assert.Equal("Must survive failed rekey push", detail.Item.ContentInline);
+
+        coordinator.LockVault();
+        Assert.True(coordinator.UnlockVaultWithRecoveryKey(rotation.RecoveryKeyBase32));
     }
 
     [Fact]
