@@ -129,7 +129,7 @@ public sealed partial class SecurityCenterControl : UserControl
                 IncompleteRotationInfoBar.Message = string.Empty;
             }
 
-            if (_coordinator.PendingRecoverySetup is { } pending)
+            if (_coordinator.IsVaultUnlocked && _coordinator.PendingRecoverySetup is { } pending)
             {
                 if (string.IsNullOrWhiteSpace(RecoveryKeyBox.Text))
                 {
@@ -138,6 +138,12 @@ public sealed partial class SecurityCenterControl : UserControl
                 RecoveryKeyBase32Box.Text = pending.RecoveryKeyBase32;
                 RecoveryKeyBase32Box.Visibility = Visibility.Visible;
                 AcknowledgeRecoveryKeyButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                RecoveryKeyBase32Box.Text = string.Empty;
+                RecoveryKeyBase32Box.Visibility = Visibility.Collapsed;
+                AcknowledgeRecoveryKeyButton.Visibility = Visibility.Collapsed;
             }
 
             TokensListView.Items.Clear();
@@ -599,8 +605,15 @@ public sealed partial class SecurityCenterControl : UserControl
             RotatedVaultPassphraseBox.Password = string.Empty;
             RefreshSummary();
 
-            if (_coordinator.IsAppLocked)
+            if (_coordinator.IsAppLocked || !_coordinator.IsVaultUnlocked)
             {
+                RecoveryKeyBox.Text = string.Empty;
+                RecoveryKeyBase32Box.Text = string.Empty;
+                RecoveryKeyBase32Box.Visibility = Visibility.Collapsed;
+                AcknowledgeRecoveryKeyButton.Visibility = Visibility.Collapsed;
+                SecurityFeedbackText.Text = _coordinator.IsAppLocked
+                    ? "Workspace locked mid-rotation. Unlock Typica and the Privacy Vault to view and save your new recovery key."
+                    : "Privacy Vault locked mid-rotation. Unlock the Privacy Vault to view and save your new recovery key.";
                 return;
             }
 

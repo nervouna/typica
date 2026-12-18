@@ -524,6 +524,30 @@ public sealed class PrivacyVaultCoordinator : IDisposable
         }
     }
 
+    internal void SealPendingDraftWithPassphrase(SealedPendingDraft draft, string passphrase, string vaultKdfSalt)
+    {
+        ArgumentNullException.ThrowIfNull(draft);
+        ArgumentException.ThrowIfNullOrEmpty(passphrase);
+        ArgumentException.ThrowIfNullOrWhiteSpace(vaultKdfSalt);
+
+        byte[]? vmk = null;
+        byte[]? jsonBytes = null;
+        try
+        {
+            vmk = E2eeVaultCrypto.DeriveVaultMasterKey(passphrase, vaultKdfSalt);
+            jsonBytes = JsonSerializer.SerializeToUtf8Bytes(draft);
+            lock (_lockGate)
+            {
+                _sealedDraftToken = E2eeVaultCrypto.SealVersionedToken(vmk, jsonBytes, SealedDraftAad);
+            }
+        }
+        finally
+        {
+            ZeroAndClear(ref vmk);
+            ZeroAndClear(ref jsonBytes);
+        }
+    }
+
     public SealedPendingDraft? ConsumeUnsealedPendingDraft()
     {
         lock (_lockGate)

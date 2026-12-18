@@ -467,7 +467,7 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         var rotateTask = coordinator.RecoverVaultWithRemoteSyncAsync(
             setup.RecoveryKeyMnemonic,
             "epoch-vault-new");
-        await putArrival.Task;
+        await putArrival.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         coordinator.LockVault();
         Assert.False(coordinator.IsVaultUnlocked);
@@ -488,9 +488,8 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         Assert.True(lockedDetail.Item.DecryptionLocked);
         Assert.Null(lockedDetail.Item.ContentInline);
 
-        Assert.NotNull(coordinator.PendingRecoverySetup);
-        Assert.Equal(outcome.RecoveryKeyMnemonic, coordinator.PendingRecoverySetup.RecoveryKeyMnemonic);
-        Assert.Equal(outcome.RecoveryKeyBase32, coordinator.PendingRecoverySetup.RecoveryKeyBase32);
+        Assert.Null(coordinator.PendingRecoverySetup);
+        Assert.Null(coordinator.LastVaultRotationResult);
 
         Assert.False(coordinator.UnlockVaultWithPassphrase("epoch-vault-old"));
         Assert.True(coordinator.UnlockVaultWithPassphrase("epoch-vault-new"));
@@ -498,6 +497,10 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         Assert.False(coordinator.HasSealedPendingDraft);
         Assert.Equal("Concurrent Dirty Title", store.DraftTitle);
         Assert.Equal("Concurrent Dirty Content", store.DraftContent);
+        Assert.NotNull(coordinator.PendingRecoverySetup);
+        Assert.Equal(outcome.RecoveryKeyMnemonic, coordinator.PendingRecoverySetup.RecoveryKeyMnemonic);
+        Assert.Equal(outcome.RecoveryKeyBase32, coordinator.PendingRecoverySetup.RecoveryKeyBase32);
+        Assert.Equal(outcome, coordinator.LastVaultRotationResult);
     }
 
     [Fact]
@@ -535,7 +538,7 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         var rotateTask = coordinator.RecoverVaultWithRemoteSyncAsync(
             setup.RecoveryKeyMnemonic,
             "epoch-app-new");
-        await putArrival.Task;
+        await putArrival.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         coordinator.LockApp();
         Assert.True(coordinator.IsAppLocked);
@@ -561,13 +564,15 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         Assert.False(coordinator.IsVaultUnlocked);
         Assert.True(store.IsVaultLockedScreenActive);
 
+        Assert.Null(coordinator.PendingRecoverySetup);
+        Assert.Null(coordinator.LastVaultRotationResult);
+
+        Assert.True(coordinator.UnlockVaultWithRecoveryKey(outcome.RecoveryKeyBase32));
+        Assert.True(coordinator.IsVaultUnlocked);
         Assert.NotNull(coordinator.PendingRecoverySetup);
         Assert.Equal(outcome.RecoveryKeyMnemonic, coordinator.PendingRecoverySetup.RecoveryKeyMnemonic);
         Assert.Equal(outcome.RecoveryKeyBase32, coordinator.PendingRecoverySetup.RecoveryKeyBase32);
         Assert.Equal(outcome, coordinator.LastVaultRotationResult);
-
-        Assert.True(coordinator.UnlockVaultWithRecoveryKey(outcome.RecoveryKeyBase32));
-        Assert.True(coordinator.IsVaultUnlocked);
         var unlockedDetail = bridge.GetItem(created.Item.Id);
         Assert.NotNull(unlockedDetail);
         Assert.False(unlockedDetail.Item.DecryptionLocked);
@@ -614,7 +619,7 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         var rotateTask = coordinator.RecoverVaultWithRemoteSyncAsync(
             setup.RecoveryKeyMnemonic,
             "consumed-draft-new");
-        await putArrival.Task;
+        await putArrival.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         Assert.True(coordinator.UnlockVaultWithPassphrase("consumed-draft-old"));
         Assert.True(coordinator.IsVaultUnlocked);
@@ -646,6 +651,76 @@ public sealed class RemoteSyncedVaultTests : IDisposable
         Assert.False(coordinator.HasSealedPendingDraft);
         Assert.Equal("Live Edited Title", store.DraftTitle);
         Assert.Equal("Live Edited Content", store.DraftContent);
+    }
+
+    [Fact]
+    public async Task RecoverVaultWithRemoteSyncAsyncPreservesMidFlightLiveDraftBeforeReapplyingConcurrentLock()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_midflight_relock_draft");
+        using var bridge = TypicaWorkspaceBridge.Open(_locations);
+        await using var syncCoordinator = new SyncHubCoordinator(bridge);
+        var store = new WorkspaceStore(bridge, syncCoordinator);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            bridge,
+            workspaceStore: store,
+            recoveryStateStore: new FileVaultRecoveryStore(_locations.ConfigDirectory));
+
+        var setup = coordinator.SetupVault("midflight-relock-old");
+        server.SetVaultParams(true, setup.VaultKdfSalt, setup.VaultKeyCheck);
+        store.BootstrapColdStart();
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_midflight_relock_draft", "win-relock-draft"));
+
+        var created = store.CreateItem(
+            title: "Mid-Flight Relock Note",
+            content: "Initial body",
+            kind: FfiItemKind.Markdown,
+            encrypt: true);
+        Assert.NotNull(created);
+        await syncCoordinator.TriggerSyncAsync();
+
+        store.SelectItem(created.Item.Id);
+
+        var putArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetRequestGate("PUT /v1/auth/vault/setup", putArrival, putRelease);
+
+        var rotateTask = coordinator.RecoverVaultWithRemoteSyncAsync(
+            setup.RecoveryKeyMnemonic,
+            "midflight-relock-new");
+        await putArrival.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+        coordinator.LockVault();
+        Assert.False(coordinator.IsVaultUnlocked);
+
+        Assert.True(coordinator.UnlockVaultWithPassphrase("midflight-relock-old"));
+        Assert.True(coordinator.IsVaultUnlocked);
+
+        store.UpdateDraft("Mid-Flight Live Title", "Mid-Flight Live Content");
+        Assert.True(store.HasUnsavedChanges);
+
+        putRelease.TrySetResult();
+        var outcome = await rotateTask;
+
+        Assert.False(coordinator.IsAppLocked);
+        Assert.False(coordinator.IsVaultUnlocked);
+        Assert.False(store.VaultUnlocked);
+        Assert.True(store.IsVaultLockedScreenActive);
+        Assert.Equal(string.Empty, store.DraftTitle);
+        Assert.True(coordinator.HasSealedPendingDraft);
+        Assert.Null(coordinator.PendingRecoverySetup);
+        Assert.Null(coordinator.LastVaultRotationResult);
+
+        Assert.False(coordinator.UnlockVaultWithPassphrase("midflight-relock-old"));
+        Assert.True(coordinator.UnlockVaultWithPassphrase("midflight-relock-new"));
+        Assert.True(coordinator.IsVaultUnlocked);
+        Assert.False(coordinator.HasSealedPendingDraft);
+        Assert.Equal("Mid-Flight Live Title", store.DraftTitle);
+        Assert.Equal("Mid-Flight Live Content", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+        Assert.NotNull(coordinator.PendingRecoverySetup);
+        Assert.Equal(outcome.RecoveryKeyMnemonic, coordinator.PendingRecoverySetup.RecoveryKeyMnemonic);
+        Assert.Equal(outcome.RecoveryKeyBase32, coordinator.PendingRecoverySetup.RecoveryKeyBase32);
+        Assert.Equal(outcome, coordinator.LastVaultRotationResult);
     }
 
     [Fact]

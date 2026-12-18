@@ -423,10 +423,26 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
 
     public void SetRequestGate(string methodAndPath, TaskCompletionSource arrival, TaskCompletionSource release)
     {
+        var gateKey = NormalizeRequestGateKey(methodAndPath);
         lock (_syncGate)
         {
-            _requestGates[methodAndPath.ToUpperInvariant()] = (arrival, release);
+            _requestGates[gateKey] = (arrival, release);
         }
+    }
+
+    private static string NormalizeRequestGateKey(string methodAndPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(methodAndPath);
+        var trimmed = methodAndPath.Trim();
+        var spaceIndex = trimmed.IndexOf(' ');
+        if (spaceIndex <= 0 || spaceIndex == trimmed.Length - 1)
+        {
+            throw new ArgumentException("Request gate key must be formatted as '<METHOD> <path>'.", nameof(methodAndPath));
+        }
+
+        var method = trimmed[..spaceIndex].ToUpperInvariant();
+        var path = trimmed[(spaceIndex + 1)..].TrimStart();
+        return $"{method} {path}";
     }
 
     public async Task<bool> WaitForWebSocketClientAsync(TimeSpan timeout, CancellationToken ct = default)
@@ -597,7 +613,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         lock (_syncGate)
         {
             _recordedHttpRequests.Add(new RecordedHttpRequest(method.ToUpperInvariant(), path, query, bodyText));
-            var gateKey = $"{method.ToUpperInvariant()} {path}";
+            var gateKey = NormalizeRequestGateKey($"{method} {path}");
             if (_requestGates.TryGetValue(gateKey, out var registeredGate))
             {
                 namedGate = registeredGate;

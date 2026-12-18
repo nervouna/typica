@@ -287,8 +287,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public bool IsVaultUnlocked => _privacyVault.IsVaultUnlocked;
     public bool HasSealedPendingDraft => _privacyVault.HasSealedPendingDraft;
-    public PrivacyVaultSetupOutcome? PendingRecoverySetup => IsAppLocked ? null : _pendingRecoverySetup;
-    public PrivacyVaultRotationOutcome? LastVaultRotationResult => IsAppLocked ? null : _lastVaultRotationResult;
+    public PrivacyVaultSetupOutcome? PendingRecoverySetup => (IsAppLocked || !IsVaultUnlocked) ? null : _pendingRecoverySetup;
+    public PrivacyVaultRotationOutcome? LastVaultRotationResult => (IsAppLocked || !IsVaultUnlocked) ? null : _lastVaultRotationResult;
     public bool HasIncompleteRemoteRotation => !IsAppLocked && _hasIncompleteRemoteRotation;
     public string? IncompleteRotationWarning => IsAppLocked ? null : _incompleteRotationWarning;
 
@@ -623,6 +623,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         var ok = _privacyVault.UnlockVaultWithPassphrase(passphrase);
         if (ok)
         {
+            PromoteDeferredRotationMaterial();
             RestoreSealedDraftAndRefreshWorkspace();
         }
         RaiseVaultChanged();
@@ -638,6 +639,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         var ok = _privacyVault.UnlockVaultWithRecoveryKey(recoveryKey);
         if (ok)
         {
+            PromoteDeferredRotationMaterial();
             RestoreSealedDraftAndRefreshWorkspace();
         }
         RaiseVaultChanged();
@@ -699,8 +701,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                     endVaultEpoch = _vaultLockEpoch;
                 }
 
-                var appLockedDuringRotation = IsAppLocked || endAppEpoch != startAppEpoch;
-                var vaultLockedDuringRotation = appLockedDuringRotation || endVaultEpoch != startVaultEpoch;
+                var lockedOrRelockedDuringRotation = endAppEpoch != startAppEpoch || endVaultEpoch != startVaultEpoch;
 
                 if (outcome.IncompleteRemoteRotation)
                 {
@@ -713,7 +714,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                     _incompleteRotationWarning = null;
                 }
 
-                if (appLockedDuringRotation)
+                if (IsAppLocked)
                 {
                     _privacyVault.LockVault();
                     _workspaceStore?.LockVault();
@@ -721,8 +722,28 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                     _deferredRecoverySetupWhileLocked = outcome.ToSetupOutcome();
                     _deferredRotationResultWhileLocked = outcome;
                 }
-                else if (vaultLockedDuringRotation)
+                else if (lockedOrRelockedDuringRotation)
                 {
+                    if (_workspaceStore is not null
+                        && !_privacyVault.HasSealedPendingDraft
+                        && (_workspaceStore.HasUnsavedChanges || _workspaceStore.ActiveConflict is not null))
+                    {
+                        var liveDraft = new SealedPendingDraft(
+                            _workspaceStore.SelectedItemDetail?.Item.Id,
+                            _workspaceStore.DraftTitle,
+                            _workspaceStore.DraftContent,
+                            _workspaceStore.HasUnsavedChanges,
+                            _workspaceStore.ActiveConflict);
+                        if (_workspaceStore.SelectedItemDetail?.Item.EncryptionMode == FfiEncryptionMode.E2eeV1)
+                        {
+                            _privacyVault.SealPendingDraftWithPassphrase(liveDraft, newPassphrase, outcome.VaultKdfSalt);
+                        }
+                        else
+                        {
+                            _pendingOrdinaryDraft = liveDraft;
+                        }
+                    }
+
                     _privacyVault.LockVault();
                     _workspaceStore?.LockVault();
                     ClearDraftMirrors();
@@ -897,6 +918,17 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             }
         }
 
+        PromoteDeferredRotationMaterial();
+
+        RestorePendingDraftsAfterUnlock();
+        _idleMonitor.RecordActivity();
+        RaiseSessionChanged();
+        RaiseLockAndHydrationChanged();
+        RaiseVaultChanged();
+    }
+
+    private void PromoteDeferredRotationMaterial()
+    {
         if (_deferredRecoverySetupWhileLocked is not null)
         {
             _pendingRecoverySetup = _deferredRecoverySetupWhileLocked;
@@ -907,12 +939,6 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             _lastVaultRotationResult = _deferredRotationResultWhileLocked;
             _deferredRotationResultWhileLocked = null;
         }
-
-        RestorePendingDraftsAfterUnlock();
-        _idleMonitor.RecordActivity();
-        RaiseSessionChanged();
-        RaiseLockAndHydrationChanged();
-        RaiseVaultChanged();
     }
 
     private void SyncStoreAfterVaultStateChange()
