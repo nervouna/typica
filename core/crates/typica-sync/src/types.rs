@@ -1,5 +1,6 @@
 use crate::error::SyncError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 use typica_model::{
@@ -336,6 +337,8 @@ pub struct DeltaPageStats {
     pub tags_deleted: usize,
     pub configs_upserted: usize,
     pub configs_deleted: usize,
+    pub deleted_config_keys: BTreeSet<String>,
+    pub recreated_config_keys: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -352,6 +355,8 @@ pub struct DeltaPullReport {
     pub tags_deleted: usize,
     pub configs_upserted: usize,
     pub configs_deleted: usize,
+    pub deleted_config_keys: BTreeSet<String>,
+    pub recreated_config_keys: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -306,6 +306,7 @@ pub struct WorkspaceConfigState {
     ai_global_write_generation: u64,
     applied_revisions: BTreeMap<String, u64>,
     key_incarnations: BTreeMap<String, u64>,
+    observed_delete_epochs: BTreeMap<String, u64>,
     active_endpoint: Option<String>,
     active_sync_config_generation: u64,
 }
@@ -339,6 +340,7 @@ impl Default for WorkspaceConfigState {
             ai_global_write_generation: 0,
             applied_revisions: BTreeMap::new(),
             key_incarnations: BTreeMap::new(),
+            observed_delete_epochs: BTreeMap::new(),
             active_endpoint: None,
             active_sync_config_generation: 0,
         }
@@ -375,6 +377,7 @@ impl WorkspaceConfigState {
         self.ai_global_write_generation = self.ai_global_write_generation.saturating_add(1);
         self.applied_revisions.clear();
         self.key_incarnations.clear();
+        self.observed_delete_epochs.clear();
         self.active_endpoint = None;
         self.active_sync_config_generation = 0;
         self.ai_global_policy = AiGlobalPolicy::from_config_entry(None);
@@ -453,6 +456,12 @@ impl WorkspaceConfigState {
         self.policy_mutation_epoch = self.policy_mutation_epoch.saturating_add(1);
     }
 
+    pub(crate) fn has_unobserved_delete_epochs(&self, epochs: &BTreeMap<String, u64>) -> bool {
+        epochs
+            .iter()
+            .any(|(key, &epoch)| epoch > self.observed_delete_epochs.get(key).copied().unwrap_or(0))
+    }
+
     pub(crate) fn reload_cached_from_storage(
         &mut self,
         storage: &Storage,
@@ -472,10 +481,28 @@ impl WorkspaceConfigState {
                     previous_entries.insert(inspected.key.clone(), inspected.clone());
                 }
             }
-            let mut present_keys = BTreeSet::new();
+            let storage_delete_epochs = storage.get_config_delete_epochs()?;
+            let present_keys: BTreeSet<String> = listed.iter().map(|e| e.key.clone()).collect();
+            let mut keys_to_reset: BTreeSet<String> = storage_delete_epochs
+                .iter()
+                .filter_map(|(key, &epoch)| {
+                    let seen = self.observed_delete_epochs.get(key).copied().unwrap_or(0);
+                    (epoch > seen).then(|| key.clone())
+                })
+                .collect();
+            for key in self.applied_revisions.keys() {
+                if !present_keys.contains(key.as_str()) {
+                    keys_to_reset.insert(key.clone());
+                }
+            }
+            for key in keys_to_reset {
+                self.reset_key_incarnation_on_delete(&key);
+            }
+            for (key, epoch) in storage_delete_epochs {
+                self.observed_delete_epochs.insert(key, epoch);
+            }
             let mut synced_revs: Vec<(String, u64)> = Vec::new();
             for entry in &mut listed {
-                present_keys.insert(entry.key.clone());
                 if !storage
                     .has_pending_config_outbox(&entry.key)
                     .unwrap_or(false)
@@ -493,15 +520,6 @@ impl WorkspaceConfigState {
                     }
                     synced_revs.push((entry.key.clone(), entry.revision));
                 }
-            }
-            let deleted_keys: Vec<String> = self
-                .applied_revisions
-                .keys()
-                .filter(|k| !present_keys.contains(k.as_str()))
-                .cloned()
-                .collect();
-            for key in deleted_keys {
-                self.reset_key_incarnation_on_delete(&key);
             }
             for (key, revision) in synced_revs {
                 self.record_applied_revision(&key, revision);

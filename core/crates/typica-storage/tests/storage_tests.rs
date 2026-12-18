@@ -7,8 +7,8 @@ use typica_crypto::{
     setup_vault_credentials,
 };
 use typica_model::{
-    AiIndexPolicy, AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode,
-    FolderCreate, FolderPatch, ItemCreate, ItemKind, ItemLink, ItemPatch, LinkType,
+    AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
+    EncryptionMode, FolderCreate, FolderPatch, ItemCreate, ItemKind, ItemLink, ItemPatch, LinkType,
     MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
@@ -2863,4 +2863,58 @@ fn has_any_vault_scope_tracks_vault_folders_and_encrypted_items() {
         )
         .unwrap();
     assert!(enc_only_storage.has_any_vault_scope().unwrap());
+}
+
+#[test]
+fn config_sync_delete_epochs_and_atomic_sync_delta() {
+    let storage = Storage::open_in_memory().unwrap();
+    assert!(storage.get_config_delete_epochs().unwrap().is_empty());
+
+    storage
+        .upsert_config_from_sync(&ConfigEntry {
+            key: "theme.active".to_owned(),
+            value: json!("dark"),
+            revision: 5,
+            updated_at: 100,
+        })
+        .unwrap();
+    storage
+        .upsert_config_from_sync(&ConfigEntry {
+            key: "keymap.mode".to_owned(),
+            value: json!("vim"),
+            revision: 3,
+            updated_at: 100,
+        })
+        .unwrap();
+
+    let deleted = storage
+        .apply_config_sync_delta(
+            &[ConfigEntry {
+                key: "theme.active".to_owned(),
+                value: json!("monokai"),
+                revision: 1,
+                updated_at: 200,
+            }],
+            &["keymap.mode", "missing.key"],
+            &["theme.active", "keymap.mode", "theme.active"],
+            200,
+        )
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let theme = storage.get_config("theme.active").unwrap().unwrap();
+    assert_eq!(theme.revision, 1);
+    assert_eq!(theme.value, json!("monokai"));
+    assert!(storage.get_config("keymap.mode").unwrap().is_none());
+
+    let epochs = storage.get_config_delete_epochs().unwrap();
+    assert_eq!(epochs.get("theme.active").copied(), Some(1));
+    assert_eq!(epochs.get("keymap.mode").copied(), Some(1));
+
+    storage
+        .record_config_sync_deletions(&["theme.active", "  "], 300)
+        .unwrap();
+    let epochs2 = storage.get_config_delete_epochs().unwrap();
+    assert_eq!(epochs2.get("theme.active").copied(), Some(2));
+    assert_eq!(epochs2.get("keymap.mode").copied(), Some(1));
 }

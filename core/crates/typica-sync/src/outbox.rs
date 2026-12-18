@@ -485,7 +485,12 @@ fn persist_applied_result(
                 }
             }
             SyncEntityType::Config => {
-                storage.delete_config(&res.entity_id)?;
+                storage.apply_config_sync_delta(
+                    &[],
+                    &[res.entity_id.as_str()],
+                    &[res.entity_id.as_str()],
+                    now_ms,
+                )?;
             }
         }
     }
@@ -548,10 +553,27 @@ fn persist_conflict_result(
             }
         }
         SyncEntityType::Config => {
+            let base_rev = res
+                .base_revision
+                .or_else(|| nested.and_then(|c| c.base_revision));
             if let Some(entry) = current_entry {
-                storage.upsert_config_from_sync(entry)?;
+                if base_rev.is_some_and(|base| entry.revision < base) {
+                    storage.apply_config_sync_delta(
+                        std::slice::from_ref(entry),
+                        &[],
+                        &[entry.key.as_str()],
+                        now_ms,
+                    )?;
+                } else {
+                    storage.upsert_config_from_sync(entry)?;
+                }
             } else {
-                storage.delete_config(&res.entity_id)?;
+                storage.apply_config_sync_delta(
+                    &[],
+                    &[res.entity_id.as_str()],
+                    &[res.entity_id.as_str()],
+                    now_ms,
+                )?;
             }
         }
         SyncEntityType::Folder | SyncEntityType::Tag => {}

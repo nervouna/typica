@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,8 +30,8 @@ use typica_sync::{
     RemoteSearchMode, RemoteSearchRequest, RemoteSearchResponse, SyncClientConfig, SyncEngine,
     SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, SyncWsEvent, SyncWsMessage,
     UploadThumbnailResponse, WatchOptions, WatchStopReason, WsListenerConfig, apply_delta_page,
-    apply_delta_page_with_vmk, pull_delta_all, pull_delta_once, push_outbox_all, push_outbox_once,
-    sha256_hex,
+    apply_delta_page_with_vmk, pull_delta_all, pull_delta_all_with_vmk, pull_delta_once,
+    push_outbox_all, push_outbox_once, sha256_hex,
 };
 
 struct PrefixedStream {
@@ -7088,6 +7088,266 @@ async fn remote_config_refresh_preserves_pending_local_edit() {
             .unwrap()
             .value,
         json!("solarized")
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn delta_pull_carries_config_deletion_and_recreation_evidence_across_pages() {
+    let server = MockServer::start("test-token").await;
+    let storage = Storage::open_in_memory().unwrap();
+    let client = SyncHttpClient::new(
+        SyncClientConfig::new(&server.base_url).with_bearer_token("test-token"),
+    )
+    .unwrap();
+
+    for (key, rev, val) in [
+        ("theme.active", 5, json!("dark")),
+        ("boundary.key", 3, json!("old")),
+        ("ooo.key", 5, json!("latest")),
+        ("gone.key", 2, json!("bye")),
+        ("temp.key", 4, json!("temp")),
+    ] {
+        storage
+            .upsert_config_from_sync(&ConfigEntry {
+                key: key.to_owned(),
+                value: val,
+                revision: rev,
+                updated_at: 1_000,
+            })
+            .unwrap();
+    }
+
+    let page1 = apply_delta_page_with_vmk(
+        &storage,
+        &SyncDeltaResponse {
+            since_seq: 0,
+            latest_seq: 4,
+            has_more: false,
+            entries: vec![
+                SyncLogEntry {
+                    seq: 1,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "theme.active".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: None,
+                    created_at: 2_000,
+                },
+                SyncLogEntry {
+                    seq: 2,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "theme.active".to_owned(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 2_001,
+                },
+                SyncLogEntry {
+                    seq: 3,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "boundary.key".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: None,
+                    created_at: 2_002,
+                },
+                SyncLogEntry {
+                    seq: 4,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "ooo.key".to_owned(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 2_003,
+                },
+            ],
+            entities: SyncDeltaEntities {
+                items: vec![],
+                folders: vec![],
+                tags: vec![],
+                config: vec![
+                    ConfigEntry {
+                        key: "theme.active".to_owned(),
+                        value: json!("monokai"),
+                        revision: 1,
+                        updated_at: 2_001,
+                    },
+                    ConfigEntry {
+                        key: "boundary.key".to_owned(),
+                        value: json!("recreated"),
+                        revision: 1,
+                        updated_at: 2_003,
+                    },
+                    ConfigEntry {
+                        key: "ooo.key".to_owned(),
+                        value: json!("stale"),
+                        revision: 4,
+                        updated_at: 1_500,
+                    },
+                ],
+            },
+        },
+        None,
+        2_005,
+    )
+    .unwrap();
+
+    assert_eq!(page1.configs_upserted, 3);
+    assert_eq!(page1.configs_deleted, 0);
+    assert_eq!(
+        page1.deleted_config_keys,
+        BTreeSet::from(["boundary.key".to_owned(), "theme.active".to_owned()])
+    );
+    assert_eq!(
+        page1.recreated_config_keys,
+        BTreeSet::from(["boundary.key".to_owned(), "theme.active".to_owned()])
+    );
+    let epochs_after_page1 = storage.get_config_delete_epochs().unwrap();
+    assert_eq!(epochs_after_page1.get("theme.active").copied(), Some(1));
+    assert_eq!(epochs_after_page1.get("boundary.key").copied(), Some(1));
+    assert_eq!(epochs_after_page1.get("ooo.key").copied(), None);
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 4,
+            latest_seq: 6,
+            has_more: true,
+            entries: vec![
+                SyncLogEntry {
+                    seq: 5,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "theme.active".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: None,
+                    created_at: 3_000,
+                },
+                SyncLogEntry {
+                    seq: 6,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "gone.key".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: None,
+                    created_at: 3_001,
+                },
+            ],
+            entities: SyncDeltaEntities::default(),
+        });
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 6,
+            latest_seq: 7,
+            has_more: false,
+            entries: vec![SyncLogEntry {
+                seq: 7,
+                entity_type: SyncEntityType::Config,
+                entity_id: "theme.active".to_owned(),
+                op: SyncOp::Upsert,
+                payload: None,
+                created_at: 3_002,
+            }],
+            entities: SyncDeltaEntities {
+                items: vec![],
+                folders: vec![],
+                tags: vec![],
+                config: vec![ConfigEntry {
+                    key: "theme.active".to_owned(),
+                    value: json!("nord"),
+                    revision: 1,
+                    updated_at: 3_002,
+                }],
+            },
+        });
+    }
+
+    let report = pull_delta_all_with_vmk(&client, &storage, &DeltaPullConfig::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(report.pages_fetched, 2);
+    assert_eq!(report.configs_deleted, 2);
+    assert_eq!(report.configs_upserted, 1);
+    assert_eq!(
+        report.deleted_config_keys,
+        BTreeSet::from(["gone.key".to_owned(), "theme.active".to_owned()])
+    );
+    assert_eq!(
+        report.recreated_config_keys,
+        BTreeSet::from(["theme.active".to_owned()])
+    );
+    assert_eq!(
+        storage.get_config("theme.active").unwrap().unwrap().value,
+        json!("nord")
+    );
+    assert!(storage.get_config("gone.key").unwrap().is_none());
+    let epochs_after_multi = storage.get_config_delete_epochs().unwrap();
+    assert_eq!(epochs_after_multi.get("theme.active").copied(), Some(2));
+    assert_eq!(epochs_after_multi.get("gone.key").copied(), Some(1));
+
+    {
+        let mut s = server.state.lock().unwrap();
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 7,
+            latest_seq: 9,
+            has_more: true,
+            entries: vec![
+                SyncLogEntry {
+                    seq: 8,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "temp.key".to_owned(),
+                    op: SyncOp::Delete,
+                    payload: None,
+                    created_at: 4_000,
+                },
+                SyncLogEntry {
+                    seq: 9,
+                    entity_type: SyncEntityType::Config,
+                    entity_id: "temp.key".to_owned(),
+                    op: SyncOp::Upsert,
+                    payload: None,
+                    created_at: 4_001,
+                },
+            ],
+            entities: SyncDeltaEntities {
+                items: vec![],
+                folders: vec![],
+                tags: vec![],
+                config: vec![ConfigEntry {
+                    key: "temp.key".to_owned(),
+                    value: json!("temp-v2"),
+                    revision: 1,
+                    updated_at: 4_001,
+                }],
+            },
+        });
+        s.queued_delta_responses.push_back(SyncDeltaResponse {
+            since_seq: 9,
+            latest_seq: 10,
+            has_more: false,
+            entries: vec![SyncLogEntry {
+                seq: 10,
+                entity_type: SyncEntityType::Config,
+                entity_id: "temp.key".to_owned(),
+                op: SyncOp::Delete,
+                payload: None,
+                created_at: 4_002,
+            }],
+            entities: SyncDeltaEntities::default(),
+        });
+    }
+
+    let report2 = pull_delta_all_with_vmk(&client, &storage, &DeltaPullConfig::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        report2.deleted_config_keys,
+        BTreeSet::from(["temp.key".to_owned()])
+    );
+    assert!(report2.recreated_config_keys.is_empty());
+    assert!(storage.get_config("temp.key").unwrap().is_none());
+    assert_eq!(
+        storage
+            .get_config_delete_epochs()
+            .unwrap()
+            .get("temp.key")
+            .copied(),
+        Some(2)
     );
 
     server.shutdown();
