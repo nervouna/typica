@@ -12,7 +12,6 @@ import io.damao.typica.data.TypicaRepository
 import io.damao.typica.data.WorkspaceSearchResult
 import io.damao.typica.data.defaultAiGlobalPolicy
 import io.damao.typica.data.unwrapFfiErrorMessage
-import io.damao.typica.share.EndpointValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -356,6 +355,7 @@ class TypicaWorkspaceState(
             val initialDraft = draftFromDetail(lastDetail)
             val cachedConfigs = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
             val cachedPolicy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+            val outboxPending = runCatching { repository.outboxPendingCount() }.getOrDefault(snap.outboxPending)
             _uiState.update { current ->
                 val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
                     CompactRoute.EDITOR
@@ -384,7 +384,7 @@ class TypicaWorkspaceState(
                     commands = commands,
                     isSidebarVisible = nextSidebarVisible,
                     coldStartLatencyMs = loaded.elapsedMs,
-                    outboxPending = snap.outboxPending,
+                    outboxPending = outboxPending,
                     lastSyncedSeq = snap.lastSyncedSeq,
                     vaultConfigured = snap.vaultConfigured,
                     vaultUnlocked = snap.vaultUnlocked,
@@ -3261,10 +3261,7 @@ class TypicaWorkspaceState(
         bearerToken: String?,
         deviceId: String? = "android",
     ) {
-        val normalizedEndpoint = EndpointValidator.normalizedEndpointUrl(baseUrl)
-            ?.toString()
-            ?.trimEnd('/')
-            ?.lowercase()
+        val normalizedEndpoint = TypicaRepository.normalizeEndpointCacheKey(baseUrl)
         val previousEndpoint = configuredSyncEndpointKey
             ?: lastConfiguredSyncEndpointKey
             ?: repository.currentActiveEndpointKey()
@@ -3746,7 +3743,7 @@ class TypicaWorkspaceState(
                     customThemes = customThemes,
                     keymapMode = snap.keymapMode,
                     isSidebarVisible = nextSidebarVisible,
-                    outboxPending = snap.outboxPending,
+                    outboxPending = runCatching { repository.outboxPendingCount() }.getOrDefault(snap.outboxPending),
                     lastSyncedSeq = snap.lastSyncedSeq,
                     vaultConfigured = snap.vaultConfigured,
                     vaultUnlocked = snap.vaultUnlocked,
@@ -4258,6 +4255,7 @@ class TypicaWorkspaceState(
             }
             aiGlobalPolicyWriteStateVersion.incrementAndGet()
             val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
             _uiState.update {
                 it.copy(
                     aiGlobalPolicy = policy,
@@ -4271,6 +4269,7 @@ class TypicaWorkspaceState(
                         "Global AI indexing disabled by workspace policy."
                     },
                     cachedConfigs = entries,
+                    outboxPending = outbox,
                 )
             }
             policy
@@ -4541,6 +4540,7 @@ class TypicaWorkspaceState(
             }
             configWriteStateVersion.incrementAndGet()
             val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(_uiState.value.cachedConfigs)
+            val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
             val isPolicyKey = entry.key == TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY
             val updatedPolicy = if (isPolicyKey) {
                 aiGlobalPolicyWriteStateVersion.incrementAndGet()
@@ -4557,6 +4557,7 @@ class TypicaWorkspaceState(
                     configError = null,
                     configStatusMessage = "Saved '${entry.key}' (rev ${entry.revision}).",
                     cachedConfigs = entries,
+                    outboxPending = outbox,
                     aiGlobalPolicy = updatedPolicy ?: current.aiGlobalPolicy,
                     aiGlobalPolicyIsCachedFallback = if (isPolicyKey) false else current.aiGlobalPolicyIsCachedFallback,
                     aiGlobalPolicyConflict = if (isPolicyKey) null else current.aiGlobalPolicyConflict,
@@ -4706,6 +4707,7 @@ class TypicaWorkspaceState(
         }
         val entries = runCatching { repository.listCachedConfigs() }.getOrDefault(emptyList())
         val policy = runCatching { repository.getCachedAiGlobalEnabled() }.getOrDefault(defaultAiGlobalPolicy())
+        val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(_uiState.value.outboxPending)
         _uiState.update { current ->
             if (isClosed.get() || current.isAppLocked) {
                 return@update current
@@ -4719,6 +4721,7 @@ class TypicaWorkspaceState(
                     current.aiGlobalPolicyIsCachedFallback
                 },
                 cachedConfigs = entries,
+                outboxPending = outbox,
             )
         }
     }

@@ -28,6 +28,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import uniffi.typica_ffi.FfiAiIndexStatus
 import uniffi.typica_ffi.FfiEncryptionMode
+import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiLinkType
 import uniffi.typica_ffi.FfiRemoteSearchMode
@@ -62,6 +63,7 @@ private class M13LoopbackMockServer : AutoCloseable {
     val aiStatuses = ConcurrentHashMap<String, Map<String, Any?>>()
     val aiReindexResponses = ConcurrentHashMap<String, Map<String, Any?>>()
     val configs = ConcurrentHashMap<String, MutableMap<String, Any?>>()
+    val prefixedConfigs = ConcurrentHashMap<String, ConcurrentHashMap<String, MutableMap<String, Any?>>>()
     val seededSyncItems = CopyOnWriteArrayList<Map<String, Any?>>()
     val seededSyncConfigs = CopyOnWriteArrayList<Map<String, Any?>>()
     private val syncSeq = AtomicInteger(0)
@@ -99,6 +101,27 @@ private class M13LoopbackMockServer : AutoCloseable {
             "updated_at" to updatedAt,
         )
         configs[key] = entry
+    }
+
+    fun setConfigForPrefix(
+        prefix: String,
+        key: String,
+        value: Any?,
+        revision: Long,
+        updatedAt: Long = 1_700_000_000_000L + revision,
+    ) {
+        val normalizedPrefix = prefix.trimEnd('/')
+        val targetMap = if (normalizedPrefix.isEmpty()) {
+            configs
+        } else {
+            prefixedConfigs.computeIfAbsent(normalizedPrefix) { ConcurrentHashMap() }
+        }
+        targetMap[key] = linkedMapOf(
+            "key" to key,
+            "value" to value,
+            "revision" to revision,
+            "updated_at" to updatedAt,
+        )
     }
 
     fun seedSyncConfig(key: String, value: Any?, revision: Long, updatedAt: Long = 1_700_000_000_000L + revision) {
@@ -276,12 +299,19 @@ private class M13LoopbackMockServer : AutoCloseable {
                     }
                 }
 
-                parsed.method == "GET" && pathOnly.startsWith("/v1/config/") -> {
-                    val rawKey = pathOnly.removePrefix("/v1/config/")
+                parsed.method == "GET" && pathOnly.contains("/v1/config/") -> {
+                    val configIdx = pathOnly.indexOf("/v1/config/")
+                    val prefix = pathOnly.substring(0, configIdx)
+                    val targetMap = if (prefix.isEmpty()) {
+                        configs
+                    } else {
+                        prefixedConfigs.computeIfAbsent(prefix) { ConcurrentHashMap() }
+                    }
+                    val rawKey = pathOnly.substring(configIdx + "/v1/config/".length)
                     val key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name())
                     configGetRequestStarted?.countDown()
                     configGetGate?.await(5, TimeUnit.SECONDS)
-                    val entry = configs[key]
+                    val entry = targetMap[key]
                     if (entry == null) {
                         writeJson(output, 404, "{\"error\":\"Config entry not found\"}")
                     } else {
@@ -289,8 +319,15 @@ private class M13LoopbackMockServer : AutoCloseable {
                     }
                 }
 
-                parsed.method == "PUT" && pathOnly.startsWith("/v1/config/") -> {
-                    val rawKey = pathOnly.removePrefix("/v1/config/")
+                parsed.method == "PUT" && pathOnly.contains("/v1/config/") -> {
+                    val configIdx = pathOnly.indexOf("/v1/config/")
+                    val prefix = pathOnly.substring(0, configIdx)
+                    val targetMap = if (prefix.isEmpty()) {
+                        configs
+                    } else {
+                        prefixedConfigs.computeIfAbsent(prefix) { ConcurrentHashMap() }
+                    }
+                    val rawKey = pathOnly.substring(configIdx + "/v1/config/".length)
                     val key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8.name())
                     configPutRequestStarted?.countDown()
                     configPutGate?.await(5, TimeUnit.SECONDS)
@@ -298,9 +335,9 @@ private class M13LoopbackMockServer : AutoCloseable {
                     if (reqObj == null || !reqObj.containsKey("value")) {
                         writeJson(output, 400, "{\"error\":\"Config value is required\"}")
                     } else {
-                        val incomingValue = reqObj["value"]
+                        val incomingValue = unwrapJsonValue(reqObj["value"])
                         val baseRev = TypicaJsonCodec.asLong(reqObj["base_revision"])
-                        val existing = configs[key]
+                        val existing = targetMap[key]
                         if (existing == null) {
                             if (baseRev != null) {
                                 writeJson(output, 409, "{\"error\":\"Config entry not found for base_revision\"}")
@@ -312,7 +349,7 @@ private class M13LoopbackMockServer : AutoCloseable {
                                     "revision" to 1L,
                                     "updated_at" to updatedAt,
                                 )
-                                configs[key] = created
+                                targetMap[key] = created
                                 writeJson(output, 200, encodeConfigEntryJson(created))
                             }
                         } else {
@@ -336,7 +373,7 @@ private class M13LoopbackMockServer : AutoCloseable {
                                     "revision" to nextRev,
                                     "updated_at" to updatedAt,
                                 )
-                                configs[key] = updated
+                                targetMap[key] = updated
                                 writeJson(output, 200, encodeConfigEntryJson(updated))
                             }
                         }
@@ -417,17 +454,98 @@ private class M13LoopbackMockServer : AutoCloseable {
                         val entityType = TypicaJsonCodec.asString(m?.get("entity_type")) ?: "item"
                         val entityId = TypicaJsonCodec.asString(m?.get("entity_id")) ?: "id_$idx"
                         val op = TypicaJsonCodec.asString(m?.get("op")) ?: "upsert"
-                        val seq = syncSeq.incrementAndGet()
-                        mapOf(
-                            "client_mutation_id" to cid,
-                            "status" to "applied",
-                            "replayed" to false,
-                            "entity_type" to entityType,
-                            "entity_id" to entityId,
-                            "op" to op,
-                            "revision" to 1,
-                            "seq" to seq,
-                        )
+                        if (entityType == "config" && op == "upsert") {
+                            val dataObj = (m?.get("data") as? JsonValue.Object)?.entries
+                            val key = TypicaJsonCodec.asString(dataObj?.get("key")) ?: entityId
+                            val baseRev = TypicaJsonCodec.asLong(m?.get("base_revision"))
+                            val incomingValue = unwrapJsonValue(dataObj?.get("value"))
+                            val existing = configs[key]
+                            if (existing == null) {
+                                if (baseRev != null) {
+                                    mapOf(
+                                        "client_mutation_id" to cid,
+                                        "status" to "conflict",
+                                        "replayed" to false,
+                                        "entity_type" to entityType,
+                                        "entity_id" to key,
+                                        "op" to op,
+                                        "base_revision" to baseRev,
+                                        "current_revision" to 0L,
+                                    )
+                                } else {
+                                    val seq = syncSeq.incrementAndGet()
+                                    val created = linkedMapOf<String, Any?>(
+                                        "key" to key,
+                                        "value" to incomingValue,
+                                        "revision" to 1L,
+                                        "updated_at" to 1_700_000_000_001L,
+                                    )
+                                    configs[key] = created
+                                    mapOf(
+                                        "client_mutation_id" to cid,
+                                        "status" to "applied",
+                                        "replayed" to false,
+                                        "entity_type" to entityType,
+                                        "entity_id" to key,
+                                        "op" to op,
+                                        "revision" to 1L,
+                                        "seq" to seq,
+                                        "entry" to encodeConfigEntryObject(created),
+                                    )
+                                }
+                            } else {
+                                val currentRev = (existing["revision"] as Number).toLong()
+                                if (baseRev == null || baseRev != currentRev) {
+                                    val conflictResult = linkedMapOf<String, Any?>(
+                                        "client_mutation_id" to cid,
+                                        "status" to "conflict",
+                                        "replayed" to false,
+                                        "entity_type" to entityType,
+                                        "entity_id" to key,
+                                        "op" to op,
+                                        "current_revision" to currentRev,
+                                        "current_entry" to encodeConfigEntryObject(existing),
+                                    )
+                                    if (baseRev != null) {
+                                        conflictResult["base_revision"] = baseRev
+                                    }
+                                    conflictResult
+                                } else {
+                                    val seq = syncSeq.incrementAndGet()
+                                    val nextRev = currentRev + 1L
+                                    val updated = linkedMapOf<String, Any?>(
+                                        "key" to key,
+                                        "value" to incomingValue,
+                                        "revision" to nextRev,
+                                        "updated_at" to (1_700_000_000_000L + nextRev),
+                                    )
+                                    configs[key] = updated
+                                    mapOf(
+                                        "client_mutation_id" to cid,
+                                        "status" to "applied",
+                                        "replayed" to false,
+                                        "entity_type" to entityType,
+                                        "entity_id" to key,
+                                        "op" to op,
+                                        "revision" to nextRev,
+                                        "seq" to seq,
+                                        "entry" to encodeConfigEntryObject(updated),
+                                    )
+                                }
+                            }
+                        } else {
+                            val seq = syncSeq.incrementAndGet()
+                            mapOf(
+                                "client_mutation_id" to cid,
+                                "status" to "applied",
+                                "replayed" to false,
+                                "entity_type" to entityType,
+                                "entity_id" to entityId,
+                                "op" to op,
+                                "revision" to 1,
+                                "seq" to seq,
+                            )
+                        }
                     }
                     val json = TypicaJsonCodec.encodeObject(
                         mapOf(
@@ -492,8 +610,19 @@ private class M13LoopbackMockServer : AutoCloseable {
         return ParsedHttpRequest(reqParts[0], reqParts[1], headers, body.copyOf(read))
     }
 
-    private fun encodeConfigEntryJson(entry: Map<String, Any?>): String {
-        val obj = JsonValue.Object(
+    private fun unwrapJsonValue(value: JsonValue?): Any? {
+        return when (value) {
+            null, JsonValue.Null -> null
+            is JsonValue.Bool -> value.value
+            is JsonValue.Str -> value.value
+            is JsonValue.Num -> value.raw.toLongOrNull() ?: value.raw.toDoubleOrNull() ?: value.raw
+            is JsonValue.Array -> value.elements.map { unwrapJsonValue(it) }
+            is JsonValue.Object -> value.entries.mapValues { unwrapJsonValue(it.value) }
+        }
+    }
+
+    private fun encodeConfigEntryObject(entry: Map<String, Any?>): JsonValue.Object {
+        return JsonValue.Object(
             linkedMapOf(
                 "key" to JsonValue.Str(entry["key"] as String),
                 "value" to TypicaJsonCodec.toJsonValue(entry["value"]),
@@ -501,7 +630,10 @@ private class M13LoopbackMockServer : AutoCloseable {
                 "updated_at" to JsonValue.Num(entry["updated_at"].toString()),
             )
         )
-        return TypicaJsonCodec.encode(obj, pretty = false)
+    }
+
+    private fun encodeConfigEntryJson(entry: Map<String, Any?>): String {
+        return TypicaJsonCodec.encode(encodeConfigEntryObject(entry), pretty = false)
     }
 
     private fun writeJson(output: OutputStream, status: Int, json: String) {
@@ -2154,5 +2286,541 @@ class HybridSearchGraphAndAiTest {
                 baseRevisionInput = "3",
             )
         )
+    }
+
+    @Test
+    fun offlineAiPolicyToggleAfterEndpointSwitchUsesActiveEndpointRevision() = runBlocking {
+        val root = tempFolder.newFolder("offline-policy-endpoint-partition")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { serverA ->
+            M13LoopbackMockServer().use { serverB ->
+                serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, false, 5L)
+                serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+                    val state1 = TypicaWorkspaceState(repo1)
+                    state1.bootstrapColdStart()
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    val policyA = state1.getAiGlobalEnabledNow()
+                    assertFalse(policyA.enabled)
+                    assertEquals(5uL, policyA.revision)
+
+                    state1.configureSync(serverB.baseUrl, "pat_b")
+                    val policyB = state1.getAiGlobalEnabledNow()
+                    assertTrue(policyB.enabled)
+                    assertEquals(1uL, policyB.revision)
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    state1.clearSyncConfiguration()
+                    assertFalse(state1.uiState.value.syncConfigured)
+                    assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    val toggledOnlineFallback = state1.setAiGlobalEnabledNow(true)
+                    assertNotNull(toggledOnlineFallback)
+                    assertTrue(toggledOnlineFallback?.enabled == true)
+                    assertEquals(6uL, toggledOnlineFallback?.revision)
+                    assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(6uL, state1.uiState.value.aiGlobalPolicy.revision)
+                    assertNull(state1.uiState.value.aiGlobalPolicyConflict)
+                    assertNull(state1.uiState.value.aiGlobalPolicyError)
+
+                    try {
+                        state1.setLocalAiGlobalEnabled(false, baseRevision = 1uL)
+                        fail("Expected conflict when using stale endpoint B revision 1 on endpoint A")
+                    } catch (_: FfiException.Conflict) {
+                    }
+                    assertEquals(6uL, repo1.getCachedAiGlobalEnabled().revision)
+
+                    val explicitToggle = state1.setLocalAiGlobalEnabled(false, baseRevision = 6uL)
+                    assertFalse(explicitToggle.enabled)
+                    assertEquals(7uL, explicitToggle.revision)
+                    assertEquals(7uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    state1.configureSync(serverB.baseUrl, "pat_b")
+                    assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(1uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(7uL, state1.uiState.value.aiGlobalPolicy.revision)
+                }
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+                    val state2 = TypicaWorkspaceState(repo2)
+                    state2.bootstrapColdStart()
+                    assertFalse(state2.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(7uL, state2.uiState.value.aiGlobalPolicy.revision)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun caseSensitiveUrlPathPrefixesMaintainDistinctEndpointCachesAndEpochs() = runBlocking {
+        assertEquals(
+            "https://example.com/TeamA?Env=Prod",
+            TypicaRepository.normalizeEndpointCacheKey("HTTPS://Example.COM/TeamA/?Env=Prod"),
+        )
+        assertEquals(
+            "https://example.com/teama?env=prod",
+            TypicaRepository.normalizeEndpointCacheKey("https://example.com/teama?env=prod"),
+        )
+        assertEquals(
+            "http://[::1]:8787/TeamA",
+            TypicaRepository.normalizeEndpointCacheKey("HTTP://[::1]:8787/TeamA/"),
+        )
+        assertNull(TypicaRepository.normalizeEndpointCacheKey("http://example.com/TeamA"))
+
+        val root = tempFolder.newFolder("case-sensitive-path-endpoint-cache")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { server ->
+            server.setConfigForPrefix("/TeamA", TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, false, 5L)
+            server.setConfigForPrefix("/TeamA", "theme.active", "dark", 2L)
+            server.setConfigForPrefix("/teama", TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+            server.setConfigForPrefix("/teama", "theme.active", "light", 3L)
+
+            val upperUrl = "http://127.0.0.1:${server.port}/TeamA"
+            val upperUrlWithMixedHost = "HTTP://127.0.0.1:${server.port}/TeamA/"
+            val lowerUrl = "http://127.0.0.1:${server.port}/teama"
+
+            TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+                val state1 = TypicaWorkspaceState(repo1)
+                state1.bootstrapColdStart()
+
+                state1.configureSync(upperUrl, "pat_upper")
+                assertEquals("http://127.0.0.1:${server.port}/TeamA", repo1.currentActiveEndpointKey())
+                val genAfterFirst = repo1.currentConfigEndpointGeneration()
+
+                val policyUpper = state1.getAiGlobalEnabledNow()
+                assertFalse(policyUpper.enabled)
+                assertEquals(5uL, policyUpper.revision)
+                val themeUpper = state1.getRemoteConfigNow("theme.active")
+                assertEquals("\"dark\"", themeUpper?.valueJson)
+                assertEquals(2uL, themeUpper?.revision)
+
+                state1.configureSync(upperUrlWithMixedHost, "pat_upper")
+                assertEquals(genAfterFirst, repo1.currentConfigEndpointGeneration())
+                assertEquals("http://127.0.0.1:${server.port}/TeamA", repo1.currentActiveEndpointKey())
+                assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                state1.configureSync(lowerUrl, "pat_lower")
+                val genAfterSwitchToLower = repo1.currentConfigEndpointGeneration()
+                assertTrue(genAfterSwitchToLower > genAfterFirst)
+                assertEquals("http://127.0.0.1:${server.port}/teama", repo1.currentActiveEndpointKey())
+                assertTrue(state1.uiState.value.cachedConfigs.isEmpty())
+                assertFalse(state1.uiState.value.aiGlobalPolicy.configured)
+                assertNull(state1.uiState.value.aiGlobalPolicy.revision)
+
+                val policyLower = state1.getAiGlobalEnabledNow()
+                assertTrue(policyLower.enabled)
+                assertEquals(1uL, policyLower.revision)
+                val themeLower = state1.getRemoteConfigNow("theme.active")
+                assertEquals("\"light\"", themeLower?.valueJson)
+                assertEquals(3uL, themeLower?.revision)
+
+                state1.configureSync(upperUrl, "pat_upper")
+                val genAfterSwitchBack = repo1.currentConfigEndpointGeneration()
+                assertTrue(genAfterSwitchBack > genAfterSwitchToLower)
+                assertEquals("http://127.0.0.1:${server.port}/TeamA", repo1.currentActiveEndpointKey())
+                assertFalse(state1.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+                assertEquals("\"dark\"", repo1.getCachedConfig("theme.active")?.valueJson)
+                assertEquals(2uL, repo1.getCachedConfig("theme.active")?.revision)
+            }
+
+            server.failAllWithStatus = 500
+
+            TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+                val state2 = TypicaWorkspaceState(repo2)
+                state2.bootstrapColdStart()
+                assertEquals("http://127.0.0.1:${server.port}/TeamA", repo2.currentActiveEndpointKey())
+                assertFalse(state2.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(5uL, state2.uiState.value.aiGlobalPolicy.revision)
+
+                val genBeforePersistedSwitch = repo2.currentConfigEndpointGeneration()
+                state2.configureSync("HTTP://127.0.0.1:${server.port}/teama/", "pat_lower")
+                assertTrue(repo2.currentConfigEndpointGeneration() > genBeforePersistedSwitch)
+                assertEquals("http://127.0.0.1:${server.port}/teama", repo2.currentActiveEndpointKey())
+                assertTrue(state2.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(1uL, state2.uiState.value.aiGlobalPolicy.revision)
+                assertEquals("\"light\"", repo2.getCachedConfig("theme.active")?.valueJson)
+                assertEquals(3uL, repo2.getCachedConfig("theme.active")?.revision)
+            }
+        }
+    }
+
+    @Test
+    fun offlineAiPolicyPendingMutationPersistsPerEndpointAndDeliversOnSyncWithoutCrossEndpointLeak() = runBlocking {
+        val root = tempFolder.newFolder("offline-policy-outbox-delivery")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { serverA ->
+            M13LoopbackMockServer().use { serverB ->
+                serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 5L)
+                serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 1L)
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+                    val state1 = TypicaWorkspaceState(repo1)
+                    state1.bootstrapColdStart()
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    val policyA = state1.getAiGlobalEnabledNow()
+                    assertTrue(policyA.enabled)
+                    assertEquals(5uL, policyA.revision)
+
+                    state1.configureSync(serverB.baseUrl, "pat_b")
+                    val policyB = state1.getAiGlobalEnabledNow()
+                    assertTrue(policyB.enabled)
+                    assertEquals(1uL, policyB.revision)
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(5uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    state1.clearSyncConfiguration()
+                    val offlinePolicy = state1.setLocalAiGlobalEnabled(false, baseRevision = 5uL)
+                    assertFalse(offlinePolicy.enabled)
+                    assertEquals(6uL, offlinePolicy.revision)
+                    assertEquals(1uL, repo1.outboxPendingCount())
+                    assertEquals(1uL, state1.uiState.value.outboxPending)
+
+                    state1.configureSync(serverB.baseUrl, "pat_b")
+                    assertEquals(0uL, repo1.outboxPendingCount())
+                    assertEquals(0uL, state1.uiState.value.outboxPending)
+                    assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(1uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                    val bRequestsBefore = serverB.requests.size
+                    val pushB = repo1.pushNow()
+                    assertEquals(0uL, pushB.pushedAcked)
+                    assertEquals(0uL, pushB.outboxPending)
+                    val syncB = state1.triggerSyncBlocking()
+                    assertNotNull(syncB)
+                    assertEquals(0uL, syncB?.pushedAcked)
+                    val watchB = repo1.watchSyncOnce(maxEvents = 0uL, timeoutSecs = 1uL, pullOnly = false)
+                    assertEquals(0uL, watchB.pushesRun)
+                    val bNewRequests = serverB.requests.drop(bRequestsBefore)
+                    assertFalse(bNewRequests.any { it.method == "PUT" && it.target.contains("/v1/config/") })
+                    assertFalse(bNewRequests.any { it.method == "POST" && it.target == "/v1/sync/push" })
+                    assertEquals(true, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(1L, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    state1.configureSync(serverA.baseUrl, "pat_a")
+                    assertEquals(1uL, repo1.outboxPendingCount())
+                    assertEquals(1uL, state1.uiState.value.outboxPending)
+                    assertFalse(repo1.getCachedAiGlobalEnabled().enabled)
+                }
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+                    val state2 = TypicaWorkspaceState(repo2)
+                    state2.bootstrapColdStart()
+                    assertEquals(1uL, repo2.outboxPendingCount())
+                    assertEquals(1uL, state2.uiState.value.outboxPending)
+                    assertFalse(repo2.getCachedAiGlobalEnabled().enabled)
+
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    assertEquals(1uL, repo2.outboxPendingCount())
+                    assertEquals(1uL, state2.uiState.value.outboxPending)
+
+                    val fetchedBeforeSync = state2.getAiGlobalEnabledNow()
+                    assertTrue(fetchedBeforeSync.enabled)
+                    assertEquals(5uL, fetchedBeforeSync.revision)
+                    assertFalse(repo2.getCachedAiGlobalEnabled().enabled)
+                    assertEquals(6uL, repo2.getCachedAiGlobalEnabled().revision)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    val watchPullOnly = repo2.watchSyncOnce(maxEvents = 0uL, timeoutSecs = 1uL, pullOnly = true)
+                    assertEquals(0uL, watchPullOnly.pushesRun)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+                    assertEquals(true, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+
+                    val syncA = state2.triggerSyncBlocking()
+                    assertNotNull(syncA)
+                    assertEquals(1uL, syncA?.pushedAcked)
+                    assertEquals(0uL, syncA?.pushedRejected)
+                    assertEquals(0uL, syncA?.outboxPending)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(0uL, state2.uiState.value.outboxPending)
+                    assertEquals(false, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(6L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+                    assertFalse(state2.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(6uL, state2.uiState.value.aiGlobalPolicy.revision)
+
+                    state2.clearSyncConfiguration()
+                    val offlineReenable = state2.setLocalAiGlobalEnabled(true, baseRevision = 6uL)
+                    assertTrue(offlineReenable.enabled)
+                    assertEquals(7uL, offlineReenable.revision)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    val pushA = repo2.pushNow()
+                    assertEquals(1uL, pushA.pushedAcked)
+                    assertEquals(0uL, pushA.outboxPending)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(true, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(7L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    state2.clearSyncConfiguration()
+                    state2.setLocalAiGlobalEnabled(false, baseRevision = 7uL)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    val watchPush = state2.watchSyncOnce(maxEvents = 0uL, timeoutSecs = 1uL, pullOnly = false)
+                    assertNotNull(watchPush)
+                    assertTrue((watchPush?.pushesRun ?: 0uL) >= 1uL)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(0uL, state2.uiState.value.outboxPending)
+                    assertEquals(false, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(8L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    state2.clearSyncConfiguration()
+                    val firstOffline = state2.setLocalAiGlobalEnabled(true, baseRevision = 8uL)
+                    assertTrue(firstOffline.enabled)
+                    assertEquals(9uL, firstOffline.revision)
+                    val secondOffline = state2.setLocalAiGlobalEnabled(false, baseRevision = 9uL)
+                    assertFalse(secondOffline.enabled)
+                    assertEquals(10uL, secondOffline.revision)
+                    assertEquals(1uL, repo2.outboxPendingCount())
+
+                    serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 9L)
+                    state2.configureSync(serverA.baseUrl, "pat_a")
+                    val conflictSync = state2.triggerSyncBlocking()
+                    assertNotNull(conflictSync)
+                    assertEquals(0uL, conflictSync?.pushedAcked)
+                    assertEquals(1uL, conflictSync?.pushedRejected)
+                    assertEquals(0uL, conflictSync?.outboxPending)
+                    assertEquals(0uL, repo2.outboxPendingCount())
+                    assertEquals(0uL, state2.uiState.value.outboxPending)
+                    assertTrue(state2.uiState.value.aiGlobalPolicy.enabled)
+                    assertEquals(9uL, state2.uiState.value.aiGlobalPolicy.revision)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun nullEndpointOfflinePolicyWriteThenFreshEndpointAndSecondToggleDeliversLatestOnSync() = runBlocking {
+        val root = tempFolder.newFolder("null-endpoint-then-fresh-endpoint-policy")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { server ->
+            assertNull(server.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY])
+
+            TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+                val state1 = TypicaWorkspaceState(repo1)
+                state1.bootstrapColdStart()
+                assertNull(repo1.currentActiveEndpointKey())
+
+                val firstOffline = state1.setLocalAiGlobalEnabled(false)
+                assertFalse(firstOffline.enabled)
+                assertEquals(1uL, firstOffline.revision)
+                assertEquals(1uL, repo1.outboxPendingCount())
+                assertEquals(1uL, state1.uiState.value.outboxPending)
+
+                state1.configureSync(server.baseUrl, "pat_fresh")
+                assertFalse(repo1.getCachedAiGlobalEnabled().enabled)
+                assertEquals(1uL, repo1.getCachedAiGlobalEnabled().revision)
+                assertEquals(1uL, repo1.outboxPendingCount())
+
+                state1.clearSyncConfiguration()
+                val secondOffline = state1.setLocalAiGlobalEnabled(true)
+                assertTrue(secondOffline.enabled)
+                assertEquals(2uL, secondOffline.revision)
+                assertEquals(2uL, repo1.outboxPendingCount())
+                assertEquals(2uL, state1.uiState.value.outboxPending)
+
+                state1.configureSync(server.baseUrl, "pat_fresh")
+                val syncReport = state1.triggerSyncBlocking()
+                assertNotNull(syncReport)
+                assertEquals(2uL, syncReport?.pushedAcked)
+                assertEquals(0uL, syncReport?.pushedRejected)
+                assertEquals(0uL, syncReport?.outboxPending)
+                assertEquals(0uL, repo1.outboxPendingCount())
+                assertEquals(0uL, state1.uiState.value.outboxPending)
+                assertEquals(true, server.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                assertEquals(2L, server.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+                assertTrue(repo1.getCachedAiGlobalEnabled().enabled)
+                assertEquals(2uL, repo1.getCachedAiGlobalEnabled().revision)
+                assertTrue(state1.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(2uL, state1.uiState.value.aiGlobalPolicy.revision)
+
+                val pushIdx = server.requests.indexOfFirst {
+                    it.method == "POST" && it.target == "/v1/sync/push"
+                }
+                val putIdx = server.requests.indexOfFirst {
+                    it.method == "PUT" && it.target == "/v1/config/ai.global_enabled"
+                }
+                assertTrue(pushIdx >= 0)
+                assertTrue(putIdx > pushIdx)
+            }
+
+            TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+                val state2 = TypicaWorkspaceState(repo2)
+                state2.bootstrapColdStart()
+                assertTrue(repo2.getCachedAiGlobalEnabled().enabled)
+                assertEquals(2uL, repo2.getCachedAiGlobalEnabled().revision)
+                assertTrue(state2.uiState.value.aiGlobalPolicy.enabled)
+                assertEquals(2uL, state2.uiState.value.aiGlobalPolicy.revision)
+                assertEquals(0uL, repo2.outboxPendingCount())
+            }
+        }
+    }
+
+    @Test
+    fun concurrentConfigureSyncDuringPendingPolicyFlushIsSerializedAndBoundToOriginalEndpoint() = runBlocking {
+        val root = tempFolder.newFolder("atomic-endpoint-flush-serialization")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        M13LoopbackMockServer().use { serverA ->
+            M13LoopbackMockServer().use { serverB ->
+                serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 5L)
+                serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 5L)
+
+                TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                    repo.configureSync(serverA.baseUrl, "pat_a")
+                    val initialA = repo.getAiGlobalEnabled()
+                    assertTrue(initialA.enabled)
+                    assertEquals(5uL, initialA.revision)
+
+                    repo.clearSyncConfiguration()
+                    val offlineA = repo.setLocalAiGlobalEnabled(false, baseRevision = 5uL)
+                    assertFalse(offlineA.enabled)
+                    assertEquals(6uL, offlineA.revision)
+                    assertEquals(1uL, repo.outboxPendingCount())
+
+                    repo.configureSync(serverA.baseUrl, "pat_a")
+                    val putStarted = CountDownLatch(1)
+                    val putGate = CountDownLatch(1)
+                    serverA.configPutRequestStarted = putStarted
+                    serverA.configPutGate = putGate
+
+                    val bRequestsBeforePut = serverB.requests.size
+                    val flushError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val switchError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val switchDone = CountDownLatch(1)
+                    var flushThread: Thread? = null
+                    var switchThread: Thread? = null
+                    try {
+                        flushThread = thread(start = true) {
+                            try {
+                                repo.pushNow()
+                            } catch (t: Throwable) {
+                                flushError.set(t)
+                            }
+                        }
+                        assertTrue(putStarted.await(2, TimeUnit.SECONDS))
+
+                        switchThread = thread(start = true) {
+                            try {
+                                repo.configureSync(serverB.baseUrl, "pat_b")
+                            } catch (t: Throwable) {
+                                switchError.set(t)
+                            } finally {
+                                switchDone.countDown()
+                            }
+                        }
+                        assertFalse(switchDone.await(50, TimeUnit.MILLISECONDS))
+                    } finally {
+                        putGate.countDown()
+                        serverA.configPutRequestStarted = null
+                        serverA.configPutGate = null
+                    }
+                    flushThread?.join(5_000L)
+                    switchThread?.join(5_000L)
+                    assertNull(flushError.get())
+                    assertNull(switchError.get())
+                    assertTrue(switchDone.await(2, TimeUnit.SECONDS))
+
+                    assertEquals(false, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(6L, serverA.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+                    val bNewRequests = serverB.requests.drop(bRequestsBeforePut)
+                    assertFalse(bNewRequests.any { it.method == "PUT" && it.target.contains("/v1/config/") })
+                    assertEquals(true, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(5L, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+                    assertEquals(
+                        TypicaRepository.normalizeEndpointCacheKey(serverB.baseUrl),
+                        repo.currentActiveEndpointKey(),
+                    )
+
+                    repo.configureSync(serverA.baseUrl, "pat_a")
+                    assertEquals(0uL, repo.outboxPendingCount())
+                    assertFalse(repo.getCachedAiGlobalEnabled().enabled)
+                    assertEquals(6uL, repo.getCachedAiGlobalEnabled().revision)
+
+                    repo.clearSyncConfiguration()
+                    repo.setLocalAiGlobalEnabled(true, baseRevision = 6uL)
+                    assertEquals(1uL, repo.outboxPendingCount())
+
+                    serverA.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, false, 7L)
+                    serverB.setConfig(TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY, true, 7L)
+
+                    repo.configureSync(serverA.baseUrl, "pat_a")
+                    val getStarted = CountDownLatch(1)
+                    val getGate = CountDownLatch(1)
+                    serverA.configGetRequestStarted = getStarted
+                    serverA.configGetGate = getGate
+
+                    val bRequestsBeforeConflict = serverB.requests.size
+                    val conflictFlushError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val conflictSwitchError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+                    val conflictSwitchDone = CountDownLatch(1)
+                    var conflictFlushThread: Thread? = null
+                    var conflictSwitchThread: Thread? = null
+                    try {
+                        conflictFlushThread = thread(start = true) {
+                            try {
+                                repo.pushNow()
+                            } catch (t: Throwable) {
+                                conflictFlushError.set(t)
+                            }
+                        }
+                        assertTrue(getStarted.await(2, TimeUnit.SECONDS))
+
+                        conflictSwitchThread = thread(start = true) {
+                            try {
+                                repo.configureSync(serverB.baseUrl, "pat_b")
+                            } catch (t: Throwable) {
+                                conflictSwitchError.set(t)
+                            } finally {
+                                conflictSwitchDone.countDown()
+                            }
+                        }
+                        assertFalse(conflictSwitchDone.await(50, TimeUnit.MILLISECONDS))
+                    } finally {
+                        getGate.countDown()
+                        serverA.configGetRequestStarted = null
+                        serverA.configGetGate = null
+                    }
+                    conflictFlushThread?.join(5_000L)
+                    conflictSwitchThread?.join(5_000L)
+                    assertNull(conflictFlushError.get())
+                    assertNull(conflictSwitchError.get())
+                    assertTrue(conflictSwitchDone.await(2, TimeUnit.SECONDS))
+
+                    val bConflictRequests = serverB.requests.drop(bRequestsBeforeConflict)
+                    assertFalse(bConflictRequests.any { it.method == "PUT" && it.target.contains("/v1/config/") })
+                    assertFalse(bConflictRequests.any { it.method == "GET" && it.target.contains("/v1/config/") })
+                    assertEquals(true, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("value"))
+                    assertEquals(7L, serverB.configs[TypicaRepository.AI_GLOBAL_ENABLED_CONFIG_KEY]?.get("revision"))
+
+                    repo.configureSync(serverA.baseUrl, "pat_a")
+                    assertEquals(0uL, repo.outboxPendingCount())
+                    assertFalse(repo.getCachedAiGlobalEnabled().enabled)
+                    assertEquals(7uL, repo.getCachedAiGlobalEnabled().revision)
+                }
+            }
+        }
     }
 }
