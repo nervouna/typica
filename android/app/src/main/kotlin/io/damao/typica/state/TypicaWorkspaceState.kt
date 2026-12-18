@@ -1743,13 +1743,17 @@ class TypicaWorkspaceState(
                     }
                     return null
                 }
+                if (currentItem.item.decryptionLocked ||
+                    (isDetailVaultExcluded(currentItem) && !repository.isVaultUnlocked())
+                ) {
+                    _uiState.update {
+                        it.copy(lastError = "Unlock Privacy Vault before restoring an E2EE item.")
+                    }
+                    return null
+                }
                 val revisions = repository.listItemRevisions(itemId)
-                val latestRev = revisions.firstOrNull()
-                val matchesCurrentState = latestRev != null &&
-                    latestRev.revision == currentItem.item.revision &&
-                    latestRev.title == currentItem.item.title &&
-                    latestRev.contentInline == currentItem.item.contentInline
-                if (!matchesCurrentState) {
+                val matchingRevision = findMatchingLocalRevision(currentItem.item, revisions)
+                if (matchingRevision == null) {
                     _uiState.update {
                         it.copy(
                             lastError = "No local revision matches the current trashed state; cannot restore safely without risking content rollback.",
@@ -1757,7 +1761,7 @@ class TypicaWorkspaceState(
                     }
                     return null
                 }
-                val restored = repository.restoreItemRevision(itemId, latestRev.revision, "android")
+                val restored = repository.restoreItemRevision(itemId, matchingRevision.revision, "android")
                 val current = _uiState.value
                 val isSelected = current.selectedItemId == itemId
                 val refreshedRevisions = if (isSelected) repository.listItemRevisions(itemId) else current.selectedRevisions
@@ -1818,6 +1822,18 @@ class TypicaWorkspaceState(
                 _uiState.update { it.copy(lastError = unwrapFfiErrorMessage(err)) }
                 null
             }
+        }
+    }
+
+    private fun findMatchingLocalRevision(
+        item: FfiItem,
+        revisions: List<FfiItemRevision>,
+    ): FfiItemRevision? {
+        return revisions.firstOrNull { revision ->
+            revision.revision == item.revision && (
+                item.encryptionMode == FfiEncryptionMode.E2EE_V1 ||
+                    (revision.title == item.title && revision.contentInline == item.contentInline)
+                )
         }
     }
 

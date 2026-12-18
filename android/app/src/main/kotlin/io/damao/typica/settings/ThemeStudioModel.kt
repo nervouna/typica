@@ -239,6 +239,7 @@ data class ThemeStudioUiState(
     val keymapOverridesDraft: String = ThemeStudioController.DEFAULT_KEYMAP_OVERRIDES_TEMPLATE,
     val keymapOverridesValidationError: String? = null,
     val keymapOverridesIsValid: Boolean = true,
+    val isKeymapOverridesDirty: Boolean = false,
 )
 
 class ThemeStudioController(
@@ -284,6 +285,7 @@ class ThemeStudioController(
 
     private val _state = MutableStateFlow(buildInitialState())
     val state: StateFlow<ThemeStudioUiState> = _state.asStateFlow()
+    private var lastSyncedKeymapOverridesDraft: String = _state.value.keymapOverridesDraft
 
     private fun buildInitialState(): ThemeStudioUiState {
         val ws = workspaceState.uiState.value
@@ -458,6 +460,7 @@ class ThemeStudioController(
                 keymapOverridesDraft = json,
                 keymapOverridesValidationError = err,
                 keymapOverridesIsValid = err == null,
+                isKeymapOverridesDirty = json != lastSyncedKeymapOverridesDraft,
                 statusMessage = null,
             )
         }
@@ -482,18 +485,30 @@ class ThemeStudioController(
                 keymapOverridesDraft = DEFAULT_KEYMAP_OVERRIDES_TEMPLATE,
                 keymapOverridesValidationError = err,
                 keymapOverridesIsValid = err == null,
+                isKeymapOverridesDirty = DEFAULT_KEYMAP_OVERRIDES_TEMPLATE != lastSyncedKeymapOverridesDraft,
                 statusMessage = "Reset keymap overrides draft to default template",
             )
         }
     }
 
-    fun refreshKeymapFromState() {
+    fun syncKeymapModeFromState() {
         val ws = workspaceState.uiState.value
+        _state.update { it.copy(keymapMode = ws.keymapMode) }
+    }
+
+    fun refreshKeymapFromState(forceOverwriteOverrides: Boolean = false) {
+        val ws = workspaceState.uiState.value
+        val current = _state.value
+        if (!forceOverwriteOverrides && current.isKeymapOverridesDirty) {
+            _state.update { it.copy(keymapMode = ws.keymapMode) }
+            return
+        }
         val nextDraft = formatOverridesJson(ws.keymapOverridesJson) ?: if (ws.keymapOverridesJson == null) {
             DEFAULT_KEYMAP_OVERRIDES_TEMPLATE
         } else {
-            _state.value.keymapOverridesDraft
+            current.keymapOverridesDraft
         }
+        lastSyncedKeymapOverridesDraft = nextDraft
         val err = workspaceState.validateKeymapOverridesJson(nextDraft.trim().ifEmpty { "{\"version\":1}" })
         _state.update {
             it.copy(
@@ -501,13 +516,14 @@ class ThemeStudioController(
                 keymapOverridesDraft = nextDraft,
                 keymapOverridesValidationError = err,
                 keymapOverridesIsValid = err == null,
+                isKeymapOverridesDirty = false,
             )
         }
     }
 
     suspend fun fetchRemoteKeymapConfig() {
         workspaceState.fetchRemoteKeymapConfigNow()
-        refreshKeymapFromState()
+        refreshKeymapFromState(forceOverwriteOverrides = true)
         val ws = workspaceState.uiState.value
         _state.update {
             it.copy(
@@ -541,7 +557,7 @@ class ThemeStudioController(
         val saved = workspaceState.saveKeymapOverridesNow(_state.value.keymapOverridesDraft)
         val ws = workspaceState.uiState.value
         return if (saved != null && ws.keymapConfigError == null) {
-            refreshKeymapFromState()
+            refreshKeymapFromState(forceOverwriteOverrides = true)
             _state.update {
                 it.copy(
                     validationError = null,

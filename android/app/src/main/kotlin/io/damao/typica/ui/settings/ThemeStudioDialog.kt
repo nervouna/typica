@@ -106,7 +106,11 @@ fun ThemeStudioDialog(
     val previewColors = studioState.resolvedPreviewTheme.toTypicaColors()
     var selectedSection by remember { mutableStateOf(ThemeStudioSection.TYPOGRAPHY) }
 
-    LaunchedEffect(workspaceUi.keymapMode, workspaceUi.keymapOverridesJson) {
+    LaunchedEffect(workspaceUi.keymapMode) {
+        controller.syncKeymapModeFromState()
+    }
+
+    LaunchedEffect(workspaceUi.keymapOverridesJson) {
         controller.refreshKeymapFromState()
     }
 
