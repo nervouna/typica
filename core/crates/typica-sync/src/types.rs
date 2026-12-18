@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
+use typica_crypto::VaultMasterKey;
 use typica_model::{
     AiIndexStatus, BlobMeta, ConfigEntry, Folder, ItemDetail, ItemKind, SyncEntityType, SyncOp, Tag,
 };
@@ -659,5 +660,99 @@ impl AiGlobalPolicy {
                 updated_at: None,
             },
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVaultParams {
+    pub configured: bool,
+    #[serde(default)]
+    pub vault_kdf_salt: Option<String>,
+    #[serde(default)]
+    pub vault_key_check: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RekeyedRemoteRevision {
+    pub id: String,
+    pub item_id: String,
+    pub revision: u64,
+    pub encryption_meta_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_inline: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVaultSetupRequest {
+    pub vault_kdf_salt: String,
+    pub vault_key_check: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rekeyed_revisions: Vec<RekeyedRemoteRevision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteVaultSetupResponse {
+    pub configured: bool,
+    pub vault_kdf_salt: String,
+    pub vault_key_check: String,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub rekeyed_revisions: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRotationReport {
+    pub vault_kdf_salt: String,
+    pub vault_key_check: String,
+    pub wrapped_vmk_by_recovery: String,
+    pub recovery_key_mnemonic: String,
+    pub recovery_key_base32: String,
+    pub rekeyed_items: usize,
+    pub rekeyed_revisions_count: usize,
+    pub synced_remote: bool,
+    pub pushed_acked: usize,
+    pub new_vmk: VaultMasterKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompleteVaultRotation {
+    pub rekeyed_items: usize,
+    pub rekeyed_revisions_count: usize,
+    pub pending_outbox: usize,
+    pub applied_count: usize,
+    pub conflict_count: usize,
+    pub failed_count: usize,
+    pub retried_count: usize,
+    pub vault_kdf_salt: String,
+    pub vault_key_check: String,
+    pub wrapped_vmk_by_recovery: String,
+    pub recovery_key_mnemonic: String,
+    pub recovery_key_base32: String,
+    pub new_vmk: VaultMasterKey,
+    pub cause: Option<String>,
+}
+
+impl std::fmt::Display for IncompleteVaultRotation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "incomplete_remote_rotation: local and remote vault credentials rotated, but remote item rekey push is incomplete (rekeyed_items: {}, rekeyed_revisions: {}, applied: {}, conflicts: {}, failed: {}, retried: {}, pending_outbox: {}); rekey mutations remain queued in outbox, sync to complete remote rotation",
+            self.rekeyed_items,
+            self.rekeyed_revisions_count,
+            self.applied_count,
+            self.conflict_count,
+            self.failed_count,
+            self.retried_count,
+            self.pending_outbox,
+        )?;
+        if let Some(ref cause) = self.cause {
+            write!(f, "; push_error: {cause}")?;
+        }
+        Ok(())
     }
 }
