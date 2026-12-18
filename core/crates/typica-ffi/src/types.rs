@@ -6,7 +6,7 @@ use typica_model::{
 use typica_storage::{GraphEdge, GraphNode, GraphSnapshot, LocalSearchHit};
 use typica_sync::{
     AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse, RemoteSearchHit, RemoteSearchMode,
-    RemoteSearchResponse,
+    RemoteSearchResponse, VaultRotationReport,
 };
 
 use crate::keymap::FfiKeymapMode;
@@ -396,6 +396,33 @@ pub struct FfiVaultSetupResult {
     pub vault_key_check: String,
     pub recovery_key_mnemonic: String,
     pub recovery_key_base32: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiVaultRotationResult {
+    pub vault_kdf_salt: String,
+    pub vault_key_check: String,
+    pub recovery_key_mnemonic: String,
+    pub recovery_key_base32: String,
+    pub rekeyed_items: u64,
+    pub rekeyed_revisions_count: u64,
+    pub synced_remote: bool,
+    pub pushed_acked: u64,
+}
+
+impl From<VaultRotationReport> for FfiVaultRotationResult {
+    fn from(report: VaultRotationReport) -> Self {
+        Self {
+            vault_kdf_salt: report.vault_kdf_salt,
+            vault_key_check: report.vault_key_check,
+            recovery_key_mnemonic: report.recovery_key_mnemonic,
+            recovery_key_base32: report.recovery_key_base32,
+            rekeyed_items: report.rekeyed_items as u64,
+            rekeyed_revisions_count: report.rekeyed_revisions_count as u64,
+            synced_remote: report.synced_remote,
+            pushed_acked: report.pushed_acked as u64,
+        }
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

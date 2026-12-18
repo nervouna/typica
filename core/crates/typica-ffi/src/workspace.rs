@@ -20,8 +20,10 @@ use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
 };
 use typica_sync::{
-    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, DeltaPullReport, RemoteSearchRequest, SyncClientConfig,
-    SyncEngine, SyncEngineConfig, SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
+    AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, DeltaPullReport, RemoteSearchRequest,
+    SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+    SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification,
+    WatchOptions, WatchStopReason, rotate_vault_local, rotate_vault_with_remote_sync,
 };
 
 use crate::error::FfiError;
@@ -32,13 +34,10 @@ use crate::types::{
     FfiConfigEntry, FfiFolder, FfiGraphSnapshot, FfiItem, FfiItemCreate, FfiItemDetail,
     FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
     FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag,
-    FfiVaultSetupResult, FfiWatchReport,
+    FfiVaultRotationResult, FfiVaultSetupResult, FfiWatchReport,
 };
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
-const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
-const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
-const SYNC_STATE_VAULT_WRAPPED_RECOVERY: &str = "vault_wrapped_vmk_by_recovery";
 const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
 const DEFAULT_VAULT_KEY_ID: &str = "vk_1";
 
@@ -558,6 +557,32 @@ impl TypicaWorkspace {
         } else {
             Ok(RecoveryKey::from_base32(trimmed)?)
         }
+    }
+
+    fn unwrap_vmk_from_recovery_input(
+        &self,
+        recovery_input: &str,
+    ) -> Result<VaultMasterKey, FfiError> {
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: "vault is not configured".to_string(),
+            })?;
+        let wrapped = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: "vault recovery payload is missing".to_string(),
+            })?;
+        let rk = Self::parse_recovery_key(recovery_input)?;
+        let old_vmk = unwrap_vmk_with_recovery_key(&rk, &wrapped)?;
+        if !verify_vault_key_check(&old_vmk, &check)? {
+            return Err(FfiError::Auth {
+                message: "recovery key does not match configured vault".to_string(),
+            });
+        }
+        Ok(old_vmk)
     }
 
     fn create_item_inner(
@@ -1501,57 +1526,74 @@ impl TypicaWorkspace {
         recovery_input: String,
         new_passphrase: String,
     ) -> Result<FfiVaultSetupResult, FfiError> {
-        if new_passphrase.is_empty() {
+        if new_passphrase.trim().is_empty() {
             return Err(FfiError::InvalidInput {
                 message: "new vault passphrase must not be empty".to_string(),
             });
         }
-        let check = self
-            .storage
-            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
-            .ok_or_else(|| FfiError::VaultLocked {
-                message: "vault is not configured".to_string(),
-            })?;
-        let wrapped = self
-            .storage
-            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
-            .ok_or_else(|| FfiError::VaultLocked {
-                message: "vault recovery payload is missing".to_string(),
-            })?;
-        let rk = Self::parse_recovery_key(&recovery_input)?;
-        let old_vmk = unwrap_vmk_with_recovery_key(&rk, &wrapped)?;
-        if !verify_vault_key_check(&old_vmk, &check)? {
-            return Err(FfiError::Auth {
-                message: "recovery key does not match configured vault".to_string(),
-            });
-        }
-
-        let new_bundle = setup_vault_credentials(&new_passphrase, KdfParams::interactive())?;
-        let recovery_key_mnemonic = new_bundle.recovery_key.to_mnemonic()?;
-        let recovery_key_base32 = new_bundle.recovery_key.to_base32_grouped();
-        let ts = now_ms();
-        self.storage.rotate_vault_key_and_credentials(
+        let old_vmk = self.unwrap_vmk_from_recovery_input(&recovery_input)?;
+        let report = rotate_vault_local(
+            &self.storage,
             &old_vmk,
-            &new_bundle.vmk,
-            &[
-                (SYNC_STATE_VAULT_SALT, &new_bundle.vault_kdf_salt),
-                (SYNC_STATE_VAULT_CHECK, &new_bundle.vault_key_check),
-                (
-                    SYNC_STATE_VAULT_WRAPPED_RECOVERY,
-                    &new_bundle.wrapped_vmk_by_recovery,
-                ),
-            ],
+            &new_passphrase,
+            KdfParams::interactive(),
             "owner",
-            ts,
         )?;
-        self.install_vault_index(Some(new_bundle.vmk))?;
+        self.install_vault_index(Some(report.new_vmk))?;
 
         Ok(FfiVaultSetupResult {
-            vault_kdf_salt: new_bundle.vault_kdf_salt,
-            vault_key_check: new_bundle.vault_key_check,
-            recovery_key_mnemonic,
-            recovery_key_base32,
+            vault_kdf_salt: report.vault_kdf_salt,
+            vault_key_check: report.vault_key_check,
+            recovery_key_mnemonic: report.recovery_key_mnemonic,
+            recovery_key_base32: report.recovery_key_base32,
         })
+    }
+
+    pub fn recover_vault_with_remote_sync(
+        &self,
+        recovery_input: String,
+        new_passphrase: String,
+        actor: String,
+    ) -> Result<FfiVaultRotationResult, FfiError> {
+        if new_passphrase.trim().is_empty() {
+            return Err(FfiError::InvalidInput {
+                message: "new vault passphrase must not be empty".to_string(),
+            });
+        }
+        let engine = self.build_sync_engine()?;
+        if engine
+            .client()
+            .bearer_token()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err(FfiError::Auth {
+                message: "bearer token is required".to_string(),
+            });
+        }
+        let old_vmk = self.unwrap_vmk_from_recovery_input(&recovery_input)?;
+        match self.runtime.block_on(rotate_vault_with_remote_sync(
+            &engine,
+            &old_vmk,
+            &new_passphrase,
+            KdfParams::interactive(),
+            &actor,
+        )) {
+            Ok(report) => {
+                self.install_vault_index(Some(report.new_vmk.clone()))?;
+                Ok(report.into())
+            }
+            Err(SyncError::IncompleteVaultRotation(info)) => {
+                let _ = self.install_vault_index(Some(info.new_vmk.clone()));
+                Err(SyncError::IncompleteVaultRotation(info).into())
+            }
+            Err(err) => {
+                let _ = self.refresh_vault_index_if_unlocked();
+                Err(err.into())
+            }
+        }
     }
 
     pub fn lock_vault(&self) {

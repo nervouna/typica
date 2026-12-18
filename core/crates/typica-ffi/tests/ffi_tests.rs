@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,17 +9,17 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
-use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
+use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials, unwrap_dek};
 use typica_ffi::{
     FfiAiGlobalPolicy, FfiAiIndexStatus, FfiCommandInvocation, FfiCommandTarget, FfiConfigEntry,
     FfiEncryptionMode, FfiError, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch,
     FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiLinkType, FfiMarkdownDocument,
     FfiRemoteSearchMode, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance,
-    FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject, FfiWatchReport, TypicaWorkspace,
-    apply_json_patch_json, builtin_theme_presets, evaluate_jsonpath_json, extract_links,
-    format_json, list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file,
-    query_xml_nodes, resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file,
-    validate_json,
+    FfiVaultRotationResult, FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject,
+    FfiWatchReport, TypicaWorkspace, apply_json_patch_json, builtin_theme_presets,
+    evaluate_jsonpath_json, extract_links, format_json, list_keymap_commands, query_jsonl_text,
+    query_jsonl_viewport_from_file, query_xml_nodes, resolve_custom_theme_json, resolve_theme,
+    sniff_jsonl_schema_from_file, validate_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -474,6 +474,8 @@ fn ffi_uniffi_swift_binding_generation_check() {
     assert!(swift_src.contains("class FfiMarkdownDocument"));
     assert!(swift_src.contains("struct FfiConfigEntry"));
     assert!(swift_src.contains("struct FfiAiGlobalPolicy"));
+    assert!(swift_src.contains("struct FfiVaultRotationResult"));
+    assert!(swift_src.contains("func recoverVaultWithRemoteSync("));
     assert!(swift_src.contains("func getRemoteConfig"));
     assert!(swift_src.contains("func putRemoteConfig"));
     assert!(swift_src.contains("func getAiGlobalEnabled"));
@@ -2830,6 +2832,10 @@ struct FfiMockState {
     last_search_body: Option<Value>,
     configs: HashMap<String, Value>,
     folder_scoped_token: Option<String>,
+    vault_params: Option<Value>,
+    revisions: HashMap<String, Vec<Value>>,
+    queued_push_responses: VecDeque<FfiMockResponse>,
+    last_vault_setup_body: Option<Value>,
 }
 
 impl FfiMockState {
@@ -2856,6 +2862,10 @@ impl FfiMockState {
             last_search_body: None,
             configs: HashMap::new(),
             folder_scoped_token: None,
+            vault_params: None,
+            revisions: HashMap::new(),
+            queued_push_responses: VecDeque::new(),
+            last_vault_setup_body: None,
         }
     }
 
@@ -3091,8 +3101,11 @@ async fn ffi_mock_handle_conn(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Status",
     };
     let mut head = format!(
@@ -3195,9 +3208,13 @@ fn ffi_mock_dispatch(
             )
         }
         ("POST", "/v1/sync/push") => {
+            if let Some(override_resp) = g.queued_push_responses.pop_front() {
+                return override_resp;
+            }
             let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
             let muts = parsed["mutations"].as_array().cloned().unwrap_or_default();
             let mut results = Vec::new();
+            let mut conflicts = Vec::new();
             for m in muts {
                 let cid = m["client_mutation_id"].as_str().unwrap_or("").to_owned();
                 let etype = m["entity_type"].as_str().unwrap_or("item").to_owned();
@@ -3213,7 +3230,57 @@ fn ffi_mock_dispatch(
                             &json!({ "error": "Referenced blob not found" }),
                         );
                     }
+                    if let Some(existing) = g.items.get(&eid).cloned() {
+                        let cur_rev = existing["revision"].as_u64().unwrap_or(1);
+                        let base_rev = m["base_revision"].as_u64().unwrap_or(0);
+                        if base_rev != cur_rev {
+                            let conflict_id = format!("{eid}-conflict-{}", g.seq + 1);
+                            let mut conflict_item = existing.clone();
+                            conflict_item["id"] = json!(conflict_id);
+                            conflict_item["revision"] = json!(1);
+                            g.items.insert(conflict_id.clone(), conflict_item.clone());
+                            let seq = g.next_seq();
+                            g.sync_log.push(json!({
+                                "seq": seq,
+                                "entity_type": "item",
+                                "entity_id": conflict_id,
+                                "op": "upsert",
+                                "payload": null,
+                                "created_at": 1_000
+                            }));
+                            let res = json!({
+                                "client_mutation_id": cid,
+                                "status": "conflict",
+                                "replayed": false,
+                                "entity_type": "item",
+                                "entity_id": eid,
+                                "op": "upsert",
+                                "seq": seq,
+                                "base_revision": base_rev,
+                                "current_revision": cur_rev,
+                                "conflict_item_id": conflict_id,
+                                "conflict_item": conflict_item,
+                                "current_item": existing,
+                                "conflict": {
+                                    "reason": "revision_mismatch",
+                                    "base_revision": base_rev,
+                                    "current_revision": cur_rev,
+                                    "conflict_item_id": conflict_id,
+                                    "conflict_item": conflict_item,
+                                    "current_item": existing
+                                }
+                            });
+                            conflicts.push(res.clone());
+                            results.push(res);
+                            continue;
+                        }
+                    }
                     let seq = g.next_seq();
+                    let next_rev = g
+                        .items
+                        .get(&eid)
+                        .and_then(|it| it["revision"].as_u64())
+                        .map_or(1, |r| r + 1);
                     let kind = data["kind"].as_str().unwrap_or("markdown");
                     let title = data["title"].as_str().unwrap_or("");
                     let mime_type = data["mime_type"]
@@ -3223,6 +3290,10 @@ fn ffi_mock_dispatch(
                         .as_str()
                         .and_then(|s| g.blobs.get(s))
                         .map_or(0, |(b, _)| b.len() as u64);
+                    let ai_status = data
+                        .get("ai_index_status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending");
                     let item = json!({
                         "id": eid,
                         "kind": kind,
@@ -3233,11 +3304,11 @@ fn ffi_mock_dispatch(
                         "folder_id": data["folder_id"],
                         "encryption_mode": data.get("encryption_mode").and_then(Value::as_str).unwrap_or("none"),
                         "encryption_meta": data["encryption_meta"],
-                        "ai_index_status": "pending",
+                        "ai_index_status": ai_status,
                         "byte_size": byte_size,
                         "metadata": {},
                         "pinned": false,
-                        "revision": 1,
+                        "revision": next_rev,
                         "created_at": 1_000,
                         "updated_at": 1_000,
                         "deleted_at": null,
@@ -3246,6 +3317,21 @@ fn ffi_mock_dispatch(
                         "outgoing_links": []
                     });
                     g.items.insert(eid.clone(), item.clone());
+                    g.revisions.entry(eid.clone()).or_default().push(json!({
+                        "id": format!("rev-{eid}-{next_rev}"),
+                        "item_id": eid,
+                        "revision": next_rev,
+                        "kind": kind,
+                        "mime_type": mime_type,
+                        "title": title,
+                        "content_inline": data["content_inline"],
+                        "blob_sha256": data["blob_sha256"],
+                        "metadata": {},
+                        "encryption_mode": data.get("encryption_mode").and_then(Value::as_str).unwrap_or("none"),
+                        "encryption_meta": data["encryption_meta"],
+                        "actor": "sync",
+                        "created_at": 1_000
+                    }));
                     g.sync_log.push(json!({
                         "seq": seq,
                         "entity_type": "item",
@@ -3262,7 +3348,7 @@ fn ffi_mock_dispatch(
                         "entity_id": eid,
                         "op": "upsert",
                         "seq": seq,
-                        "revision": 1,
+                        "revision": next_rev,
                         "item": item
                     }));
                 } else {
@@ -3282,7 +3368,7 @@ fn ffi_mock_dispatch(
                 200,
                 &json!({
                     "results": results,
-                    "conflicts": [],
+                    "conflicts": conflicts,
                     "latest_seq": g.seq
                 }),
             )
@@ -3738,6 +3824,110 @@ fn ffi_mock_dispatch(
                 let mut resp = FfiMockResponse::json(200, &entry);
                 resp.headers.push(("ETag".to_owned(), "\"1\"".to_owned()));
                 resp
+            }
+        }
+        ("GET", "/v1/auth/vault/params") => {
+            if is_folder_scoped {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Owner scope required"
+                    }),
+                );
+            }
+            match &g.vault_params {
+                Some(params) => FfiMockResponse::json(200, params),
+                None => FfiMockResponse::json(
+                    200,
+                    &json!({
+                        "configured": false,
+                        "vault_kdf_salt": null,
+                        "vault_key_check": null,
+                        "updated_at": null
+                    }),
+                ),
+            }
+        }
+        ("PUT", "/v1/auth/vault/setup") => {
+            if is_folder_scoped {
+                return FfiMockResponse::json(
+                    403,
+                    &json!({
+                        "error": "Forbidden",
+                        "message": "Owner scope required"
+                    }),
+                );
+            }
+            let parsed: Value = serde_json::from_slice(body).unwrap_or_default();
+            g.last_vault_setup_body = Some(parsed.clone());
+            let overwrite = parsed["overwrite"].as_bool() == Some(true);
+            if g.vault_params.is_some() && !overwrite {
+                return FfiMockResponse::json(
+                    409,
+                    &json!({ "error": "Vault is already configured" }),
+                );
+            }
+            let mut rekeyed_count = 0usize;
+            if let Some(rekeyed) = parsed["rekeyed_revisions"].as_array() {
+                if !rekeyed.is_empty() && !overwrite {
+                    return FfiMockResponse::json(
+                        400,
+                        &json!({ "error": "rekeyed_revisions requires overwrite: true" }),
+                    );
+                }
+                for rr in rekeyed {
+                    let Some(rev_id) = rr["id"].as_str() else {
+                        continue;
+                    };
+                    let Some(item_id) = rr["item_id"].as_str() else {
+                        continue;
+                    };
+                    let Some(rev_num) = rr["revision"].as_u64() else {
+                        continue;
+                    };
+                    let Some(meta_raw) = rr["encryption_meta_json"].as_str() else {
+                        continue;
+                    };
+                    let Ok(meta_val) = serde_json::from_str::<Value>(meta_raw) else {
+                        continue;
+                    };
+                    if let Some(revs) = g.revisions.get_mut(item_id) {
+                        for rev_row in revs.iter_mut() {
+                            if rev_row["id"].as_str() == Some(rev_id)
+                                && rev_row["revision"].as_u64() == Some(rev_num)
+                                && rev_row["encryption_mode"].as_str() == Some("e2ee_v1")
+                            {
+                                rev_row["encryption_meta"] = meta_val.clone();
+                                if let Some(content) = rr["content_inline"].as_str() {
+                                    rev_row["content_inline"] = json!(content);
+                                }
+                                rekeyed_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let stored = json!({
+                "configured": true,
+                "vault_kdf_salt": parsed["vault_kdf_salt"],
+                "vault_key_check": parsed["vault_key_check"],
+                "updated_at": 1_700_000_000_000_i64
+            });
+            g.vault_params = Some(stored.clone());
+            let mut resp = stored;
+            resp["rekeyed_revisions"] = json!(rekeyed_count);
+            FfiMockResponse::json(200, &resp)
+        }
+        ("GET", p) if p.starts_with("/v1/items/") && p.ends_with("/revisions") => {
+            let item_id = p
+                .trim_start_matches("/v1/items/")
+                .trim_end_matches("/revisions");
+            if g.revisions.contains_key(item_id) || g.items.contains_key(item_id) {
+                let revs = g.revisions.get(item_id).cloned().unwrap_or_default();
+                FfiMockResponse::json(200, &json!({ "item_id": item_id, "revisions": revs }))
+            } else {
+                FfiMockResponse::json(404, &json!({ "error": "Item not found" }))
             }
         }
         _ => FfiMockResponse::json(404, &json!({ "error": "Not found" })),
@@ -5147,6 +5337,462 @@ fn ffi_remote_config_ai_global_policy_conflict_scope_and_cache() {
     assert!(local_inferred.enabled);
     assert_eq!(local_inferred.revision, Some(4));
     assert_eq!(ws.outbox_pending_count().unwrap(), 2);
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_recover_vault_with_remote_sync_rejects_unconfigured_mismatch_and_dirty_sync() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("remote-rotate-reject.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir.clone(), 8 * 1024 * 1024)
+        .expect("open ws");
+    let setup = ws
+        .setup_vault("InitialPass!123".to_string())
+        .expect("setup vault");
+
+    let unconfigured = ws.recover_vault_with_remote_sync(
+        setup.recovery_key_mnemonic.clone(),
+        "NewPass!456".to_string(),
+        "apple".to_string(),
+    );
+    assert!(matches!(unconfigured, Err(FfiError::Auth { .. })));
+
+    let server = FfiMockServer::start("pat_test");
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-1".to_string()),
+    })
+    .expect("configure sync");
+
+    let empty_pass = ws.recover_vault_with_remote_sync(
+        setup.recovery_key_mnemonic.clone(),
+        "   ".to_string(),
+        "apple".to_string(),
+    );
+    assert!(matches!(empty_pass, Err(FfiError::InvalidInput { .. })));
+
+    let other_bundle =
+        setup_vault_credentials("OtherDevice!999", KdfParams::interactive()).expect("other bundle");
+    {
+        let mut g = server.state.lock().unwrap();
+        g.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": other_bundle.vault_kdf_salt,
+            "vault_key_check": other_bundle.vault_key_check,
+            "updated_at": 2_000
+        }));
+    }
+
+    let mismatch = ws.recover_vault_with_remote_sync(
+        setup.recovery_key_mnemonic.clone(),
+        "NewPass!456".to_string(),
+        "apple".to_string(),
+    );
+    assert!(matches!(mismatch, Err(FfiError::Conflict { .. })));
+    assert_eq!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(m, p)| m == "PUT" && p == "/v1/auth/vault/setup")
+            .count(),
+        0
+    );
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": setup.vault_kdf_salt,
+            "vault_key_check": setup.vault_key_check,
+            "updated_at": 1_000
+        }));
+        g.items.insert(
+            "dirty-item-1".to_string(),
+            json!({
+                "id": "dirty-item-1",
+                "kind": "markdown",
+                "mime_type": "text/markdown",
+                "title": "Server Version",
+                "content_inline": "server-body",
+                "folder_id": null,
+                "encryption_mode": "none",
+                "encryption_meta": null,
+                "ai_index_status": "pending",
+                "byte_size": 11,
+                "metadata": {},
+                "pinned": false,
+                "revision": 5,
+                "created_at": 1_000,
+                "updated_at": 1_000,
+                "deleted_at": null,
+                "tags": [],
+                "backlinks": [],
+                "outgoing_links": []
+            }),
+        );
+    }
+
+    ws.create_item(
+        FfiItemCreate {
+            id: Some("dirty-item-1".to_string()),
+            kind: FfiItemKind::Markdown,
+            title: "Local Version".to_string(),
+            content_inline: Some("local-body".to_string()),
+            folder_id: None,
+            tag_names: vec![],
+            pinned: false,
+            encrypt: false,
+        },
+        "apple".to_string(),
+    )
+    .expect("create dirty item");
+
+    let dirty_err = ws.recover_vault_with_remote_sync(
+        setup.recovery_key_mnemonic.clone(),
+        "NewPass!456".to_string(),
+        "apple".to_string(),
+    );
+    assert!(matches!(dirty_err, Err(FfiError::Conflict { .. })));
+    assert!(server.state.lock().unwrap().last_vault_setup_body.is_none());
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    assert_eq!(
+        storage.get_sync_state("vault_kdf_salt").unwrap().as_deref(),
+        Some(setup.vault_kdf_salt.as_str())
+    );
+    drop(storage);
+    drop(ws);
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_recover_vault_with_remote_sync_pulls_rekeys_revisions_and_pushes() {
+    let server = FfiMockServer::start("pat_test");
+
+    let dir_a = TempDir::new().expect("dir_a");
+    let ws_a = TypicaWorkspace::open(
+        dir_a
+            .path()
+            .join("device-a.db")
+            .to_string_lossy()
+            .to_string(),
+        dir_a.path().join("blobs").to_string_lossy().to_string(),
+        8 * 1024 * 1024,
+    )
+    .expect("open ws_a");
+    let setup_a = ws_a
+        .setup_vault("PassOne!123".to_string())
+        .expect("setup_a");
+    {
+        let mut g = server.state.lock().unwrap();
+        g.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": setup_a.vault_kdf_salt,
+            "vault_key_check": setup_a.vault_key_check,
+            "updated_at": 1_000
+        }));
+    }
+    ws_a.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-a".to_string()),
+    })
+    .expect("config ws_a");
+
+    let created = ws_a
+        .create_item(
+            FfiItemCreate {
+                id: Some("e2ee-remote-rev-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Secret V1".to_string(),
+                content_inline: Some("Secret Body V1".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple-a".to_string(),
+        )
+        .expect("create e2ee");
+    ws_a.sync_now().expect("sync v1");
+
+    ws_a.patch_item(
+        created.item.id.clone(),
+        FfiItemPatch {
+            title: Some("Secret V2".to_string()),
+            content_inline: Some("Secret Body V2".to_string()),
+            clear_content: false,
+            folder_id: None,
+            clear_folder: false,
+            pinned: None,
+            archived: None,
+            tag_names: None,
+            base_revision: created.item.revision,
+        },
+        "apple-a".to_string(),
+    )
+    .expect("patch e2ee");
+    ws_a.sync_now().expect("sync v2");
+
+    let dir_b = TempDir::new().expect("dir_b");
+    let db_b = dir_b
+        .path()
+        .join("device-b.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_b = dir_b.path().join("blobs").to_string_lossy().to_string();
+    {
+        let storage_a = Storage::open(dir_a.path().join("device-a.db")).expect("open storage_a");
+        let wrapped = storage_a
+            .get_sync_state("vault_wrapped_vmk_by_recovery")
+            .unwrap()
+            .unwrap();
+        let storage_b = Storage::open(&db_b).expect("open storage_b");
+        storage_b
+            .set_sync_state("vault_kdf_salt", &setup_a.vault_kdf_salt, 100)
+            .unwrap();
+        storage_b
+            .set_sync_state("vault_key_check", &setup_a.vault_key_check, 100)
+            .unwrap();
+        storage_b
+            .set_sync_state("vault_wrapped_vmk_by_recovery", &wrapped, 100)
+            .unwrap();
+    }
+
+    let ws_b =
+        TypicaWorkspace::open(db_b.clone(), blobs_b.clone(), 8 * 1024 * 1024).expect("open ws_b");
+    ws_b.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-b".to_string()),
+    })
+    .expect("config ws_b");
+    assert!(!ws_b.is_vault_unlocked());
+
+    let rotated: FfiVaultRotationResult = ws_b
+        .recover_vault_with_remote_sync(
+            setup_a.recovery_key_mnemonic.clone(),
+            "PassTwo!456".to_string(),
+            "apple-b".to_string(),
+        )
+        .expect("recover_vault_with_remote_sync");
+    assert_eq!(rotated.rekeyed_items, 1);
+    assert_eq!(rotated.rekeyed_revisions_count, 2);
+    assert!(rotated.synced_remote);
+    assert_eq!(rotated.pushed_acked, 1);
+    assert_ne!(rotated.vault_kdf_salt, setup_a.vault_kdf_salt);
+    assert_ne!(rotated.recovery_key_base32, setup_a.recovery_key_base32);
+    assert!(ws_b.is_vault_unlocked());
+    assert_eq!(ws_b.outbox_pending_count().unwrap(), 0);
+
+    let new_vmk = typica_crypto::derive_vault_master_key("PassTwo!456", &rotated.vault_kdf_salt)
+        .expect("derive new_vmk");
+    {
+        let g = server.state.lock().unwrap();
+        let setup_body = g.last_vault_setup_body.as_ref().expect("setup body");
+        assert_eq!(setup_body["overwrite"], true);
+        let rekeyed_revs = setup_body["rekeyed_revisions"]
+            .as_array()
+            .expect("rekeyed_revisions");
+        assert_eq!(rekeyed_revs.len(), 2);
+        let srv_revs = &g.revisions["e2ee-remote-rev-1"];
+        assert_eq!(srv_revs.len(), 3);
+        let meta_r1: typica_crypto::EncryptionMeta =
+            serde_json::from_value(srv_revs[0]["encryption_meta"].clone()).expect("rev1 meta");
+        let dec_r1 = typica_crypto::decrypt_inline_item(
+            &new_vmk,
+            "e2ee-remote-rev-1",
+            srv_revs[0]["content_inline"].as_str(),
+            &meta_r1,
+        )
+        .expect("decrypt rekeyed server rev 1");
+        assert_eq!(dec_r1.title, "Secret V1");
+        assert_eq!(dec_r1.content_inline.as_deref(), Some("Secret Body V1"));
+
+        let meta_r2: typica_crypto::EncryptionMeta =
+            serde_json::from_value(srv_revs[1]["encryption_meta"].clone()).expect("rev2 meta");
+        let dec_r2 = typica_crypto::decrypt_inline_item(
+            &new_vmk,
+            "e2ee-remote-rev-1",
+            srv_revs[1]["content_inline"].as_str(),
+            &meta_r2,
+        )
+        .expect("decrypt rekeyed server rev 2");
+        assert_eq!(dec_r2.title, "Secret V2");
+        assert_eq!(dec_r2.content_inline.as_deref(), Some("Secret Body V2"));
+
+        let meta_r3: typica_crypto::EncryptionMeta =
+            serde_json::from_value(srv_revs[2]["encryption_meta"].clone()).expect("rev3 meta");
+        let dec_r3 = typica_crypto::decrypt_inline_item(
+            &new_vmk,
+            "e2ee-remote-rev-1",
+            srv_revs[2]["content_inline"].as_str(),
+            &meta_r3,
+        )
+        .expect("decrypt post-rotation pushed server rev 3");
+        assert_eq!(dec_r3.title, "Secret V2");
+        assert_eq!(dec_r3.content_inline.as_deref(), Some("Secret Body V2"));
+
+        let srv_item_meta: typica_crypto::EncryptionMeta =
+            serde_json::from_value(g.items["e2ee-remote-rev-1"]["encryption_meta"].clone())
+                .expect("item meta");
+        assert!(unwrap_dek(&new_vmk, &srv_item_meta.wrapped_dek, "e2ee-remote-rev-1").is_ok());
+        assert_eq!(
+            g.vault_params.as_ref().unwrap()["vault_kdf_salt"],
+            rotated.vault_kdf_salt
+        );
+    }
+
+    drop(ws_b);
+    let reopened = TypicaWorkspace::open(db_b, blobs_b, 8 * 1024 * 1024).expect("reopen");
+    assert!(
+        !reopened
+            .unlock_vault("PassOne!123".to_string())
+            .expect("old pass rejected")
+    );
+    assert!(
+        !reopened
+            .unlock_vault_with_recovery_key(setup_a.recovery_key_mnemonic)
+            .expect("old recovery rejected")
+    );
+    assert!(
+        reopened
+            .unlock_vault("PassTwo!456".to_string())
+            .expect("new pass unlocks")
+    );
+    let detail = reopened
+        .get_item("e2ee-remote-rev-1".to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.item.title, "Secret V2");
+    assert_eq!(
+        detail.item.content_inline.as_deref(),
+        Some("Secret Body V2")
+    );
+    assert_eq!(detail.item.revision, 3);
+    let restored = reopened
+        .restore_item_revision("e2ee-remote-rev-1".to_string(), 3, "apple-b".to_string())
+        .expect("restore rotated revision 3");
+    assert_eq!(restored.item.title, "Secret V2");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("Secret Body V2")
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_recover_vault_with_remote_sync_returns_incomplete_error_and_recovers_via_sync() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("remote-rotate-incomplete.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let server = FfiMockServer::start("pat_test");
+
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open");
+    let setup = ws
+        .setup_vault("PassOne!123".to_string())
+        .expect("setup vault");
+    {
+        let mut g = server.state.lock().unwrap();
+        g.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": setup.vault_kdf_salt,
+            "vault_key_check": setup.vault_key_check,
+            "updated_at": 1_000
+        }));
+    }
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("pat_test".to_string()),
+        device_id: Some("apple-1".to_string()),
+    })
+    .expect("config sync");
+
+    ws.create_item(
+        FfiItemCreate {
+            id: Some("e2ee-incomplete-1".to_string()),
+            kind: FfiItemKind::Markdown,
+            title: "Incomplete Secret".to_string(),
+            content_inline: Some("Body".to_string()),
+            folder_id: None,
+            tag_names: vec![],
+            pinned: false,
+            encrypt: true,
+        },
+        "apple".to_string(),
+    )
+    .expect("create item");
+    ws.sync_now().expect("initial sync");
+
+    let pre_wrapped =
+        server.state.lock().unwrap().items["e2ee-incomplete-1"]["encryption_meta"]["wrapped_dek"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+    {
+        let mut g = server.state.lock().unwrap();
+        g.queued_push_responses.push_back(FfiMockResponse::json(
+            503,
+            &json!({ "error": "Service Unavailable" }),
+        ));
+    }
+
+    ws.lock_vault();
+    let err = ws
+        .recover_vault_with_remote_sync(
+            setup.recovery_key_base32,
+            "PassTwo!456".to_string(),
+            "apple".to_string(),
+        )
+        .expect_err("post-rotation push failure must return structured error");
+    match &err {
+        FfiError::Conflict { message } => {
+            assert!(
+                message.contains("incomplete_remote_rotation")
+                    && message.contains("pending_outbox: 1")
+                    && message.contains("outbox"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => panic!("expected FfiError::Conflict, got {other:?}"),
+    }
+
+    assert_eq!(ws.outbox_pending_count().unwrap(), 1);
+    assert!(ws.is_vault_unlocked());
+    assert_ne!(
+        server.state.lock().unwrap().vault_params.as_ref().unwrap()["vault_kdf_salt"],
+        setup.vault_kdf_salt
+    );
+
+    std::thread::sleep(Duration::from_millis(600));
+    let synced = ws.sync_now().expect("follow-up sync completes rotation");
+    assert_eq!(synced.pushed_acked, 1);
+    assert_eq!(synced.outbox_pending, 0);
+    assert_eq!(ws.outbox_pending_count().unwrap(), 0);
+
+    let post_wrapped =
+        server.state.lock().unwrap().items["e2ee-incomplete-1"]["encryption_meta"]["wrapped_dek"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    assert_ne!(post_wrapped, pre_wrapped);
 
     server.shutdown();
 }

@@ -6,6 +6,7 @@ pub mod error;
 pub mod outbox;
 mod reconcile;
 pub mod types;
+pub mod vault;
 pub mod ws;
 
 pub use client::{
@@ -27,16 +28,23 @@ pub use outbox::{
 pub use types::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse,
     BlobRangeChunk, ByteRange, CommitBlobRequest, CommitBlobResponse, ContentRange, DeltaPageStats,
-    DeltaPullReport, DownloadedBlob, MultipartAbortResponse, MultipartCompletePart,
-    MultipartCompleteRequest, MultipartCompleteResponse, MultipartCreateRequest,
-    MultipartCreateResponse, MultipartPartResponse, MultipartPresignInfo, OutboxPushReport,
-    PresignBlobRequest, PresignBlobResponse, PushConflictDetail, PushMutationOutcome,
-    PushMutationResult, PushMutationStatus, PushOutcomeKind, RemoteSearchHit, RemoteSearchMode,
-    RemoteSearchRequest, RemoteSearchResponse, SyncCycleReport, SyncNotification, SyncWsEvent,
-    SyncWsMessage, SyncWsPong, UploadBlobResponse, UploadBlobResult, UploadThumbnailResponse,
-    WatchOptions, WatchReport, WatchStopReason,
+    DeltaPullReport, DownloadedBlob, IncompleteVaultRotation, MultipartAbortResponse,
+    MultipartCompletePart, MultipartCompleteRequest, MultipartCompleteResponse,
+    MultipartCreateRequest, MultipartCreateResponse, MultipartPartResponse, MultipartPresignInfo,
+    OutboxPushReport, PresignBlobRequest, PresignBlobResponse, PushConflictDetail,
+    PushMutationOutcome, PushMutationResult, PushMutationStatus, PushOutcomeKind,
+    RekeyedRemoteRevision, RemoteSearchHit, RemoteSearchMode, RemoteSearchRequest,
+    RemoteSearchResponse, RemoteVaultParams, RemoteVaultSetupRequest, RemoteVaultSetupResponse,
+    SyncCycleReport, SyncNotification, SyncWsEvent, SyncWsMessage, SyncWsPong, UploadBlobResponse,
+    UploadBlobResult, UploadThumbnailResponse, VaultRotationReport, WatchOptions, WatchReport,
+    WatchStopReason,
 };
 pub use typica_storage::{GraphEdge, GraphNode, GraphSnapshot};
+pub use vault::{
+    SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+    collect_rekeyed_remote_revisions, rotate_vault_local, rotate_vault_with_remote_sync,
+    verify_remote_vault_params_match_local,
+};
 pub use ws::connect_sync_ws;
 
 pub const CRATE_NAME: &str = "typica-sync";

@@ -65,7 +65,14 @@ impl From<typica_sync::SyncError> for CliError {
                 status: 401 | 403, ..
             } => Self::Auth(message),
             typica_sync::SyncError::ConfigConflict { .. }
-            | typica_sync::SyncError::HttpStatus { status: 409, .. } => Self::Conflict(message),
+            | typica_sync::SyncError::HttpStatus { status: 409, .. }
+            | typica_sync::SyncError::VaultConflict(_)
+            | typica_sync::SyncError::IncompleteVaultRotation(_) => Self::Conflict(message),
+            typica_sync::SyncError::VaultParamsMismatch(_) => Self::Conflict(
+                "remote vault parameters do not match local vault credentials; run `typica auth vault-sync` and `typica sync` before rotating"
+                    .to_string(),
+            ),
+            typica_sync::SyncError::Crypto(err) => Self::Crypto(err),
             typica_sync::SyncError::HttpStatus { status: 404, .. } => Self::NotFound(message),
             typica_sync::SyncError::InvalidRequest(_)
             | typica_sync::SyncError::InvalidRange(_)

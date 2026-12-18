@@ -1,4 +1,6 @@
+use crate::types::IncompleteVaultRotation;
 use thiserror::Error;
+use typica_crypto::CryptoError;
 use typica_model::ModelError;
 use typica_storage::StorageError;
 
@@ -12,6 +14,8 @@ pub enum SyncError {
     Storage(#[from] StorageError),
     #[error("model error: {0}")]
     Model(#[from] ModelError),
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CryptoError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("url parse error: {0}")]
@@ -45,6 +49,12 @@ pub enum SyncError {
     InvalidRequest(String),
     #[error("vault item excluded: {0}")]
     VaultForbidden(String),
+    #[error("{0}")]
+    VaultParamsMismatch(String),
+    #[error("{0}")]
+    VaultConflict(String),
+    #[error("{0}")]
+    IncompleteVaultRotation(Box<IncompleteVaultRotation>),
     #[error("invalid server response: {0}")]
     InvalidResponse(String),
     #[error("sync loop stalled at seq {last_seq}")]
@@ -61,7 +71,13 @@ impl SyncError {
     }
 
     pub fn is_conflict(&self) -> bool {
-        matches!(self, Self::ConfigConflict { .. })
+        matches!(
+            self,
+            Self::ConfigConflict { .. }
+                | Self::VaultParamsMismatch(_)
+                | Self::VaultConflict(_)
+                | Self::IncompleteVaultRotation(_)
+        )
     }
 
     pub fn is_transient(&self) -> bool {

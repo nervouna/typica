@@ -6,7 +6,8 @@ use crate::types::{
     MultipartAbortResponse, MultipartCompletePart, MultipartCompleteRequest,
     MultipartCompleteResponse, MultipartCreateRequest, MultipartCreateResponse,
     MultipartPartResponse, PresignBlobRequest, PresignBlobResponse, RemoteSearchRequest,
-    RemoteSearchResponse, UploadBlobResponse, UploadBlobResult, UploadThumbnailResponse,
+    RemoteSearchResponse, RemoteVaultParams, RemoteVaultSetupRequest, RemoteVaultSetupResponse,
+    UploadBlobResponse, UploadBlobResult, UploadThumbnailResponse,
 };
 use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE, RETRY_AFTER};
@@ -869,6 +870,78 @@ impl SyncHttpClient {
             )
             .await?;
         Ok(AiGlobalPolicy::from_config_entry(Some(&entry)))
+    }
+
+    pub async fn get_vault_params(&self) -> Result<RemoteVaultParams, SyncError> {
+        let url = self.endpoint_url("v1/auth/vault/params")?;
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        let ok_resp = ensure_success(resp).await?;
+        let val = ok_resp.json::<serde_json::Value>().await?;
+        let configured = val
+            .get("configured")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                SyncError::VaultConflict(
+                    "unexpected response from /v1/auth/vault/params".to_owned(),
+                )
+            })?;
+        let vault_kdf_salt = val
+            .get("vault_kdf_salt")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let vault_key_check = val
+            .get("vault_key_check")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let updated_at = val.get("updated_at").and_then(serde_json::Value::as_i64);
+        Ok(RemoteVaultParams {
+            configured,
+            vault_kdf_salt,
+            vault_key_check,
+            updated_at,
+        })
+    }
+
+    pub async fn put_vault_setup(
+        &self,
+        request: &RemoteVaultSetupRequest,
+    ) -> Result<RemoteVaultSetupResponse, SyncError> {
+        let url = self.endpoint_url("v1/auth/vault/setup")?;
+        let resp = self
+            .request_builder(Method::PUT, url, true)
+            .json(request)
+            .send()
+            .await?;
+        let ok_resp = ensure_success(resp).await?;
+        Ok(ok_resp.json::<RemoteVaultSetupResponse>().await?)
+    }
+
+    pub async fn fetch_item_revisions_json(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<serde_json::Value>, SyncError> {
+        let trimmed = item_id.trim();
+        if trimmed.is_empty() {
+            return Err(SyncError::InvalidRequest(
+                "item_id must not be empty".to_owned(),
+            ));
+        }
+        let mut url = self.endpoint_url("v1/items")?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| {
+                SyncError::InvalidResponse(
+                    "base_url cannot be a base for item revisions URL".to_owned(),
+                )
+            })?;
+            segments.push(trimmed);
+            segments.push("revisions");
+        }
+        let resp = self.request_builder(Method::GET, url, true).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let ok_resp = ensure_success(resp).await?;
+        Ok(Some(ok_resp.json::<serde_json::Value>().await?))
     }
 
     fn endpoint_url(&self, path: &str) -> Result<Url, SyncError> {

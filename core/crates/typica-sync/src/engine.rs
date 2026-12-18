@@ -71,6 +71,13 @@ impl SyncEngine {
         *self.vault_vmk.lock().unwrap_or_else(|e| e.into_inner()) = vmk;
     }
 
+    pub fn vault_master_key(&self) -> Option<VaultMasterKey> {
+        self.vault_vmk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn client(&self) -> &SyncHttpClient {
         &self.client
     }
