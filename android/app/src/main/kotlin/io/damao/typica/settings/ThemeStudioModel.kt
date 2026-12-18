@@ -3,6 +3,7 @@ package io.damao.typica.settings
 import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
+import io.damao.typica.state.PendingRemoteKeymapOverrides
 import io.damao.typica.state.TypicaWorkspaceState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -240,6 +241,7 @@ data class ThemeStudioUiState(
     val keymapOverridesValidationError: String? = null,
     val keymapOverridesIsValid: Boolean = true,
     val isKeymapOverridesDirty: Boolean = false,
+    val pendingRemoteKeymapOverrides: PendingRemoteKeymapOverrides? = null,
 )
 
 class ThemeStudioController(
@@ -305,6 +307,7 @@ class ThemeStudioController(
             keymapOverridesDraft = overridesDraft,
             keymapOverridesValidationError = overridesErr,
             keymapOverridesIsValid = overridesErr == null,
+            pendingRemoteKeymapOverrides = ws.pendingRemoteKeymapOverrides,
         )
     }
 
@@ -493,14 +496,24 @@ class ThemeStudioController(
 
     fun syncKeymapModeFromState() {
         val ws = workspaceState.uiState.value
-        _state.update { it.copy(keymapMode = ws.keymapMode) }
+        _state.update {
+            it.copy(
+                keymapMode = ws.keymapMode,
+                pendingRemoteKeymapOverrides = ws.pendingRemoteKeymapOverrides,
+            )
+        }
     }
 
     fun refreshKeymapFromState(forceOverwriteOverrides: Boolean = false) {
         val ws = workspaceState.uiState.value
         val current = _state.value
         if (!forceOverwriteOverrides && current.isKeymapOverridesDirty) {
-            _state.update { it.copy(keymapMode = ws.keymapMode) }
+            _state.update {
+                it.copy(
+                    keymapMode = ws.keymapMode,
+                    pendingRemoteKeymapOverrides = ws.pendingRemoteKeymapOverrides,
+                )
+            }
             return
         }
         val nextDraft = formatOverridesJson(ws.keymapOverridesJson) ?: if (ws.keymapOverridesJson == null) {
@@ -517,7 +530,48 @@ class ThemeStudioController(
                 keymapOverridesValidationError = err,
                 keymapOverridesIsValid = err == null,
                 isKeymapOverridesDirty = false,
+                pendingRemoteKeymapOverrides = ws.pendingRemoteKeymapOverrides,
             )
+        }
+    }
+
+    fun approvePendingRemoteKeymapOverrides(): Boolean {
+        val approved = workspaceState.approvePendingRemoteKeymapOverrides()
+        val ws = workspaceState.uiState.value
+        if (approved != null) {
+            refreshKeymapFromState(forceOverwriteOverrides = true)
+            _state.update {
+                it.copy(
+                    pendingRemoteKeymapOverrides = ws.pendingRemoteKeymapOverrides,
+                    validationError = null,
+                    statusMessage = ws.keymapConfigStatusMessage
+                        ?: "Approved remote keymap.overrides (rev ${approved.revision}).",
+                )
+            }
+            return true
+        }
+        if (ws.keymapConfigError != null) {
+            _state.update { it.copy(validationError = ws.keymapConfigError) }
+        }
+        return false
+    }
+
+    fun dismissPendingRemoteKeymapOverrides(): Boolean {
+        val dismissed = workspaceState.dismissPendingRemoteKeymapOverrides()
+        val ws = workspaceState.uiState.value
+        refreshKeymapFromState()
+        return if (dismissed != null) {
+            _state.update {
+                it.copy(
+                    pendingRemoteKeymapOverrides = ws.pendingRemoteKeymapOverrides,
+                    validationError = null,
+                    statusMessage = ws.keymapConfigStatusMessage
+                        ?: "Dismissed remote keymap.overrides (rev ${dismissed.revision}); keeping previous overrides.",
+                )
+            }
+            true
+        } else {
+            false
         }
     }
 

@@ -415,6 +415,68 @@ fun WorkspaceConfigDialog(
                         }
                     }
 
+                    state.pendingRemoteKeymapOverrides?.let { pending ->
+                        Surface(
+                            color = colors.warning.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = colors.warning,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Pending Remote Keymap Overrides (rev ${pending.revision})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.warning,
+                                    )
+                                }
+                                Text(
+                                    text = "This synced keymap update binds sensitive commands and is held until you approve it. Current active overrides remain in effect.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fgPrimary,
+                                )
+                                if (pending.sensitiveCommands.isNotEmpty()) {
+                                    Text(
+                                        text = "Sensitive commands: ${pending.sensitiveCommands.joinToString(", ")}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = colors.fgSecondary,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { workspaceState.dismissPendingRemoteKeymapOverrides() },
+                                        enabled = !state.isAppLocked,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text("Dismiss")
+                                    }
+                                    Button(
+                                        onClick = { workspaceState.approvePendingRemoteKeymapOverrides() },
+                                        enabled = !state.isAppLocked,
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text("Approve & Activate")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = keymapOverridesDraft,
                         onValueChange = { keymapOverridesDraft = it },
