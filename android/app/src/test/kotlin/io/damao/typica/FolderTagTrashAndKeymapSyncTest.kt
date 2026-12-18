@@ -1,6 +1,7 @@
 package io.damao.typica
 
 import io.damao.typica.data.JsonValue
+import io.damao.typica.data.SearchMode
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.editor.AndroidKeymapBridge
@@ -44,6 +45,7 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
     private val syncSeq = AtomicInteger(0)
     private val configs = ConcurrentHashMap<String, MutableMap<String, Any?>>()
     private val syncConfigEvents = CopyOnWriteArrayList<Map<String, Any?>>()
+    private val syncItemEvents = CopyOnWriteArrayList<Map<String, Any?>>()
     private val wsClients = CopyOnWriteArrayList<OutputStream>()
     val recordedRequests = CopyOnWriteArrayList<String>()
 
@@ -80,6 +82,41 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
                 "value" to value,
                 "revision" to revision,
                 "updated_at" to updatedAt,
+                "seq" to seq,
+            )
+        )
+        return seq
+    }
+
+    fun seedSyncItem(
+        id: String,
+        title: String,
+        contentInline: String?,
+        revision: Long,
+        updatedAt: Long,
+        deletedAt: Long?,
+    ): Int {
+        val seq = syncSeq.incrementAndGet()
+        syncItemEvents.add(
+            linkedMapOf(
+                "id" to id,
+                "folder_id" to null,
+                "kind" to "markdown",
+                "mime_type" to "text/markdown",
+                "title" to title,
+                "content_inline" to contentInline,
+                "blob_sha256" to null,
+                "byte_size" to (contentInline?.toByteArray(StandardCharsets.UTF_8)?.size ?: 0),
+                "metadata" to emptyMap<String, Any>(),
+                "extracted_text" to null,
+                "encryption_mode" to "none",
+                "encryption_meta" to null,
+                "ai_index_status" to "pending",
+                "revision" to revision,
+                "pinned" to false,
+                "created_at" to updatedAt,
+                "updated_at" to updatedAt,
+                "deleted_at" to deletedAt,
                 "seq" to seq,
             )
         )
@@ -206,8 +243,18 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
 
                 parsed.method == "GET" && pathOnly == "/v1/sync/delta" -> {
                     val sinceSeq = parsed.target.substringAfter("since_seq=", "0").substringBefore('&').toIntOrNull() ?: 0
+                    val deltaItems = syncItemEvents.filter { (it["seq"] as Int) > sinceSeq }
                     val deltaConfigs = syncConfigEvents.filter { (it["seq"] as Int) > sinceSeq }
-                    val entries = deltaConfigs.map { cfg ->
+                    val itemEntries = deltaItems.map { item ->
+                        mapOf(
+                            "seq" to item["seq"],
+                            "entity_type" to "item",
+                            "entity_id" to item["id"],
+                            "op" to "upsert",
+                            "created_at" to item["updated_at"],
+                        )
+                    }
+                    val configEntries = deltaConfigs.map { cfg ->
                         mapOf(
                             "seq" to cfg["seq"],
                             "entity_type" to "config",
@@ -215,6 +262,17 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
                             "op" to "upsert",
                             "created_at" to cfg["updated_at"],
                         )
+                    }
+                    val entitiesItems = deltaItems.map { item ->
+                        val flat = linkedMapOf<String, Any?>()
+                        for ((k, v) in item) {
+                            if (k != "seq") {
+                                flat[k] = v
+                            }
+                        }
+                        flat["tags"] = emptyList<Any>()
+                        flat["backlinks"] = emptyList<Any>()
+                        flat
                     }
                     val entitiesConfigs = deltaConfigs.map { cfg ->
                         mapOf(
@@ -229,9 +287,9 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
                             "since_seq" to sinceSeq,
                             "latest_seq" to syncSeq.get(),
                             "has_more" to false,
-                            "entries" to entries,
+                            "entries" to (itemEntries + configEntries),
                             "entities" to mapOf(
-                                "items" to emptyList<Any>(),
+                                "items" to entitiesItems,
                                 "folders" to emptyList<Any>(),
                                 "tags" to emptyList<Any>(),
                                 "config" to entitiesConfigs,
@@ -270,9 +328,10 @@ private class KeymapSyncLoopbackServer : AutoCloseable {
                             )
                         )
                     }
+                    val results = applied
                     val json = TypicaJsonCodec.encodeObject(
                         mapOf(
-                            "applied" to applied,
+                            "results" to results,
                             "conflicts" to emptyList<Any>(),
                             "latest_seq" to syncSeq.get(),
                         ),
@@ -585,7 +644,7 @@ class FolderTagTrashAndKeymapSyncTest {
     }
 
     @Test
-    fun trashBrowsingSearchIsolationRestoreAndPurgeWorkEndToEnd() {
+    fun trashBrowsingSearchIsolationRestoreAndPurgeWorkEndToEnd() = runBlocking {
         val blobsDir = tempFolder.newFolder("blobs-trash-ops").absolutePath
         TypicaRepository.openInMemory(blobsDir).use { repo ->
             TypicaWorkspaceState(repo).use { state ->
@@ -597,9 +656,9 @@ class FolderTagTrashAndKeymapSyncTest {
                 val trashTag = requireNotNull(state.createTag("old-tag"))
 
                 state.selectItem(trashedNote.item.id)
-                state.updateEditorContent("Edited before trash", 19, 19)
+                state.updateEditorContent("Edited alpha before trash", 25, 25)
                 state.deleteSelectedItem(permanent = false)
-                assertEquals("Edited before trash", repo.getItem(trashedNote.item.id)?.item?.contentInline)
+                assertEquals("Edited alpha before trash", repo.getItem(trashedNote.item.id)?.item?.contentInline)
                 assertNotNull(repo.getItem(trashedNote.item.id)?.item?.deletedAt)
 
                 state.selectItem(activeNote.item.id)
@@ -618,6 +677,10 @@ class FolderTagTrashAndKeymapSyncTest {
 
                 state.updateSearchQuery("alpha")
                 assertEquals(listOf(trashedNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                val hybridTrashResult = state.searchNow("alpha", SearchMode.HYBRID)
+                assertEquals(listOf(trashedNote.item.id), hybridTrashResult?.hits?.map { it.itemId })
+                assertEquals(listOf(trashedNote.item.id), state.uiState.value.searchHits.map { it.itemId })
+                assertFalse(state.uiState.value.isSearchingRemote)
                 state.updateSearchQuery("")
 
                 val restoredNonSelected = state.restoreTrashedItem(trashedNote.item.id)
@@ -632,12 +695,27 @@ class FolderTagTrashAndKeymapSyncTest {
                 state.selectTrash()
                 state.selectItem(trashedNote.item.id)
                 assertNotNull(state.uiState.value.selectedItemDetail?.item?.deletedAt)
+                assertTrue(state.uiState.value.editorDraft.isReadOnly)
 
+                state.updateEditorTitle("Should Be Ignored")
+                state.updateEditorContent("Should Be Ignored Body", 22, 22)
+                assertEquals("Trash Target", state.uiState.value.editorDraft.title)
+                assertEquals("Edited alpha before trash", state.uiState.value.editorDraft.content)
+                assertFalse(state.uiState.value.editorDraft.isDirty)
+                assertTrue(state.saveCurrentDraft())
+
+                state.selectItem(activeNote.item.id)
+                assertEquals(activeNote.item.id, state.uiState.value.selectedItemId)
+                assertFalse(state.uiState.value.editorDraft.isReadOnly)
+
+                state.selectTrash()
+                state.selectItem(trashedNote.item.id)
                 val restoredSelected = state.restoreTrashedItem(trashedNote.item.id)
                 assertNotNull(restoredSelected)
                 assertNull(restoredSelected?.item?.deletedAt)
                 assertEquals(trashedNote.item.id, state.uiState.value.selectedItemId)
                 assertNull(state.uiState.value.selectedItemDetail?.item?.deletedAt)
+                assertFalse(state.uiState.value.editorDraft.isReadOnly)
                 assertEquals(restoredSelected?.item?.revision, state.uiState.value.editorDraft.baseRevision)
 
                 assertNull(state.restoreTrashedItem("missing-item-id"))
@@ -765,6 +843,14 @@ class FolderTagTrashAndKeymapSyncTest {
                         assertTrue(studio.saveKeymapOverrides())
                         assertEquals(6uL, state.uiState.value.keymapOverridesEntry?.revision)
                         assertNull(state.uiState.value.keymapConfigConflict)
+
+                        val conflictDraft =
+                            "{\"version\":1,\"imeAutoSwitch\":false,\"disabled\":[],\"global\":[{\"keys\":\"Ctrl+Alt+k\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"ConflictDraft\",\"url\":\"https://conflict.typica.dev\"}}],\"presets\":{\"default\":{\"bindings\":[]},\"vim\":{\"normal\":[]},\"emacs\":{\"bindings\":[]}}}"
+                        studio.updateKeymapOverridesDraft(conflictDraft)
+                        server.setConfig("keymap.overrides", mapOf("version" to 1), revision = 9L, updatedAt = 4_000L)
+                        assertFalse(studio.saveKeymapOverrides())
+                        assertEquals(conflictDraft, studio.state.value.keymapOverridesDraft)
+                        assertNotNull(studio.state.value.validationError)
                     }
 
                     state.fetchRemoteKeymapConfigNow()
@@ -872,6 +958,46 @@ class FolderTagTrashAndKeymapSyncTest {
             }
         } finally {
             bridge.close()
+        }
+    }
+
+    @Test
+    fun restoreTrashedItemRejectsStaleLocalRevisionAfterRemoteSync() = runBlocking {
+        val dir = tempFolder.newFolder("trash-stale-rev")
+        val dbPath = File(dir, "typica.db").absolutePath
+        val blobsDir = File(dir, "blobs").absolutePath
+
+        KeymapSyncLoopbackServer().use { server ->
+            TypicaRepository.open(dbPath, blobsDir).use { repo ->
+                TypicaWorkspaceState(repo).use { state ->
+                    state.bootstrapColdStart()
+                    val note = requireNotNull(state.createNote(title = "Sync Note", content = "Local v1"))
+                    state.configureSync(server.baseUrl, "pat_trash_rev", "android-trash-rev")
+                    assertNotNull(state.triggerSyncBlocking())
+
+                    server.seedSyncItem(
+                        id = note.item.id,
+                        title = "Remote Edited Title",
+                        contentInline = "Remote newer trashed content",
+                        revision = 5L,
+                        updatedAt = 1_800_000_000_000L,
+                        deletedAt = 1_800_000_000_100L,
+                    )
+                    assertNotNull(state.triggerSyncBlocking())
+
+                    val synced = repo.getItem(note.item.id)
+                    assertNotNull(synced?.item?.deletedAt)
+                    assertEquals(5uL, synced?.item?.revision)
+                    assertEquals("Remote newer trashed content", synced?.item?.contentInline)
+
+                    val restored = state.restoreTrashedItem(note.item.id)
+                    assertNull(restored)
+                    assertNotNull(state.uiState.value.lastError)
+                    val afterAttempt = repo.getItem(note.item.id)
+                    assertNotNull(afterAttempt?.item?.deletedAt)
+                    assertEquals("Remote newer trashed content", afterAttempt?.item?.contentInline)
+                }
+            }
         }
     }
 }

@@ -81,9 +81,10 @@ data class EditorDraftState(
     val scrollOffsetPx: Int = 0,
     val isFocused: Boolean = false,
     val isLocked: Boolean = false,
+    val isReadOnly: Boolean = false,
 ) {
     val isDirty: Boolean
-        get() = itemId != null && !isLocked && (title != cleanTitle || content != cleanContent)
+        get() = itemId != null && !isLocked && !isReadOnly && (title != cleanTitle || content != cleanContent)
 }
 
 data class WorkspaceUiState(
@@ -1317,7 +1318,11 @@ class TypicaWorkspaceState(
                 return
             }
             _uiState.update { current ->
-                if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
+                if (current.editorDraft.isLocked ||
+                    current.editorDraft.isReadOnly ||
+                    current.editorDraft.itemId == null ||
+                    current.selectedItemDetail?.item?.deletedAt != null
+                ) {
                     return@update current
                 }
                 current.copy(editorDraft = current.editorDraft.copy(title = title))
@@ -1337,7 +1342,11 @@ class TypicaWorkspaceState(
                 return
             }
             _uiState.update { current ->
-                if (current.editorDraft.isLocked || current.editorDraft.itemId == null) {
+                if (current.editorDraft.isLocked ||
+                    current.editorDraft.isReadOnly ||
+                    current.editorDraft.itemId == null ||
+                    current.selectedItemDetail?.item?.deletedAt != null
+                ) {
                     return@update current
                 }
                 val maxLen = content.length
@@ -1429,6 +1438,9 @@ class TypicaWorkspaceState(
             }
             val draft = current.editorDraft
             val itemId = draft.itemId ?: return true
+            if (draft.isLocked || draft.isReadOnly || current.selectedItemDetail?.item?.deletedAt != null) {
+                return true
+            }
             val baseRev = draft.baseRevision ?: current.selectedItemDetail?.item?.revision ?: return true
             if (!draft.isDirty) {
                 return true
@@ -1536,6 +1548,9 @@ class TypicaWorkspaceState(
                 return
             }
             val detail = _uiState.value.selectedItemDetail ?: return
+            if (detail.item.deletedAt != null) {
+                return
+            }
             if (!saveCurrentDraft()) {
                 return
             }
@@ -1721,15 +1736,28 @@ class TypicaWorkspaceState(
                 return null
             }
             return try {
-                val revisions = repository.listItemRevisions(itemId)
-                val targetRev = revisions.firstOrNull()?.revision
-                if (targetRev == null) {
+                val currentItem = repository.getItem(itemId)
+                if (currentItem == null || currentItem.item.deletedAt == null) {
                     _uiState.update {
-                        it.copy(lastError = "No local revision available to restore this trashed item.")
+                        it.copy(lastError = "Trashed item was not found or is no longer in Trash.")
                     }
                     return null
                 }
-                val restored = repository.restoreItemRevision(itemId, targetRev, "android")
+                val revisions = repository.listItemRevisions(itemId)
+                val latestRev = revisions.firstOrNull()
+                val matchesCurrentState = latestRev != null &&
+                    latestRev.revision == currentItem.item.revision &&
+                    latestRev.title == currentItem.item.title &&
+                    latestRev.contentInline == currentItem.item.contentInline
+                if (!matchesCurrentState) {
+                    _uiState.update {
+                        it.copy(
+                            lastError = "No local revision matches the current trashed state; cannot restore safely without risking content rollback.",
+                        )
+                    }
+                    return null
+                }
+                val restored = repository.restoreItemRevision(itemId, latestRev.revision, "android")
                 val current = _uiState.value
                 val isSelected = current.selectedItemId == itemId
                 val refreshedRevisions = if (isSelected) repository.listItemRevisions(itemId) else current.selectedRevisions
@@ -1976,13 +2004,15 @@ class TypicaWorkspaceState(
                 searchDegraded = false,
                 searchFellBackToLocal = false,
                 searchTotal = 0uL,
-                isSearchingRemote = mode != SearchMode.LOCAL && trimmed.isNotEmpty(),
+                isSearchingRemote = !current.trashOnly && mode != SearchMode.LOCAL && trimmed.isNotEmpty(),
                 searchStatusMessage = null,
                 lastError = null,
             )
         }
         if (trimmed.isNotEmpty()) {
-            if (mode == SearchMode.LOCAL) {
+            if (current.trashOnly) {
+                runTrashSearchSync(_uiState.value.searchQuery)
+            } else if (mode == SearchMode.LOCAL) {
                 runLocalSearchSync(_uiState.value.searchQuery)
             } else {
                 launchSearch()
@@ -2159,11 +2189,16 @@ class TypicaWorkspaceState(
         if (trimmedQuery.isEmpty()) {
             return emptyList()
         }
+        val folderNamesById = runCatching {
+            repository.listFolders(includeDeleted = true).associate { it.id to it.name }
+        }.getOrDefault(emptyMap())
         return trashedItems.mapNotNull { item ->
             val titleMatch = item.title.contains(trimmedQuery, ignoreCase = true)
             val body = item.contentInline.orEmpty()
             val bodyMatch = body.contains(trimmedQuery, ignoreCase = true)
-            if (!titleMatch && !bodyMatch) {
+            val folderName = item.folderId?.let { folderNamesById[it] }
+            val folderMatch = folderName?.contains(trimmedQuery, ignoreCase = true) == true
+            if (!titleMatch && !bodyMatch && !folderMatch) {
                 return@mapNotNull null
             }
             FfiSearchHit(
@@ -2172,10 +2207,14 @@ class TypicaWorkspaceState(
                 kind = item.kind,
                 folderId = item.folderId,
                 snippet = body.lineSequence().firstOrNull().orEmpty(),
-                score = if (titleMatch) 2.0 else 1.0,
+                score = when {
+                    titleMatch -> 2.0
+                    bodyMatch -> 1.0
+                    else -> 0.5
+                },
                 fromVault = item.encryptionMode == FfiEncryptionMode.E2EE_V1,
             )
-        }
+        }.sortedByDescending { it.score }
     }
 
     private fun runLocalSearchSync(query: String) {
@@ -5291,12 +5330,14 @@ class TypicaWorkspaceState(
         if (detail == null) {
             return EditorDraftState(detailSyncToken = syncToken)
         }
+        val isReadOnly = detail.item.deletedAt != null
         if (detail.item.decryptionLocked) {
             return EditorDraftState(
                 itemId = detail.item.id,
                 baseRevision = detail.item.revision,
                 detailSyncToken = syncToken,
                 isLocked = true,
+                isReadOnly = isReadOnly,
             )
         }
         val title = detail.item.title
@@ -5310,6 +5351,7 @@ class TypicaWorkspaceState(
             baseRevision = detail.item.revision,
             detailSyncToken = syncToken,
             isLocked = false,
+            isReadOnly = isReadOnly,
         )
     }
 

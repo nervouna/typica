@@ -616,9 +616,12 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     private val appliedMarkdownSpans = mutableListOf<Any>()
 
     var isApplyingExternalState = false
+    var isReadOnlyMode = false
     var isMarkdownEnabled = true
     var activeTheme: FfiResolvedTheme? = null
     var activeColors: TypicaColors? = null
+
+    private val editableKeyListener = keyListener
 
     var onDraftChange: ((String, Int, Int, Int?, Int?) -> Unit)? = null
     var onSelectionUpdate: ((Int, Int) -> Unit)? = null
@@ -646,7 +649,7 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                 val comp = readComposingRange(editable)
                 imeGuard.updateObservedComposition(comp?.first, comp?.second, editable.length)
                 applyMarkdownDecorations(editable, comp)
-                if (!isApplyingExternalState) {
+                if (!isApplyingExternalState && !isReadOnlyMode) {
                     val selStart = selectionStart.coerceIn(0, editable.length)
                     val selEnd = selectionEnd.coerceIn(0, editable.length)
                     onDraftChange?.invoke(
@@ -662,6 +665,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (isReadOnlyMode) {
+            return null
+        }
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         return object : InputConnectionWrapper(base, true) {
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
@@ -719,6 +725,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     }
 
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+        if (isReadOnlyMode) {
+            return super.dispatchKeyEventPreIme(event)
+        }
         val editable = text
         val comp = editable?.let { readComposingRange(it) }
         val hasComp = comp != null || imeGuard.hasActiveComposition
@@ -741,6 +750,22 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
         isMarkdownEnabled = markdownEnabled
         activeTheme = theme
         activeColors = colors
+        isReadOnlyMode = draft.isReadOnly
+        if (draft.isReadOnly) {
+            keyListener = null
+            isCursorVisible = false
+            showSoftInputOnFocus = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+        } else {
+            if (keyListener !== editableKeyListener) {
+                keyListener = editableKeyListener
+            }
+            isCursorVisible = true
+            showSoftInputOnFocus = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
 
         val baseSizeSp = (theme?.typography?.fontSize ?: 15.0).toFloat().coerceIn(12f, 24f)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSizeSp)
@@ -790,6 +815,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     }
 
     fun applyBufferEdit(nextState: TextBufferState) {
+        if (isReadOnlyMode) {
+            return
+        }
         val editable = text ?: return
         isApplyingExternalState = true
         try {
@@ -972,6 +1000,7 @@ fun TypicaMarkdownImeEditor(
                 FilterChip(
                     selected = keymapMode == mode,
                     onClick = { onKeymapModeChange(mode) },
+                    enabled = !draft.isReadOnly,
                     label = { Text(label) },
                 )
             }
@@ -1044,26 +1073,30 @@ fun TypicaMarkdownImeEditor(
             update = { view ->
                 editTextRef = view
                 view.hint = if (isMarkdown) "Write Markdown..." else "Write text..."
-                view.onDraftChange = onContentChange
+                view.onDraftChange = if (draft.isReadOnly) null else onContentChange
                 view.onSelectionUpdate = onSelectionChange
                 view.onScrollUpdate = onScrollChanged
-                view.onHardwareKey = { keyInput, hasActiveComp ->
-                    val result = keymapBridge.processKey(keyInput, hasActiveComp)
-                    vimModeBadge = result.vimMode
-                    pendingHint = result.pendingHint
-                    commandBuffer = result.commandBuffer
-                    KeymapInvocationDispatcher.dispatchResult(
-                        readState = {
-                            TextBufferState(
-                                text = view.text?.toString().orEmpty(),
-                                cursor = view.selectionStart.coerceAtLeast(0),
-                            )
-                        },
-                        result = result,
-                        applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
-                        onExecuteCommand = onExecuteCommand,
-                    )
-                    result.consumed
+                view.onHardwareKey = if (draft.isReadOnly) {
+                    null
+                } else {
+                    { keyInput, hasActiveComp ->
+                        val result = keymapBridge.processKey(keyInput, hasActiveComp)
+                        vimModeBadge = result.vimMode
+                        pendingHint = result.pendingHint
+                        commandBuffer = result.commandBuffer
+                        KeymapInvocationDispatcher.dispatchResult(
+                            readState = {
+                                TextBufferState(
+                                    text = view.text?.toString().orEmpty(),
+                                    cursor = view.selectionStart.coerceAtLeast(0),
+                                )
+                            },
+                            result = result,
+                            applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
+                            onExecuteCommand = onExecuteCommand,
+                        )
+                        result.consumed
+                    }
                 }
                 view.applyExternalDraft(
                     draft = draft,

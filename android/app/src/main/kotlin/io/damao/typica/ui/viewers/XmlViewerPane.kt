@@ -49,6 +49,7 @@ fun XmlViewerPane(
     mimeType: String,
     sourceText: String,
     onSourceChange: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -201,7 +202,8 @@ fun XmlViewerPane(
             XmlViewerMode.SOURCE -> {
                 OutlinedTextField(
                     value = sourceText,
-                    onValueChange = onSourceChange,
+                    onValueChange = { if (!readOnly) onSourceChange(it) },
+                    readOnly = readOnly,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)

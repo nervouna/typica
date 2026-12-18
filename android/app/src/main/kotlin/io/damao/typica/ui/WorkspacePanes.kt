@@ -1470,17 +1470,17 @@ fun EditorPane(
                 color = colors.fgMuted,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = onSave, enabled = draft.isDirty) {
+                IconButton(onClick = onSave, enabled = draft.isDirty && detail?.item?.deletedAt == null) {
                     Icon(Icons.Default.Check, contentDescription = "Save")
                 }
-                IconButton(onClick = onTogglePin) {
+                IconButton(onClick = onTogglePin, enabled = detail?.item?.deletedAt == null) {
                     Icon(
                         Icons.Default.Star,
                         contentDescription = "Pin",
                         tint = if (state.selectedItemDetail?.item?.pinned == true) colors.accent else colors.fgMuted,
                     )
                 }
-                IconButton(onClick = onShare) {
+                IconButton(onClick = onShare, enabled = detail?.item?.deletedAt == null) {
                     Icon(Icons.Default.Share, contentDescription = "Share")
                 }
                 IconButton(onClick = onToggleInspector) {
@@ -1556,7 +1556,7 @@ fun EditorPane(
             onValueChange = onTitleChange,
             label = { Text("Title") },
             singleLine = true,
-            enabled = detail?.item?.deletedAt == null,
+            enabled = detail?.item?.deletedAt == null && !draft.isReadOnly,
             modifier = Modifier.fillMaxWidth(),
         )
 

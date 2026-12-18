@@ -47,6 +47,7 @@ fun LinkViewerPane(
     onSourceChange: (String) -> Unit,
     onUpdateTags: (List<String>) -> Unit,
     onOpenLinkedItem: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -136,9 +137,12 @@ fun LinkViewerPane(
                             OutlinedTextField(
                                 value = urlText,
                                 onValueChange = {
-                                    urlText = it
-                                    syncModelToSource()
+                                    if (!readOnly) {
+                                        urlText = it
+                                        syncModelToSource()
+                                    }
                                 },
+                                readOnly = readOnly,
                                 label = { Text("URL") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
@@ -146,40 +150,45 @@ fun LinkViewerPane(
                             OutlinedTextField(
                                 value = description,
                                 onValueChange = {
-                                    description = it
-                                    syncModelToSource()
+                                    if (!readOnly) {
+                                        description = it
+                                        syncModelToSource()
+                                    }
                                 },
+                                readOnly = readOnly,
                                 label = { Text("Summary") },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        OutlinedTextField(
-                            value = newTagInput,
-                            onValueChange = { newTagInput = it },
-                            label = { Text("Add tag") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Button(
-                            enabled = newTagInput.trim().isNotEmpty(),
-                            onClick = {
-                                val trimmed = newTagInput.trim()
-                                if (trimmed.isNotEmpty()) {
-                                    model.addTag(trimmed)
-                                    newTagInput = ""
-                                    onUpdateTags(model.tags)
-                                    version += 1
-                                }
-                            },
+                    if (!readOnly) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("Add")
+                            OutlinedTextField(
+                                value = newTagInput,
+                                onValueChange = { newTagInput = it },
+                                label = { Text("Add tag") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                enabled = newTagInput.trim().isNotEmpty(),
+                                onClick = {
+                                    val trimmed = newTagInput.trim()
+                                    if (trimmed.isNotEmpty()) {
+                                        model.addTag(trimmed)
+                                        newTagInput = ""
+                                        onUpdateTags(model.tags)
+                                        version += 1
+                                    }
+                                },
+                            ) {
+                                Text("Add")
+                            }
                         }
                     }
 
@@ -192,12 +201,15 @@ fun LinkViewerPane(
                         ) {
                             model.tags.forEach { tag ->
                                 AssistChip(
+                                    enabled = !readOnly,
                                     onClick = {
-                                        model.removeTag(tag)
-                                        onUpdateTags(model.tags)
-                                        version += 1
+                                        if (!readOnly) {
+                                            model.removeTag(tag)
+                                            onUpdateTags(model.tags)
+                                            version += 1
+                                        }
                                     },
-                                    label = { Text("#$tag ×") },
+                                    label = { Text(if (readOnly) "#$tag" else "#$tag ×") },
                                 )
                             }
                         }
@@ -206,9 +218,12 @@ fun LinkViewerPane(
                     OutlinedTextField(
                         value = notes,
                         onValueChange = {
-                            notes = it
-                            syncModelToSource()
+                            if (!readOnly) {
+                                notes = it
+                                syncModelToSource()
+                            }
                         },
+                        readOnly = readOnly,
                         label = { Text("Notes") },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -279,7 +294,8 @@ fun LinkViewerPane(
             LinkViewerMode.RAW -> {
                 OutlinedTextField(
                     value = sourceText,
-                    onValueChange = onSourceChange,
+                    onValueChange = { if (!readOnly) onSourceChange(it) },
+                    readOnly = readOnly,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)

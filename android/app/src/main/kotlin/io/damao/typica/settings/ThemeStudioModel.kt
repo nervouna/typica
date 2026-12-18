@@ -540,8 +540,8 @@ class ThemeStudioController(
         }
         val saved = workspaceState.saveKeymapOverridesNow(_state.value.keymapOverridesDraft)
         val ws = workspaceState.uiState.value
-        refreshKeymapFromState()
         return if (saved != null && ws.keymapConfigError == null) {
+            refreshKeymapFromState()
             _state.update {
                 it.copy(
                     validationError = null,
@@ -551,7 +551,10 @@ class ThemeStudioController(
             true
         } else {
             _state.update {
-                it.copy(validationError = ws.keymapConfigError)
+                it.copy(
+                    keymapMode = ws.keymapMode,
+                    validationError = ws.keymapConfigError,
+                )
             }
             false
         }
