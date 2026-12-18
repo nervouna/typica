@@ -164,7 +164,7 @@ paths:
           description: Token list
     post:
       tags: [Auth]
-      summary: Create scoped PAT or MCP token (owner scope)
+      summary: Create scoped PAT, MCP, or session token (owner scope; session tokens require an owner session)
       requestBody:
         required: true
         content:
@@ -186,6 +186,8 @@ paths:
       responses:
         "201":
           description: Token created
+        "403":
+          description: Forbidden (missing owner scope, or issuing token_type=session without an owner session)
     delete:
       tags: [Auth]
       summary: Revoke token by query id or JSON body id (owner scope)

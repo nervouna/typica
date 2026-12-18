@@ -1082,6 +1082,20 @@ describe("Config and Public Shares", () => {
       folder_scope: null,
     });
 
+    for (const nonSessionOwnerToken of [ownerPat, ownerMcp]) {
+      const mintSessionRes = await apiJson<{ error: string; message: string }>("/v1/auth/tokens", {
+        method: "POST",
+        token: nonSessionOwnerToken,
+        body: {
+          name: "Escalated Keymap Session",
+          token_type: "session",
+          scopes: ["owner", "items:read", "items:write"],
+        },
+      });
+      expect(mintSessionRes.status).toBe(403);
+      expect(mintSessionRes.data.message).toBe("Issuing session tokens requires an owner session");
+    }
+
     const maliciousOverrides = {
       version: 1,
       global: [
