@@ -174,6 +174,7 @@ data class WorkspaceUiState(
     val syncError: String? = null,
     val vaultConfigured: Boolean = false,
     val vaultUnlocked: Boolean = false,
+    val isVaultRotating: Boolean = false,
     val pinConfigured: Boolean = false,
     val isAppLocked: Boolean = false,
     val pinFailedAttempts: Int = 0,
@@ -198,6 +199,7 @@ class TypicaWorkspaceState(
     private val syncSupervisor = SupervisorJob()
     private val stateScope = CoroutineScope(syncSupervisor + ioDispatcher)
     private val isClosed = AtomicBoolean(false)
+    private val vaultRotationInProgress = AtomicBoolean(false)
     private val activeSyncJob = AtomicReference<Job?>(null)
     private val activeWatchJob = AtomicReference<Job?>(null)
     private val activeSearchJob = AtomicReference<Job?>(null)
@@ -234,6 +236,14 @@ class TypicaWorkspaceState(
     private var lockedSnapshot: FfiColdStartSnapshot? = null
     private var pendingUnsavedDraftBeforeLock: EditorDraftState? = null
     private var pendingLockSaveError: String? = null
+
+    private fun rejectIfVaultRotating(): Boolean {
+        if (!vaultRotationInProgress.get()) {
+            return false
+        }
+        _uiState.update { it.copy(lastError = VAULT_ROTATION_IN_PROGRESS_MESSAGE) }
+        return true
+    }
 
     private fun nextDetailSyncToken(): Long = detailSyncCounter.incrementAndGet()
 
@@ -821,28 +831,33 @@ class TypicaWorkspaceState(
     }
 
     fun createFolder(name: String, parentId: String? = null, isVault: Boolean = false): FfiFolder? {
-        if (_uiState.value.isAppLocked) {
-            return null
-        }
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) {
-            return null
-        }
-        return try {
-            val created = repository.createFolder(trimmed, parentId, isVault)
-            val folders = repository.listFolders()
-            val outbox = repository.outboxPendingCount()
-            _uiState.update {
-                it.copy(
-                    folders = folders,
-                    outboxPending = outbox,
-                    lastError = null,
-                )
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return null
             }
-            created
-        } catch (err: Throwable) {
-            _uiState.update { it.copy(lastError = err.message ?: "Failed to create folder") }
-            null
+            if (rejectIfVaultRotating()) {
+                return null
+            }
+            val trimmed = name.trim()
+            if (trimmed.isEmpty()) {
+                return null
+            }
+            return try {
+                val created = repository.createFolder(trimmed, parentId, isVault)
+                val folders = repository.listFolders()
+                val outbox = repository.outboxPendingCount()
+                _uiState.update {
+                    it.copy(
+                        folders = folders,
+                        outboxPending = outbox,
+                        lastError = null,
+                    )
+                }
+                created
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to create folder") }
+                null
+            }
         }
     }
 
@@ -857,6 +872,9 @@ class TypicaWorkspaceState(
     ): FfiItemDetail? {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
+                return null
+            }
+            if (rejectIfVaultRotating()) {
                 return null
             }
             if (!saveCurrentDraft()) {
@@ -1069,6 +1087,9 @@ class TypicaWorkspaceState(
             if (isClosed.get() || current.isAppLocked) {
                 return false
             }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
             val draft = current.editorDraft
             val itemId = draft.itemId ?: return true
             val baseRev = draft.baseRevision ?: current.selectedItemDetail?.item?.revision ?: return true
@@ -1173,6 +1194,9 @@ class TypicaWorkspaceState(
             if (isClosed.get() || _uiState.value.isAppLocked) {
                 return
             }
+            if (rejectIfVaultRotating()) {
+                return
+            }
             val detail = _uiState.value.selectedItemDetail ?: return
             if (!saveCurrentDraft()) {
                 return
@@ -1228,6 +1252,9 @@ class TypicaWorkspaceState(
     fun deleteSelectedItem() {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            if (rejectIfVaultRotating()) {
                 return
             }
             val itemId = _uiState.value.selectedItemId ?: return
@@ -1969,7 +1996,7 @@ class TypicaWorkspaceState(
 
     private fun pullRemoteAndRefreshStorageLocked(): FfiSyncReport? {
         return synchronized(syncExecutionLock) {
-            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured || vaultRotationInProgress.get()) {
                 null
             } else {
                 val pullReport = repository.pullNow()
@@ -3031,7 +3058,11 @@ class TypicaWorkspaceState(
                 if (beforeLock.editorDraft.isDirty) {
                     val isVaultProtectedDraft =
                         beforeLock.selectedItemDetail?.item?.encryptionMode == FfiEncryptionMode.E2EE_V1
-                    val saved = saveCurrentDraft()
+                    val saved = if (vaultRotationInProgress.get()) {
+                        false
+                    } else {
+                        saveCurrentDraft()
+                    }
                     if (saved) {
                         pendingUnsavedDraftBeforeLock = null
                         pendingLockSaveError = null
@@ -3135,33 +3166,40 @@ class TypicaWorkspaceState(
     }
 
     fun setupVault(passphrase: String): FfiVaultSetupResult {
-        check(!_uiState.value.isAppLocked) { "Workspace is locked" }
-        val result = repository.setupVault(passphrase)
-        _uiState.update {
-            it.copy(
-                vaultConfigured = true,
-                vaultUnlocked = repository.isVaultUnlocked(),
-                lastError = null,
-            )
+        synchronized(editorDraftLock) {
+            check(!_uiState.value.isAppLocked) { "Workspace is locked" }
+            check(!vaultRotationInProgress.get()) { VAULT_ROTATION_IN_PROGRESS_MESSAGE }
+            val result = repository.setupVault(passphrase)
+            _uiState.update {
+                it.copy(
+                    vaultConfigured = true,
+                    vaultUnlocked = repository.isVaultUnlocked(),
+                    lastError = null,
+                )
+            }
+            return result
         }
-        return result
     }
 
     fun importVaultParams(vaultKdfSalt: String, vaultKeyCheck: String) {
-        check(!_uiState.value.isAppLocked) { "Workspace is locked" }
-        repository.importVaultParams(vaultKdfSalt, vaultKeyCheck)
-        _uiState.update {
-            it.copy(
-                vaultConfigured = true,
-                vaultUnlocked = repository.isVaultUnlocked(),
-                lastError = null,
-            )
+        synchronized(editorDraftLock) {
+            check(!_uiState.value.isAppLocked) { "Workspace is locked" }
+            check(!vaultRotationInProgress.get()) { VAULT_ROTATION_IN_PROGRESS_MESSAGE }
+            repository.importVaultParams(vaultKdfSalt, vaultKeyCheck)
+            _uiState.update {
+                it.copy(
+                    vaultConfigured = true,
+                    vaultUnlocked = repository.isVaultUnlocked(),
+                    lastError = null,
+                )
+            }
         }
     }
 
     fun unlockVault(passphrase: String): Boolean {
         synchronized(editorDraftLock) {
             check(!_uiState.value.isAppLocked) { "Workspace is locked" }
+            check(!vaultRotationInProgress.get()) { VAULT_ROTATION_IN_PROGRESS_MESSAGE }
             val unlocked = repository.unlockVault(passphrase)
             return applyVaultUnlockResultLocked(unlocked)
         }
@@ -3170,6 +3208,7 @@ class TypicaWorkspaceState(
     fun unlockVaultWithRecoveryKey(recoveryInput: String): Boolean {
         synchronized(editorDraftLock) {
             check(!_uiState.value.isAppLocked) { "Workspace is locked" }
+            check(!vaultRotationInProgress.get()) { VAULT_ROTATION_IN_PROGRESS_MESSAGE }
             val unlocked = repository.unlockVaultWithRecoveryKey(recoveryInput)
             return applyVaultUnlockResultLocked(unlocked)
         }
@@ -3181,41 +3220,58 @@ class TypicaWorkspaceState(
         actor: String = "android",
     ): FfiVaultRotationResult {
         check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+        check(!vaultRotationInProgress.get()) { VAULT_ROTATION_IN_PROGRESS_MESSAGE }
         val deferred = stateScope.async {
             check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
-            synchronized(editorDraftLock) {
-                check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
-                val currentDraft = _uiState.value.editorDraft
-                if (currentDraft.isDirty && !currentDraft.isLocked) {
-                    if (!saveCurrentDraft()) {
-                        throw IllegalStateException(
-                            _uiState.value.lastError
-                                ?: "Failed to save unsaved edits before rotating Privacy Vault credentials.",
-                        )
+            var acquiredRotationGuard = false
+            try {
+                synchronized(editorDraftLock) {
+                    check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+                    check(!vaultRotationInProgress.get()) { VAULT_ROTATION_IN_PROGRESS_MESSAGE }
+                    val currentDraft = _uiState.value.editorDraft
+                    if (currentDraft.isDirty && !currentDraft.isLocked) {
+                        if (!saveCurrentDraft()) {
+                            throw IllegalStateException(
+                                _uiState.value.lastError
+                                    ?: "Failed to save unsaved edits before rotating Privacy Vault credentials.",
+                            )
+                        }
+                    }
+                    check(vaultRotationInProgress.compareAndSet(false, true)) {
+                        VAULT_ROTATION_IN_PROGRESS_MESSAGE
+                    }
+                    acquiredRotationGuard = true
+                    _uiState.update { it.copy(isVaultRotating = true) }
+                }
+                val result = synchronized(syncExecutionLock) {
+                    check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+                    repository.recoverVaultWithRemoteSync(recoveryInput, newPassphrase, actor)
+                }
+                synchronized(editorDraftLock) {
+                    if (!isClosed.get() && !_uiState.value.isAppLocked) {
+                        reconcileDirtyVaultDraftAfterRotationLocked()
+                        val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(result.pendingOutbox)
+                        val snap = runCatching { repository.loadColdStartSnapshot().snapshot }.getOrNull()
+                        _uiState.update {
+                            it.copy(
+                                vaultConfigured = true,
+                                outboxPending = outbox,
+                                lastSyncedSeq = snap?.lastSyncedSeq ?: it.lastSyncedSeq,
+                                lastError = null,
+                            )
+                        }
+                        applyVaultUnlockResultLocked(repository.isVaultUnlocked())
+                    }
+                }
+                result
+            } finally {
+                if (acquiredRotationGuard) {
+                    synchronized(editorDraftLock) {
+                        vaultRotationInProgress.set(false)
+                        _uiState.update { it.copy(isVaultRotating = false) }
                     }
                 }
             }
-            val result = synchronized(syncExecutionLock) {
-                check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
-                repository.recoverVaultWithRemoteSync(recoveryInput, newPassphrase, actor)
-            }
-            synchronized(editorDraftLock) {
-                if (!isClosed.get() && !_uiState.value.isAppLocked) {
-                    reconcileDirtyVaultDraftAfterRotationLocked()
-                    val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(result.pendingOutbox)
-                    val snap = runCatching { repository.loadColdStartSnapshot().snapshot }.getOrNull()
-                    _uiState.update {
-                        it.copy(
-                            vaultConfigured = true,
-                            outboxPending = outbox,
-                            lastSyncedSeq = snap?.lastSyncedSeq ?: it.lastSyncedSeq,
-                            lastError = null,
-                        )
-                    }
-                    applyVaultUnlockResultLocked(repository.isVaultUnlocked())
-                }
-            }
-            result
         }
         return deferred.await()
     }
@@ -3314,6 +3370,9 @@ class TypicaWorkspaceState(
 
     fun lockVault(): Boolean {
         synchronized(editorDraftLock) {
+            if (rejectIfVaultRotating()) {
+                return false
+            }
             val beforeLock = _uiState.value
             if (beforeLock.editorDraft.isDirty && !beforeLock.editorDraft.isLocked) {
                 if (!saveCurrentDraft()) {
@@ -3494,6 +3553,9 @@ class TypicaWorkspaceState(
         if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
             return null
         }
+        if (rejectIfVaultRotating()) {
+            return null
+        }
         val existing = activeSyncJob.get()
         if (existing?.isActive == true) {
             return existing
@@ -3517,9 +3579,12 @@ class TypicaWorkspaceState(
         if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
             return null
         }
+        if (rejectIfVaultRotating()) {
+            return null
+        }
         _uiState.update { it.copy(isSyncing = true, syncError = null) }
         return synchronized(syncExecutionLock) {
-            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+            if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured || rejectIfVaultRotating()) {
                 _uiState.update { it.copy(isSyncing = false) }
                 return@synchronized null
             }
@@ -3552,7 +3617,7 @@ class TypicaWorkspaceState(
         timeoutSecs: ULong? = 15uL,
         pullOnly: Boolean = false,
     ): FfiWatchReport? {
-        if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
+        if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured || vaultRotationInProgress.get()) {
             return null
         }
         if (watchCycleMutex.isLocked) {
@@ -3594,12 +3659,16 @@ class TypicaWorkspaceState(
         val job = stateScope.launch {
             var backoffMs = baseDelay
             while (isActive && !isClosed.get() && !_uiState.value.isAppLocked && _uiState.value.syncConfigured) {
+                if (vaultRotationInProgress.get()) {
+                    delay(baseDelay)
+                    continue
+                }
                 try {
                     val report = executeWatchCycle(
                         maxEvents = maxEvents,
                         timeoutSecs = timeoutSecs,
                         pullOnly = pullOnly,
-                    )
+                    ) ?: continue
                     backoffMs = baseDelay
                     if (report.reconnects > 0uL &&
                         report.eventsReceived == 0uL &&
@@ -3647,10 +3716,13 @@ class TypicaWorkspaceState(
         maxEvents: ULong?,
         timeoutSecs: ULong?,
         pullOnly: Boolean,
-    ): FfiWatchReport {
+    ): FfiWatchReport? {
         return watchCycleMutex.withLock {
             if (isClosed.get() || _uiState.value.isAppLocked || !_uiState.value.syncConfigured) {
                 throw CancellationException("Watch loop stopped")
+            }
+            if (vaultRotationInProgress.get()) {
+                return@withLock null
             }
             _uiState.update { it.copy(isWatching = true, syncError = null) }
             try {
@@ -3810,6 +3882,9 @@ class TypicaWorkspaceState(
     fun updateSelectedItemTags(tagNames: List<String>) {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            if (rejectIfVaultRotating()) {
                 return
             }
             val detail = _uiState.value.selectedItemDetail ?: return
@@ -4179,6 +4254,16 @@ class TypicaWorkspaceState(
         synchronized(editorDraftLock) {
             val current = _uiState.value
             if (isClosed.get() || current.isAppLocked) {
+                return null
+            }
+            if (vaultRotationInProgress.get()) {
+                _uiState.update {
+                    it.copy(
+                        isRestoringRevision = false,
+                        revisionError = VAULT_ROTATION_IN_PROGRESS_MESSAGE,
+                        lastError = VAULT_ROTATION_IN_PROGRESS_MESSAGE,
+                    )
+                }
                 return null
             }
             val detail = current.selectedItemDetail ?: return null
@@ -5170,5 +5255,9 @@ class TypicaWorkspaceState(
                 )
             }
         }
+    }
+
+    companion object {
+        private const val VAULT_ROTATION_IN_PROGRESS_MESSAGE = "Privacy Vault rotation is in progress."
     }
 }

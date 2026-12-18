@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,6 +56,9 @@ class TypicaAuthStore(
     private val storeScope = CoroutineScope(storeSupervisor + ioDispatcher)
     private val rotationMutex = Mutex()
     private val activeBusyCount = AtomicInteger(0)
+    private val deferredRecoveryLock = Any()
+    private var deferredRecoverySetupWhileLocked: FfiVaultSetupResult? = null
+    private var deferredRotationResultWhileLocked: FfiVaultRotationResult? = null
 
     private val _uiState = MutableStateFlow(
         run {
@@ -76,6 +80,25 @@ class TypicaAuthStore(
     val normalizedEndpointUrl: String
         get() = persistedAuthenticatedEndpoint()?.toString().orEmpty()
 
+    init {
+        storeScope.launch {
+            var wasLocked = workspaceState.uiState.value.isAppLocked
+            workspaceState.uiState.collect { wsState ->
+                val isLocked = wsState.isAppLocked
+                if (wasLocked && !isLocked) {
+                    restoreDeferredRecoveryMaterialIfUnlocked()
+                } else if (!wasLocked && isLocked) {
+                    synchronized(deferredRecoveryLock) {
+                        if (workspaceState.uiState.value.isAppLocked) {
+                            clearSensitiveTransientState()
+                        }
+                    }
+                }
+                wasLocked = isLocked
+            }
+        }
+    }
+
     fun updateEndpointUrl(raw: String) {
         _uiState.update { it.copy(endpointUrl = raw) }
     }
@@ -92,6 +115,7 @@ class TypicaAuthStore(
         if (workspaceState.uiState.value.isAppLocked) {
             return
         }
+        restoreDeferredRecoveryMaterialIfUnlocked()
         val endpoint = persistedAuthenticatedEndpoint()
         val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
         if (endpoint == null || token == null) {
@@ -270,16 +294,22 @@ class TypicaAuthStore(
             metadataStore.putString(KEY_USERNAME, null)
             workspaceState.clearSyncConfiguration()
             onSessionChanged?.invoke(null, null)
-            _uiState.update {
-                it.copy(
-                    authenticatedEndpointUrl = null,
-                    signedInUsername = null,
-                    isSignedIn = false,
-                    tokens = emptyList(),
-                    lastCreatedRawToken = null,
-                    statusMessage = "Signed out.",
-                    errorMessage = null,
-                )
+            synchronized(deferredRecoveryLock) {
+                deferredRecoverySetupWhileLocked = null
+                deferredRotationResultWhileLocked = null
+                _uiState.update {
+                    it.copy(
+                        authenticatedEndpointUrl = null,
+                        signedInUsername = null,
+                        isSignedIn = false,
+                        tokens = emptyList(),
+                        lastCreatedRawToken = null,
+                        pendingRecoverySetup = null,
+                        lastVaultRotationResult = null,
+                        statusMessage = "Signed out.",
+                        errorMessage = null,
+                    )
+                }
             }
         } finally {
             setBusy(false)
@@ -382,6 +412,7 @@ class TypicaAuthStore(
         val unlocked = workspaceState.unlockAppWithPin(pin)
         if (unlocked) {
             loadPersistedSessionIfUnlocked()
+            restoreDeferredRecoveryMaterialIfUnlocked()
             _uiState.update { it.copy(errorMessage = null) }
         } else {
             _uiState.update {
@@ -399,6 +430,7 @@ class TypicaAuthStore(
             val unlocked = workspaceState.unlockAppWithBiometrics(biometrics)
             if (unlocked) {
                 loadPersistedSessionIfUnlocked()
+                restoreDeferredRecoveryMaterialIfUnlocked()
                 _uiState.update { it.copy(errorMessage = null) }
             }
             unlocked
@@ -414,8 +446,15 @@ class TypicaAuthStore(
     }
 
     fun lockApp() {
-        clearSensitiveTransientState()
-        workspaceState.lockApp()
+        synchronized(deferredRecoveryLock) {
+            val wasLocked = workspaceState.uiState.value.isAppLocked
+            workspaceState.lockApp()
+            if (!wasLocked) {
+                deferredRecoverySetupWhileLocked = null
+                deferredRotationResultWhileLocked = null
+            }
+            clearSensitiveTransientState()
+        }
     }
 
     suspend fun setupPrivacyVault(
@@ -555,11 +594,15 @@ class TypicaAuthStore(
     }
 
     fun acknowledgeRecoveryKeySaved() {
-        _uiState.update {
-            it.copy(
-                pendingRecoverySetup = null,
-                lastVaultRotationResult = null,
-            )
+        synchronized(deferredRecoveryLock) {
+            deferredRecoverySetupWhileLocked = null
+            deferredRotationResultWhileLocked = null
+            _uiState.update {
+                it.copy(
+                    pendingRecoverySetup = null,
+                    lastVaultRotationResult = null,
+                )
+            }
         }
     }
 
@@ -677,16 +720,35 @@ class TypicaAuthStore(
                         else ->
                             "Privacy Vault passphrase rotated locally. Save your new 24-word recovery key."
                     }
-                    val appLocked = workspaceState.uiState.value.isAppLocked
-                    _uiState.update {
-                        it.copy(
-                            biometricVaultUnlockEnabled = false,
-                            pendingRecoverySetup = if (appLocked) null else setupView,
-                            lastVaultRotationResult = if (appLocked) null else result,
-                            incompleteRotationWarning = warning,
-                            statusMessage = status,
-                            errorMessage = null,
-                        )
+                    synchronized(deferredRecoveryLock) {
+                        val appLocked = workspaceState.uiState.value.isAppLocked
+                        if (appLocked) {
+                            deferredRecoverySetupWhileLocked = setupView
+                            deferredRotationResultWhileLocked = result
+                            _uiState.update {
+                                it.copy(
+                                    biometricVaultUnlockEnabled = false,
+                                    pendingRecoverySetup = null,
+                                    lastVaultRotationResult = null,
+                                    incompleteRotationWarning = warning,
+                                    statusMessage = status,
+                                    errorMessage = null,
+                                )
+                            }
+                        } else {
+                            deferredRecoverySetupWhileLocked = null
+                            deferredRotationResultWhileLocked = null
+                            _uiState.update {
+                                it.copy(
+                                    biometricVaultUnlockEnabled = false,
+                                    pendingRecoverySetup = setupView,
+                                    lastVaultRotationResult = result,
+                                    incompleteRotationWarning = warning,
+                                    statusMessage = status,
+                                    errorMessage = null,
+                                )
+                            }
+                        }
                     }
                     result
                 }
@@ -806,6 +868,10 @@ class TypicaAuthStore(
             }
             return false
         }
+        synchronized(deferredRecoveryLock) {
+            deferredRecoverySetupWhileLocked = null
+            deferredRotationResultWhileLocked = null
+        }
         clearSensitiveTransientState()
         _uiState.update {
             it.copy(
@@ -823,6 +889,27 @@ class TypicaAuthStore(
                 pendingRecoverySetup = null,
                 lastVaultRotationResult = null,
             )
+        }
+    }
+
+    private fun restoreDeferredRecoveryMaterialIfUnlocked() {
+        synchronized(deferredRecoveryLock) {
+            if (workspaceState.uiState.value.isAppLocked) {
+                return
+            }
+            val deferredSetup = deferredRecoverySetupWhileLocked
+            val deferredResult = deferredRotationResultWhileLocked
+            if (deferredSetup == null && deferredResult == null) {
+                return
+            }
+            deferredRecoverySetupWhileLocked = null
+            deferredRotationResultWhileLocked = null
+            _uiState.update { current ->
+                current.copy(
+                    pendingRecoverySetup = current.pendingRecoverySetup ?: deferredSetup,
+                    lastVaultRotationResult = current.lastVaultRotationResult ?: deferredResult,
+                )
+            }
         }
     }
 

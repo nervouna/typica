@@ -40,6 +40,7 @@ import org.junit.rules.TemporaryFolder
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiItemRevision
+import uniffi.typica_ffi.FfiVaultRotationResult
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
@@ -623,6 +624,328 @@ class RevisionHistoryAndVaultRecoveryTest {
                 repo.recoverVaultWithRemoteSync("invalid recovery key", "ThirdPass!123")
                 fail("Expected configured sync rotation to reject invalid input without local fallback")
             } catch (_: FfiException) {
+            }
+        }
+    }
+
+    @Test
+    fun vaultMutationsAreBlockedWhileRotationIsInFlight() = runTest {
+        val root = tempFolder.newFolder("vault-rotation-mutation-guard")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val secretStore = InMemorySecretStore()
+                val metadataStore = InMemoryAuthMetadataStore()
+                val biometrics = RecoveryTestBiometrics()
+                val authStore = TypicaAuthStore(
+                    workspaceState = state,
+                    secretStore = secretStore,
+                    metadataStore = metadataStore,
+                    biometrics = biometrics,
+                    vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore),
+                    passkeyAuthorizer = RecoveryTestPasskeyAuthorizer(),
+                    apiClient = TypicaAuthApiClient(NoopAuthHttpTransport()),
+                )
+
+                val setup = authStore.setupPrivacyVault("InitialPass!123", syncToServer = false)
+                authStore.acknowledgeRecoveryKeySaved()
+
+                val existingVaultNote = state.createNote(
+                    title = "Existing Secret",
+                    content = "Original secret body",
+                    encrypt = true,
+                )
+                requireNotNull(existingVaultNote)
+
+                val serverVaultSalt = AtomicReference(setup.vaultKdfSalt)
+                val serverVaultCheck = AtomicReference(setup.vaultKeyCheck)
+                val failNextPush = AtomicInteger(0)
+                val pushCalls = AtomicInteger(0)
+                val vaultSetupCalls = AtomicInteger(0)
+                val serverLock = Any()
+                val serverSeq = AtomicLong(0L)
+                val itemRevisions = linkedMapOf<String, Long>()
+                val storedRevisions = linkedMapOf<String, MutableList<MutableMap<String, JsonValue>>>()
+                val setupStartedLatch = CountDownLatch(1)
+                val allowSetupFinishLatch = CountDownLatch(1)
+
+                ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
+                    val serverThread = Thread {
+                        while (!server.isClosed) {
+                            val socket = runCatching { server.accept() }.getOrNull() ?: break
+                            socket.use { sock ->
+                                val (firstLine, bodyText) = readHttpRequest(sock.getInputStream())
+                                if (firstLine.startsWith("PUT /v1/auth/vault/setup")) {
+                                    setupStartedLatch.countDown()
+                                    allowSetupFinishLatch.await(10, TimeUnit.SECONDS)
+                                }
+                                val (statusCode, responseJson) = handleMockVaultSyncRequest(
+                                    firstLine = firstLine,
+                                    bodyText = bodyText,
+                                    defaultItemId = existingVaultNote.item.id,
+                                    serverVaultSalt = serverVaultSalt,
+                                    serverVaultCheck = serverVaultCheck,
+                                    failNextPush = failNextPush,
+                                    pushCalls = pushCalls,
+                                    vaultSetupCalls = vaultSetupCalls,
+                                    serverLock = serverLock,
+                                    serverSeq = serverSeq,
+                                    itemRevisions = itemRevisions,
+                                    storedRevisions = storedRevisions,
+                                )
+                                writeMockHttpResponse(sock, statusCode, responseJson)
+                            }
+                        }
+                    }.apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    authStore.configureManualPat("http://127.0.0.1:${server.localPort}", "pat_test")
+                    val rotationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    val rotationJob = rotationScope.launch {
+                        authStore.recoverVaultWithRemoteSync(
+                            recoveryInput = setup.recoveryKeyMnemonic,
+                            newPassphrase = "RotatedPass!456",
+                        )
+                    }
+
+                    assertTrue(setupStartedLatch.await(5, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isVaultRotating)
+
+                    assertNull(
+                        state.createNote(
+                            title = "Mid-Rotation Vault Note",
+                            content = "Should not encrypt with stale key",
+                            encrypt = true,
+                        )
+                    )
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+
+                    assertNull(state.createFolder("Mid-Rotation Folder", isVault = true))
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+
+                    state.updateEditorTitle("Mid-Rotation Dirty Title")
+                    assertFalse(state.saveCurrentDraft())
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+
+                    assertNull(state.restoreRevision(1uL))
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.revisionError)
+
+                    state.togglePinSelectedItem()
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+                    assertFalse(repo.getItem(existingVaultNote.item.id)!!.item.pinned)
+
+                    state.updateSelectedItemTags(listOf("blocked"))
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+
+                    state.deleteSelectedItem()
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+                    assertNotNull(repo.getItem(existingVaultNote.item.id))
+
+                    assertFalse(state.lockVault())
+                    assertTrue(state.uiState.value.vaultUnlocked)
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+
+                    assertNull(state.triggerSyncBlocking())
+                    assertEquals("Privacy Vault rotation is in progress.", state.uiState.value.lastError)
+
+                    try {
+                        state.unlockVault("InitialPass!123")
+                        fail("Expected unlockVault to fail while rotation is in progress")
+                    } catch (err: IllegalStateException) {
+                        assertEquals("Privacy Vault rotation is in progress.", err.message)
+                    }
+
+                    allowSetupFinishLatch.countDown()
+                    rotationJob.join()
+                    rotationScope.cancel()
+
+                    withContext(Dispatchers.Default) {
+                        withTimeout(10_000L) {
+                            state.uiState.first { !it.isVaultRotating }
+                            authStore.uiState.first { !it.isBusy }
+                        }
+                    }
+
+                    assertFalse(state.uiState.value.isVaultRotating)
+                    assertTrue(state.uiState.value.vaultUnlocked)
+                    assertNull(repo.listItems().firstOrNull { it.title == "Mid-Rotation Vault Note" })
+
+                    state.updateEditorTitle("Existing Secret")
+                    assertFalse(state.uiState.value.editorDraft.isDirty)
+
+                    val postRotationNote = state.createNote(
+                        title = "Post-Rotation Vault Note",
+                        content = "Encrypted with new key",
+                        encrypt = true,
+                    )
+                    requireNotNull(postRotationNote)
+
+                    assertTrue(authStore.lockVault())
+                    assertFalse(authStore.unlockVault("InitialPass!123"))
+                    assertTrue(authStore.unlockVault("RotatedPass!456"))
+
+                    val decrypted = repo.getItem(postRotationNote.item.id)
+                    assertNotNull(decrypted)
+                    assertFalse(decrypted!!.item.decryptionLocked)
+                    assertEquals("Encrypted with new key", decrypted.item.contentInline)
+
+                    server.close()
+                    serverThread.join(5_000L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun lockingAppMidRotationHidesRecoveryKeyUntilPinUnlock() = runTest {
+        val root = tempFolder.newFolder("vault-rotation-lock-app")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.setLocalPin("246810")
+
+                val secretStore = InMemorySecretStore()
+                val metadataStore = InMemoryAuthMetadataStore()
+                val biometrics = RecoveryTestBiometrics()
+                val authStore = TypicaAuthStore(
+                    workspaceState = state,
+                    secretStore = secretStore,
+                    metadataStore = metadataStore,
+                    biometrics = biometrics,
+                    vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore),
+                    passkeyAuthorizer = RecoveryTestPasskeyAuthorizer(),
+                    apiClient = TypicaAuthApiClient(NoopAuthHttpTransport()),
+                )
+
+                val setup = authStore.setupPrivacyVault("InitialPass!123", syncToServer = false)
+                authStore.acknowledgeRecoveryKeySaved()
+
+                val vaultNote = state.createNote(
+                    title = "Lock Mid-Rotation Note",
+                    content = "Secret content",
+                    encrypt = true,
+                )
+                requireNotNull(vaultNote)
+
+                val serverVaultSalt = AtomicReference(setup.vaultKdfSalt)
+                val serverVaultCheck = AtomicReference(setup.vaultKeyCheck)
+                val failNextPush = AtomicInteger(0)
+                val pushCalls = AtomicInteger(0)
+                val vaultSetupCalls = AtomicInteger(0)
+                val serverLock = Any()
+                val serverSeq = AtomicLong(0L)
+                val itemRevisions = linkedMapOf<String, Long>()
+                val storedRevisions = linkedMapOf<String, MutableList<MutableMap<String, JsonValue>>>()
+                val setupStartedLatch = CountDownLatch(1)
+                val allowSetupFinishLatch = CountDownLatch(1)
+
+                ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
+                    val serverThread = Thread {
+                        while (!server.isClosed) {
+                            val socket = runCatching { server.accept() }.getOrNull() ?: break
+                            socket.use { sock ->
+                                val (firstLine, bodyText) = readHttpRequest(sock.getInputStream())
+                                if (firstLine.startsWith("PUT /v1/auth/vault/setup")) {
+                                    setupStartedLatch.countDown()
+                                    allowSetupFinishLatch.await(10, TimeUnit.SECONDS)
+                                }
+                                val (statusCode, responseJson) = handleMockVaultSyncRequest(
+                                    firstLine = firstLine,
+                                    bodyText = bodyText,
+                                    defaultItemId = vaultNote.item.id,
+                                    serverVaultSalt = serverVaultSalt,
+                                    serverVaultCheck = serverVaultCheck,
+                                    failNextPush = failNextPush,
+                                    pushCalls = pushCalls,
+                                    vaultSetupCalls = vaultSetupCalls,
+                                    serverLock = serverLock,
+                                    serverSeq = serverSeq,
+                                    itemRevisions = itemRevisions,
+                                    storedRevisions = storedRevisions,
+                                )
+                                writeMockHttpResponse(sock, statusCode, responseJson)
+                            }
+                        }
+                    }.apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    authStore.configureManualPat("http://127.0.0.1:${server.localPort}", "pat_test")
+                    val rotatedResult = CompletableDeferred<FfiVaultRotationResult>()
+                    val rotationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    val rotationJob = rotationScope.launch {
+                        rotatedResult.complete(
+                            authStore.recoverVaultWithRemoteSync(
+                                recoveryInput = setup.recoveryKeyMnemonic,
+                                newPassphrase = "RotatedPass!456",
+                            )
+                        )
+                    }
+
+                    assertTrue(setupStartedLatch.await(5, TimeUnit.SECONDS))
+                    assertTrue(state.uiState.value.isVaultRotating)
+
+                    authStore.lockApp()
+                    assertTrue(state.uiState.value.isAppLocked)
+                    assertNull(authStore.uiState.value.pendingRecoverySetup)
+                    assertNull(authStore.uiState.value.lastVaultRotationResult)
+
+                    allowSetupFinishLatch.countDown()
+                    val result = withContext(Dispatchers.Default) {
+                        withTimeout(10_000L) {
+                            rotationJob.join()
+                            state.uiState.first { !it.isVaultRotating }
+                            authStore.uiState.first { !it.isBusy }
+                            rotatedResult.await()
+                        }
+                    }
+                    rotationScope.cancel()
+
+                    assertTrue(state.uiState.value.isAppLocked)
+                    assertNull(authStore.uiState.value.pendingRecoverySetup)
+                    assertNull(authStore.uiState.value.lastVaultRotationResult)
+
+                    authStore.lockApp()
+                    assertTrue(state.uiState.value.isAppLocked)
+                    assertNull(authStore.uiState.value.pendingRecoverySetup)
+                    assertNull(authStore.uiState.value.lastVaultRotationResult)
+
+                    assertTrue(authStore.unlockAppWithPin("246810"))
+                    assertFalse(state.uiState.value.isAppLocked)
+
+                    val restoredSetup = authStore.uiState.value.pendingRecoverySetup
+                    assertNotNull(restoredSetup)
+                    assertEquals(result.recoveryKeyMnemonic, restoredSetup?.recoveryKeyMnemonic)
+                    assertEquals(result.recoveryKeyBase32, restoredSetup?.recoveryKeyBase32)
+                    assertEquals(
+                        result.recoveryKeyBase32,
+                        authStore.uiState.value.lastVaultRotationResult?.recoveryKeyBase32,
+                    )
+
+                    authStore.acknowledgeRecoveryKeySaved()
+                    assertNull(authStore.uiState.value.pendingRecoverySetup)
+                    assertNull(authStore.uiState.value.lastVaultRotationResult)
+
+                    authStore.lockApp()
+                    assertTrue(authStore.unlockAppWithPin("246810"))
+                    assertNull(authStore.uiState.value.pendingRecoverySetup)
+
+                    assertTrue(authStore.lockVault())
+                    assertTrue(authStore.unlockVaultWithRecoveryKey(restoredSetup!!.recoveryKeyBase32))
+
+                    server.close()
+                    serverThread.join(5_000L)
+                }
             }
         }
     }
