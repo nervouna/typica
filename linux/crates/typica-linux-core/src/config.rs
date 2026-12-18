@@ -2,12 +2,44 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
+use typica_keymap::{KeymapMode, KeymapOverrides};
 pub use typica_model::ConfigEntry;
 use typica_storage::Storage;
 pub use typica_sync::{AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, SyncError, SyncHttpClient};
 
 use crate::error::LinuxCoreError;
 use crate::search_graph_ai::sanitize_error;
+
+pub const KEYMAP_MODE_CONFIG_KEY: &str = "keymap.mode";
+pub const KEYMAP_OVERRIDES_CONFIG_KEY: &str = "keymap.overrides";
+pub const LEGACY_KEYMAP_MODE_CONFIG_KEY: &str = "editor.keymap_mode";
+
+pub fn parse_keymap_mode_value(value: &Value) -> Result<KeymapMode, LinuxCoreError> {
+    let raw = value.as_str().ok_or_else(|| {
+        LinuxCoreError::InvalidInput(
+            "keymap.mode must be a JSON string (\"default\", \"vim\", or \"emacs\")".to_string(),
+        )
+    })?;
+    match raw.trim() {
+        "default" => Ok(KeymapMode::Default),
+        "vim" => Ok(KeymapMode::Vim),
+        "emacs" => Ok(KeymapMode::Emacs),
+        other => Err(LinuxCoreError::InvalidInput(format!(
+            "unsupported keymap.mode '{other}' (expected \"default\", \"vim\", or \"emacs\")"
+        ))),
+    }
+}
+
+pub fn validate_keymap_config_value(key: &str, value_json: &str) -> Result<(), LinuxCoreError> {
+    if key == KEYMAP_MODE_CONFIG_KEY {
+        let parsed = WorkspaceConfigState::parse_json_value(value_json)?;
+        let _ = parse_keymap_mode_value(&parsed)?;
+    } else if key == KEYMAP_OVERRIDES_CONFIG_KEY {
+        let overrides = KeymapOverrides::from_json_str(value_json)?;
+        overrides.validate()?;
+    }
+    Ok(())
+}
 
 pub fn validate_config_key(key: &str) -> Result<String, LinuxCoreError> {
     let trimmed = key.trim();

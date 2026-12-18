@@ -4,6 +4,7 @@ mod config_dialog;
 mod editor;
 mod knowledge_graph;
 mod libsecret_keyring;
+mod organize_dialog;
 mod palette;
 mod quick_capture;
 mod share_dialog;

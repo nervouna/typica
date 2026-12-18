@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use typica_keymap::{
     CommandDescriptor, CommandInvocation, CommandRegistry, KeyCode, KeyEvent, KeyResolution,
-    KeymapEngine, KeymapMode, Modifiers, VimMode,
+    KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, VimMode,
 };
 
 use crate::error::LinuxCoreError;
@@ -184,6 +184,38 @@ pub struct KeyDispatchOutcome {
     pub command_buffer: String,
 }
 
+pub type LinuxKeymapController = KeyController;
+
+pub fn parse_keymap_mode_str(raw: &str) -> Result<KeymapMode, LinuxCoreError> {
+    match raw.trim() {
+        "default" => Ok(KeymapMode::Default),
+        "vim" => Ok(KeymapMode::Vim),
+        "emacs" => Ok(KeymapMode::Emacs),
+        other => Err(LinuxCoreError::InvalidInput(format!(
+            "unsupported keymap mode '{other}'"
+        ))),
+    }
+}
+
+pub fn keymap_mode_as_str(mode: KeymapMode) -> &'static str {
+    match mode {
+        KeymapMode::Default => "default",
+        KeymapMode::Vim => "vim",
+        KeymapMode::Emacs => "emacs",
+    }
+}
+
+pub fn validate_keymap_overrides_json(json: &str) -> Result<KeymapOverrides, LinuxCoreError> {
+    let overrides = KeymapOverrides::from_json_str(json)?;
+    overrides.validate()?;
+    Ok(overrides)
+}
+
+pub fn default_keymap_overrides_pretty_json() -> String {
+    serde_json::to_string_pretty(&KeymapOverrides::default())
+        .unwrap_or_else(|_| "{\n  \"version\": 1,\n  \"imeAutoSwitch\": true,\n  \"disabled\": [],\n  \"global\": [],\n  \"presets\": {}\n}".to_string())
+}
+
 pub struct KeyController {
     engine: KeymapEngine,
     ime: ImeCoordinator,
@@ -208,8 +240,30 @@ impl KeyController {
         }
     }
 
+    pub fn overrides(&self) -> &KeymapOverrides {
+        self.engine.overrides()
+    }
+
     pub fn set_overrides_json(&mut self, json: &str) -> Result<(), LinuxCoreError> {
         self.engine.set_overrides_json(json)?;
+        Ok(())
+    }
+
+    pub fn reset_overrides(&mut self) -> Result<(), LinuxCoreError> {
+        self.engine.set_overrides(KeymapOverrides::default())?;
+        Ok(())
+    }
+
+    pub fn apply_synced_config(
+        &mut self,
+        mode: KeymapMode,
+        overrides_json: Option<&str>,
+    ) -> Result<(), LinuxCoreError> {
+        self.set_mode(mode);
+        match overrides_json.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(json) => self.set_overrides_json(json)?,
+            None => self.reset_overrides()?,
+        }
         Ok(())
     }
 

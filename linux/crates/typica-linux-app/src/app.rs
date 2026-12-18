@@ -16,15 +16,18 @@ use typica_linux_core::{
     ConfigFetchExecution, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution,
     ConfigSaveRunner, ConfigSaveTicket, CreateAuthTokenRequest, CreatePublicShareRequest,
     CreatedAuthTokenResponse, GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner,
-    GraphResolveTicket, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController,
-    KeyModifiers, LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxSyncRunner,
-    LinuxVaultRotationRunner, LinuxWorkspaceState, PublicShareRecord, RevokeAuthTokenResponse,
-    RevokePublicShareResponse, SaveDraftOutcome, SearchMode, SecretKeyring, ShareCreateTicket,
-    ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, SyncReport, SyncRunOutcome,
-    ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
-    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
+    GraphResolveTicket, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers,
+    LayoutMode, LinuxCoreError, LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch,
+    LinuxKeymapController, LinuxSyncRunner, LinuxVaultRotationRunner, LinuxWorkspaceState,
+    PublicShareRecord, RevokeAuthTokenResponse, RevokePublicShareResponse, SaveDraftOutcome,
+    SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
+    ShareRevokeTicket, SyncReport, SyncRunOutcome, ThemeStudioDraft, TokenCreateTicket,
+    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, VaultRotationExecution,
+    VaultRotationOutcome, WorkspaceSearchHit,
 };
-use typica_model::{AiIndexStatus, EncryptionMode, ItemKind, ItemRevision};
+use typica_model::{
+    AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
+};
 
 use crate::auth_dialog::{
     SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
@@ -40,6 +43,10 @@ use crate::knowledge_graph::{
     present_knowledge_graph_dialog,
 };
 use crate::libsecret_keyring::LibsecretKeyring;
+use crate::organize_dialog::{
+    OrganizeUiContext, build_parent_folder_choices, parse_comma_separated_tags,
+    present_folder_manager_dialog, present_tag_manager_dialog,
+};
 use crate::palette::{PaletteSelection, present_command_palette};
 use crate::quick_capture::present_quick_capture;
 use crate::share_dialog::{
@@ -105,9 +112,11 @@ impl Drop for ProgrammaticEditGuard {
     }
 }
 
+type InspectorItemKey = (String, u64, String);
+
 struct AppContext {
     workspace: LinuxWorkspaceState,
-    key_controller: KeyController,
+    key_controller: LinuxKeymapController,
     css: ThemeCssController,
     decorator: Rc<RefCell<MarkdownLiveDecorator>>,
     viewer_pane: Rc<MultiFormatViewerPane>,
@@ -118,6 +127,7 @@ struct AppContext {
     inner_split: adw::NavigationSplitView,
     sidebar_list: gtk4::ListBox,
     item_list: gtk4::ListBox,
+    trash_bar: gtk4::Box,
     search_entry: gtk4::SearchEntry,
     search_mode_dropdown: gtk4::DropDown,
     search_notice_label: gtk4::Label,
@@ -130,6 +140,21 @@ struct AppContext {
     security_badge: gtk4::Label,
     inspector_box: gtk4::Box,
     inspector_meta_label: gtk4::Label,
+    item_org_section_box: gtk4::Box,
+    item_folder_dropdown: gtk4::DropDown,
+    item_folder_choices: RefCell<Vec<(Option<String>, String)>>,
+    item_move_folder_btn: gtk4::Button,
+    item_tags_entry: gtk4::Entry,
+    item_tags_save_btn: gtk4::Button,
+    item_tag_add_dropdown: gtk4::DropDown,
+    item_tag_add_choices: RefCell<Vec<String>>,
+    item_tag_add_btn: gtk4::Button,
+    item_manage_tags_btn: gtk4::Button,
+    item_soft_delete_btn: gtk4::Button,
+    trash_item_actions_box: gtk4::Box,
+    trash_restore_btn: gtk4::Button,
+    trash_purge_btn: gtk4::Button,
+    last_inspector_item: RefCell<Option<InspectorItemKey>>,
     revisions_section_box: gtk4::Box,
     revisions_notice_label: gtk4::Label,
     revisions_scroller: gtk4::ScrolledWindow,
@@ -335,6 +360,8 @@ impl WorkspaceConfigUiContext for AppContext {
             ai_policy_message: cfg.ai_policy_message.clone(),
             ai_policy_error: cfg.ai_policy_error.clone(),
             ai_policy_conflict: cfg.ai_policy_conflict.clone(),
+            keymap_mode: self.workspace.keymap_mode(),
+            keymap_overrides_json: self.workspace.keymap_overrides_json().map(str::to_string),
             inspected_config: cfg.inspected_config.clone(),
             cached_configs: cfg.cached_configs.clone(),
             is_loading_config: cfg.is_loading_config,
@@ -419,6 +446,62 @@ impl WorkspaceConfigUiContext for AppContext {
 
     fn clear_config_feedback(&mut self) {
         self.workspace.clear_config_feedback();
+    }
+}
+
+impl OrganizeUiContext for AppContext {
+    fn snapshot_folders(&self) -> Vec<Folder> {
+        self.workspace.folders().to_vec()
+    }
+
+    fn snapshot_tags(&self) -> Vec<Tag> {
+        self.workspace.tags().to_vec()
+    }
+
+    fn is_app_locked(&self) -> bool {
+        self.workspace.is_app_locked()
+    }
+
+    fn create_folder_with_policy(
+        &mut self,
+        name: &str,
+        parent_id: Option<String>,
+        is_vault: bool,
+        ai_index_policy: AiIndexPolicy,
+    ) -> Result<Folder, String> {
+        self.workspace
+            .create_folder_with_policy(name, parent_id, is_vault, ai_index_policy)
+            .map_err(|e| e.to_string())
+    }
+
+    fn update_folder(&mut self, id: &str, patch: LinuxFolderPatch) -> Result<Folder, String> {
+        self.workspace
+            .update_folder(id, patch)
+            .map_err(|e| e.to_string())
+    }
+
+    fn delete_folder(&mut self, id: &str, permanent: bool) -> Result<(), String> {
+        self.workspace
+            .delete_folder(id, permanent)
+            .map_err(|e| e.to_string())
+    }
+
+    fn create_tag(&mut self, name: &str, color: Option<&str>) -> Result<Tag, String> {
+        self.workspace
+            .create_tag(name, color)
+            .map_err(|e| e.to_string())
+    }
+
+    fn delete_tag(&mut self, id: &str, permanent: bool) -> Result<(), String> {
+        self.workspace
+            .delete_tag(id, permanent)
+            .map_err(|e| e.to_string())
+    }
+
+    fn select_tag_filter(&mut self, name: &str) -> Result<(), String> {
+        self.workspace
+            .select_tag(Some(name.to_string()))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -653,6 +736,8 @@ impl SecurityUiContext for AppContext {
         self.close_knowledge_graph_dialog();
         self.close_workspace_config_dialog();
         clear_list_box(&self.item_list);
+        self.trash_bar.set_visible(false);
+        *self.last_inspector_item.borrow_mut() = None;
         {
             let _edit_guard = ProgrammaticEditGuard::new(self.sync_programmatic_edit.clone());
             self.search_entry.set_text("");
@@ -899,6 +984,9 @@ impl AppContext {
         let sections = [
             ("all", "All Items"),
             ("pinned", "Pinned"),
+            ("trash", "Trash"),
+            ("folders:manage", "Manage Folders..."),
+            ("tags:manage", "Manage Tags..."),
             ("graph", "Knowledge Graph..."),
             ("studio", "Open Theme Studio..."),
             ("config", "Workspace Config & AI..."),
@@ -1039,6 +1127,9 @@ impl AppContext {
 
     fn refresh_item_list(&self, search_query: Option<&str>) {
         clear_list_box(&self.item_list);
+        let in_trash = self.workspace.filter().trash_only;
+        self.trash_bar
+            .set_visible(in_trash && !self.workspace.is_app_locked());
         let selected_id = self.workspace.layout().draft.selected_item_id.as_deref();
         let effective_query = match search_query {
             Some(q) => q.to_string(),
@@ -1046,7 +1137,7 @@ impl AppContext {
         };
         let q = effective_query.trim();
 
-        if !q.is_empty() {
+        if !q.is_empty() && !in_trash {
             let state = self.workspace.search_state();
             let filter = self.workspace.filter();
             if state.matches_active_results(q, filter.kind, filter.folder_id.as_deref()) {
@@ -1071,20 +1162,66 @@ impl AppContext {
         for item in self.workspace.items() {
             let row = gtk4::ListBoxRow::new();
             row.set_widget_name(&item.id);
-            let title_text = if item.pinned {
+            let title_text = if in_trash {
+                if item.title.is_empty() {
+                    format!("[TRASH] Untitled [{}]", item.kind)
+                } else {
+                    format!("[TRASH] {} [{}]", item.title, item.kind)
+                }
+            } else if item.pinned {
                 format!("* {} [{}]", item.title, item.kind)
             } else if item.title.is_empty() {
                 format!("Untitled [{}]", item.kind)
             } else {
                 format!("{} [{}]", item.title, item.kind)
             };
-            let lbl = gtk4::Label::new(Some(&title_text));
-            lbl.set_halign(gtk4::Align::Start);
-            lbl.add_css_class("typica-item-row");
-            if selected_id == Some(item.id.as_str()) {
-                lbl.add_css_class("typica-item-row-selected");
+
+            if in_trash {
+                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                row_box.add_css_class("typica-item-row");
+                if selected_id == Some(item.id.as_str()) {
+                    row_box.add_css_class("typica-item-row-selected");
+                }
+                let lbl = gtk4::Label::new(Some(&title_text));
+                lbl.set_halign(gtk4::Align::Start);
+                lbl.set_hexpand(true);
+                lbl.set_wrap(true);
+                let restore_btn = gtk4::Button::with_label("Restore");
+                let purge_btn = gtk4::Button::with_label("Purge");
+                purge_btn.add_css_class("destructive-action");
+                if let Some(ref ctx_weak) = self.self_weak {
+                    let ctx_r = ctx_weak.clone();
+                    let id_r = item.id.clone();
+                    restore_btn.connect_clicked(move |_| {
+                        if let Some(ctx_rc) = ctx_r.upgrade() {
+                            AppContext::restore_item_from_trash(&ctx_rc, &id_r);
+                        }
+                    });
+                    let ctx_p = ctx_weak.clone();
+                    let id_p = item.id.clone();
+                    purge_btn.connect_clicked(move |_| {
+                        if let Some(ctx_rc) = ctx_p.upgrade() {
+                            AppContext::purge_item_permanently(&ctx_rc, &id_p);
+                        }
+                    });
+                } else {
+                    restore_btn.set_sensitive(false);
+                    purge_btn.set_sensitive(false);
+                }
+                row_box.append(&lbl);
+                row_box.append(&restore_btn);
+                row_box.append(&purge_btn);
+                row.set_child(Some(&row_box));
+            } else {
+                let lbl = gtk4::Label::new(Some(&title_text));
+                lbl.set_halign(gtk4::Align::Start);
+                lbl.add_css_class("typica-item-row");
+                if selected_id == Some(item.id.as_str()) {
+                    lbl.add_css_class("typica-item-row-selected");
+                }
+                row.set_child(Some(&lbl));
             }
-            row.set_child(Some(&lbl));
+
             self.item_list.append(&row);
             if selected_id == Some(item.id.as_str()) {
                 self.item_list.select_row(Some(&row));
@@ -1208,11 +1345,12 @@ impl AppContext {
         search_mode_dropdown.set_sensitive(!app_locked);
         title_entry.set_text(&title);
         editor_buffer.set_text(&content);
-        title_entry.set_sensitive(has_item && !locked);
-        editor_view.set_editable(has_item && !locked);
+        let in_trash = detail.as_ref().is_some_and(|d| d.item.deleted_at.is_some());
+        title_entry.set_sensitive(has_item && !locked && !in_trash);
+        editor_view.set_editable(has_item && !locked && !in_trash);
         config_btn.set_sensitive(!app_locked);
         graph_btn.set_sensitive(!app_locked);
-        share_btn.set_sensitive(has_item);
+        share_btn.set_sensitive(has_item && !in_trash);
         watch_btn.set_sensitive(!app_locked && !watch_in_flight);
         if app_locked {
             viewer_pane.load_item(None, "", None);
@@ -1242,26 +1380,42 @@ impl AppContext {
             .set_visible(self.workspace.layout().is_inspector_open);
         if self.workspace.is_app_locked() {
             self.inspector_meta_label.set_text("Workspace locked");
+            self.item_org_section_box.set_visible(false);
+            self.trash_item_actions_box.set_visible(false);
             self.ai_section_box.set_visible(false);
             self.revisions_section_box.set_visible(false);
             clear_list_box(&self.revisions_list);
+            *self.last_inspector_item.borrow_mut() = None;
             return;
         }
         let Some(item_id) = self.workspace.layout().draft.selected_item_id.as_deref() else {
             self.inspector_meta_label.set_text("No item selected");
+            self.item_org_section_box.set_visible(false);
+            self.trash_item_actions_box.set_visible(false);
             self.ai_section_box.set_visible(false);
             self.revisions_section_box.set_visible(false);
             clear_list_box(&self.revisions_list);
+            *self.last_inspector_item.borrow_mut() = None;
             return;
         };
         let detail = self.workspace.get_item_snapshot(item_id).ok().flatten();
+        let in_trash = detail.as_ref().is_some_and(|d| d.item.deleted_at.is_some());
         if let Some(ref detail) = detail {
             let tags: Vec<&str> = detail.tags.iter().map(|t| t.name.as_str()).collect();
+            let folder_name = detail
+                .item
+                .folder_id
+                .as_deref()
+                .and_then(|fid| self.workspace.folders().iter().find(|f| f.id == fid))
+                .map(|f| f.name.as_str())
+                .unwrap_or("None");
+            let status_line = if in_trash { "Status: In Trash\n" } else { "" };
             let summary = format!(
-                "ID: {}\nKind: {}\nRevision: {}\nTags: {}\nBacklinks: {}\nOutgoing: {}",
+                "{status_line}ID: {}\nKind: {}\nRevision: {}\nFolder: {}\nTags: {}\nBacklinks: {}\nOutgoing: {}",
                 detail.item.id,
                 detail.item.kind,
                 detail.item.revision,
+                folder_name,
                 if tags.is_empty() {
                     "none".to_string()
                 } else {
@@ -1271,6 +1425,78 @@ impl AppContext {
                 detail.outgoing_links.len()
             );
             self.inspector_meta_label.set_text(&summary);
+        }
+
+        if in_trash {
+            self.item_org_section_box.set_visible(false);
+            self.trash_item_actions_box.set_visible(true);
+            self.trash_restore_btn.set_sensitive(true);
+            self.trash_purge_btn.set_sensitive(true);
+        } else if let Some(ref d) = detail {
+            self.trash_item_actions_box.set_visible(false);
+            self.item_org_section_box.set_visible(true);
+            let editable = !d.decryption_locked;
+            let folders = self.workspace.folders();
+            let mut folder_choices = vec![(None, "(No Folder)".to_string())];
+            folder_choices.extend(
+                build_parent_folder_choices(folders, None)
+                    .into_iter()
+                    .skip(1),
+            );
+            let folder_labels: Vec<&str> = folder_choices.iter().map(|(_, l)| l.as_str()).collect();
+            let folder_model = gtk4::StringList::new(&folder_labels);
+            self.item_folder_dropdown.set_model(Some(&folder_model));
+            let selected_folder_idx = folder_choices
+                .iter()
+                .position(|(id, _)| *id == d.item.folder_id)
+                .unwrap_or(0);
+            self.item_folder_dropdown
+                .set_selected(selected_folder_idx as u32);
+            *self.item_folder_choices.borrow_mut() = folder_choices;
+            self.item_folder_dropdown.set_sensitive(editable);
+            self.item_move_folder_btn.set_sensitive(editable);
+
+            let tags_csv = d
+                .tags
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let key = (d.item.id.clone(), d.item.revision, tags_csv.clone());
+            if self.last_inspector_item.borrow().as_ref() != Some(&key) {
+                self.item_tags_entry.set_text(&tags_csv);
+                *self.last_inspector_item.borrow_mut() = Some(key);
+            }
+            self.item_tags_entry.set_sensitive(editable);
+            self.item_tags_save_btn.set_sensitive(editable);
+
+            let tag_names: Vec<String> = self
+                .workspace
+                .tags()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            if tag_names.is_empty() {
+                let empty_model = gtk4::StringList::new(&["(No workspace tags)"]);
+                self.item_tag_add_dropdown.set_model(Some(&empty_model));
+                self.item_tag_add_dropdown.set_selected(0);
+                self.item_tag_add_dropdown.set_sensitive(false);
+                self.item_tag_add_btn.set_sensitive(false);
+            } else {
+                let tag_refs: Vec<&str> = tag_names.iter().map(String::as_str).collect();
+                let tag_model = gtk4::StringList::new(&tag_refs);
+                self.item_tag_add_dropdown.set_model(Some(&tag_model));
+                self.item_tag_add_dropdown.set_selected(0);
+                self.item_tag_add_dropdown.set_sensitive(editable);
+                self.item_tag_add_btn.set_sensitive(editable);
+            }
+            *self.item_tag_add_choices.borrow_mut() = tag_names;
+            self.item_manage_tags_btn.set_sensitive(true);
+            self.item_soft_delete_btn.set_sensitive(true);
+        } else {
+            self.item_org_section_box.set_visible(false);
+            self.trash_item_actions_box.set_visible(false);
+            *self.last_inspector_item.borrow_mut() = None;
         }
 
         self.ai_section_box.set_visible(true);
@@ -1560,6 +1786,288 @@ impl AppContext {
         }
     }
 
+    fn reload_keymap_controller(&mut self) {
+        let mode = self.workspace.keymap_mode();
+        let overrides_json = self.workspace.keymap_overrides_json();
+        if let Err(err) = self
+            .key_controller
+            .apply_synced_config(mode, overrides_json)
+        {
+            self.key_controller.set_mode(mode);
+            let _ = self.key_controller.reset_overrides();
+            self.set_error_status(&format!("Invalid keymap overrides ignored: {err}"));
+        }
+        self.update_mode_badge();
+    }
+
+    fn open_folder_manager_dialog(ctx: &Rc<RefCell<Self>>) {
+        let parent = {
+            let guard = ctx.borrow();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            guard.window.clone()
+        };
+        let ctx_refresh = ctx.clone();
+        present_folder_manager_dialog(
+            &parent,
+            ctx.clone(),
+            Rc::new(move || {
+                {
+                    let guard = ctx_refresh.borrow();
+                    guard.refresh_sidebar();
+                    guard.refresh_inspector();
+                }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
+            }),
+        );
+    }
+
+    fn open_tag_manager_dialog(ctx: &Rc<RefCell<Self>>) {
+        let parent = {
+            let guard = ctx.borrow();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            guard.window.clone()
+        };
+        let ctx_refresh = ctx.clone();
+        present_tag_manager_dialog(
+            &parent,
+            ctx.clone(),
+            Rc::new(move || {
+                {
+                    let guard = ctx_refresh.borrow();
+                    guard.refresh_sidebar();
+                    guard.refresh_inspector();
+                }
+                Self::refresh_item_list_and_rerun_search_if_stale(&ctx_refresh);
+            }),
+        );
+    }
+
+    fn save_dirty_draft_before(&mut self, action: &str) -> bool {
+        match self.workspace.save_dirty_draft("owner") {
+            Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => true,
+            Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
+                self.set_error_status(&format!(
+                    "Save conflict on item {} (incoming rev {})",
+                    conflict.item_id, conflict.incoming_revision
+                ));
+                self.refresh_inspector();
+                false
+            }
+            Err(err) => {
+                self.set_error_status(&format!("Failed to save draft before {action}: {err}"));
+                self.refresh_inspector();
+                false
+            }
+        }
+    }
+
+    fn move_selected_item_to_folder(ctx: &Rc<RefCell<Self>>) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
+                return;
+            };
+            let idx = guard.item_folder_dropdown.selected() as usize;
+            let target_folder = guard
+                .item_folder_choices
+                .borrow()
+                .get(idx)
+                .and_then(|(id, _)| id.clone());
+            if !guard.save_dirty_draft_before("moving") {
+                return;
+            }
+            let Some(current) = guard.workspace.get_item_snapshot(&item_id).ok().flatten() else {
+                return;
+            };
+            let patch = LinuxItemPatch {
+                base_revision: current.item.revision,
+                folder_id: target_folder.clone(),
+                clear_folder: target_folder.is_none(),
+                ..Default::default()
+            };
+            match guard.workspace.patch_item(&item_id, patch, "owner") {
+                Ok(updated) => {
+                    guard.workspace.layout_mut().draft.reconcile(Some(&updated));
+                    guard.clear_status();
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
+                    true
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Move folder failed: {err}"));
+                    guard.refresh_inspector();
+                    false
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
+    fn save_selected_item_tags(ctx: &Rc<RefCell<Self>>, tag_names: Vec<String>) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
+                return;
+            };
+            if !guard.save_dirty_draft_before("tagging") {
+                return;
+            }
+            let Some(current) = guard.workspace.get_item_snapshot(&item_id).ok().flatten() else {
+                return;
+            };
+            match guard
+                .workspace
+                .set_item_tags(&item_id, current.item.revision, tag_names, "owner")
+            {
+                Ok(_) => {
+                    guard.clear_status();
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
+                    true
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Update tags failed: {err}"));
+                    guard.refresh_inspector();
+                    false
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
+    fn add_existing_tag_to_selected_item(ctx: &Rc<RefCell<Self>>) {
+        let next_tags = {
+            let guard = ctx.borrow();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let idx = guard.item_tag_add_dropdown.selected() as usize;
+            let Some(chosen) = guard.item_tag_add_choices.borrow().get(idx).cloned() else {
+                return;
+            };
+            let mut tags = parse_comma_separated_tags(&guard.item_tags_entry.text());
+            if !tags.iter().any(|t| t == &chosen) {
+                tags.push(chosen);
+            }
+            guard.item_tags_entry.set_text(&tags.join(", "));
+            tags
+        };
+        Self::save_selected_item_tags(ctx, next_tags);
+    }
+
+    fn soft_delete_selected_item(ctx: &Rc<RefCell<Self>>) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
+                return;
+            };
+            if !guard.save_dirty_draft_before("trashing") {
+                return;
+            }
+            match guard.workspace.delete_item(&item_id, false, "owner") {
+                Ok(()) => {
+                    guard.set_info_status("Moved item to Trash.");
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
+                    true
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Move to Trash failed: {err}"));
+                    guard.refresh_inspector();
+                    false
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
+    fn restore_item_from_trash(ctx: &Rc<RefCell<Self>>, item_id: &str) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            match guard.workspace.restore_item_from_trash(item_id, "owner") {
+                Ok(_) => {
+                    guard.set_info_status("Restored item from Trash.");
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
+                    true
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Restore failed: {err}"));
+                    false
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
+    fn purge_item_permanently(ctx: &Rc<RefCell<Self>>, item_id: &str) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            match guard.workspace.delete_item(item_id, true, "owner") {
+                Ok(()) => {
+                    guard.set_info_status("Permanently purged item.");
+                    guard.refresh_sidebar();
+                    guard.refresh_item_list(None);
+                    guard.refresh_inspector();
+                    true
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Purge failed: {err}"));
+                    false
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
     fn open_workspace_config_dialog(ctx: &Rc<RefCell<Self>>) {
         let parent = {
             let mut guard = ctx.borrow_mut();
@@ -1574,7 +2082,8 @@ impl AppContext {
             &parent,
             ctx.clone(),
             Rc::new(move || {
-                let guard = ctx_refresh.borrow();
+                let mut guard = ctx_refresh.borrow_mut();
+                guard.reload_keymap_controller();
                 guard.refresh_inspector();
                 guard.refresh_sidebar();
                 guard.update_security_badge();
@@ -1597,7 +2106,8 @@ impl AppContext {
             ctx.clone(),
             Rc::new(move || {
                 {
-                    let guard = ctx_refresh.borrow();
+                    let mut guard = ctx_refresh.borrow_mut();
+                    guard.reload_keymap_controller();
                     guard.refresh_sidebar();
                     guard.update_security_badge();
                     guard.sync_lock_gate_view();
@@ -1928,6 +2438,7 @@ impl AppContext {
                                 guard.set_error_status(&format!("Watch sync failed: {err}"));
                             }
                         }
+                        guard.reload_keymap_controller();
                         guard.refresh_sidebar();
                         guard.refresh_item_list(None);
                     }
@@ -1978,6 +2489,7 @@ impl AppContext {
                             Ok(_) => guard.clear_status(),
                             Err(err) => guard.set_error_status(&format!("Sync failed: {err}")),
                         }
+                        guard.reload_keymap_controller();
                         guard.refresh_sidebar();
                         guard.refresh_item_list(None);
                     }
@@ -2150,6 +2662,10 @@ impl AppContext {
                 if ctx.borrow().should_rerun_active_search() {
                     Self::trigger_search(ctx);
                 }
+                true
+            }
+            CommandId::ItemDelete => {
+                Self::soft_delete_selected_item(ctx);
                 true
             }
             CommandId::ItemShare => {
@@ -2609,8 +3125,12 @@ pub fn build_application() -> adw::Application {
         let css = ThemeCssController::new();
         css.apply(&snapshot.active_theme);
 
-        let key_controller =
-            KeyController::new(snapshot.keymap_mode, ImeCoordinator::system_default());
+        let mut key_controller =
+            LinuxKeymapController::new(snapshot.keymap_mode, ImeCoordinator::system_default());
+        let _ = key_controller.apply_synced_config(
+            snapshot.keymap_mode,
+            snapshot.keymap_overrides_json.as_deref(),
+        );
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -2629,6 +3149,10 @@ pub fn build_application() -> adw::Application {
             .build();
         let sidebar_toolbar = adw::ToolbarView::new();
         let sidebar_header = adw::HeaderBar::new();
+        let manage_folders_btn = gtk4::Button::with_label("Folders");
+        let manage_tags_btn = gtk4::Button::with_label("Tags");
+        sidebar_header.pack_start(&manage_folders_btn);
+        sidebar_header.pack_end(&manage_tags_btn);
         sidebar_toolbar.add_top_bar(&sidebar_header);
         sidebar_toolbar.set_content(Some(&sidebar_scroller));
         let sidebar_page = adw::NavigationPage::new(&sidebar_toolbar, "Workspace");
@@ -2648,6 +3172,15 @@ pub fn build_application() -> adw::Application {
         search_notice_label.set_wrap(true);
         search_notice_label.add_css_class("typica-status-banner");
         search_notice_label.set_visible(false);
+        let trash_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let trash_bar_label = gtk4::Label::new(Some("Trash (Deleted Items)"));
+        trash_bar_label.set_halign(gtk4::Align::Start);
+        trash_bar_label.set_hexpand(true);
+        trash_bar_label.add_css_class("heading");
+        let trash_back_btn = gtk4::Button::with_label("All Items");
+        trash_bar.append(&trash_bar_label);
+        trash_bar.append(&trash_back_btn);
+        trash_bar.set_visible(false);
         let item_list = gtk4::ListBox::new();
         item_list.add_css_class("typica-item-list");
         let item_scroller = gtk4::ScrolledWindow::builder()
@@ -2663,6 +3196,7 @@ pub fn build_application() -> adw::Application {
         item_list_box.append(&search_entry);
         item_list_box.append(&search_mode_row);
         item_list_box.append(&search_notice_label);
+        item_list_box.append(&trash_bar);
         item_list_box.append(&item_scroller);
 
         let new_note_btn = gtk4::Button::with_label("New");
@@ -2753,6 +3287,58 @@ pub fn build_application() -> adw::Application {
         inspector_meta_label.set_halign(gtk4::Align::Start);
         inspector_meta_label.set_valign(gtk4::Align::Start);
         inspector_meta_label.set_wrap(true);
+        let item_org_title_label = gtk4::Label::new(Some("Organization"));
+        item_org_title_label.set_halign(gtk4::Align::Start);
+        item_org_title_label.add_css_class("heading");
+        let item_folder_dropdown = gtk4::DropDown::from_strings(&["(No Folder)"]);
+        item_folder_dropdown.set_hexpand(true);
+        let item_move_folder_btn = gtk4::Button::with_label("Move");
+        let item_folder_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        item_folder_row.append(&item_folder_dropdown);
+        item_folder_row.append(&item_move_folder_btn);
+        let item_tags_entry = gtk4::Entry::new();
+        item_tags_entry.set_placeholder_text(Some("Comma-separated tags (e.g. linux, gtk4)"));
+        item_tags_entry.set_hexpand(true);
+        let item_tags_save_btn = gtk4::Button::with_label("Save Tags");
+        let item_tags_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        item_tags_row.append(&item_tags_entry);
+        item_tags_row.append(&item_tags_save_btn);
+        let item_tag_add_dropdown = gtk4::DropDown::from_strings(&["(No workspace tags)"]);
+        item_tag_add_dropdown.set_hexpand(true);
+        let item_tag_add_btn = gtk4::Button::with_label("Add Tag");
+        let item_tag_add_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        item_tag_add_row.append(&item_tag_add_dropdown);
+        item_tag_add_row.append(&item_tag_add_btn);
+        let item_manage_tags_btn = gtk4::Button::with_label("Manage Tags...");
+        let item_soft_delete_btn = gtk4::Button::with_label("Move to Trash");
+        item_soft_delete_btn.add_css_class("destructive-action");
+        let item_org_footer_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        item_org_footer_row.append(&item_manage_tags_btn);
+        item_org_footer_row.append(&item_soft_delete_btn);
+        let item_org_section_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        item_org_section_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        item_org_section_box.append(&item_org_title_label);
+        item_org_section_box.append(&item_folder_row);
+        item_org_section_box.append(&item_tags_row);
+        item_org_section_box.append(&item_tag_add_row);
+        item_org_section_box.append(&item_org_footer_row);
+        item_org_section_box.set_visible(false);
+
+        let trash_actions_title = gtk4::Label::new(Some("Trash Item"));
+        trash_actions_title.set_halign(gtk4::Align::Start);
+        trash_actions_title.add_css_class("heading");
+        let trash_restore_btn = gtk4::Button::with_label("Restore from Trash");
+        trash_restore_btn.add_css_class("suggested-action");
+        let trash_purge_btn = gtk4::Button::with_label("Purge Forever");
+        trash_purge_btn.add_css_class("destructive-action");
+        let trash_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        trash_btn_row.append(&trash_restore_btn);
+        trash_btn_row.append(&trash_purge_btn);
+        let trash_item_actions_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        trash_item_actions_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        trash_item_actions_box.append(&trash_actions_title);
+        trash_item_actions_box.append(&trash_btn_row);
+        trash_item_actions_box.set_visible(false);
         let ai_title_label = gtk4::Label::new(Some("AI Index"));
         ai_title_label.set_halign(gtk4::Align::Start);
         ai_title_label.add_css_class("heading");
@@ -2818,6 +3404,8 @@ pub fn build_application() -> adw::Application {
         inspector_box.set_margin_end(12);
         inspector_box.set_visible(false);
         inspector_box.append(&inspector_meta_label);
+        inspector_box.append(&item_org_section_box);
+        inspector_box.append(&trash_item_actions_box);
         inspector_box.append(&ai_section_box);
         inspector_box.append(&revisions_section_box);
 
@@ -2878,6 +3466,7 @@ pub fn build_application() -> adw::Application {
             inner_split,
             sidebar_list: sidebar_list.clone(),
             item_list: item_list.clone(),
+            trash_bar: trash_bar.clone(),
             search_entry: search_entry.clone(),
             search_mode_dropdown: search_mode_dropdown.clone(),
             search_notice_label,
@@ -2890,6 +3479,21 @@ pub fn build_application() -> adw::Application {
             security_badge,
             inspector_box,
             inspector_meta_label,
+            item_org_section_box,
+            item_folder_dropdown: item_folder_dropdown.clone(),
+            item_folder_choices: RefCell::new(Vec::new()),
+            item_move_folder_btn: item_move_folder_btn.clone(),
+            item_tags_entry: item_tags_entry.clone(),
+            item_tags_save_btn: item_tags_save_btn.clone(),
+            item_tag_add_dropdown: item_tag_add_dropdown.clone(),
+            item_tag_add_choices: RefCell::new(Vec::new()),
+            item_tag_add_btn: item_tag_add_btn.clone(),
+            item_manage_tags_btn: item_manage_tags_btn.clone(),
+            item_soft_delete_btn: item_soft_delete_btn.clone(),
+            trash_item_actions_box,
+            trash_restore_btn: trash_restore_btn.clone(),
+            trash_purge_btn: trash_purge_btn.clone(),
+            last_inspector_item: RefCell::new(None),
             revisions_section_box,
             revisions_notice_label,
             revisions_scroller,
@@ -3118,6 +3722,7 @@ pub fn build_application() -> adw::Application {
                     match guard.workspace.unlock_app_with_pin(&pin) {
                         Ok(true) => {
                             pin_ref.set_text("");
+                            guard.reload_keymap_controller();
                             guard.refresh_sidebar();
                             guard.refresh_item_list(None);
                             guard.update_security_badge();
@@ -3156,6 +3761,14 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             sidebar_list.connect_row_activated(move |_list, row| {
                 let name = row.widget_name().to_string();
+                if name == "folders:manage" {
+                    AppContext::open_folder_manager_dialog(&ctx_ref);
+                    return;
+                }
+                if name == "tags:manage" {
+                    AppContext::open_tag_manager_dialog(&ctx_ref);
+                    return;
+                }
                 if name == "graph" {
                     AppContext::open_knowledge_graph(&ctx_ref);
                     return;
@@ -3177,10 +3790,14 @@ pub fn build_application() -> adw::Application {
                     let mut guard = ctx_ref.borrow_mut();
                     let prev_kind = guard.workspace.filter().kind;
                     let prev_folder_id = guard.workspace.filter().normalized_folder_id();
+                    let prev_trash = guard.workspace.filter().trash_only;
+                    let prev_tag = guard.workspace.filter().tag_name.clone();
                     if name == "all" {
                         let _ = guard.workspace.select_folder(None);
                     } else if name == "pinned" {
                         let _ = guard.workspace.set_pinned_only(true);
+                    } else if name == "trash" {
+                        let _ = guard.workspace.select_trash();
                     } else if let Some(folder_id) = name.strip_prefix("folder:") {
                         let _ = guard.workspace.select_folder(Some(folder_id.to_string()));
                     } else if let Some(tag_name) = name.strip_prefix("tag:") {
@@ -3196,13 +3813,14 @@ pub fn build_application() -> adw::Application {
                             _ => KeymapMode::Default,
                         };
                         if guard.workspace.set_keymap_mode(mode).is_ok() {
-                            guard.key_controller.set_mode(mode);
-                            guard.update_mode_badge();
+                            guard.reload_keymap_controller();
                         }
                     }
                     let new_folder_id = guard.workspace.filter().normalized_folder_id();
                     let changed = guard.workspace.filter().kind != prev_kind
-                        || new_folder_id != prev_folder_id;
+                        || new_folder_id != prev_folder_id
+                        || guard.workspace.filter().trash_only != prev_trash
+                        || guard.workspace.filter().tag_name != prev_tag;
                     guard.refresh_item_list(None);
                     changed
                 };
@@ -3572,6 +4190,93 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             inspector_btn.connect_clicked(move |_| {
                 AppContext::dispatch_command(&ctx_ref, CommandId::NavToggleInspector);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            manage_folders_btn.connect_clicked(move |_| {
+                AppContext::open_folder_manager_dialog(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            manage_tags_btn.connect_clicked(move |_| {
+                AppContext::open_tag_manager_dialog(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            trash_back_btn.connect_clicked(move |_| {
+                {
+                    let mut guard = ctx_ref.borrow_mut();
+                    let _ = guard.workspace.select_folder(None);
+                    guard.refresh_item_list(None);
+                }
+                if ctx_ref.borrow().should_rerun_active_search() {
+                    AppContext::trigger_search(&ctx_ref);
+                }
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            item_move_folder_btn.connect_clicked(move |_| {
+                AppContext::move_selected_item_to_folder(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            let entry_ref = item_tags_entry.clone();
+            item_tags_save_btn.connect_clicked(move |_| {
+                let tags = parse_comma_separated_tags(&entry_ref.text());
+                AppContext::save_selected_item_tags(&ctx_ref, tags);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            item_tag_add_btn.connect_clicked(move |_| {
+                AppContext::add_existing_tag_to_selected_item(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            item_manage_tags_btn.connect_clicked(move |_| {
+                AppContext::open_tag_manager_dialog(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            item_soft_delete_btn.connect_clicked(move |_| {
+                AppContext::soft_delete_selected_item(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            trash_restore_btn.connect_clicked(move |_| {
+                let item_id = ctx_ref
+                    .borrow()
+                    .workspace
+                    .layout()
+                    .draft
+                    .selected_item_id
+                    .clone();
+                if let Some(id) = item_id {
+                    AppContext::restore_item_from_trash(&ctx_ref, &id);
+                }
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            trash_purge_btn.connect_clicked(move |_| {
+                let item_id = ctx_ref
+                    .borrow()
+                    .workspace
+                    .layout()
+                    .draft
+                    .selected_item_id
+                    .clone();
+                if let Some(id) = item_id {
+                    AppContext::purge_item_permanently(&ctx_ref, &id);
+                }
             });
         }
         let medium_bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
