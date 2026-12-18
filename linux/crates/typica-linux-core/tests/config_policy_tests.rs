@@ -2808,3 +2808,206 @@ fn same_batch_sync_delete_and_recreate_resets_incarnation_and_keeps_rev_one() {
     assert_eq!(post_watch_update.entry.revision, 2);
     assert_eq!(post_watch_update.entry.value, json!("gruvbox"));
 }
+
+#[test]
+fn watch_runner_overlap_with_set_active_theme_preserves_recreated_config() {
+    let (_temp, mut ws) = open_test_workspace();
+    let store = Arc::new(Mutex::new(std::collections::BTreeMap::from([
+        (
+            AI_GLOBAL_ENABLED_KEY.to_string(),
+            ConfigEntry {
+                key: AI_GLOBAL_ENABLED_KEY.to_string(),
+                value: json!(false),
+                revision: 5,
+                updated_at: 1_700_000_000_500,
+            },
+        ),
+        (
+            "keymap.mode".to_string(),
+            ConfigEntry {
+                key: "keymap.mode".to_string(),
+                value: json!("vim"),
+                revision: 5,
+                updated_at: 1_700_000_000_500,
+            },
+        ),
+    ])));
+    let pending_deltas = Arc::new(Mutex::new(VecDeque::<MockHttpResponse>::new()));
+    let delta_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let delta_started_ref = delta_started.clone();
+    let store_ref = store.clone();
+    let deltas_ref = pending_deltas.clone();
+
+    let server = MockServer::start(move |req| {
+        let store_inner = store_ref.clone();
+        let deltas_inner = deltas_ref.clone();
+        let delta_started_inner = delta_started_ref.clone();
+        async move {
+            if req.method == "GET" && req.path == "/v1/sync/delta" {
+                delta_started_inner.store(true, std::sync::atomic::Ordering::Release);
+                return deltas_inner
+                    .lock()
+                    .expect("deltas lock")
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        MockHttpResponse::json(
+                            200,
+                            json!({
+                                "since_seq": 0,
+                                "latest_seq": 0,
+                                "has_more": false,
+                                "entries": [],
+                                "entities": {
+                                    "items": [],
+                                    "folders": [],
+                                    "tags": [],
+                                    "config": []
+                                }
+                            })
+                            .to_string(),
+                        )
+                    });
+            }
+            if req.method == "POST" && req.path == "/v1/sync/push" {
+                return MockHttpResponse::json(200, json!({ "results": [] }).to_string());
+            }
+            if let Some(key) = req.path.strip_prefix("/v1/config/")
+                && req.method == "GET"
+            {
+                let guard = store_inner.lock().expect("store lock");
+                if let Some(entry) = guard.get(key) {
+                    return MockHttpResponse::json(200, serde_json::to_string(entry).unwrap());
+                }
+                return MockHttpResponse::json(404, json!({ "error": "not found" }).to_string());
+            }
+            MockHttpResponse::json(404, json!({ "error": "not found" }).to_string())
+        }
+    });
+
+    ws.configure_sync(&server.base_url, Some("tok-watch-overlap".to_string()))
+        .expect("configure sync");
+
+    let initial_policy = ws.get_ai_global_enabled().expect("load policy rev 5");
+    assert!(!initial_policy.policy.enabled);
+    assert_eq!(initial_policy.policy.revision, Some(5));
+
+    let initial_keymap = ws
+        .get_remote_config("keymap.mode")
+        .expect("load keymap mode rev 5");
+    assert_eq!(
+        initial_keymap.entry.map(|e| (e.revision, e.value)),
+        Some((5, json!("vim")))
+    );
+
+    pending_deltas
+        .lock()
+        .expect("deltas lock")
+        .push_back(MockHttpResponse::json(
+            200,
+            json!({
+                "since_seq": 0,
+                "latest_seq": 4,
+                "has_more": false,
+                "entries": [
+                    {
+                        "seq": 1,
+                        "entity_type": "config",
+                        "entity_id": AI_GLOBAL_ENABLED_KEY,
+                        "op": "delete",
+                        "created_at": 1_700_000_001_000_i64,
+                        "payload": null
+                    },
+                    {
+                        "seq": 2,
+                        "entity_type": "config",
+                        "entity_id": "keymap.mode",
+                        "op": "delete",
+                        "created_at": 1_700_000_001_001_i64,
+                        "payload": null
+                    },
+                    {
+                        "seq": 3,
+                        "entity_type": "config",
+                        "entity_id": AI_GLOBAL_ENABLED_KEY,
+                        "op": "upsert",
+                        "created_at": 1_700_000_001_100_i64,
+                        "payload": null
+                    },
+                    {
+                        "seq": 4,
+                        "entity_type": "config",
+                        "entity_id": "keymap.mode",
+                        "op": "upsert",
+                        "created_at": 1_700_000_001_101_i64,
+                        "payload": null
+                    }
+                ],
+                "entities": {
+                    "items": [],
+                    "folders": [],
+                    "tags": [],
+                    "config": [
+                        {
+                            "key": AI_GLOBAL_ENABLED_KEY,
+                            "value": true,
+                            "revision": 1,
+                            "updated_at": 1_700_000_001_100_i64
+                        },
+                        {
+                            "key": "keymap.mode",
+                            "value": "emacs",
+                            "revision": 1,
+                            "updated_at": 1_700_000_001_101_i64
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ));
+
+    server.queue_ws_event(json!({
+        "seq": 4,
+        "entity_type": "config",
+        "entity_id": "keymap.mode",
+        "op": "upsert"
+    }));
+
+    let watch_runner = ws.begin_watch_sync().expect("begin watch runner");
+    let handle = ws.tokio_handle();
+    let watch_thread =
+        std::thread::spawn(move || handle.block_on(watch_runner.run(Some(1), Some(5), true)));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !delta_started.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watch runner did not pull delta"
+        );
+        std::thread::yield_now();
+    }
+
+    for _ in 0..25 {
+        ws.set_active_theme("dark")
+            .expect("overlapping set_active_theme reload");
+    }
+
+    let watch_outcome = watch_thread.join().expect("join watch thread");
+    ws.finish_watch_sync(watch_outcome)
+        .expect("finish watch sync");
+
+    ws.set_active_theme("dark")
+        .expect("post-watch reload via set_active_theme");
+
+    assert_eq!(
+        ws.get_cached_config("keymap.mode")
+            .expect("cached keymap mode after overlapping reload")
+            .map(|e| (e.revision, e.value)),
+        Some((1, json!("emacs")))
+    );
+    assert!(ws.config_state().ai_global_policy.enabled);
+    assert_eq!(ws.config_state().ai_global_policy.revision, Some(1));
+    assert_eq!(
+        ws.get_cached_ai_global_enabled().expect("cached ai policy"),
+        ws.config_state().ai_global_policy
+    );
+}

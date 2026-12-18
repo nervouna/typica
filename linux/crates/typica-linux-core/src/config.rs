@@ -467,7 +467,7 @@ impl WorkspaceConfigState {
         storage: &Storage,
         sync_configured: bool,
     ) -> Result<(), LinuxCoreError> {
-        let mut listed = storage.list_configs(None)?;
+        let (mut listed, storage_delete_epochs) = storage.list_configs_with_delete_epochs(None)?;
         if sync_configured {
             let mut previous_entries: BTreeMap<String, ConfigEntry> = BTreeMap::new();
             for entry in &self.cached_configs {
@@ -481,7 +481,6 @@ impl WorkspaceConfigState {
                     previous_entries.insert(inspected.key.clone(), inspected.clone());
                 }
             }
-            let storage_delete_epochs = storage.get_config_delete_epochs()?;
             let present_keys: BTreeSet<String> = listed.iter().map(|e| e.key.clone()).collect();
             let mut keys_to_reset: BTreeSet<String> = storage_delete_epochs
                 .iter()
@@ -527,8 +526,11 @@ impl WorkspaceConfigState {
         }
         self.cached_configs = listed;
         if !self.is_updating_ai_policy && !self.is_saving_ai_policy_config() {
-            let entry = storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
-            let policy = AiGlobalPolicy::from_config_entry(entry.as_ref());
+            let entry = self
+                .cached_configs
+                .iter()
+                .find(|e| e.key == AI_GLOBAL_ENABLED_KEY);
+            let policy = AiGlobalPolicy::from_config_entry(entry);
             let has_pending = storage.has_pending_config_outbox(AI_GLOBAL_ENABLED_KEY)?;
             self.ai_global_policy = policy;
             self.ai_policy_is_cached_fallback =

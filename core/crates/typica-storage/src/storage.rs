@@ -1600,23 +1600,19 @@ impl Storage {
 
     pub fn list_configs(&self, prefix: Option<&str>) -> Result<Vec<ConfigEntry>, StorageError> {
         let conn = self.lock_conn()?;
-        let mut values: Vec<SqlValue> = Vec::new();
-        let where_clause = if let Some(p) = prefix {
-            values.push(SqlValue::Text(format!("{p}%")));
-            "WHERE key LIKE ?1".to_owned()
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT key, value_json, revision, updated_at FROM config_entries {where_clause} ORDER BY key ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), row_to_config_entry)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        list_configs_conn(&conn, prefix)
+    }
+
+    pub fn list_configs_with_delete_epochs(
+        &self,
+        prefix: Option<&str>,
+    ) -> Result<(Vec<ConfigEntry>, BTreeMap<String, u64>), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let entries = list_configs_conn(&tx, prefix)?;
+        let delete_epochs = get_config_delete_epochs_conn(&tx)?;
+        tx.commit()?;
+        Ok((entries, delete_epochs))
     }
 
     pub fn delete_config(&self, key: &str) -> Result<bool, StorageError> {
@@ -3466,6 +3462,29 @@ fn upsert_config_from_sync_tx(conn: &Connection, entry: &ConfigEntry) -> Result<
         ],
     )?;
     Ok(())
+}
+
+fn list_configs_conn(
+    conn: &Connection,
+    prefix: Option<&str>,
+) -> Result<Vec<ConfigEntry>, StorageError> {
+    let mut values: Vec<SqlValue> = Vec::new();
+    let where_clause = if let Some(p) = prefix {
+        values.push(SqlValue::Text(format!("{p}%")));
+        "WHERE key LIKE ?1".to_owned()
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT key, value_json, revision, updated_at FROM config_entries {where_clause} ORDER BY key ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values), row_to_config_entry)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn get_config_delete_epochs_conn(conn: &Connection) -> Result<BTreeMap<String, u64>, StorageError> {
