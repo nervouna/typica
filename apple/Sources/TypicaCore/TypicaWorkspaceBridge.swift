@@ -141,6 +141,13 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         return folders.map(WorkspaceFolder.init(ffi:))
     }
 
+    public func updateFolder(id: String, patch: WorkspaceFolderPatch) throws -> WorkspaceFolder {
+        let folder = try Self.mapFfiCall {
+            try workspace.updateFolder(id: id, patch: patch.ffiValue)
+        }
+        return WorkspaceFolder(ffi: folder)
+    }
+
     public func deleteFolder(id: String, permanent: Bool = false) throws {
         try Self.mapFfiCall {
             try workspace.deleteFolder(id: id, permanent: permanent)
@@ -162,6 +169,12 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
             try workspace.listTags(query: query, includeDeleted: includeDeleted)
         }
         return tags.map(WorkspaceTag.init(ffi:))
+    }
+
+    public func deleteTag(id: String, permanent: Bool = false) throws {
+        try Self.mapFfiCall {
+            try workspace.deleteTag(id: id, permanent: permanent)
+        }
     }
 
     public func createItem(
@@ -852,7 +865,41 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     public static let customThemeIndexConfigKey = "theme.custom.index"
     public static let activeThemeConfigKey = "theme.active"
     public static let keymapModeConfigKey = "editor.keymap_mode"
+    public static let keymapModeRemoteConfigKey = "keymap.mode"
+    public static let keymapOverridesConfigKey = "keymap.overrides"
     public static let aiGlobalEnabledConfigKey = "ai.global_enabled"
+
+    public static func validateKeymapOverridesJSON(_ json: String) throws {
+        try mapFfiCall {
+            try TypicaFFI.validateKeymapOverridesJson(json: json)
+        }
+    }
+
+    public func resolveConfiguredKeymapMode(fallback: KeymapMode) -> KeymapMode {
+        for key in [Self.keymapModeRemoteConfigKey, Self.keymapModeConfigKey] {
+            if let entry = try? getCachedConfig(key: key),
+               let data = entry.valueJson.data(using: .utf8),
+               let raw = try? JSONDecoder().decode(String.self, from: data),
+               let mode = KeymapMode(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                return mode
+            }
+        }
+        return fallback
+    }
+
+    public func resolveConfiguredKeymapOverridesJSON() -> String? {
+        guard let entry = try? getCachedConfig(key: Self.keymapOverridesConfigKey) else {
+            return nil
+        }
+        let trimmed = entry.valueJson.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "null" else {
+            return nil
+        }
+        guard (try? Self.validateKeymapOverridesJSON(trimmed)) != nil else {
+            return nil
+        }
+        return trimmed
+    }
 
     public static func customThemeConfigKey(id: String) -> String {
         "theme.custom.\(id)"

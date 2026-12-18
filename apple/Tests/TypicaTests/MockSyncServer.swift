@@ -206,6 +206,29 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         }
     }
 
+    func broadcastWsConfigUpsert(seq: UInt64, key: String) {
+        let payload: [String: Any] = [
+            "seq": seq,
+            "entity_type": "config",
+            "entity_id": key,
+            "op": "upsert",
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        let targets: [NWConnection] = lock.withLock {
+            if state.wsConnections.isEmpty {
+                state.pendingWsMessages.append(text)
+                return []
+            }
+            return state.wsConnections
+        }
+        for conn in targets {
+            sendWebSocketTextFrame(text, on: conn)
+        }
+    }
+
     func requestCount(method: String, path: String) -> Int {
         lock.withLock {
             state.requests.filter { $0.method == method && $0.path == path }.count
