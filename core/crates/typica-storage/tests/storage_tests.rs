@@ -13,9 +13,9 @@ use typica_model::{
 };
 use typica_storage::{
     BlobCache, CURRENT_SCHEMA_VERSION, DateFilterField, GraphSnapshot, ItemFilter,
-    LocalSearchQuery, OutboxStatus, Storage, StorageError, VaultSearchIndex, augment_text_for_fts,
-    augment_text_with_cjk_bigrams, build_fts_match_query, exponential_backoff_ms,
-    extract_cjk_bigrams, extract_cjk_fts_tokens,
+    LocalSearchQuery, OutboxStatus, Storage, StorageError, VaultSearchIndex,
+    VaultTransitionOptions, augment_text_for_fts, augment_text_with_cjk_bigrams,
+    build_fts_match_query, exponential_backoff_ms, extract_cjk_bigrams, extract_cjk_fts_tokens,
 };
 
 #[test]
@@ -3004,4 +3004,353 @@ fn list_configs_with_delete_epochs_reads_atomic_snapshot() {
         .unwrap();
     assert_eq!(final_theme.revision, 1);
     assert_eq!(final_theme.value, json!(200));
+}
+
+#[test]
+fn vault_transition_rejects_in_flight_scrubs_failed_acked_and_handles_oversized_and_direct_patch()
+{
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("vault-scrub.db");
+    let storage = Storage::open(&db_path).unwrap();
+    let bundle = setup_vault_credentials("storage-vault-pass", KdfParams::interactive()).unwrap();
+    let vault = storage
+        .create_folder(
+            FolderCreate {
+                id: Some("vf-1".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: None,
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let created = storage
+        .create_item(
+            ItemCreate {
+                id: Some("in-flight-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("InFlightTitleSecret".to_owned()),
+                content_inline: Some("InFlightBodySecret".to_owned()),
+                blob_sha256: None,
+                metadata: Some(json!({ "note": "meta-secret" })),
+                extracted_text: Some("OcrSecretText".to_owned()),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    let inflight = storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-inflight-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(created.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": created.item.id,
+                    "title": "InFlightTitleSecret",
+                    "content_inline": "InFlightBodySecret",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            110,
+        )
+        .unwrap();
+    storage.mark_outbox_in_flight(&[inflight.id], 115).unwrap();
+
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &created.item.id,
+        "InFlightTitleSecret",
+        Some("InFlightBodySecret"),
+    )
+    .unwrap();
+    let err = storage.patch_item_for_vault_transition(
+        &created.item.id,
+        ItemPatch {
+            base_revision: 1,
+            folder_id: Some(Some(vault.id.clone())),
+            kind: None,
+            mime_type: None,
+            title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+            content_inline: Some(enc.content_inline.clone()),
+            blob_sha256: None,
+            metadata: None,
+            extracted_text: Some(None),
+            encryption_mode: Some(EncryptionMode::E2eeV1),
+            encryption_meta: Some(Some(serde_json::to_value(&enc.encryption_meta).unwrap())),
+            ai_index_status: Some(AiIndexStatus::Disabled),
+            pinned: None,
+            tags: None,
+            tag_ids: None,
+        },
+        "owner",
+        120,
+        VaultTransitionOptions {
+            vmk: &bundle.vmk,
+            key_id: "vk_1",
+            client_mutation_id: "m-vault-move-1",
+            fallback_base_revision: None,
+        },
+    );
+    assert!(matches!(err, Err(StorageError::Conflict(_))));
+    assert_eq!(
+        storage.get_item(&created.item.id).unwrap().unwrap().encryption_mode,
+        EncryptionMode::None
+    );
+
+    storage
+        .mark_outbox_failed("m-inflight-1", "boom", 125)
+        .unwrap();
+    let acked = storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-acked-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(created.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": created.item.id,
+                    "title": "AckedSecret",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            130,
+        )
+        .unwrap();
+    storage
+        .mark_outbox_acked(&acked.client_mutation_id, 131)
+        .unwrap();
+
+    let moved = storage
+        .patch_item_for_vault_transition(
+            &created.item.id,
+            ItemPatch {
+                base_revision: 1,
+                folder_id: Some(Some(vault.id.clone())),
+                kind: None,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some(enc.content_inline),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: Some(None),
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(serde_json::to_value(&enc.encryption_meta).unwrap())),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            140,
+            VaultTransitionOptions {
+                vmk: &bundle.vmk,
+                key_id: "vk_1",
+                client_mutation_id: "m-vault-move-2",
+                fallback_base_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(moved.item.revision, 2);
+    assert_eq!(moved.item.extracted_text, None);
+    assert!(storage.get_outbox_entry("m-inflight-1").unwrap().is_none());
+    assert!(storage.get_outbox_entry("m-acked-1").unwrap().is_none());
+    assert!(storage.get_outbox_entry("m-vault-move-2").unwrap().is_some());
+    let rev1 = storage
+        .get_item_revision(&created.item.id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rev1.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(rev1.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert_eq!(rev1.metadata, json!({}));
+    storage.verify_vault_rekeyable(&bundle.vmk).unwrap();
+
+    let large_body = "x".repeat(220 * 1024);
+    let large = storage
+        .create_item(
+            ItemCreate {
+                id: Some("large-rev-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Plaintext,
+                mime_type: None,
+                title: Some("LargeSecretTitle".to_owned()),
+                content_inline: Some(large_body),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            200,
+        )
+        .unwrap();
+    let large_enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &large.item.id,
+        "LargeSecretTitle",
+        Some("compact-v2"),
+    )
+    .unwrap();
+    storage
+        .patch_item_for_vault_transition(
+            &large.item.id,
+            ItemPatch {
+                base_revision: 1,
+                folder_id: Some(Some(vault.id.clone())),
+                kind: None,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some(large_enc.content_inline),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: Some(None),
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(serde_json::to_value(&large_enc.encryption_meta).unwrap())),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            210,
+            VaultTransitionOptions {
+                vmk: &bundle.vmk,
+                key_id: "vk_1",
+                client_mutation_id: "m-large-move",
+                fallback_base_revision: None,
+            },
+        )
+        .unwrap();
+    let large_rev1 = storage.get_item_revision(&large.item.id, 1).unwrap().unwrap();
+    assert_eq!(large_rev1.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(large_rev1.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(large_rev1.content_inline.is_none());
+    assert!(large_rev1.encryption_meta.is_some());
+    storage.verify_vault_rekeyable(&bundle.vmk).unwrap();
+
+    let peer = storage
+        .create_item(
+            ItemCreate {
+                id: Some("direct-peer".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Peer".to_owned()),
+                content_inline: Some("Body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            300,
+        )
+        .unwrap();
+    let direct = storage
+        .create_item(
+            ItemCreate {
+                id: Some("direct-patch-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("DirectSecretTitle".to_owned()),
+                content_inline: Some("DirectSecretBody".to_owned()),
+                blob_sha256: None,
+                metadata: Some(json!({ "url": "https://secret.example" })),
+                extracted_text: Some("DirectOcrSecret".to_owned()),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            300,
+        )
+        .unwrap();
+    storage
+        .upsert_item_link(&ItemLink {
+            source_item_id: direct.item.id.clone(),
+            target_item_id: peer.item.id.clone(),
+            link_type: LinkType::Reference,
+            context_snippet: Some("DirectSecretSnippet".to_owned()),
+        })
+        .unwrap();
+    let direct_enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &direct.item.id,
+        "DirectSecretTitle",
+        Some("DirectSecretBody"),
+    )
+    .unwrap();
+    let direct_patched = storage
+        .patch_item(
+            &direct.item.id,
+            ItemPatch {
+                base_revision: 1,
+                folder_id: Some(Some(vault.id)),
+                kind: None,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some(direct_enc.content_inline),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(
+                    serde_json::to_value(&direct_enc.encryption_meta).unwrap(),
+                )),
+                ai_index_status: Some(AiIndexStatus::Pending),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            310,
+        )
+        .unwrap();
+    assert_eq!(direct_patched.item.extracted_text, None);
+    assert_eq!(direct_patched.item.ai_index_status, AiIndexStatus::Disabled);
+    let direct_rev1 = storage
+        .get_item_revision(&direct.item.id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct_rev1.title, ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(direct_rev1.content_inline.is_none());
+    assert_eq!(direct_rev1.metadata, json!({}));
+    assert!(storage.get_outgoing_links(&direct.item.id).unwrap().is_empty());
+    assert_eq!(storage.raw_fts_count_for_item(&direct.item.id).unwrap(), 0);
 }

@@ -6224,3 +6224,530 @@ fn ffi_validate_keymap_overrides_json_accepts_valid_and_rejects_malformed() {
         Err(FfiError::InvalidInput { .. })
     ));
 }
+
+#[test]
+fn ffi_offline_plaintext_moved_to_vault_scrubs_outbox_and_revisions_before_first_sync() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("offline-vault-move.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let server = FfiMockServer::start("vault-move-tok");
+
+    let ws =
+        TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("vault-move-tok".to_string()),
+        device_id: None,
+    })
+    .expect("configure sync");
+    ws.setup_vault("offline-move-pass".to_string())
+        .expect("setup vault");
+
+    let inbox = ws
+        .create_folder("Inbox".to_string(), None, false)
+        .expect("inbox");
+    let vault = ws
+        .create_folder("Vault".to_string(), None, true)
+        .expect("vault");
+
+    let peer = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("plain-peer-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Plain Peer".to_string(),
+                content_inline: Some("Links to [[offline-move-note]]".to_string()),
+                folder_id: Some(inbox.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create peer");
+
+    let created = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("offline-move-note".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "OfflineSecretTitle99".to_string(),
+                content_inline: Some("OfflineSecretBody99 [[plain-peer-1]]".to_string()),
+                folder_id: Some(inbox.id.clone()),
+                tag_names: vec!["tag-a".to_string()],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create offline note");
+    assert_eq!(created.item.revision, 1);
+
+    let edited = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: Some("OfflineSecretTitleV2".to_string()),
+                content_inline: Some("OfflineSecretBodyV2 [[plain-peer-1]]".to_string()),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 1,
+            },
+            "apple".to_string(),
+        )
+        .expect("edit offline note");
+    assert_eq!(edited.item.revision, 2);
+
+    let moved = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: None,
+                content_inline: None,
+                clear_content: false,
+                folder_id: Some(vault.id.clone()),
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 2,
+            },
+            "apple".to_string(),
+        )
+        .expect("move offline note into vault");
+    assert_eq!(moved.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+    assert_eq!(moved.item.title, "OfflineSecretTitleV2");
+    assert_eq!(moved.item.revision, 1);
+
+    let storage = Storage::open(&db_path).expect("reopen storage");
+    let outbox_for_item: Vec<_> = storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek outbox")
+        .into_iter()
+        .filter(|m| m.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .collect();
+    assert_eq!(outbox_for_item.len(), 1);
+    assert_eq!(outbox_for_item[0].base_revision, None);
+    let outbox_raw = serde_json::to_string(&outbox_for_item[0]).expect("serialize outbox");
+    for secret in [
+        "OfflineSecretTitle99",
+        "OfflineSecretBody99",
+        "OfflineSecretTitleV2",
+        "OfflineSecretBodyV2",
+    ] {
+        assert!(
+            !outbox_raw.contains(secret),
+            "outbox leaked plaintext secret {secret}: {outbox_raw}"
+        );
+    }
+    let outbox_data = outbox_for_item[0].data.as_ref().expect("outbox data");
+    assert_eq!(outbox_data["encryption_mode"], "e2ee_v1");
+    assert_eq!(outbox_data["title"], ENCRYPTED_TITLE_PLACEHOLDER);
+    assert!(outbox_data.get("extracted_text").is_some_and(Value::is_null));
+
+    let raw_revs = storage
+        .list_item_revisions(&created.item.id)
+        .expect("list raw revisions");
+    assert!(!raw_revs.is_empty());
+    for rev in &raw_revs {
+        assert_eq!(rev.encryption_mode, EncryptionMode::E2eeV1);
+        assert_eq!(rev.title, ENCRYPTED_TITLE_PLACEHOLDER);
+        assert!(rev.encryption_meta.is_some());
+        let rev_raw = serde_json::to_string(rev).expect("serialize rev");
+        for secret in [
+            "OfflineSecretTitle99",
+            "OfflineSecretBody99",
+            "OfflineSecretTitleV2",
+            "OfflineSecretBodyV2",
+        ] {
+            assert!(
+                !rev_raw.contains(secret),
+                "item_revisions leaked plaintext secret {secret}: {rev_raw}"
+            );
+        }
+    }
+    assert_eq!(
+        storage
+            .raw_fts_count_for_item(&created.item.id)
+            .expect("fts count"),
+        0
+    );
+    assert!(
+        storage
+            .get_outgoing_links(&created.item.id)
+            .expect("outgoing links")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_backlinks(&created.item.id)
+            .expect("backlinks")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .get_outgoing_links(&peer.item.id)
+            .expect("peer outgoing")
+            .is_empty()
+    );
+
+    ws.lock_vault();
+    let locked_revs = ws
+        .list_item_revisions(created.item.id.clone())
+        .expect("locked revisions");
+    let locked_revs_raw = format!("{locked_revs:?}");
+    for secret in [
+        "OfflineSecretTitle99",
+        "OfflineSecretBody99",
+        "OfflineSecretTitleV2",
+        "OfflineSecretBodyV2",
+    ] {
+        assert!(!locked_revs_raw.contains(secret));
+    }
+
+    let push_report = ws.push_now().expect("push after vault move");
+    assert_eq!(push_report.pushed_rejected, 0);
+    {
+        let g = server.state.lock().expect("mock state");
+        let pushed_for_item: Vec<_> = g
+            .pushed_mutations
+            .iter()
+            .filter(|m| m["entity_id"].as_str() == Some(created.item.id.as_str()))
+            .collect();
+        assert_eq!(pushed_for_item.len(), 1);
+        let pushed_raw = serde_json::to_string(&pushed_for_item).expect("serialize pushed");
+        for secret in [
+            "OfflineSecretTitle99",
+            "OfflineSecretBody99",
+            "OfflineSecretTitleV2",
+            "OfflineSecretBodyV2",
+        ] {
+            assert!(
+                !pushed_raw.contains(secret),
+                "pushed payload leaked plaintext secret {secret}: {pushed_raw}"
+            );
+        }
+        assert_eq!(g.items[&created.item.id]["revision"], 1);
+        assert_eq!(g.items[&created.item.id]["encryption_mode"], "e2ee_v1");
+        let remote_revs = g
+            .revisions
+            .get(&created.item.id)
+            .expect("remote revisions");
+        assert_eq!(remote_revs.len(), 1);
+        assert_eq!(remote_revs[0]["encryption_mode"], "e2ee_v1");
+    }
+
+    assert!(
+        ws.unlock_vault("offline-move-pass".to_string())
+            .expect("unlock")
+    );
+    let follow_up = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: Some("UpdatedAfterSyncTitle".to_string()),
+                content_inline: Some("UpdatedAfterSyncBody".to_string()),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: moved.item.revision,
+            },
+            "apple".to_string(),
+        )
+        .expect("follow-up edit");
+    assert_eq!(follow_up.item.revision, 2);
+    let follow_up_push = ws.push_now().expect("follow-up push");
+    assert_eq!(follow_up_push.pushed_rejected, 0);
+    assert_eq!(
+        server.state.lock().expect("mock state").items[&created.item.id]["revision"],
+        2
+    );
+
+    server.shutdown();
+}
+
+#[test]
+fn ffi_synced_plaintext_moved_to_vault_scrubs_local_history_and_coalesces_offline_edits() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("synced-vault-move.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let server = FfiMockServer::start("vault-sync-tok");
+
+    let ws =
+        TypicaWorkspace::open(db_path.clone(), blobs_dir, 8 * 1024 * 1024).expect("open workspace");
+    ws.configure_sync(FfiSyncConfig {
+        base_url: server.base_url.clone(),
+        bearer_token: Some("vault-sync-tok".to_string()),
+        device_id: None,
+    })
+    .expect("configure sync");
+    let setup = ws
+        .setup_vault("synced-move-pass".to_string())
+        .expect("setup vault");
+
+    let inbox = ws
+        .create_folder("Inbox".to_string(), None, false)
+        .expect("inbox");
+    let vault = ws
+        .create_folder("Vault".to_string(), None, true)
+        .expect("vault");
+
+    let created = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("synced-move-note".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "SyncedSecretTitle11".to_string(),
+                content_inline: Some("SyncedSecretBody11".to_string()),
+                folder_id: Some(inbox.id.clone()),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create synced note");
+    let storage = Storage::open(&db_path).expect("reopen storage");
+    let created_mut_id = storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek before initial sync")
+        .into_iter()
+        .find(|m| m.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .expect("initial create mutation")
+        .client_mutation_id;
+    drop(storage);
+    let initial_sync = ws.sync_now().expect("initial sync");
+    assert_eq!(initial_sync.pushed_rejected, 0);
+
+    let offline_edit = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: Some("OfflineDraftTitle22".to_string()),
+                content_inline: Some("OfflineDraftBody22".to_string()),
+                clear_content: false,
+                folder_id: None,
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 1,
+            },
+            "apple".to_string(),
+        )
+        .expect("offline edit");
+    assert_eq!(offline_edit.item.revision, 2);
+
+    let pushed_count_before_move = server
+        .state
+        .lock()
+        .expect("mock state")
+        .pushed_mutations
+        .len();
+
+    let moved = ws
+        .patch_item(
+            created.item.id.clone(),
+            FfiItemPatch {
+                title: None,
+                content_inline: None,
+                clear_content: false,
+                folder_id: Some(vault.id.clone()),
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 2,
+            },
+            "apple".to_string(),
+        )
+        .expect("move synced note into vault");
+    assert_eq!(moved.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+    assert_eq!(moved.item.revision, 2);
+    assert_eq!(moved.item.title, "OfflineDraftTitle22");
+
+    let storage = Storage::open(&db_path).expect("reopen storage");
+    assert!(
+        storage
+            .get_outbox_entry(&created_mut_id)
+            .expect("check initial acked entry")
+            .is_none(),
+        "acked plaintext outbox entry must be scrubbed on vault move"
+    );
+    let outbox_rows: Vec<_> = storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek outbox")
+        .into_iter()
+        .filter(|m| m.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .collect();
+    assert_eq!(outbox_rows.len(), 1);
+    assert_eq!(outbox_rows[0].status, typica_storage::OutboxStatus::Pending);
+    assert_eq!(outbox_rows[0].base_revision, Some(1));
+    let outbox_json = serde_json::to_string(&outbox_rows[0]).expect("serialize outbox");
+    for secret in [
+        "SyncedSecretTitle11",
+        "SyncedSecretBody11",
+        "OfflineDraftTitle22",
+        "OfflineDraftBody22",
+    ] {
+        assert!(
+            !outbox_json.contains(secret),
+            "outbox leaked plaintext secret {secret}: {outbox_json}"
+        );
+    }
+    let parsed_outbox = outbox_rows[0].data.as_ref().expect("outbox data");
+    assert!(parsed_outbox.get("extracted_text").is_some_and(Value::is_null));
+
+    let raw_revs = storage
+        .list_item_revisions(&created.item.id)
+        .expect("list revisions");
+    assert_eq!(raw_revs.len(), 2);
+    for rev in &raw_revs {
+        assert_eq!(rev.encryption_mode, EncryptionMode::E2eeV1);
+        assert_eq!(rev.title, ENCRYPTED_TITLE_PLACEHOLDER);
+        assert!(rev.encryption_meta.is_some());
+        let rev_raw = serde_json::to_string(rev).expect("serialize rev");
+        for secret in [
+            "SyncedSecretTitle11",
+            "SyncedSecretBody11",
+            "OfflineDraftTitle22",
+            "OfflineDraftBody22",
+        ] {
+            assert!(
+                !rev_raw.contains(secret),
+                "item_revisions leaked plaintext secret {secret}: {rev_raw}"
+            );
+        }
+    }
+
+    let vmk = typica_crypto::derive_vault_master_key("synced-move-pass", &setup.vault_kdf_salt)
+        .expect("derive vmk");
+    storage
+        .verify_vault_rekeyable(&vmk)
+        .expect("re-encrypted local revisions must remain rekeyable");
+
+    ws.lock_vault();
+    let locked_revs = ws
+        .list_item_revisions(created.item.id.clone())
+        .expect("locked revisions");
+    let locked_raw = format!("{locked_revs:?}");
+    for secret in [
+        "SyncedSecretTitle11",
+        "SyncedSecretBody11",
+        "OfflineDraftTitle22",
+        "OfflineDraftBody22",
+    ] {
+        assert!(!locked_raw.contains(secret));
+    }
+
+    let sync_after_move = ws.sync_now().expect("sync after move");
+    assert_eq!(sync_after_move.pushed_rejected, 0);
+    {
+        let g = server.state.lock().expect("mock state");
+        let new_pushes: Vec<_> = g.pushed_mutations[pushed_count_before_move..]
+            .iter()
+            .filter(|m| m["entity_id"].as_str() == Some(created.item.id.as_str()))
+            .collect();
+        assert_eq!(new_pushes.len(), 1);
+        assert_eq!(new_pushes[0]["base_revision"], 1);
+        assert_eq!(new_pushes[0]["data"]["encryption_mode"], "e2ee_v1");
+        assert!(
+            new_pushes[0]["data"]
+                .get("extracted_text")
+                .is_some_and(Value::is_null)
+        );
+        let new_push_raw = serde_json::to_string(&new_pushes).expect("serialize new push");
+        for secret in [
+            "SyncedSecretTitle11",
+            "SyncedSecretBody11",
+            "OfflineDraftTitle22",
+            "OfflineDraftBody22",
+        ] {
+            assert!(!new_push_raw.contains(secret));
+        }
+        assert_eq!(g.items[&created.item.id]["revision"], 2);
+        assert_eq!(g.items[&created.item.id]["encryption_mode"], "e2ee_v1");
+    }
+
+    assert!(
+        ws.unlock_vault("synced-move-pass".to_string())
+            .expect("unlock")
+    );
+    let restored = ws
+        .restore_item_revision(created.item.id.clone(), 1, "apple".to_string())
+        .expect("restore rev 1");
+    assert_eq!(restored.item.encryption_mode, FfiEncryptionMode::E2eeV1);
+    assert_eq!(restored.item.title, "SyncedSecretTitle11");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("SyncedSecretBody11")
+    );
+
+    let direct_note = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("synced-direct-note".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "DirectSyncedTitle33".to_string(),
+                content_inline: Some("DirectSyncedBody33".to_string()),
+                folder_id: Some(inbox.id),
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create direct note");
+    let _ = ws.sync_now().expect("sync direct note");
+    let moved_direct = ws
+        .patch_item(
+            direct_note.item.id.clone(),
+            FfiItemPatch {
+                title: None,
+                content_inline: None,
+                clear_content: false,
+                folder_id: Some(vault.id),
+                clear_folder: false,
+                pinned: None,
+                archived: None,
+                tag_names: None,
+                base_revision: 1,
+            },
+            "apple".to_string(),
+        )
+        .expect("move direct note");
+    assert_eq!(moved_direct.item.revision, 2);
+    let direct_rev_rows = storage
+        .list_item_revisions(&direct_note.item.id)
+        .expect("direct revisions");
+    assert_eq!(direct_rev_rows.len(), 2);
+    for rev in direct_rev_rows {
+        assert_eq!(rev.encryption_mode, EncryptionMode::E2eeV1);
+        let rev_raw = serde_json::to_string(&rev).expect("serialize direct rev");
+        assert!(!rev_raw.contains("DirectSyncedTitle33"));
+        assert!(!rev_raw.contains("DirectSyncedBody33"));
+    }
+    let sync_direct = ws.sync_now().expect("sync direct vault move");
+    assert_eq!(sync_direct.pushed_rejected, 0);
+    assert_eq!(
+        server.state.lock().expect("mock state").items[&direct_note.item.id]["revision"],
+        2
+    );
+
+    server.shutdown();
+}

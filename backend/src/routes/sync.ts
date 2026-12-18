@@ -86,6 +86,9 @@ function isVaultResultPayload(
       }
     }
     if (entityType === "item") {
+      if (parsed.redacted === true) {
+        return true;
+      }
       for (const key of ["item", "conflict_item", "current_item"] as const) {
         const itemObj = parsed[key] as Record<string, unknown> | undefined;
         if (

@@ -2224,6 +2224,37 @@ fn cli_and_mcp_encrypt_items_moved_into_vault_and_preserve_isolation() {
             .results
             .is_empty()
     );
+    for (item_id, secrets) in [
+        ("cli-move-1", ["CLI Plain Note", "CliMoveSecretPhrase33"]),
+        ("mcp-move-1", ["MCP Plain Note", "McpMoveSecretPhrase44"]),
+    ] {
+        let revs = verify_storage
+            .list_item_revisions(item_id)
+            .expect("revisions");
+        assert!(!revs.is_empty());
+        for rev in revs {
+            assert_eq!(rev.encryption_mode, EncryptionMode::E2eeV1);
+            assert_eq!(rev.title, ENCRYPTED_TITLE_PLACEHOLDER);
+            let rev_raw = serde_json::to_string(&rev).expect("serialize rev");
+            for secret in secrets {
+                assert!(!rev_raw.contains(secret), "revision leaked {secret}");
+            }
+        }
+        let pending_for_item: Vec<_> = verify_storage
+            .peek_outbox(50, i64::MAX)
+            .expect("outbox")
+            .into_iter()
+            .filter(|m| m.entity_id.as_deref() == Some(item_id))
+            .collect();
+        assert!(!pending_for_item.is_empty());
+        assert_eq!(pending_for_item[0].base_revision, None);
+        for entry in pending_for_item {
+            let entry_raw = serde_json::to_string(&entry).expect("serialize entry");
+            for secret in secrets {
+                assert!(!entry_raw.contains(secret), "outbox leaked {secret}");
+            }
+        }
+    }
 }
 
 #[test]

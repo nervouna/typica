@@ -628,9 +628,14 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     nextContentInline !== null ? utf8ByteLength(nextContentInline) : nextBlobSize;
   const nextMetadataJson =
     input.metadata !== undefined ? JSON.stringify(input.metadata) : existing.metadata_json;
-  const nextExtractedText =
-    input.extracted_text !== undefined ? input.extracted_text : existing.extracted_text;
   const nextEncryptionMode = input.encryption_mode ?? existing.encryption_mode;
+  const transitionsToE2ee = existing.encryption_mode === "none" && nextEncryptionMode === "e2ee_v1";
+  const nextExtractedText =
+    nextEncryptionMode === "e2ee_v1"
+      ? null
+      : input.extracted_text !== undefined
+        ? input.extracted_text
+        : existing.extracted_text;
   const nextEncryptionMetaJson =
     input.encryption_meta !== undefined
       ? input.encryption_meta === null
@@ -750,6 +755,16 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
 
   const existsSql = "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)";
   const existsBindings = [itemId, nextRevision];
+  const vaultScrubStatements: D1PreparedStatement[] = transitionsToE2ee
+    ? [
+        c.env.DB.prepare(
+          `UPDATE item_revisions SET title = '[Encrypted]', content_inline = NULL, blob_sha256 = NULL, metadata_json = '{}' WHERE item_id = ? AND encryption_mode = 'none' AND ${existsSql}`,
+        ).bind(itemId, ...existsBindings),
+        c.env.DB.prepare(
+          `UPDATE sync_mutations SET folder_id = ?, result_json = json_object('client_mutation_id', client_mutation_id, 'status', status, 'replayed', json('false'), 'entity_type', entity_type, 'entity_id', entity_id, 'op', op, 'seq', seq, 'redacted', json('true')) WHERE entity_type = 'item' AND entity_id = ? AND ${existsSql}`,
+        ).bind(nextFolderId, itemId, ...existsBindings),
+      ]
+    : [];
 
   let updatedOk = false;
   try {
@@ -778,6 +793,7 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
       const results = await c.env.DB.batch([
         updateStmt,
         revisionStmt,
+        ...vaultScrubStatements,
         ...tagStatements,
         ...linkStatements,
         ...ftsStatements,
@@ -1009,6 +1025,12 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
 
   if (!targetRev) {
     return c.json({ error: "Revision not found" }, 404);
+  }
+  if (existing.encryption_mode === "e2ee_v1" && targetRev.encryption_mode !== "e2ee_v1") {
+    return c.json(
+      { error: "Cannot restore scrubbed plaintext revision onto an encrypted item" },
+      409,
+    );
   }
   if (isVaultExcludedAuth(auth) && targetRev.encryption_mode !== "none") {
     return c.json(

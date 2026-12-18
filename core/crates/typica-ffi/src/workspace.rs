@@ -20,6 +20,7 @@ use typica_model::{
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
+    VaultTransitionOptions,
 };
 use typica_sync::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, DeltaPullReport, RemoteSearchRequest,
@@ -363,7 +364,7 @@ impl TypicaWorkspace {
     ) -> Result<(), FfiError> {
         let item = &detail.item;
         let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
-        let data = json!({
+        let mut data = json!({
             "id": item.id,
             "kind": item.kind,
             "title": item.title,
@@ -378,6 +379,9 @@ impl TypicaWorkspace {
             "pinned": item.pinned,
             "tags": tag_names
         });
+        if item.encryption_mode == EncryptionMode::E2eeV1 {
+            data["extracted_text"] = Value::Null;
+        }
         let mutation = PushMutation {
             client_mutation_id: new_uuid()?,
             entity_type: SyncEntityType::Item,
@@ -390,6 +394,16 @@ impl TypicaWorkspace {
         };
         self.storage.enqueue_outbox(&mutation, ts)?;
         Ok(())
+    }
+
+    fn current_vault_master_key(&self, locked_message: &str) -> Result<VaultMasterKey, FfiError> {
+        self.vault_vmk
+            .lock()
+            .expect("vmk lock")
+            .clone()
+            .ok_or_else(|| FfiError::VaultLocked {
+                message: locked_message.to_string(),
+            })
     }
 
     fn decrypt_for_ffi(&self, item: &Item) -> Result<DecryptedFfiFields, FfiError> {
@@ -1200,34 +1214,52 @@ impl TypicaWorkspace {
             (patch.title, content_p, None, None, None, None, None)
         };
 
-        let updated = self.storage.patch_item(
-            &id,
-            ItemPatch {
-                base_revision: patch.base_revision,
-                folder_id,
-                kind: None,
-                mime_type: None,
-                title: title_patch,
-                content_inline: content_patch,
-                blob_sha256: None,
-                metadata: None,
-                extracted_text: extracted_patch,
-                encryption_mode: enc_mode_patch,
-                encryption_meta: meta_patch,
-                ai_index_status: ai_status_patch,
-                pinned: patch.pinned,
-                tags: None,
-                tag_ids: next_tag_ids,
-            },
-            &actor,
-            ts,
-        )?;
+        let item_patch = ItemPatch {
+            base_revision: patch.base_revision,
+            folder_id,
+            kind: None,
+            mime_type: None,
+            title: title_patch,
+            content_inline: content_patch,
+            blob_sha256: None,
+            metadata: None,
+            extracted_text: extracted_patch,
+            encryption_mode: enc_mode_patch,
+            encryption_meta: meta_patch,
+            ai_index_status: ai_status_patch,
+            pinned: patch.pinned,
+            tags: None,
+            tag_ids: next_tag_ids,
+        };
+        let transitioned_to_e2ee = !was_e2ee && should_be_e2ee;
+        let updated = if transitioned_to_e2ee {
+            let vmk = self.current_vault_master_key(
+                "vault must be unlocked before moving items into a vault folder",
+            )?;
+            let mutation_id = new_uuid()?;
+            self.storage.patch_item_for_vault_transition(
+                &id,
+                item_patch,
+                &actor,
+                ts,
+                VaultTransitionOptions {
+                    vmk: &vmk,
+                    key_id: DEFAULT_VAULT_KEY_ID,
+                    client_mutation_id: &mutation_id,
+                    fallback_base_revision: None,
+                },
+            )?
+        } else {
+            self.storage.patch_item(&id, item_patch, &actor, ts)?
+        };
 
         self.sync_links_for_item(&updated.item)?;
         if let Some((plain_title, plain_content)) = plain_view {
             self.update_vault_index_for_detail(&updated, plain_title, plain_content)?;
         }
-        self.enqueue_item_upsert(&updated, Some(existing.item.revision), ts)?;
+        if !transitioned_to_e2ee {
+            self.enqueue_item_upsert(&updated, Some(existing.item.revision), ts)?;
+        }
         self.to_ffi_detail(updated)
     }
 
@@ -1317,54 +1349,81 @@ impl TypicaWorkspace {
                 target_rev.content_inline.as_deref(),
                 "vault must be unlocked before restoring into a vault folder",
             )?;
+            let transitioned_to_e2ee = existing.encryption_mode == EncryptionMode::None;
             let restored = if existing.deleted_at.is_none() {
-                self.storage.patch_item(
-                    &item_id,
-                    ItemPatch {
-                        base_revision: existing.revision,
-                        folder_id: None,
-                        kind: target_rev.kind,
-                        mime_type: target_rev.mime_type,
-                        title: Some(ph),
-                        content_inline: Some(enc_content),
-                        blob_sha256: Some(target_rev.blob_sha256),
-                        metadata: Some(target_rev.metadata),
-                        extracted_text: Some(None),
-                        encryption_mode: Some(EncryptionMode::E2eeV1),
-                        encryption_meta: Some(Some(meta_val)),
-                        ai_index_status: Some(AiIndexStatus::Disabled),
-                        pinned: None,
-                        tags: None,
-                        tag_ids: None,
-                    },
-                    &actor,
-                    ts,
-                )?
+                let item_patch = ItemPatch {
+                    base_revision: existing.revision,
+                    folder_id: None,
+                    kind: target_rev.kind,
+                    mime_type: target_rev.mime_type,
+                    title: Some(ph),
+                    content_inline: Some(enc_content),
+                    blob_sha256: Some(target_rev.blob_sha256),
+                    metadata: Some(target_rev.metadata),
+                    extracted_text: Some(None),
+                    encryption_mode: Some(EncryptionMode::E2eeV1),
+                    encryption_meta: Some(Some(meta_val)),
+                    ai_index_status: Some(AiIndexStatus::Disabled),
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                };
+                if transitioned_to_e2ee {
+                    let vmk = self.current_vault_master_key(
+                        "vault must be unlocked before restoring into a vault folder",
+                    )?;
+                    let mutation_id = new_uuid()?;
+                    self.storage.patch_item_for_vault_transition(
+                        &item_id,
+                        item_patch,
+                        &actor,
+                        ts,
+                        VaultTransitionOptions {
+                            vmk: &vmk,
+                            key_id: DEFAULT_VAULT_KEY_ID,
+                            client_mutation_id: &mutation_id,
+                            fallback_base_revision: None,
+                        },
+                    )?
+                } else {
+                    self.storage.patch_item(&item_id, item_patch, &actor, ts)?
+                }
             } else {
                 let raw_restored = self
                     .storage
                     .restore_item_revision(&item_id, revision, &actor, ts)?;
-                self.storage.patch_item(
+                let item_patch = ItemPatch {
+                    base_revision: raw_restored.item.revision,
+                    folder_id: None,
+                    kind: None,
+                    mime_type: None,
+                    title: Some(ph),
+                    content_inline: Some(enc_content),
+                    blob_sha256: None,
+                    metadata: None,
+                    extracted_text: Some(None),
+                    encryption_mode: Some(EncryptionMode::E2eeV1),
+                    encryption_meta: Some(Some(meta_val)),
+                    ai_index_status: Some(AiIndexStatus::Disabled),
+                    pinned: None,
+                    tags: None,
+                    tag_ids: None,
+                };
+                let vmk = self.current_vault_master_key(
+                    "vault must be unlocked before restoring into a vault folder",
+                )?;
+                let mutation_id = new_uuid()?;
+                self.storage.patch_item_for_vault_transition(
                     &item_id,
-                    ItemPatch {
-                        base_revision: raw_restored.item.revision,
-                        folder_id: None,
-                        kind: None,
-                        mime_type: None,
-                        title: Some(ph),
-                        content_inline: Some(enc_content),
-                        blob_sha256: None,
-                        metadata: None,
-                        extracted_text: Some(None),
-                        encryption_mode: Some(EncryptionMode::E2eeV1),
-                        encryption_meta: Some(Some(meta_val)),
-                        ai_index_status: Some(AiIndexStatus::Disabled),
-                        pinned: None,
-                        tags: None,
-                        tag_ids: None,
-                    },
+                    item_patch,
                     &actor,
                     ts,
+                    VaultTransitionOptions {
+                        vmk: &vmk,
+                        key_id: DEFAULT_VAULT_KEY_ID,
+                        client_mutation_id: &mutation_id,
+                        fallback_base_revision: Some(existing.revision),
+                    },
                 )?
             };
             self.sync_links_for_item(&restored.item)?;
@@ -1373,7 +1432,9 @@ impl TypicaWorkspace {
                 target_rev.title,
                 target_rev.content_inline,
             )?;
-            self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
+            if !transitioned_to_e2ee && existing.deleted_at.is_none() {
+                self.enqueue_item_upsert(&restored, Some(existing.revision), ts)?;
+            }
             return self.to_ffi_detail(restored);
         }
 
