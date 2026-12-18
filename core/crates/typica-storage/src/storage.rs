@@ -10,7 +10,7 @@ use crate::vault_index::VaultSearchIndex;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -30,6 +30,7 @@ use typica_model::{
 };
 
 const CROCKFORD_BASE32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const SYNC_STATE_CONFIG_DELETE_EPOCHS: &str = "config_delete_epochs";
 static ULID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn generate_ulid() -> String {
@@ -1544,44 +1545,74 @@ impl Storage {
     }
 
     pub fn upsert_config_from_sync(&self, entry: &ConfigEntry) -> Result<(), StorageError> {
-        let value_json = serde_json::to_string(&entry.value)?;
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO config_entries (key, value_json, revision, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(key) DO UPDATE SET
-               value_json = excluded.value_json,
-               revision = excluded.revision,
-               updated_at = excluded.updated_at",
-            params![
-                entry.key,
-                value_json,
-                entry.revision as i64,
-                entry.updated_at
-            ],
-        )?;
+        upsert_config_from_sync_tx(&conn, entry)
+    }
+
+    pub fn get_config_delete_epochs(&self) -> Result<BTreeMap<String, u64>, StorageError> {
+        let conn = self.lock_conn()?;
+        get_config_delete_epochs_conn(&conn)
+    }
+
+    pub fn record_config_sync_deletions(
+        &self,
+        keys: &[&str],
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        record_config_sync_deletions_tx(&tx, keys, now_ms)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn apply_config_sync_delta(
+        &self,
+        upserts: &[ConfigEntry],
+        delete_keys: &[&str],
+        sync_deleted_keys: &[&str],
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        if upserts.is_empty() && delete_keys.is_empty() && sync_deleted_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        if !sync_deleted_keys.is_empty() {
+            record_config_sync_deletions_tx(&tx, sync_deleted_keys, now_ms)?;
+        }
+        for entry in upserts {
+            upsert_config_from_sync_tx(&tx, entry)?;
+        }
+        let mut deleted = 0usize;
+        for key in delete_keys {
+            let changed = tx.execute("DELETE FROM config_entries WHERE key = ?1", [key])?;
+            if changed > 0 {
+                deleted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn list_configs(&self, prefix: Option<&str>) -> Result<Vec<ConfigEntry>, StorageError> {
         let conn = self.lock_conn()?;
-        let mut values: Vec<SqlValue> = Vec::new();
-        let where_clause = if let Some(p) = prefix {
-            values.push(SqlValue::Text(format!("{p}%")));
-            "WHERE key LIKE ?1".to_owned()
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "SELECT key, value_json, revision, updated_at FROM config_entries {where_clause} ORDER BY key ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(values), row_to_config_entry)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        list_configs_conn(&conn, prefix)
+    }
+
+    pub fn list_configs_with_delete_epochs(
+        &self,
+        prefix: Option<&str>,
+    ) -> Result<(Vec<ConfigEntry>, BTreeMap<String, u64>), StorageError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        let entries = list_configs_conn(&tx, prefix)?;
+        let delete_epochs = get_config_delete_epochs_conn(&tx)?;
+        tx.commit()?;
+        Ok((entries, delete_epochs))
     }
 
     pub fn delete_config(&self, key: &str) -> Result<bool, StorageError> {
@@ -3412,6 +3443,89 @@ fn row_to_link_neighbor(row: &Row<'_>) -> rusqlite::Result<ItemLinkNeighbor> {
             updated_at: row.get(8)?,
         },
     })
+}
+
+fn upsert_config_from_sync_tx(conn: &Connection, entry: &ConfigEntry) -> Result<(), StorageError> {
+    let value_json = serde_json::to_string(&entry.value)?;
+    conn.execute(
+        "INSERT INTO config_entries (key, value_json, revision, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           revision = excluded.revision,
+           updated_at = excluded.updated_at",
+        params![
+            entry.key,
+            value_json,
+            entry.revision as i64,
+            entry.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn list_configs_conn(
+    conn: &Connection,
+    prefix: Option<&str>,
+) -> Result<Vec<ConfigEntry>, StorageError> {
+    let mut values: Vec<SqlValue> = Vec::new();
+    let where_clause = if let Some(p) = prefix {
+        values.push(SqlValue::Text(format!("{p}%")));
+        "WHERE key LIKE ?1".to_owned()
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT key, value_json, revision, updated_at FROM config_entries {where_clause} ORDER BY key ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(values), row_to_config_entry)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn get_config_delete_epochs_conn(conn: &Connection) -> Result<BTreeMap<String, u64>, StorageError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            [SYNC_STATE_CONFIG_DELETE_EPOCHS],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(text) => Ok(serde_json::from_str(&text)?),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn record_config_sync_deletions_tx(
+    tx: &Transaction<'_>,
+    keys: &[&str],
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let unique: BTreeSet<&str> = keys
+        .iter()
+        .copied()
+        .filter(|k| !k.trim().is_empty())
+        .collect();
+    if unique.is_empty() {
+        return Ok(());
+    }
+    let mut epochs = get_config_delete_epochs_conn(tx)?;
+    for key in unique {
+        let next = epochs.get(key).copied().unwrap_or(0).saturating_add(1);
+        epochs.insert(key.to_owned(), next);
+    }
+    let encoded = serde_json::to_string(&epochs)?;
+    tx.execute(
+        "INSERT INTO sync_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![SYNC_STATE_CONFIG_DELETE_EPOCHS, encoded, now_ms],
+    )?;
+    Ok(())
 }
 
 fn row_to_config_entry(row: &Row<'_>) -> rusqlite::Result<ConfigEntry> {

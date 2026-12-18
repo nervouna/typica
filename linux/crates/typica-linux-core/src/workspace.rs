@@ -2599,6 +2599,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn pull_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        let prev_seq = self.storage.last_synced_seq()?;
         let engine = self.build_sync_engine()?;
         let sync_lock = Arc::clone(&self.sync_lock);
         let rep = match self.runtime.block_on(async move {
@@ -2613,13 +2614,23 @@ impl LinuxWorkspaceState {
             }
             Err(err) => {
                 let _ = self.refresh_vault_index_if_unlocked();
+                if self.has_pending_sync_config_changes(prev_seq) {
+                    self.config_state.bump_all_mutation_epochs();
+                    let _ = self.reload_cached_config_state();
+                }
                 return Err(err.into());
             }
         };
         if Self::pull_mutated_items_or_tags(&rep) || rep.entries_applied > 0 {
             self.search_state.invalidate_results();
         }
-        if rep.configs_upserted > 0 || rep.configs_deleted > 0 || rep.entries_applied > 0 {
+        if rep.configs_upserted > 0
+            || rep.configs_deleted > 0
+            || !rep.deleted_config_keys.is_empty()
+            || !rep.recreated_config_keys.is_empty()
+            || rep.entries_applied > 0
+            || self.has_pending_sync_config_changes(prev_seq)
+        {
             self.config_state.bump_all_mutation_epochs();
             self.reload_cached_config_state()?;
         }
@@ -2638,6 +2649,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn push_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        let prev_seq = self.storage.last_synced_seq()?;
         let engine = self.build_sync_engine()?;
         let sync_lock = Arc::clone(&self.sync_lock);
         let rep = match self.runtime.block_on(async move {
@@ -2652,10 +2664,17 @@ impl LinuxWorkspaceState {
             }
             Err(err) => {
                 let _ = self.refresh_vault_index_if_unlocked();
+                if self.has_pending_sync_config_changes(prev_seq) {
+                    self.config_state.bump_all_mutation_epochs();
+                    let _ = self.reload_cached_config_state();
+                }
                 return Err(err.into());
             }
         };
-        if rep.applied_count > 0 || rep.conflict_count > 0 {
+        if rep.applied_count > 0
+            || rep.conflict_count > 0
+            || self.has_pending_sync_config_changes(prev_seq)
+        {
             self.config_state.bump_all_mutation_epochs();
             self.reload_cached_config_state()?;
         }
@@ -2690,7 +2709,16 @@ impl LinuxWorkspaceState {
         outcome: Result<WatchRunOutcome, LinuxCoreError>,
     ) -> Result<WatchReport, LinuxCoreError> {
         let prev_synced_seq = self.last_synced_seq;
-        let res = outcome?;
+        let res = match outcome {
+            Ok(res) => res,
+            Err(err) => {
+                if self.has_pending_sync_config_changes(prev_synced_seq) {
+                    self.config_state.bump_all_mutation_epochs();
+                    let _ = self.reload_cached_config_state();
+                }
+                return Err(err);
+            }
+        };
         self.reload_filtered_items()?;
         if res.report.last_synced_seq != prev_synced_seq || res.report.pulls_run > 0 {
             self.search_state.invalidate_results();
@@ -2698,6 +2726,7 @@ impl LinuxWorkspaceState {
         if res.report.last_synced_seq != prev_synced_seq
             || res.report.pulls_run > 0
             || res.report.pushes_run > 0
+            || self.has_pending_sync_config_changes(prev_synced_seq)
         {
             self.config_state.bump_all_mutation_epochs();
         }
@@ -2739,12 +2768,24 @@ impl LinuxWorkspaceState {
         outcome: Result<SyncRunOutcome, LinuxCoreError>,
     ) -> Result<SyncReport, LinuxCoreError> {
         let prev_synced_seq = self.last_synced_seq;
-        let res = outcome?;
+        let res = match outcome {
+            Ok(res) => res,
+            Err(err) => {
+                if self.has_pending_sync_config_changes(prev_synced_seq) {
+                    self.config_state.bump_all_mutation_epochs();
+                    let _ = self.reload_cached_config_state();
+                }
+                return Err(err);
+            }
+        };
         self.reload_filtered_items()?;
         if res.pulled_changes > 0 || self.last_synced_seq != prev_synced_seq {
             self.search_state.invalidate_results();
         }
-        if res.pulled_changes > 0 || res.pushed_acked > 0 || self.last_synced_seq != prev_synced_seq
+        if res.pulled_changes > 0
+            || res.pushed_acked > 0
+            || self.last_synced_seq != prev_synced_seq
+            || self.has_pending_sync_config_changes(prev_synced_seq)
         {
             self.config_state.bump_all_mutation_epochs();
         }
@@ -5047,6 +5088,16 @@ impl LinuxWorkspaceState {
             self.config_state.ai_policy_message = Some(notice.to_string());
         }
         Ok(entry)
+    }
+
+    fn has_pending_sync_config_changes(&self, prev_synced_seq: u64) -> bool {
+        let seq_changed = self.storage.last_synced_seq().ok() != Some(prev_synced_seq);
+        let epochs_changed = self
+            .storage
+            .get_config_delete_epochs()
+            .ok()
+            .is_some_and(|epochs| self.config_state.has_unobserved_delete_epochs(&epochs));
+        seq_changed || epochs_changed
     }
 
     fn reload_cached_config_state(&mut self) -> Result<(), LinuxCoreError> {

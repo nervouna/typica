@@ -7,8 +7,8 @@ use typica_crypto::{
     setup_vault_credentials,
 };
 use typica_model::{
-    AiIndexPolicy, AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode,
-    FolderCreate, FolderPatch, ItemCreate, ItemKind, ItemLink, ItemPatch, LinkType,
+    AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
+    EncryptionMode, FolderCreate, FolderPatch, ItemCreate, ItemKind, ItemLink, ItemPatch, LinkType,
     MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
@@ -2863,4 +2863,145 @@ fn has_any_vault_scope_tracks_vault_folders_and_encrypted_items() {
         )
         .unwrap();
     assert!(enc_only_storage.has_any_vault_scope().unwrap());
+}
+
+#[test]
+fn config_sync_delete_epochs_and_atomic_sync_delta() {
+    let storage = Storage::open_in_memory().unwrap();
+    assert!(storage.get_config_delete_epochs().unwrap().is_empty());
+
+    storage
+        .upsert_config_from_sync(&ConfigEntry {
+            key: "theme.active".to_owned(),
+            value: json!("dark"),
+            revision: 5,
+            updated_at: 100,
+        })
+        .unwrap();
+    storage
+        .upsert_config_from_sync(&ConfigEntry {
+            key: "keymap.mode".to_owned(),
+            value: json!("vim"),
+            revision: 3,
+            updated_at: 100,
+        })
+        .unwrap();
+
+    let deleted = storage
+        .apply_config_sync_delta(
+            &[ConfigEntry {
+                key: "theme.active".to_owned(),
+                value: json!("monokai"),
+                revision: 1,
+                updated_at: 200,
+            }],
+            &["keymap.mode", "missing.key"],
+            &["theme.active", "keymap.mode", "theme.active"],
+            200,
+        )
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let theme = storage.get_config("theme.active").unwrap().unwrap();
+    assert_eq!(theme.revision, 1);
+    assert_eq!(theme.value, json!("monokai"));
+    assert!(storage.get_config("keymap.mode").unwrap().is_none());
+
+    let epochs = storage.get_config_delete_epochs().unwrap();
+    assert_eq!(epochs.get("theme.active").copied(), Some(1));
+    assert_eq!(epochs.get("keymap.mode").copied(), Some(1));
+
+    storage
+        .record_config_sync_deletions(&["theme.active", "  "], 300)
+        .unwrap();
+    let epochs2 = storage.get_config_delete_epochs().unwrap();
+    assert_eq!(epochs2.get("theme.active").copied(), Some(2));
+    assert_eq!(epochs2.get("keymap.mode").copied(), Some(1));
+}
+
+#[test]
+fn list_configs_with_delete_epochs_reads_atomic_snapshot() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("snapshot.db");
+    let writer_storage = Storage::open(&db_path).unwrap();
+    let reader_storage = Storage::open(&db_path).unwrap();
+
+    writer_storage
+        .upsert_config_from_sync(&ConfigEntry {
+            key: "theme.active".to_owned(),
+            value: json!("initial"),
+            revision: 5,
+            updated_at: 100,
+        })
+        .unwrap();
+    writer_storage
+        .upsert_config_from_sync(&ConfigEntry {
+            key: "keymap.mode".to_owned(),
+            value: json!("vim"),
+            revision: 3,
+            updated_at: 100,
+        })
+        .unwrap();
+
+    let (prefixed, initial_epochs) = reader_storage
+        .list_configs_with_delete_epochs(Some("theme."))
+        .unwrap();
+    assert_eq!(prefixed.len(), 1);
+    assert_eq!(prefixed[0].key, "theme.active");
+    assert_eq!(prefixed[0].revision, 5);
+    assert!(initial_epochs.is_empty());
+
+    let writer_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_done_flag = std::sync::Arc::clone(&writer_done);
+
+    let writer = std::thread::spawn(move || {
+        for epoch in 1u64..=200 {
+            writer_storage
+                .apply_config_sync_delta(
+                    &[ConfigEntry {
+                        key: "theme.active".to_owned(),
+                        value: json!(epoch),
+                        revision: 1,
+                        updated_at: 200 + epoch as i64,
+                    }],
+                    &[],
+                    &["theme.active"],
+                    200 + epoch as i64,
+                )
+                .unwrap();
+        }
+        writer_done_flag.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    let mut reads = 0usize;
+    while !writer_done.load(std::sync::atomic::Ordering::Acquire) || reads == 0 {
+        let (entries, epochs) = reader_storage
+            .list_configs_with_delete_epochs(None)
+            .unwrap();
+        let epoch = epochs.get("theme.active").copied().unwrap_or(0);
+        let theme = entries
+            .iter()
+            .find(|e| e.key == "theme.active")
+            .expect("theme.active must be present in every snapshot");
+        if epoch == 0 {
+            assert_eq!(theme.revision, 5);
+            assert_eq!(theme.value, json!("initial"));
+        } else {
+            assert_eq!(theme.revision, 1);
+            assert_eq!(theme.value, json!(epoch));
+        }
+        reads += 1;
+    }
+
+    writer.join().unwrap();
+    let (final_entries, final_epochs) = reader_storage
+        .list_configs_with_delete_epochs(None)
+        .unwrap();
+    assert_eq!(final_epochs.get("theme.active").copied(), Some(200));
+    let final_theme = final_entries
+        .iter()
+        .find(|e| e.key == "theme.active")
+        .unwrap();
+    assert_eq!(final_theme.revision, 1);
+    assert_eq!(final_theme.value, json!(200));
 }
