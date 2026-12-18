@@ -11,8 +11,9 @@ use typica_linux_core::{
     AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket, ConfigConflictNotice, ConfigEntry,
     ConfigFetchExecution, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution,
     ConfigSaveRunner, ConfigSaveTicket, KEYMAP_MODE_CONFIG_KEY, KEYMAP_OVERRIDES_CONFIG_KEY,
-    LinuxCoreError, default_keymap_overrides_pretty_json, keymap_mode_as_str,
-    validate_config_base_revision_input, validate_keymap_overrides_json,
+    LinuxCoreError, PendingRemoteKeymapOverrides, default_keymap_overrides_pretty_json,
+    keymap_mode_as_str, validate_config_base_revision_input, validate_keymap_overrides_json,
+    validate_remote_keymap_overrides_json,
 };
 
 type RefreshUiCallback = Rc<dyn Fn()>;
@@ -45,6 +46,8 @@ pub struct WorkspaceConfigDialogSnapshot {
     pub ai_policy_conflict: Option<ConfigConflictNotice>,
     pub keymap_mode: KeymapMode,
     pub keymap_overrides_json: Option<String>,
+    pub keymap_overrides_locally_approved: bool,
+    pub pending_remote_keymap_overrides: Option<PendingRemoteKeymapOverrides>,
     pub inspected_config: Option<ConfigEntry>,
     pub cached_configs: Vec<ConfigEntry>,
     pub is_loading_config: bool,
@@ -96,6 +99,12 @@ pub trait WorkspaceConfigUiContext {
     ) -> bool;
     fn clear_ai_policy_feedback(&mut self);
     fn clear_config_feedback(&mut self);
+    fn approve_pending_remote_keymap_overrides(
+        &mut self,
+    ) -> Result<Option<PendingRemoteKeymapOverrides>, LinuxCoreError>;
+    fn reject_pending_remote_keymap_overrides(
+        &mut self,
+    ) -> Result<Option<PendingRemoteKeymapOverrides>, LinuxCoreError>;
 }
 
 pub(crate) fn validate_base_revision_input(raw: &str) -> Result<Option<u64>, String> {
@@ -295,15 +304,48 @@ pub(crate) fn format_keymap_key_status(
     format!("{key}: {rev_text} · {mode_text}")
 }
 
-pub(crate) fn pretty_keymap_overrides_for_editor(snap: &WorkspaceConfigDialogSnapshot) -> String {
-    if let Some(entry) = find_cached_config(snap, KEYMAP_OVERRIDES_CONFIG_KEY)
-        && let Ok(pretty) = serde_json::to_string_pretty(&entry.value)
-    {
-        return pretty;
+pub(crate) fn format_keymap_overrides_status(snap: &WorkspaceConfigDialogSnapshot) -> String {
+    let base =
+        format_keymap_key_status(snap, KEYMAP_OVERRIDES_CONFIG_KEY, "default (unconfigured)");
+    if snap.is_app_locked {
+        return base;
     }
+    if snap.pending_remote_keymap_overrides.is_some() {
+        format!("{base} · Pending Approval")
+    } else if snap.keymap_overrides_locally_approved {
+        format!("{base} · Locally Approved")
+    } else {
+        base
+    }
+}
+
+pub(crate) fn format_pending_remote_keymap_summary(
+    pending: &PendingRemoteKeymapOverrides,
+) -> (String, Option<String>) {
+    let title = format!("Pending Remote Keymap Overrides (rev {})", pending.revision);
+    let cmds = if pending.sensitive_commands.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Sensitive commands: {}",
+            pending.sensitive_commands.join(", ")
+        ))
+    };
+    (title, cmds)
+}
+
+pub(crate) fn pretty_keymap_overrides_for_editor(snap: &WorkspaceConfigDialogSnapshot) -> String {
     if let Some(ref raw) = snap.keymap_overrides_json
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
         && let Ok(pretty) = serde_json::to_string_pretty(&val)
+    {
+        return pretty;
+    }
+    if snap.pending_remote_keymap_overrides.is_none()
+        && let Some(entry) = find_cached_config(snap, KEYMAP_OVERRIDES_CONFIG_KEY)
+        && let Ok(raw) = serde_json::to_string(&entry.value)
+        && validate_remote_keymap_overrides_json(&raw, false).is_ok()
+        && let Ok(pretty) = serde_json::to_string_pretty(&entry.value)
     {
         return pretty;
     }
@@ -485,6 +527,37 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
     keymap_overrides_status_label.set_halign(gtk4::Align::Start);
     keymap_overrides_status_label.add_css_class("dim-label");
     body.append(&keymap_overrides_status_label);
+
+    let keymap_pending_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    keymap_pending_box.add_css_class("typica-viewer-card");
+    keymap_pending_box.set_visible(false);
+    let keymap_pending_title_label = gtk4::Label::new(None);
+    keymap_pending_title_label.set_halign(gtk4::Align::Start);
+    keymap_pending_title_label.set_wrap(true);
+    keymap_pending_title_label.add_css_class("heading");
+    let keymap_pending_desc_label = gtk4::Label::new(Some(
+        "This synced keymap update binds sensitive commands and is held until you approve it. Current active overrides remain in effect.",
+    ));
+    keymap_pending_desc_label.set_halign(gtk4::Align::Start);
+    keymap_pending_desc_label.set_wrap(true);
+    let keymap_pending_commands_label = gtk4::Label::new(None);
+    keymap_pending_commands_label.set_halign(gtk4::Align::Start);
+    keymap_pending_commands_label.set_wrap(true);
+    keymap_pending_commands_label.set_selectable(true);
+    keymap_pending_commands_label.add_css_class("typica-mono-editor");
+    keymap_pending_commands_label.set_visible(false);
+    let keymap_pending_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let keymap_approve_btn = gtk4::Button::with_label("Approve & Activate");
+    keymap_approve_btn.add_css_class("suggested-action");
+    let keymap_reject_btn = gtk4::Button::with_label("Reject");
+    keymap_reject_btn.add_css_class("destructive-action");
+    keymap_pending_btn_row.append(&keymap_approve_btn);
+    keymap_pending_btn_row.append(&keymap_reject_btn);
+    keymap_pending_box.append(&keymap_pending_title_label);
+    keymap_pending_box.append(&keymap_pending_desc_label);
+    keymap_pending_box.append(&keymap_pending_commands_label);
+    keymap_pending_box.append(&keymap_pending_btn_row);
+    body.append(&keymap_pending_box);
 
     let keymap_overrides_view = gtk4::TextView::new();
     keymap_overrides_view.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -704,6 +777,11 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
         let keymap_save_mode_btn = keymap_save_mode_btn.clone();
         let keymap_refresh_btn = keymap_refresh_btn.clone();
         let keymap_overrides_status_label = keymap_overrides_status_label.clone();
+        let keymap_pending_box = keymap_pending_box.clone();
+        let keymap_pending_title_label = keymap_pending_title_label.clone();
+        let keymap_pending_commands_label = keymap_pending_commands_label.clone();
+        let keymap_approve_btn = keymap_approve_btn.clone();
+        let keymap_reject_btn = keymap_reject_btn.clone();
         let keymap_overrides_buffer = keymap_overrides_buffer.clone();
         let keymap_validation_label = keymap_validation_label.clone();
         let keymap_validate_btn = keymap_validate_btn.clone();
@@ -819,11 +897,27 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
             keymap_save_mode_btn.set_sensitive(can_save_keymap_mode(&snap));
             keymap_refresh_btn.set_sensitive(can_save_keymap_mode(&snap));
 
-            keymap_overrides_status_label.set_text(&format_keymap_key_status(
-                &snap,
-                KEYMAP_OVERRIDES_CONFIG_KEY,
-                "default (unconfigured)",
-            ));
+            keymap_overrides_status_label.set_text(&format_keymap_overrides_status(&snap));
+            if !snap.is_app_locked
+                && let Some(ref pending) = snap.pending_remote_keymap_overrides
+            {
+                let (title, cmds_opt) = format_pending_remote_keymap_summary(pending);
+                keymap_pending_title_label.set_text(&title);
+                if let Some(cmds) = cmds_opt {
+                    keymap_pending_commands_label.set_text(&cmds);
+                    keymap_pending_commands_label.set_visible(true);
+                } else {
+                    keymap_pending_commands_label.set_text("");
+                    keymap_pending_commands_label.set_visible(false);
+                }
+                keymap_approve_btn.set_sensitive(true);
+                keymap_reject_btn.set_sensitive(true);
+                keymap_pending_box.set_visible(true);
+            } else {
+                keymap_approve_btn.set_sensitive(false);
+                keymap_reject_btn.set_sensitive(false);
+                keymap_pending_box.set_visible(false);
+            }
             if !keymap_overrides_dirty.get() {
                 let target_json = pretty_keymap_overrides_for_editor(&snap);
                 let s_iter = keymap_overrides_buffer.start_iter();
@@ -1423,6 +1517,72 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
     }
     {
         let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        keymap_approve_btn.connect_clicked(move |_| {
+            match ctx_ref
+                .borrow_mut()
+                .approve_pending_remote_keymap_overrides()
+            {
+                Ok(Some(approved)) => {
+                    dirty.set(false);
+                    *notice.borrow_mut() = Some((
+                        format!(
+                            "Approved remote keymap.overrides (rev {}).",
+                            approved.revision
+                        ),
+                        false,
+                    ));
+                    invoke_refresh_ui(&refresh_weak);
+                    on_changed();
+                }
+                Ok(None) => {
+                    invoke_refresh_ui(&refresh_weak);
+                }
+                Err(err) => {
+                    *notice.borrow_mut() = Some((err.to_string(), true));
+                    invoke_refresh_ui(&refresh_weak);
+                }
+            }
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        keymap_reject_btn.connect_clicked(move |_| {
+            match ctx_ref
+                .borrow_mut()
+                .reject_pending_remote_keymap_overrides()
+            {
+                Ok(Some(rejected)) => {
+                    dirty.set(false);
+                    *notice.borrow_mut() = Some((
+                        format!(
+                            "Rejected remote keymap.overrides (rev {}); keeping previous overrides.",
+                            rejected.revision
+                        ),
+                        false,
+                    ));
+                    invoke_refresh_ui(&refresh_weak);
+                    on_changed();
+                }
+                Ok(None) => {
+                    invoke_refresh_ui(&refresh_weak);
+                }
+                Err(err) => {
+                    *notice.borrow_mut() = Some((err.to_string(), true));
+                    invoke_refresh_ui(&refresh_weak);
+                }
+            }
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
         let notice = keymap_local_notice.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         keymap_dismiss_btn.connect_clicked(move |_| {
@@ -1494,6 +1654,8 @@ mod tests {
             ai_policy_conflict: None,
             keymap_mode: KeymapMode::Default,
             keymap_overrides_json: None,
+            keymap_overrides_locally_approved: false,
+            pending_remote_keymap_overrides: None,
             inspected_config: None,
             cached_configs: Vec::new(),
             is_loading_config: false,
@@ -1673,5 +1835,40 @@ mod tests {
         let km_text = km_msg.expect("keymap conflict banner");
         assert!(km_text.contains("409"));
         assert!(km_text.contains("keymap.overrides"));
+
+        snap.cached_configs.push(ConfigEntry {
+            key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            value: json!({ "version": 1, "global": [{ "keys": "Ctrl+Alt+d", "command": "item.delete" }] }),
+            revision: 4,
+            updated_at: 300,
+        });
+        snap.pending_remote_keymap_overrides = Some(PendingRemoteKeymapOverrides {
+            value_json:
+                "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"}]}"
+                    .to_string(),
+            revision: 4,
+            updated_at: 300,
+            payload_digest: "abc".to_string(),
+            sensitive_commands: vec!["item.delete".to_string()],
+        });
+        assert!(!pretty_keymap_overrides_for_editor(&snap).contains("item.delete"));
+        assert!(format_keymap_overrides_status(&snap).contains("Pending Approval"));
+        let (pending_title, pending_cmds) = format_pending_remote_keymap_summary(
+            snap.pending_remote_keymap_overrides.as_ref().unwrap(),
+        );
+        assert_eq!(pending_title, "Pending Remote Keymap Overrides (rev 4)");
+        assert_eq!(
+            pending_cmds.as_deref(),
+            Some("Sensitive commands: item.delete")
+        );
+
+        snap.pending_remote_keymap_overrides = None;
+        snap.keymap_overrides_json = Some(
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+s\",\"command\":\"item.save\"}]}"
+                .to_string(),
+        );
+        snap.keymap_overrides_locally_approved = true;
+        assert!(pretty_keymap_overrides_for_editor(&snap).contains("item.save"));
+        assert!(format_keymap_overrides_status(&snap).contains("Locally Approved"));
     }
 }

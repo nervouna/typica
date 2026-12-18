@@ -19,11 +19,11 @@ use typica_linux_core::{
     GraphResolveTicket, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers,
     LayoutMode, LinuxCoreError, LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch,
     LinuxKeymapController, LinuxSyncRunner, LinuxVaultRotationRunner, LinuxWorkspaceState,
-    PublicShareRecord, RevokeAuthTokenResponse, RevokePublicShareResponse, SaveDraftOutcome,
-    SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
-    ShareRevokeTicket, SyncReport, SyncRunOutcome, ThemeStudioDraft, TokenCreateTicket,
-    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, VaultRotationExecution,
-    VaultRotationOutcome, WorkspaceSearchHit,
+    PendingRemoteKeymapOverrides, PublicShareRecord, RevokeAuthTokenResponse,
+    RevokePublicShareResponse, SaveDraftOutcome, SearchMode, SecretKeyring, ShareCreateTicket,
+    ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, SyncReport, SyncRunOutcome,
+    ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
+    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
@@ -132,6 +132,10 @@ struct AppContext {
     search_mode_dropdown: gtk4::DropDown,
     search_notice_label: gtk4::Label,
     status_label: gtk4::Label,
+    keymap_approval_banner_box: gtk4::Box,
+    keymap_approval_label: gtk4::Label,
+    keymap_approval_approve_btn: gtk4::Button,
+    keymap_approval_reject_btn: gtk4::Button,
     title_entry: gtk4::Entry,
     editor_view: gtk4::TextView,
     editor_buffer: gtk4::TextBuffer,
@@ -333,6 +337,21 @@ fn format_revisions_notice(vault_locked: bool, revision_count: usize) -> Option<
     }
 }
 
+fn format_keymap_approval_banner_text(pending: &PendingRemoteKeymapOverrides) -> String {
+    if pending.sensitive_commands.is_empty() {
+        format!(
+            "Remote keymap overrides require approval (rev {}).",
+            pending.revision
+        )
+    } else {
+        format!(
+            "Remote keymap overrides require approval (rev {}): {}",
+            pending.revision,
+            pending.sensitive_commands.join(", ")
+        )
+    }
+}
+
 fn can_trigger_ai_reindex(
     ai_state: &AiIndexState,
     policy: &AiGlobalPolicy,
@@ -362,6 +381,13 @@ impl WorkspaceConfigUiContext for AppContext {
             ai_policy_conflict: cfg.ai_policy_conflict.clone(),
             keymap_mode: self.workspace.keymap_mode(),
             keymap_overrides_json: self.workspace.keymap_overrides_json().map(str::to_string),
+            keymap_overrides_locally_approved: self
+                .workspace
+                .is_active_keymap_overrides_locally_approved(),
+            pending_remote_keymap_overrides: self
+                .workspace
+                .pending_remote_keymap_overrides()
+                .cloned(),
             inspected_config: cfg.inspected_config.clone(),
             cached_configs: cfg.cached_configs.clone(),
             is_loading_config: cfg.is_loading_config,
@@ -446,6 +472,18 @@ impl WorkspaceConfigUiContext for AppContext {
 
     fn clear_config_feedback(&mut self) {
         self.workspace.clear_config_feedback();
+    }
+
+    fn approve_pending_remote_keymap_overrides(
+        &mut self,
+    ) -> Result<Option<PendingRemoteKeymapOverrides>, LinuxCoreError> {
+        self.workspace.approve_pending_remote_keymap_overrides()
+    }
+
+    fn reject_pending_remote_keymap_overrides(
+        &mut self,
+    ) -> Result<Option<PendingRemoteKeymapOverrides>, LinuxCoreError> {
+        self.workspace.reject_pending_remote_keymap_overrides()
     }
 }
 
@@ -953,9 +991,13 @@ impl AppContext {
                         .set_text("Workspace locked. Enter your local PIN.");
                 }
             }
+            self.keymap_approval_approve_btn.set_sensitive(false);
+            self.keymap_approval_reject_btn.set_sensitive(false);
+            self.keymap_approval_banner_box.set_visible(false);
             self.root_stack.set_visible_child_name("lock_gate");
         } else {
             self.root_stack.set_visible_child_name("workspace");
+            self.refresh_keymap_approval_banner();
         }
     }
 
@@ -1786,18 +1828,41 @@ impl AppContext {
         }
     }
 
+    fn refresh_keymap_approval_banner(&self) {
+        if self.workspace.is_app_locked() {
+            self.keymap_approval_approve_btn.set_sensitive(false);
+            self.keymap_approval_reject_btn.set_sensitive(false);
+            self.keymap_approval_banner_box.set_visible(false);
+            return;
+        }
+        if let Some(pending) = self.workspace.pending_remote_keymap_overrides() {
+            self.keymap_approval_label
+                .set_text(&format_keymap_approval_banner_text(pending));
+            self.keymap_approval_approve_btn.set_sensitive(true);
+            self.keymap_approval_reject_btn.set_sensitive(true);
+            self.keymap_approval_banner_box.set_visible(true);
+        } else {
+            self.keymap_approval_approve_btn.set_sensitive(false);
+            self.keymap_approval_reject_btn.set_sensitive(false);
+            self.keymap_approval_banner_box.set_visible(false);
+        }
+    }
+
     fn reload_keymap_controller(&mut self) {
         let mode = self.workspace.keymap_mode();
         let overrides_json = self.workspace.keymap_overrides_json();
-        if let Err(err) = self
-            .key_controller
-            .apply_synced_config(mode, overrides_json)
-        {
+        let locally_approved = self.workspace.is_active_keymap_overrides_locally_approved();
+        if let Err(err) = self.key_controller.apply_synced_config_with_approval(
+            mode,
+            overrides_json,
+            locally_approved,
+        ) {
             self.key_controller.set_mode(mode);
             let _ = self.key_controller.reset_overrides();
             self.set_error_status(&format!("Invalid keymap overrides ignored: {err}"));
         }
         self.update_mode_badge();
+        self.refresh_keymap_approval_banner();
     }
 
     fn open_folder_manager_dialog(ctx: &Rc<RefCell<Self>>) {
@@ -3127,9 +3192,10 @@ pub fn build_application() -> adw::Application {
 
         let mut key_controller =
             LinuxKeymapController::new(snapshot.keymap_mode, ImeCoordinator::system_default());
-        let _ = key_controller.apply_synced_config(
+        let _ = key_controller.apply_synced_config_with_approval(
             snapshot.keymap_mode,
             snapshot.keymap_overrides_json.as_deref(),
+            snapshot.keymap_overrides_locally_approved,
         );
 
         let window = adw::ApplicationWindow::builder()
@@ -3240,6 +3306,21 @@ pub fn build_application() -> adw::Application {
         status_label.add_css_class("typica-status-banner");
         status_label.set_visible(false);
 
+        let keymap_approval_banner_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        keymap_approval_banner_box.add_css_class("typica-status-banner");
+        keymap_approval_banner_box.set_visible(false);
+        let keymap_approval_label = gtk4::Label::new(None);
+        keymap_approval_label.set_halign(gtk4::Align::Start);
+        keymap_approval_label.set_hexpand(true);
+        keymap_approval_label.set_wrap(true);
+        let keymap_approval_reject_btn = gtk4::Button::with_label("Reject");
+        keymap_approval_reject_btn.add_css_class("destructive-action");
+        let keymap_approval_approve_btn = gtk4::Button::with_label("Approve");
+        keymap_approval_approve_btn.add_css_class("suggested-action");
+        keymap_approval_banner_box.append(&keymap_approval_label);
+        keymap_approval_banner_box.append(&keymap_approval_reject_btn);
+        keymap_approval_banner_box.append(&keymap_approval_approve_btn);
+
         let title_entry = gtk4::Entry::new();
         title_entry.set_placeholder_text(Some("Item title"));
         let editor_view = gtk4::TextView::new();
@@ -3280,6 +3361,7 @@ pub fn build_application() -> adw::Application {
         editor_column.set_margin_start(12);
         editor_column.set_margin_end(12);
         editor_column.append(&status_label);
+        editor_column.append(&keymap_approval_banner_box);
         editor_column.append(&title_entry);
         editor_column.append(viewer_pane.widget());
 
@@ -3471,6 +3553,10 @@ pub fn build_application() -> adw::Application {
             search_mode_dropdown: search_mode_dropdown.clone(),
             search_notice_label,
             status_label,
+            keymap_approval_banner_box,
+            keymap_approval_label,
+            keymap_approval_approve_btn: keymap_approval_approve_btn.clone(),
+            keymap_approval_reject_btn: keymap_approval_reject_btn.clone(),
             title_entry: title_entry.clone(),
             editor_view: editor_view.clone(),
             editor_buffer: editor_buffer.clone(),
@@ -4122,6 +4208,52 @@ pub fn build_application() -> adw::Application {
         }
         {
             let ctx_ref = ctx.clone();
+            keymap_approval_approve_btn.connect_clicked(move |_| {
+                let mut guard = ctx_ref.borrow_mut();
+                match guard.workspace.approve_pending_remote_keymap_overrides() {
+                    Ok(Some(approved)) => {
+                        guard.reload_keymap_controller();
+                        guard.set_info_status(&format!(
+                            "Approved remote keymap.overrides (rev {}).",
+                            approved.revision
+                        ));
+                    }
+                    Ok(None) => {
+                        guard.refresh_keymap_approval_banner();
+                    }
+                    Err(err) => {
+                        guard.set_error_status(&format!(
+                            "Could not approve keymap overrides: {err}"
+                        ));
+                    }
+                }
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            keymap_approval_reject_btn.connect_clicked(move |_| {
+                let mut guard = ctx_ref.borrow_mut();
+                match guard.workspace.reject_pending_remote_keymap_overrides() {
+                    Ok(Some(rejected)) => {
+                        guard.reload_keymap_controller();
+                        guard.set_info_status(&format!(
+                            "Rejected remote keymap.overrides (rev {}); keeping previous overrides.",
+                            rejected.revision
+                        ));
+                    }
+                    Ok(None) => {
+                        guard.refresh_keymap_approval_banner();
+                    }
+                    Err(err) => {
+                        guard.set_error_status(&format!(
+                            "Could not reject keymap overrides: {err}"
+                        ));
+                    }
+                }
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
             theme_btn.connect_clicked(move |_| {
                 AppContext::open_theme_studio(&ctx_ref);
             });
@@ -4498,5 +4630,19 @@ mod tests {
             Some("No revision history yet.")
         );
         assert_eq!(format_revisions_notice(false, 2), None);
+    }
+
+    #[test]
+    fn keymap_approval_banner_text_formats_revision_and_commands() {
+        let pending = PendingRemoteKeymapOverrides {
+            value_json: "{}".to_string(),
+            revision: 7,
+            updated_at: 100,
+            payload_digest: "deadbeef".to_string(),
+            sensitive_commands: vec!["item.delete".to_string(), "app.lock_vault".to_string()],
+        };
+        let text = format_keymap_approval_banner_text(&pending);
+        assert!(text.contains("rev 7"));
+        assert!(text.contains("item.delete, app.lock_vault"));
     }
 }
