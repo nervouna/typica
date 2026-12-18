@@ -9,15 +9,24 @@ import io.damao.typica.auth.PasskeyAuthorizer
 import io.damao.typica.auth.TypicaAuthApiClient
 import io.damao.typica.auth.TypicaAuthStore
 import io.damao.typica.auth.TypicaBiometricEvaluating
+import io.damao.typica.auth.TypicaSecretAccounts
 import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.share.HttpTransportResponse
 import io.damao.typica.state.TypicaWorkspaceState
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -35,7 +44,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private class RecoveryTestBiometrics(
     var available: Boolean = true,
@@ -168,6 +181,9 @@ class RevisionHistoryAndVaultRecoveryTest {
                 assertNotNull(state.uiState.value.revisionError)
 
                 val latestPub = repo.getItem(pub.item.id)!!
+                state.updateEditorTitle("Public v2")
+                state.updateEditorContent("Second public body", 0, 0)
+                assertFalse(state.uiState.value.editorDraft.isDirty)
                 state.selectItem(null)
                 state.selectItem(latestPub.item.id)
                 dispatcher.scheduler.advanceUntilIdle()
@@ -279,102 +295,37 @@ class RevisionHistoryAndVaultRecoveryTest {
             authStore.acknowledgeRecoveryKeySaved()
             assertNull(authStore.uiState.value.pendingRecoverySetup)
 
-            val serverVaultSalt = java.util.concurrent.atomic.AtomicReference(localRotation.vaultKdfSalt)
-            val serverVaultCheck = java.util.concurrent.atomic.AtomicReference(localRotation.vaultKeyCheck)
+            val serverVaultSalt = AtomicReference(localRotation.vaultKdfSalt)
+            val serverVaultCheck = AtomicReference(localRotation.vaultKeyCheck)
             val failNextPush = AtomicInteger(0)
             val pushCalls = AtomicInteger(0)
             val vaultSetupCalls = AtomicInteger(0)
+            val serverLock = Any()
+            val serverSeq = AtomicLong(0L)
+            val itemRevisions = linkedMapOf<String, Long>()
+            val storedRevisions = linkedMapOf<String, MutableList<MutableMap<String, JsonValue>>>()
 
-            ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
                 val serverThread = Thread {
                     while (!server.isClosed) {
                         val socket = runCatching { server.accept() }.getOrNull() ?: break
                         socket.use { sock ->
                             val (firstLine, bodyText) = readHttpRequest(sock.getInputStream())
-                            val (statusCode, responseJson) = when {
-                                firstLine.startsWith("GET /v1/auth/vault/params") -> {
-                                    200 to TypicaJsonCodec.encode(
-                                        JsonValue.Object(
-                                            mapOf(
-                                                "configured" to JsonValue.Bool(true),
-                                                "vault_kdf_salt" to JsonValue.Str(serverVaultSalt.get()),
-                                                "vault_key_check" to JsonValue.Str(serverVaultCheck.get()),
-                                                "updated_at" to JsonValue.Num("1000"),
-                                            )
-                                        )
-                                    )
-                                }
-                                firstLine.startsWith("PUT /v1/auth/vault/setup") -> {
-                                    vaultSetupCalls.incrementAndGet()
-                                    val obj = TypicaJsonCodec.parseObjectOrNull(bodyText)
-                                    val newSalt = TypicaJsonCodec.asString(obj?.get("vault_kdf_salt")) ?: serverVaultSalt.get()
-                                    val newCheck = TypicaJsonCodec.asString(obj?.get("vault_key_check")) ?: serverVaultCheck.get()
-                                    serverVaultSalt.set(newSalt)
-                                    serverVaultCheck.set(newCheck)
-                                    200 to TypicaJsonCodec.encode(
-                                        JsonValue.Object(
-                                            mapOf(
-                                                "configured" to JsonValue.Bool(true),
-                                                "vault_kdf_salt" to JsonValue.Str(newSalt),
-                                                "vault_key_check" to JsonValue.Str(newCheck),
-                                                "updated_at" to JsonValue.Num("2000"),
-                                            )
-                                        )
-                                    )
-                                }
-                                firstLine.startsWith("GET /v1/items/") && firstLine.contains("/revisions") -> {
-                                    200 to "{\"revisions\":[]}"
-                                }
-                                firstLine.startsWith("POST /v1/sync/push") -> {
-                                    pushCalls.incrementAndGet()
-                                    if (failNextPush.getAndSet(0) > 0) {
-                                        503 to "{\"error\":\"Service Unavailable\"}"
-                                    } else {
-                                        val pushObj = TypicaJsonCodec.parseObjectOrNull(bodyText)
-                                        val mutations = (pushObj?.get("mutations") as? JsonValue.Array)?.elements.orEmpty()
-                                        val resultItems = mutations.mapIndexed { idx, entry ->
-                                            val m = (entry as? JsonValue.Object)?.entries
-                                            val cid = TypicaJsonCodec.asString(m?.get("client_mutation_id")) ?: "cid_$idx"
-                                            val entityType = TypicaJsonCodec.asString(m?.get("entity_type")) ?: "item"
-                                            val entityId = TypicaJsonCodec.asString(m?.get("entity_id")) ?: vaultNote.item.id
-                                            val op = TypicaJsonCodec.asString(m?.get("op")) ?: "upsert"
-                                            JsonValue.Object(
-                                                mapOf(
-                                                    "client_mutation_id" to JsonValue.Str(cid),
-                                                    "status" to JsonValue.Str("applied"),
-                                                    "replayed" to JsonValue.Bool(false),
-                                                    "entity_type" to JsonValue.Str(entityType),
-                                                    "entity_id" to JsonValue.Str(entityId),
-                                                    "op" to JsonValue.Str(op),
-                                                    "revision" to JsonValue.Num("2"),
-                                                    "seq" to JsonValue.Num("2"),
-                                                )
-                                            )
-                                        }
-                                        200 to TypicaJsonCodec.encode(
-                                            JsonValue.Object(
-                                                mapOf(
-                                                    "results" to JsonValue.Array(resultItems),
-                                                    "conflicts" to JsonValue.Array(emptyList()),
-                                                    "latest_seq" to JsonValue.Num("2"),
-                                                )
-                                            )
-                                        )
-                                    }
-                                }
-                                firstLine.startsWith("GET /v1/sync/delta") -> {
-                                    200 to "{\"since_seq\":0,\"latest_seq\":2,\"has_more\":false,\"entries\":[],\"entities\":{\"items\":[],\"folders\":[],\"tags\":[],\"config\":[]}}"
-                                }
-                                else -> 404 to "{\"error\":\"not found\"}"
-                            }
-                            val responseBytes = responseJson.toByteArray(Charsets.UTF_8)
-                            val statusText = if (statusCode == 200) "OK" else "Service Unavailable"
-                            val response =
-                                "HTTP/1.1 $statusCode $statusText\r\nContent-Type: application/json\r\nContent-Length: ${responseBytes.size}\r\nConnection: close\r\n\r\n"
-                            val out = sock.getOutputStream()
-                            out.write(response.toByteArray(Charsets.UTF_8))
-                            out.write(responseBytes)
-                            out.flush()
+                            val (statusCode, responseJson) = handleMockVaultSyncRequest(
+                                firstLine = firstLine,
+                                bodyText = bodyText,
+                                defaultItemId = vaultNote.item.id,
+                                serverVaultSalt = serverVaultSalt,
+                                serverVaultCheck = serverVaultCheck,
+                                failNextPush = failNextPush,
+                                pushCalls = pushCalls,
+                                vaultSetupCalls = vaultSetupCalls,
+                                serverLock = serverLock,
+                                serverSeq = serverSeq,
+                                itemRevisions = itemRevisions,
+                                storedRevisions = storedRevisions,
+                            )
+                            writeMockHttpResponse(sock, statusCode, responseJson)
                         }
                     }
                 }.apply {
@@ -410,6 +361,7 @@ class RevisionHistoryAndVaultRecoveryTest {
                 assertTrue(partialRotation.incompleteRemoteRotation)
                 assertFalse(partialRotation.syncedRemote)
                 assertTrue(partialRotation.pendingOutbox > 0uL)
+                assertTrue(partialRotation.rekeyedRevisionsCount > 0uL)
                 assertNotNull(partialRotation.pushError)
                 assertEquals(
                     partialRotation.recoveryKeyMnemonic,
@@ -426,6 +378,7 @@ class RevisionHistoryAndVaultRecoveryTest {
                 assertNull(authStore.uiState.value.pendingRecoverySetup)
                 assertNotNull(authStore.uiState.value.incompleteRotationWarning)
 
+                Thread.sleep(600L)
                 assertTrue(authStore.syncPendingVaultRotation())
                 assertEquals(0uL, state.uiState.value.outboxPending)
                 assertNull(authStore.uiState.value.incompleteRotationWarning)
@@ -439,6 +392,216 @@ class RevisionHistoryAndVaultRecoveryTest {
                 serverThread.join(5_000L)
             }
             state.close()
+        }
+    }
+
+    @Test
+    fun cancellingCallerScopeMidRotationPreservesRecoveryKeyAndClearsBiometricCache() = runTest {
+        val root = tempFolder.newFolder("vault-rotation-cancel")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val secretStore = InMemorySecretStore()
+                val metadataStore = InMemoryAuthMetadataStore()
+                val biometrics = RecoveryTestBiometrics()
+                val authStore = TypicaAuthStore(
+                    workspaceState = state,
+                    secretStore = secretStore,
+                    metadataStore = metadataStore,
+                    biometrics = biometrics,
+                    vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore),
+                    passkeyAuthorizer = RecoveryTestPasskeyAuthorizer(),
+                    apiClient = TypicaAuthApiClient(NoopAuthHttpTransport()),
+                )
+
+                val setup = authStore.setupPrivacyVault("InitialPass!123", syncToServer = false)
+                authStore.acknowledgeRecoveryKeySaved()
+                authStore.enableBiometricVaultUnlock("InitialPass!123")
+                assertTrue(authStore.uiState.value.biometricVaultUnlockEnabled)
+                assertEquals("InitialPass!123", secretStore.readSecret(TypicaSecretAccounts.VAULT_PASSPHRASE))
+
+                val vaultNote = state.createNote(
+                    title = "Cancel Safety Note",
+                    content = "Secret content",
+                    encrypt = true,
+                )
+                requireNotNull(vaultNote)
+
+                val serverVaultSalt = AtomicReference(setup.vaultKdfSalt)
+                val serverVaultCheck = AtomicReference(setup.vaultKeyCheck)
+                val failNextPush = AtomicInteger(0)
+                val pushCalls = AtomicInteger(0)
+                val vaultSetupCalls = AtomicInteger(0)
+                val serverLock = Any()
+                val serverSeq = AtomicLong(0L)
+                val itemRevisions = linkedMapOf<String, Long>()
+                val storedRevisions = linkedMapOf<String, MutableList<MutableMap<String, JsonValue>>>()
+                val setupStartedLatch = CountDownLatch(1)
+                val allowSetupFinishLatch = CountDownLatch(1)
+
+                ServerSocket(0, 50, InetAddress.getLoopbackAddress()).use { server ->
+                    val serverThread = Thread {
+                        while (!server.isClosed) {
+                            val socket = runCatching { server.accept() }.getOrNull() ?: break
+                            socket.use { sock ->
+                                val (firstLine, bodyText) = readHttpRequest(sock.getInputStream())
+                                if (firstLine.startsWith("PUT /v1/auth/vault/setup")) {
+                                    setupStartedLatch.countDown()
+                                    allowSetupFinishLatch.await(10, TimeUnit.SECONDS)
+                                }
+                                val (statusCode, responseJson) = handleMockVaultSyncRequest(
+                                    firstLine = firstLine,
+                                    bodyText = bodyText,
+                                    defaultItemId = vaultNote.item.id,
+                                    serverVaultSalt = serverVaultSalt,
+                                    serverVaultCheck = serverVaultCheck,
+                                    failNextPush = failNextPush,
+                                    pushCalls = pushCalls,
+                                    vaultSetupCalls = vaultSetupCalls,
+                                    serverLock = serverLock,
+                                    serverSeq = serverSeq,
+                                    itemRevisions = itemRevisions,
+                                    storedRevisions = storedRevisions,
+                                )
+                                writeMockHttpResponse(sock, statusCode, responseJson)
+                            }
+                        }
+                    }.apply {
+                        isDaemon = true
+                        start()
+                    }
+
+                    authStore.configureManualPat("http://127.0.0.1:${server.localPort}", "pat_test")
+                    val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    val uiJob = uiScope.launch {
+                        authStore.recoverVaultWithRemoteSync(
+                            recoveryInput = setup.recoveryKeyMnemonic,
+                            newPassphrase = "RotatedPass!456",
+                        )
+                    }
+
+                    assertTrue(setupStartedLatch.await(5, TimeUnit.SECONDS))
+                    uiScope.cancel()
+                    uiJob.join()
+                    assertTrue(uiJob.isCancelled)
+
+                    allowSetupFinishLatch.countDown()
+
+                    withContext(Dispatchers.Default) {
+                        withTimeout(10_000L) {
+                            authStore.uiState.first { !it.isBusy }
+                        }
+                    }
+
+                    val after = authStore.uiState.value
+                    assertNotNull(after.pendingRecoverySetup)
+                    assertNotEquals(setup.recoveryKeyMnemonic, after.pendingRecoverySetup?.recoveryKeyMnemonic)
+                    assertNotEquals(setup.recoveryKeyBase32, after.pendingRecoverySetup?.recoveryKeyBase32)
+                    assertFalse(after.biometricVaultUnlockEnabled)
+                    assertNull(secretStore.readSecret(TypicaSecretAccounts.VAULT_PASSPHRASE))
+                    assertNull(after.errorMessage)
+                    assertTrue(state.uiState.value.vaultUnlocked)
+
+                    assertTrue(authStore.lockVault())
+                    assertFalse(authStore.unlockVault("InitialPass!123"))
+                    assertTrue(authStore.unlockVault("RotatedPass!456"))
+
+                    server.close()
+                    serverThread.join(5_000L)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rotationSavesDirtyVaultDraftBeforeRekeyAndSubsequentSavesSucceedWithoutConflict() = runTest {
+        val root = tempFolder.newFolder("vault-rotation-dirty-draft")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val secretStore = InMemorySecretStore()
+                val metadataStore = InMemoryAuthMetadataStore()
+                val biometrics = RecoveryTestBiometrics()
+                val authStore = TypicaAuthStore(
+                    workspaceState = state,
+                    secretStore = secretStore,
+                    metadataStore = metadataStore,
+                    biometrics = biometrics,
+                    vaultProtector = InMemoryVaultBiometricProtector(biometrics, secretStore),
+                    passkeyAuthorizer = RecoveryTestPasskeyAuthorizer(),
+                    apiClient = TypicaAuthApiClient(NoopAuthHttpTransport()),
+                )
+
+                val setup = authStore.setupPrivacyVault("InitialPass!123", syncToServer = false)
+                authStore.acknowledgeRecoveryKeySaved()
+
+                val vaultNote = state.createNote(
+                    title = "Dirty Vault v1",
+                    content = "Initial secret body",
+                    encrypt = true,
+                )
+                requireNotNull(vaultNote)
+
+                state.updateEditorTitle("Dirty Vault Unsaved")
+                state.updateEditorContent("Unsaved secret edits", 0, 0)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                val rotated = authStore.recoverVaultWithRemoteSync(
+                    recoveryInput = setup.recoveryKeyMnemonic,
+                    newPassphrase = "RotatedPass!456",
+                )
+                authStore.acknowledgeRecoveryKeySaved()
+
+                val persistedAfterRotate = repo.getItem(vaultNote.item.id)!!
+                assertEquals("Dirty Vault Unsaved", persistedAfterRotate.item.title)
+                assertEquals("Unsaved secret edits", persistedAfterRotate.item.contentInline)
+                assertFalse(state.uiState.value.editorDraft.isDirty)
+                assertEquals("Dirty Vault Unsaved", state.uiState.value.editorDraft.title)
+                assertEquals("Unsaved secret edits", state.uiState.value.editorDraft.content)
+                assertEquals(persistedAfterRotate.item.revision, state.uiState.value.editorDraft.baseRevision)
+
+                state.updateEditorTitle("Post Rotation Title")
+                state.updateEditorContent("Post rotation edits", 0, 0)
+                assertTrue(state.saveCurrentDraft())
+                assertNull(state.uiState.value.lastError)
+
+                val afterSave = repo.getItem(vaultNote.item.id)!!
+                assertEquals("Post Rotation Title", afterSave.item.title)
+                assertEquals("Post rotation edits", afterSave.item.contentInline)
+
+                repo.patchItem(
+                    id = vaultNote.item.id,
+                    baseRevision = afterSave.item.revision,
+                    title = "External Conflict Revision",
+                )
+                state.updateEditorTitle("Conflicting Dirty Title")
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+
+                try {
+                    authStore.recoverVaultWithRemoteSync(
+                        recoveryInput = rotated.recoveryKeyBase32,
+                        newPassphrase = "AbortedPass!789",
+                    )
+                    fail("Expected rotation to abort when dirty draft fails to save")
+                } catch (_: Throwable) {
+                    assertNotNull(authStore.uiState.value.errorMessage)
+                    assertTrue(state.uiState.value.editorDraft.isDirty)
+                    assertEquals("Conflicting Dirty Title", state.uiState.value.editorDraft.title)
+                }
+
+                state.updateEditorTitle("Post Rotation Title")
+                state.updateEditorContent("Post rotation edits", 0, 0)
+                assertTrue(authStore.lockVault())
+                assertTrue(authStore.unlockVaultWithRecoveryKey(rotated.recoveryKeyBase32))
+            }
         }
     }
 
@@ -462,6 +625,180 @@ class RevisionHistoryAndVaultRecoveryTest {
             } catch (_: FfiException) {
             }
         }
+    }
+
+    private fun handleMockVaultSyncRequest(
+        firstLine: String,
+        bodyText: String,
+        defaultItemId: String,
+        serverVaultSalt: AtomicReference<String>,
+        serverVaultCheck: AtomicReference<String>,
+        failNextPush: AtomicInteger,
+        pushCalls: AtomicInteger,
+        vaultSetupCalls: AtomicInteger,
+        serverLock: Any,
+        serverSeq: AtomicLong,
+        itemRevisions: MutableMap<String, Long>,
+        storedRevisions: MutableMap<String, MutableList<MutableMap<String, JsonValue>>>,
+    ): Pair<Int, String> {
+        val pathWithQuery = firstLine.split(' ').getOrNull(1).orEmpty()
+        val path = pathWithQuery.substringBefore('?')
+        val query = pathWithQuery.substringAfter('?', "")
+        return when {
+            firstLine.startsWith("GET ") && path == "/v1/auth/vault/params" -> {
+                200 to TypicaJsonCodec.encode(
+                    JsonValue.Object(
+                        mapOf(
+                            "configured" to JsonValue.Bool(true),
+                            "vault_kdf_salt" to JsonValue.Str(serverVaultSalt.get()),
+                            "vault_key_check" to JsonValue.Str(serverVaultCheck.get()),
+                            "updated_at" to JsonValue.Num("1000"),
+                        )
+                    )
+                )
+            }
+            firstLine.startsWith("PUT ") && path == "/v1/auth/vault/setup" -> {
+                vaultSetupCalls.incrementAndGet()
+                val obj = TypicaJsonCodec.parseObjectOrNull(bodyText)
+                val newSalt = TypicaJsonCodec.asString(obj?.get("vault_kdf_salt")) ?: serverVaultSalt.get()
+                val newCheck = TypicaJsonCodec.asString(obj?.get("vault_key_check")) ?: serverVaultCheck.get()
+                val rekeyedList = (obj?.get("rekeyed_revisions") as? JsonValue.Array)?.elements.orEmpty()
+                var updatedCount = 0L
+                synchronized(serverLock) {
+                    for (entry in rekeyedList) {
+                        val revObj = (entry as? JsonValue.Object)?.entries ?: continue
+                        val revId = TypicaJsonCodec.asString(revObj["id"]) ?: continue
+                        val revItemId = TypicaJsonCodec.asString(revObj["item_id"]) ?: continue
+                        val metaJson = TypicaJsonCodec.asString(revObj["encryption_meta_json"]) ?: continue
+                        val parsedMeta = runCatching { TypicaJsonCodec.parse(metaJson) }.getOrNull() ?: continue
+                        val itemRevList = storedRevisions[revItemId].orEmpty()
+                        val target = itemRevList.firstOrNull { TypicaJsonCodec.asString(it["id"]) == revId }
+                            ?: continue
+                        target["encryption_meta"] = parsedMeta
+                        val newContent = TypicaJsonCodec.asString(revObj["content_inline"])
+                        if (newContent != null) {
+                            target["content_inline"] = JsonValue.Str(newContent)
+                        }
+                        updatedCount += 1L
+                    }
+                    serverVaultSalt.set(newSalt)
+                    serverVaultCheck.set(newCheck)
+                }
+                200 to TypicaJsonCodec.encode(
+                    JsonValue.Object(
+                        mapOf(
+                            "configured" to JsonValue.Bool(true),
+                            "vault_kdf_salt" to JsonValue.Str(newSalt),
+                            "vault_key_check" to JsonValue.Str(newCheck),
+                            "updated_at" to JsonValue.Num("2000"),
+                            "rekeyed_revisions" to JsonValue.Num(updatedCount.toString()),
+                        )
+                    )
+                )
+            }
+            firstLine.startsWith("GET ") && path.startsWith("/v1/items/") && path.endsWith("/revisions") -> {
+                val targetId = path.removePrefix("/v1/items/").removeSuffix("/revisions")
+                val revJsonList = synchronized(serverLock) {
+                    storedRevisions[targetId].orEmpty().map { JsonValue.Object(it.toMap()) }
+                }
+                200 to TypicaJsonCodec.encode(
+                    JsonValue.Object(mapOf("revisions" to JsonValue.Array(revJsonList)))
+                )
+            }
+            firstLine.startsWith("POST ") && path == "/v1/sync/push" -> {
+                pushCalls.incrementAndGet()
+                if (failNextPush.getAndSet(0) > 0) {
+                    503 to "{\"error\":\"Service Unavailable\"}"
+                } else {
+                    val pushObj = TypicaJsonCodec.parseObjectOrNull(bodyText)
+                    val mutations = (pushObj?.get("mutations") as? JsonValue.Array)?.elements.orEmpty()
+                    synchronized(serverLock) {
+                        val resultItems = mutations.mapIndexed { idx, entry ->
+                            val m = (entry as? JsonValue.Object)?.entries
+                            val cid = TypicaJsonCodec.asString(m?.get("client_mutation_id")) ?: "cid_$idx"
+                            val entityType = TypicaJsonCodec.asString(m?.get("entity_type")) ?: "item"
+                            val entityId = TypicaJsonCodec.asString(m?.get("entity_id")) ?: defaultItemId
+                            val op = TypicaJsonCodec.asString(m?.get("op")) ?: "upsert"
+                            val baseRev = TypicaJsonCodec.asLong(m?.get("base_revision"))
+                            val nextRev = (itemRevisions[entityId] ?: baseRev ?: 0L) + 1L
+                            itemRevisions[entityId] = nextRev
+                            val seq = serverSeq.incrementAndGet()
+                            if (entityType == "item" && op != "delete") {
+                                val dataEntries = (m?.get("data") as? JsonValue.Object)?.entries
+                                if (dataEntries != null) {
+                                    val encMode = dataEntries["encryption_mode"] ?: JsonValue.Str("none")
+                                    val encMeta = dataEntries["encryption_meta"] ?: JsonValue.Null
+                                    val contentInline = dataEntries["content_inline"] ?: JsonValue.Null
+                                    val revRecord = linkedMapOf<String, JsonValue>(
+                                        "id" to JsonValue.Str("rev_${entityId}_$nextRev"),
+                                        "item_id" to JsonValue.Str(entityId),
+                                        "revision" to JsonValue.Num(nextRev.toString()),
+                                        "encryption_mode" to encMode,
+                                        "encryption_meta" to encMeta,
+                                        "content_inline" to contentInline,
+                                    )
+                                    val list = storedRevisions.getOrPut(entityId) { mutableListOf() }
+                                    if (vaultSetupCalls.get() == 0) {
+                                        list.clear()
+                                    }
+                                    list.add(revRecord)
+                                }
+                            }
+                            JsonValue.Object(
+                                mapOf(
+                                    "client_mutation_id" to JsonValue.Str(cid),
+                                    "status" to JsonValue.Str("applied"),
+                                    "replayed" to JsonValue.Bool(false),
+                                    "entity_type" to JsonValue.Str(entityType),
+                                    "entity_id" to JsonValue.Str(entityId),
+                                    "op" to JsonValue.Str(op),
+                                    "revision" to JsonValue.Num(nextRev.toString()),
+                                    "seq" to JsonValue.Num(seq.toString()),
+                                )
+                            )
+                        }
+                        200 to TypicaJsonCodec.encode(
+                            JsonValue.Object(
+                                mapOf(
+                                    "results" to JsonValue.Array(resultItems),
+                                    "conflicts" to JsonValue.Array(emptyList()),
+                                    "latest_seq" to JsonValue.Num(serverSeq.get().toString()),
+                                )
+                            )
+                        )
+                    }
+                }
+            }
+            firstLine.startsWith("GET ") && path == "/v1/sync/delta" -> {
+                val sinceSeq = query.split('&')
+                    .firstOrNull { it.startsWith("since_seq=") }
+                    ?.substringAfter('=')
+                    ?.toLongOrNull()
+                    ?: 0L
+                val currentLatestSeq = synchronized(serverLock) { serverSeq.get() }
+                200 to "{\"since_seq\":$sinceSeq,\"latest_seq\":$currentLatestSeq,\"has_more\":false,\"entries\":[],\"entities\":{\"items\":[],\"folders\":[],\"tags\":[],\"config\":[]}}"
+            }
+            else -> 404 to "{\"error\":\"not found\"}"
+        }
+    }
+
+    private fun writeMockHttpResponse(
+        socket: java.net.Socket,
+        statusCode: Int,
+        responseJson: String,
+    ) {
+        val responseBytes = responseJson.toByteArray(Charsets.UTF_8)
+        val statusText = when (statusCode) {
+            200 -> "OK"
+            404 -> "Not Found"
+            else -> "Service Unavailable"
+        }
+        val response =
+            "HTTP/1.1 $statusCode $statusText\r\nContent-Type: application/json\r\nContent-Length: ${responseBytes.size}\r\nConnection: close\r\n\r\n"
+        val out = socket.getOutputStream()
+        out.write(response.toByteArray(Charsets.UTF_8))
+        out.write(responseBytes)
+        out.flush()
     }
 
     private fun readHttpRequest(input: java.io.InputStream): Pair<String, String> {

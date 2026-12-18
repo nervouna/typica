@@ -65,6 +65,7 @@ import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.TypicaColors
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -967,17 +968,18 @@ private fun VaultSection(
                     val rk = recoveryKeyInput
                     val newPass = rotationNewPassphrase
                     scope.launch {
-                        val result = runCatching {
+                        try {
                             authStore.recoverVaultWithRemoteSync(
                                 recoveryInput = rk,
                                 newPassphrase = newPass,
                             )
-                        }
-                        if (result.isSuccess) {
                             onRecoveryKeyInputChange("")
                             onRotationNewPassphraseChange("")
                             onRotationConfirmPassphraseChange("")
                             onRecoveryConfirmedChange(false)
+                        } catch (err: CancellationException) {
+                            throw err
+                        } catch (_: Throwable) {
                         }
                     }
                 },

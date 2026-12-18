@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -3180,28 +3181,66 @@ class TypicaWorkspaceState(
         actor: String = "android",
     ): FfiVaultRotationResult {
         check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
-        val result = withContext(ioDispatcher) {
-            synchronized(syncExecutionLock) {
+        val deferred = stateScope.async {
+            check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+            synchronized(editorDraftLock) {
+                check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
+                val currentDraft = _uiState.value.editorDraft
+                if (currentDraft.isDirty && !currentDraft.isLocked) {
+                    if (!saveCurrentDraft()) {
+                        throw IllegalStateException(
+                            _uiState.value.lastError
+                                ?: "Failed to save unsaved edits before rotating Privacy Vault credentials.",
+                        )
+                    }
+                }
+            }
+            val result = synchronized(syncExecutionLock) {
                 check(!isClosed.get() && !_uiState.value.isAppLocked) { "Workspace is locked" }
                 repository.recoverVaultWithRemoteSync(recoveryInput, newPassphrase, actor)
             }
-        }
-        synchronized(editorDraftLock) {
-            if (!isClosed.get() && !_uiState.value.isAppLocked) {
-                val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(result.pendingOutbox)
-                val snap = runCatching { repository.loadColdStartSnapshot().snapshot }.getOrNull()
-                _uiState.update {
-                    it.copy(
-                        vaultConfigured = true,
-                        outboxPending = outbox,
-                        lastSyncedSeq = snap?.lastSyncedSeq ?: it.lastSyncedSeq,
-                        lastError = null,
-                    )
+            synchronized(editorDraftLock) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked) {
+                    reconcileDirtyVaultDraftAfterRotationLocked()
+                    val outbox = runCatching { repository.outboxPendingCount() }.getOrDefault(result.pendingOutbox)
+                    val snap = runCatching { repository.loadColdStartSnapshot().snapshot }.getOrNull()
+                    _uiState.update {
+                        it.copy(
+                            vaultConfigured = true,
+                            outboxPending = outbox,
+                            lastSyncedSeq = snap?.lastSyncedSeq ?: it.lastSyncedSeq,
+                            lastError = null,
+                        )
+                    }
+                    applyVaultUnlockResultLocked(repository.isVaultUnlocked())
                 }
-                applyVaultUnlockResultLocked(repository.isVaultUnlocked())
+            }
+            result
+        }
+        return deferred.await()
+    }
+
+    private fun reconcileDirtyVaultDraftAfterRotationLocked() {
+        val current = _uiState.value
+        val draft = current.editorDraft
+        val activeId = current.selectedItemId ?: return
+        if (draft.itemId != activeId || !draft.isDirty || draft.isLocked) {
+            return
+        }
+        val refreshedDetail = runCatching { repository.getItem(activeId) }.getOrNull() ?: return
+        if (
+            !refreshedDetail.item.decryptionLocked &&
+            refreshedDetail.item.encryptionMode == FfiEncryptionMode.E2EE_V1 &&
+            draft.cleanTitle == refreshedDetail.item.title &&
+            draft.cleanContent == (refreshedDetail.item.contentInline ?: "")
+        ) {
+            _uiState.update {
+                it.copy(
+                    selectedItemDetail = refreshedDetail,
+                    editorDraft = it.editorDraft.copy(baseRevision = refreshedDetail.item.revision),
+                )
             }
         }
-        return result
     }
 
     private fun applyVaultUnlockResultLocked(unlocked: Boolean): Boolean {
