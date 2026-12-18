@@ -570,6 +570,21 @@ fn restoring_plaintext_revision_inside_vault_preserves_encryption_and_redacts_on
         .create_folder("Vault", None, true)
         .expect("create vault folder");
 
+    let sync_storage = Storage::open(&db_path).expect("sync storage");
+    let create_mut_id = sync_storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek create outbox")
+        .into_iter()
+        .find(|entry| entry.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .expect("create outbox entry")
+        .client_mutation_id;
+    assert!(
+        sync_storage
+            .mark_outbox_acked(&create_mut_id, 100)
+            .expect("ack create outbox")
+    );
+    drop(sync_storage);
+
     let moved = ws
         .patch_item(
             &created.item.id,
@@ -643,6 +658,12 @@ fn restoring_plaintext_revision_inside_vault_preserves_encryption_and_redacts_on
     let outbox = verify_storage
         .peek_outbox(100, i64::MAX)
         .expect("peek outbox");
+    assert!(
+        verify_storage
+            .get_outbox_entry(&create_mut_id)
+            .expect("get create outbox")
+            .is_none()
+    );
     let restore_outbox = outbox
         .iter()
         .rfind(|entry| entry.entity_id.as_deref() == Some(created.item.id.as_str()))
@@ -957,4 +978,59 @@ fn lock_vault_seals_conflicting_dirty_vault_draft_and_restores_conflict_on_unloc
         copy.item.content_inline.as_deref(),
         Some("Local Conflict Secret Body")
     );
+}
+
+#[test]
+fn moving_unsynced_plaintext_item_to_vault_scrubs_pending_outbox_and_revisions() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+
+    let created = ws
+        .create_item(LinuxItemCreate {
+            title: "OfflinePlainTitle".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("OfflinePlainSecret".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create plaintext item");
+    ws.setup_vault("linux-scrub-pass").expect("setup vault");
+    let vault = ws
+        .create_folder("Vault", None, true)
+        .expect("create vault folder");
+
+    let moved = ws
+        .patch_item(
+            &created.item.id,
+            LinuxItemPatch {
+                base_revision: created.item.revision,
+                folder_id: Some(vault.id),
+                content_inline: Some("OfflineVaultSecret".to_string()),
+                ..Default::default()
+            },
+            "owner",
+        )
+        .expect("move into vault");
+    assert_eq!(moved.item.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(moved.item.revision, 1);
+
+    let verify_storage = Storage::open(&db_path).expect("verify storage");
+    let outbox: Vec<_> = verify_storage
+        .peek_outbox(50, i64::MAX)
+        .expect("peek outbox")
+        .into_iter()
+        .filter(|entry| entry.entity_id.as_deref() == Some(created.item.id.as_str()))
+        .collect();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].base_revision, None);
+    let outbox_raw = serde_json::to_string(&outbox[0]).expect("serialize outbox");
+    assert!(!outbox_raw.contains("OfflinePlainTitle"));
+    assert!(!outbox_raw.contains("OfflinePlainSecret"));
+    assert!(!outbox_raw.contains("OfflineVaultSecret"));
 }

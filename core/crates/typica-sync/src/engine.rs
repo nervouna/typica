@@ -52,7 +52,11 @@ impl SyncEngine {
         storage: Arc<Storage>,
         config: SyncEngineConfig,
     ) -> Result<Self, SyncError> {
-        storage.requeue_in_flight(current_epoch_ms())?;
+        storage.requeue_in_flight_with_error(
+            None,
+            "interrupted while in flight",
+            current_epoch_ms(),
+        )?;
         let (notifier, _) = broadcast::channel(256);
         let (push_gen_tx, _) = watch::channel(0u64);
         Ok(Self {

@@ -987,57 +987,24 @@ impl Storage {
             });
         }
 
-        if let Some(new_folder) = patch.folder_id {
-            if let Some(ref fid) = new_folder {
-                ensure_folder_active_tx(&tx, fid)?;
-            }
-            item.folder_id = new_folder;
-        }
-        if let Some(kind) = patch.kind {
-            item.kind = kind;
-        }
-        if let Some(mime_type) = patch.mime_type {
-            item.mime_type = mime_type;
-        }
-        if let Some(title) = patch.title {
-            item.title = title;
-        }
-        if let Some(content_inline) = patch.content_inline {
-            item.content_inline = content_inline;
-        }
-        if let Some(blob_sha256) = patch.blob_sha256 {
-            if let Some(ref sha) = blob_sha256
-                && !BlobMeta::is_valid_sha256(sha)
-            {
-                return Err(StorageError::Model(
-                    typica_model::ModelError::InvalidSha256(sha.clone()),
-                ));
-            }
-            item.blob_url = blob_sha256.as_deref().map(|s| format!("/v1/blobs/{s}"));
-            item.blob_sha256 = blob_sha256;
-        }
-        if let Some(metadata) = patch.metadata {
-            if !metadata.is_object() {
-                return Err(StorageError::Validation(
-                    "item metadata must be a JSON object".to_owned(),
-                ));
-            }
-            item.metadata = metadata;
-        }
-        if let Some(extracted_text) = patch.extracted_text {
-            item.extracted_text = extracted_text;
-        }
-        if let Some(encryption_mode) = patch.encryption_mode {
-            item.encryption_mode = encryption_mode;
-        }
-        if let Some(encryption_meta) = patch.encryption_meta {
-            item.encryption_meta = encryption_meta;
-        }
-        if let Some(ai_index_status) = patch.ai_index_status {
-            item.ai_index_status = ai_index_status;
-        }
-        if let Some(pinned) = patch.pinned {
-            item.pinned = pinned;
+        let was_plaintext = item.encryption_mode == EncryptionMode::None;
+        let patch_tags = patch.tags;
+        let patch_tag_ids = patch.tag_ids;
+        apply_item_patch_fields_tx(
+            &tx,
+            &mut item,
+            ItemPatch {
+                tags: None,
+                tag_ids: None,
+                ..patch
+            },
+        )?;
+        let transitioned_to_e2ee = was_plaintext && item.encryption_mode == EncryptionMode::E2eeV1;
+        if transitioned_to_e2ee {
+            item.extracted_text = None;
+            item.ai_index_status = AiIndexStatus::Disabled;
+            scrub_plaintext_revisions_tx(&tx, &item.id)?;
+            delete_item_links_for_item_tx(&tx, &item.id)?;
         }
 
         item.validate_inline_size()?;
@@ -1052,11 +1019,11 @@ impl Storage {
         insert_or_update_item_tx(&tx, &item)?;
         record_revision_tx(&tx, &item, actor, now_ms)?;
 
-        if patch.tags.is_some() || patch.tag_ids.is_some() {
+        if patch_tags.is_some() || patch_tag_ids.is_some() {
             let resolved_ids = resolve_tag_ids_tx(
                 &tx,
-                patch.tags.as_deref().unwrap_or(&[]),
-                patch.tag_ids.as_deref().unwrap_or(&[]),
+                patch_tags.as_deref().unwrap_or(&[]),
+                patch_tag_ids.as_deref().unwrap_or(&[]),
                 now_ms,
             )?;
             replace_item_tags_tx(&tx, &item.id, &resolved_ids)?;
@@ -1068,6 +1035,180 @@ impl Storage {
                 entity: "item",
                 id: item.id.clone(),
             })?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    pub fn patch_item_for_vault_transition(
+        &self,
+        id: &str,
+        patch: ItemPatch,
+        actor: &str,
+        now_ms: i64,
+        options: VaultTransitionOptions<'_>,
+    ) -> Result<ItemDetail, StorageError> {
+        let client_mutation_id = options.client_mutation_id.trim();
+        if client_mutation_id.is_empty() {
+            return Err(StorageError::Validation(
+                "client_mutation_id must not be empty".to_owned(),
+            ));
+        }
+        let key_id = options.key_id.trim();
+        if key_id.is_empty() {
+            return Err(StorageError::Validation(
+                "key_id must not be empty".to_owned(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+        let mut item = fetch_item_conn(&tx, id)?.ok_or_else(|| StorageError::NotFound {
+            entity: "item",
+            id: id.to_owned(),
+        })?;
+
+        if item.deleted_at.is_some() {
+            return Err(StorageError::NotFound {
+                entity: "item",
+                id: id.to_owned(),
+            });
+        }
+
+        if item.revision != patch.base_revision {
+            return Err(StorageError::RevisionConflict {
+                expected: patch.base_revision,
+                actual: item.revision,
+            });
+        }
+
+        if item.encryption_mode != EncryptionMode::None {
+            return Err(StorageError::Validation(
+                "item is already encrypted".to_owned(),
+            ));
+        }
+        if patch.encryption_mode != Some(EncryptionMode::E2eeV1) {
+            return Err(StorageError::Validation(
+                "vault transition requires encryption_mode e2ee_v1".to_owned(),
+            ));
+        }
+
+        let existing_outbox = fetch_item_outbox_rows_tx(&tx, id)?;
+        if existing_outbox.iter().any(|row| row.status == "in_flight") {
+            return Err(StorageError::Conflict(
+                "cannot move item into vault while a sync mutation is in flight".to_owned(),
+            ));
+        }
+        if existing_outbox
+            .iter()
+            .any(|row| row.status == "pending" && (row.attempt_count > 0 || row.has_last_error))
+        {
+            return Err(StorageError::Conflict(
+                "cannot move item into vault while a previously attempted sync mutation is pending; sync to reconcile first"
+                    .to_owned(),
+            ));
+        }
+        let first_pending = existing_outbox.iter().find(|row| row.status == "pending");
+        let coalesced_base_revision = match first_pending {
+            Some(row) => row.base_revision,
+            None => options.fallback_base_revision.or(Some(item.revision)),
+        };
+        let next_revision = match coalesced_base_revision {
+            Some(base) => base
+                .checked_add(1)
+                .ok_or_else(|| StorageError::Validation("item revision overflow".to_owned()))?,
+            None => 1,
+        };
+
+        let patch_tags = patch.tags;
+        let patch_tag_ids = patch.tag_ids;
+        apply_item_patch_fields_tx(
+            &tx,
+            &mut item,
+            ItemPatch {
+                tags: None,
+                tag_ids: None,
+                ..patch
+            },
+        )?;
+        if item.blob_sha256.is_some() {
+            return Err(StorageError::Validation(
+                "cannot move unencrypted blob-backed item into a vault folder".to_owned(),
+            ));
+        }
+        item.extracted_text = None;
+        item.encryption_mode = EncryptionMode::E2eeV1;
+        item.ai_index_status = AiIndexStatus::Disabled;
+        item.validate_inline_size()?;
+        item.byte_size = compute_item_byte_size_tx(
+            &tx,
+            item.blob_sha256.as_deref(),
+            item.content_inline.as_deref(),
+        )?;
+        item.revision = next_revision;
+        item.updated_at = now_ms;
+
+        tx.execute(
+            "DELETE FROM item_revisions WHERE item_id = ?1 AND revision >= ?2",
+            params![item.id, next_revision as i64],
+        )?;
+        reencrypt_plaintext_revisions_tx(&tx, &item.id, options.vmk, key_id)?;
+        delete_item_links_for_item_tx(&tx, &item.id)?;
+
+        insert_or_update_item_tx(&tx, &item)?;
+        record_revision_tx(&tx, &item, actor, now_ms)?;
+
+        if patch_tags.is_some() || patch_tag_ids.is_some() {
+            let resolved_ids = resolve_tag_ids_tx(
+                &tx,
+                patch_tags.as_deref().unwrap_or(&[]),
+                patch_tag_ids.as_deref().unwrap_or(&[]),
+                now_ms,
+            )?;
+            replace_item_tags_tx(&tx, &item.id, &resolved_ids)?;
+        }
+
+        sync_item_fts_tx(&tx, &item.id)?;
+        let detail =
+            fetch_item_detail_tx(&tx, &item.id)?.ok_or_else(|| StorageError::NotFound {
+                entity: "item",
+                id: item.id.clone(),
+            })?;
+
+        tx.execute(
+            "DELETE FROM mutation_outbox
+             WHERE entity_type = 'item'
+               AND entity_id = ?1
+               AND status IN ('pending', 'failed', 'acked')",
+            [&item.id],
+        )?;
+        let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+        let mutation = PushMutation {
+            client_mutation_id: client_mutation_id.to_owned(),
+            entity_type: SyncEntityType::Item,
+            entity_id: Some(detail.item.id.clone()),
+            op: SyncOp::Upsert,
+            base_revision: coalesced_base_revision,
+            permanent: None,
+            data: Some(serde_json::json!({
+                "id": detail.item.id,
+                "kind": detail.item.kind,
+                "title": detail.item.title,
+                "content_inline": detail.item.content_inline,
+                "blob_sha256": detail.item.blob_sha256,
+                "mime_type": detail.item.mime_type,
+                "metadata": detail.item.metadata,
+                "extracted_text": serde_json::Value::Null,
+                "folder_id": detail.item.folder_id,
+                "encryption_mode": detail.item.encryption_mode,
+                "encryption_meta": detail.item.encryption_meta,
+                "ai_index_status": detail.item.ai_index_status,
+                "pinned": detail.item.pinned,
+                "tags": tag_names,
+            })),
+            payload: None,
+        };
+        enqueue_outbox_tx_with_retry(&tx, &mutation, now_ms, now_ms)?;
         tx.commit()?;
         Ok(detail)
     }
@@ -2210,6 +2351,200 @@ impl Storage {
         tx.commit()?;
         Ok(rekeyed_items)
     }
+}
+
+pub struct VaultTransitionOptions<'a> {
+    pub vmk: &'a VaultMasterKey,
+    pub key_id: &'a str,
+    pub client_mutation_id: &'a str,
+    pub fallback_base_revision: Option<u64>,
+}
+
+struct ItemOutboxRow {
+    status: String,
+    base_revision: Option<u64>,
+    attempt_count: u32,
+    has_last_error: bool,
+}
+
+struct PlaintextRevisionRow {
+    id: String,
+    item_id: String,
+    title: String,
+    content_inline: Option<String>,
+    blob_sha256: Option<String>,
+}
+
+fn apply_item_patch_fields_tx(
+    tx: &Transaction<'_>,
+    item: &mut Item,
+    patch: ItemPatch,
+) -> Result<(), StorageError> {
+    if let Some(new_folder) = patch.folder_id {
+        if let Some(ref fid) = new_folder {
+            ensure_folder_active_tx(tx, fid)?;
+        }
+        item.folder_id = new_folder;
+    }
+    if let Some(kind) = patch.kind {
+        item.kind = kind;
+    }
+    if let Some(mime_type) = patch.mime_type {
+        item.mime_type = mime_type;
+    }
+    if let Some(title) = patch.title {
+        item.title = title;
+    }
+    if let Some(content_inline) = patch.content_inline {
+        item.content_inline = content_inline;
+    }
+    if let Some(blob_sha256) = patch.blob_sha256 {
+        if let Some(ref sha) = blob_sha256
+            && !BlobMeta::is_valid_sha256(sha)
+        {
+            return Err(StorageError::Model(
+                typica_model::ModelError::InvalidSha256(sha.clone()),
+            ));
+        }
+        item.blob_url = blob_sha256.as_deref().map(|s| format!("/v1/blobs/{s}"));
+        item.blob_sha256 = blob_sha256;
+    }
+    if let Some(metadata) = patch.metadata {
+        if !metadata.is_object() {
+            return Err(StorageError::Validation(
+                "item metadata must be a JSON object".to_owned(),
+            ));
+        }
+        item.metadata = metadata;
+    }
+    if let Some(extracted_text) = patch.extracted_text {
+        item.extracted_text = extracted_text;
+    }
+    if let Some(encryption_mode) = patch.encryption_mode {
+        item.encryption_mode = encryption_mode;
+    }
+    if let Some(encryption_meta) = patch.encryption_meta {
+        item.encryption_meta = encryption_meta;
+    }
+    if let Some(ai_index_status) = patch.ai_index_status {
+        item.ai_index_status = ai_index_status;
+    }
+    if let Some(pinned) = patch.pinned {
+        item.pinned = pinned;
+    }
+    Ok(())
+}
+
+fn fetch_item_outbox_rows_tx(
+    tx: &Transaction<'_>,
+    item_id: &str,
+) -> Result<Vec<ItemOutboxRow>, StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT status, base_revision, attempt_count, last_error IS NOT NULL
+         FROM mutation_outbox
+         WHERE entity_type = 'item' AND entity_id = ?1
+         ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([item_id], |row| {
+        let base_rev: Option<i64> = row.get(1)?;
+        let attempt_count: i64 = row.get(2)?;
+        let has_last_error: bool = row.get(3)?;
+        Ok(ItemOutboxRow {
+            status: row.get(0)?,
+            base_revision: base_rev.map(|v| v.max(0) as u64),
+            attempt_count: attempt_count.max(0) as u32,
+            has_last_error,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn scrub_plaintext_revisions_tx(tx: &Transaction<'_>, item_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE item_revisions
+         SET title = ?2,
+             content_inline = NULL,
+             blob_sha256 = NULL,
+             metadata_json = '{}'
+         WHERE item_id = ?1 AND encryption_mode = 'none'",
+        params![item_id, typica_model::ENCRYPTED_TITLE_PLACEHOLDER],
+    )?;
+    Ok(())
+}
+
+fn reencrypt_plaintext_revisions_tx(
+    tx: &Transaction<'_>,
+    item_id: &str,
+    vmk: &VaultMasterKey,
+    key_id: &str,
+) -> Result<(), StorageError> {
+    let mut stmt = tx.prepare(
+        "SELECT id, item_id, title, content_inline, blob_sha256
+         FROM item_revisions
+         WHERE item_id = ?1 AND encryption_mode = 'none'
+         ORDER BY revision ASC",
+    )?;
+    let rows = stmt.query_map([item_id], |row| {
+        Ok(PlaintextRevisionRow {
+            id: row.get(0)?,
+            item_id: row.get(1)?,
+            title: row.get(2)?,
+            content_inline: row.get(3)?,
+            blob_sha256: row.get(4)?,
+        })
+    })?;
+    let mut plain_revs = Vec::new();
+    for row in rows {
+        plain_revs.push(row?);
+    }
+    drop(stmt);
+
+    for rev in plain_revs {
+        let inline_to_encrypt = if rev.blob_sha256.is_some() {
+            None
+        } else {
+            rev.content_inline.as_deref()
+        };
+        let mut encrypted =
+            encrypt_inline_item(vmk, key_id, &rev.item_id, &rev.title, inline_to_encrypt)?;
+        if encrypted
+            .content_inline
+            .as_deref()
+            .is_some_and(|text| text.len() > typica_model::MAX_INLINE_CONTENT_BYTES)
+        {
+            encrypted = encrypt_inline_item(vmk, key_id, &rev.item_id, &rev.title, None)?;
+        }
+        let meta_json = serde_json::to_string(&encrypted.encryption_meta)?;
+        tx.execute(
+            "UPDATE item_revisions
+             SET title = ?1,
+                 content_inline = ?2,
+                 blob_sha256 = NULL,
+                 metadata_json = '{}',
+                 encryption_mode = 'e2ee_v1',
+                 encryption_meta_json = ?3
+             WHERE id = ?4",
+            params![
+                typica_model::ENCRYPTED_TITLE_PLACEHOLDER,
+                encrypted.content_inline,
+                meta_json,
+                rev.id,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn delete_item_links_for_item_tx(tx: &Transaction<'_>, item_id: &str) -> Result<(), StorageError> {
+    tx.execute(
+        "DELETE FROM item_links WHERE source_item_id = ?1 OR target_item_id = ?1",
+        [item_id],
+    )?;
+    Ok(())
 }
 
 struct RekeyRecordInput<'a> {

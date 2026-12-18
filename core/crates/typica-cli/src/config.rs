@@ -468,6 +468,9 @@ pub fn enqueue_item_upsert(
         "pinned": item.pinned,
         "tags": tag_names
     });
+    if item.encryption_mode == EncryptionMode::E2eeV1 {
+        data["extracted_text"] = Value::Null;
+    }
     if item.deleted_at.is_some() {
         data["deleted_at"] = json!(item.deleted_at);
     }

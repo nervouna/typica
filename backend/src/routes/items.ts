@@ -38,6 +38,7 @@ import {
   buildFullItemResponse,
   buildItemInsertStatement,
   buildItemRevisionStatement,
+  buildVaultScrubStatements,
   fetchItemLinks,
   fetchItemRow,
   inlineLimitResponse,
@@ -628,9 +629,14 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
     nextContentInline !== null ? utf8ByteLength(nextContentInline) : nextBlobSize;
   const nextMetadataJson =
     input.metadata !== undefined ? JSON.stringify(input.metadata) : existing.metadata_json;
-  const nextExtractedText =
-    input.extracted_text !== undefined ? input.extracted_text : existing.extracted_text;
   const nextEncryptionMode = input.encryption_mode ?? existing.encryption_mode;
+  const transitionsToE2ee = existing.encryption_mode === "none" && nextEncryptionMode === "e2ee_v1";
+  const nextExtractedText =
+    nextEncryptionMode === "e2ee_v1"
+      ? null
+      : input.extracted_text !== undefined
+        ? input.extracted_text
+        : existing.extracted_text;
   const nextEncryptionMetaJson =
     input.encryption_meta !== undefined
       ? input.encryption_meta === null
@@ -750,6 +756,13 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
 
   const existsSql = "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)";
   const existsBindings = [itemId, nextRevision];
+  const vaultScrubStatements: D1PreparedStatement[] = transitionsToE2ee
+    ? buildVaultScrubStatements(
+        c.env.DB,
+        { itemId, folderId: nextFolderId },
+        { sql: existsSql, bindings: existsBindings },
+      )
+    : [];
 
   let updatedOk = false;
   try {
@@ -778,6 +791,7 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
       const results = await c.env.DB.batch([
         updateStmt,
         revisionStmt,
+        ...vaultScrubStatements,
         ...tagStatements,
         ...linkStatements,
         ...ftsStatements,
@@ -1009,6 +1023,12 @@ itemRoutes.post("/:id/restore/:rev", requireAuth(), requireScopes("items:write")
 
   if (!targetRev) {
     return c.json({ error: "Revision not found" }, 404);
+  }
+  if (existing.encryption_mode === "e2ee_v1" && targetRev.encryption_mode !== "e2ee_v1") {
+    return c.json(
+      { error: "Cannot restore scrubbed plaintext revision onto an encrypted item" },
+      409,
+    );
   }
   if (isVaultExcludedAuth(auth) && targetRev.encryption_mode !== "none") {
     return c.json(

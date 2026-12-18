@@ -19,6 +19,7 @@ use typica_model::{
 };
 use typica_storage::{
     BlobCache, DateFilterField, ItemFilter, LocalSearchQuery, Storage, VaultSearchIndex,
+    VaultTransitionOptions,
 };
 use typica_sync::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, IncompleteVaultRotation, RemoteSearchMode,
@@ -27,12 +28,13 @@ use typica_sync::{
 };
 
 use crate::config::{
-    CliError, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT,
-    SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig, decrypt_item_fields, encrypt_item_fields,
-    enqueue_item_upsert, enqueue_outbox_mutation, ensure_folder_move_preserves_vault_isolation,
-    is_vault_folder, list_all_items, load_config, new_uuid, now_ms, parse_item_kind,
-    parse_recovery_key, resolve_or_create_tag_ids, resolve_paths, save_config, sync_links_for_item,
-    unlock_vault_context_with_credentials, unlock_vmk_with_credentials,
+    CliError, SYNC_STATE_DEFAULT_KEY_ID, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK,
+    SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig, decrypt_item_fields,
+    encrypt_item_fields, enqueue_item_upsert, enqueue_outbox_mutation,
+    ensure_folder_move_preserves_vault_isolation, is_vault_folder, list_all_items, load_config,
+    new_uuid, now_ms, parse_item_kind, parse_recovery_key, resolve_or_create_tag_ids,
+    resolve_paths, save_config, sync_links_for_item, unlock_vault_context_with_credentials,
+    unlock_vmk_with_credentials,
 };
 use crate::mcp::{McpServerConfig, run_stdio};
 use crate::query::{ContentEditSpec, SliceRequest, apply_content_edit, slice_item};
@@ -1259,31 +1261,46 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
         (args.title, next_body_opt.map(Some), None, None, None, None)
     };
 
-    let updated = storage.patch_item(
-        &existing.item.id,
-        ItemPatch {
-            kind: next_kind,
-            title: patch_title,
-            content_inline: patch_content,
-            blob_sha256: None,
-            mime_type: None,
-            metadata: None,
-            extracted_text: patch_extracted_text,
-            folder_id,
-            encryption_mode: patch_enc_mode,
-            encryption_meta: patch_meta,
-            ai_index_status: patch_ai_status,
-            pinned,
-            tags: None,
-            tag_ids,
-            base_revision: existing.item.revision,
-        },
-        "cli",
-        ts,
-    )?;
+    let item_patch = ItemPatch {
+        kind: next_kind,
+        title: patch_title,
+        content_inline: patch_content,
+        blob_sha256: None,
+        mime_type: None,
+        metadata: None,
+        extracted_text: patch_extracted_text,
+        folder_id,
+        encryption_mode: patch_enc_mode,
+        encryption_meta: patch_meta,
+        ai_index_status: patch_ai_status,
+        pinned,
+        tags: None,
+        tag_ids,
+        base_revision: existing.item.revision,
+    };
+    let transitioned_to_e2ee = !was_e2ee && vmk.is_some();
+    let updated = if let Some(master_key) = (!was_e2ee).then_some(vmk.as_ref()).flatten() {
+        let mutation_id = new_uuid()?;
+        storage.patch_item_for_vault_transition(
+            &existing.item.id,
+            item_patch,
+            "cli",
+            ts,
+            VaultTransitionOptions {
+                vmk: master_key,
+                key_id: SYNC_STATE_DEFAULT_KEY_ID,
+                client_mutation_id: &mutation_id,
+                fallback_base_revision: None,
+            },
+        )?
+    } else {
+        storage.patch_item(&existing.item.id, item_patch, "cli", ts)?
+    };
 
     sync_links_for_item(storage, &updated.item, None)?;
-    enqueue_item_upsert(storage, &updated, Some(existing.item.revision), ts)?;
+    if !transitioned_to_e2ee {
+        enqueue_item_upsert(storage, &updated, Some(existing.item.revision), ts)?;
+    }
 
     let mut out = serde_json::to_value(&updated)?;
     out["title"] = Value::String(next_title);

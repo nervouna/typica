@@ -20,7 +20,7 @@ pub use models::{
 };
 pub use outbox::exponential_backoff_ms;
 pub use schema::CURRENT_SCHEMA_VERSION;
-pub use storage::Storage;
+pub use storage::{Storage, VaultTransitionOptions};
 pub use vault_index::VaultSearchIndex;
 
 pub const CRATE_NAME: &str = "typica-storage";
