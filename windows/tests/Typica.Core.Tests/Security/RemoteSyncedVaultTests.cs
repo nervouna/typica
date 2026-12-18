@@ -575,6 +575,80 @@ public sealed class RemoteSyncedVaultTests : IDisposable
     }
 
     [Fact]
+    public async Task RecoverVaultWithRemoteSyncAsyncDoesNotRestoreConsumedDraftAfterMidFlightUnlock()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_consumed_draft");
+        using var bridge = TypicaWorkspaceBridge.Open(_locations);
+        await using var syncCoordinator = new SyncHubCoordinator(bridge);
+        var store = new WorkspaceStore(bridge, syncCoordinator);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            bridge,
+            workspaceStore: store,
+            recoveryStateStore: new FileVaultRecoveryStore(_locations.ConfigDirectory));
+
+        var setup = coordinator.SetupVault("consumed-draft-old");
+        server.SetVaultParams(true, setup.VaultKdfSalt, setup.VaultKeyCheck);
+        store.BootstrapColdStart();
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_consumed_draft", "win-consumed-draft"));
+
+        var created = store.CreateItem(
+            title: "Consumed Draft Note",
+            content: "Initial body",
+            kind: FfiItemKind.Markdown,
+            encrypt: true);
+        Assert.NotNull(created);
+        await syncCoordinator.TriggerSyncAsync();
+
+        store.SelectItem(created.Item.Id);
+        store.UpdateDraft("Stale Sealed Title", "Stale Sealed Content");
+        Assert.True(store.HasUnsavedChanges);
+
+        coordinator.LockVault();
+        Assert.False(coordinator.IsVaultUnlocked);
+        Assert.True(coordinator.HasSealedPendingDraft);
+
+        var putArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var putRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetRequestGate("PUT /v1/auth/vault/setup", putArrival, putRelease);
+
+        var rotateTask = coordinator.RecoverVaultWithRemoteSyncAsync(
+            setup.RecoveryKeyMnemonic,
+            "consumed-draft-new");
+        await putArrival.Task;
+
+        Assert.True(coordinator.UnlockVaultWithPassphrase("consumed-draft-old"));
+        Assert.True(coordinator.IsVaultUnlocked);
+        Assert.False(coordinator.HasSealedPendingDraft);
+        Assert.Equal("Stale Sealed Title", store.DraftTitle);
+        Assert.Equal("Stale Sealed Content", store.DraftContent);
+
+        store.UpdateDraft("Live Edited Title", "Live Edited Content");
+        Assert.True(store.HasUnsavedChanges);
+
+        putRelease.TrySetResult();
+        var outcome = await rotateTask;
+
+        Assert.True(outcome.SyncedRemote);
+        Assert.False(outcome.IncompleteRemoteRotation);
+        Assert.True(coordinator.IsVaultUnlocked);
+        Assert.False(coordinator.HasSealedPendingDraft);
+        Assert.Null(coordinator.PrivacyVault.ConsumeUnsealedPendingDraft());
+        Assert.Equal("Live Edited Title", store.DraftTitle);
+        Assert.Equal("Live Edited Content", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+        Assert.Equal("Live Edited Title", coordinator.DraftTitle);
+        Assert.Equal("Live Edited Content", coordinator.DraftContent);
+
+        coordinator.LockVault();
+        Assert.True(coordinator.HasSealedPendingDraft);
+        Assert.False(coordinator.UnlockVaultWithPassphrase("consumed-draft-old"));
+        Assert.True(coordinator.UnlockVaultWithPassphrase("consumed-draft-new"));
+        Assert.False(coordinator.HasSealedPendingDraft);
+        Assert.Equal("Live Edited Title", store.DraftTitle);
+        Assert.Equal("Live Edited Content", store.DraftContent);
+    }
+
+    [Fact]
     public async Task RecoverVaultWithRemoteSyncAsyncFallsBackToLocalWhenSyncNotConfiguredOrAfterLogout()
     {
         using var bridge = TypicaWorkspaceBridge.Open(_locations);

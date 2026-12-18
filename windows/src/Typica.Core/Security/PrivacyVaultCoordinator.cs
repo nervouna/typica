@@ -801,7 +801,7 @@ public sealed class PrivacyVaultCoordinator : IDisposable
                     midFlightDraftBytes = E2eeVaultCrypto.OpenVersionedToken(pre.OldVmk, _sealedDraftToken, SealedDraftAad);
                     rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, midFlightDraftBytes, SealedDraftAad);
                 }
-                else if (pre.PlainDraftBytes is not null)
+                else if (!string.IsNullOrEmpty(_sealedDraftToken) && pre.PlainDraftBytes is not null)
                 {
                     rekeyedDraftToken = E2eeVaultCrypto.SealVersionedToken(newVmk, pre.PlainDraftBytes, SealedDraftAad);
                 }
