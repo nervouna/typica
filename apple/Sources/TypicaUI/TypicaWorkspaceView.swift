@@ -1979,15 +1979,32 @@ public struct TypicaWorkspaceView: View {
         return folder.name
     }
 
-    private func addTagToSelectedItem(_ rawTag: String, detail: WorkspaceItemDetail) {
+    @discardableResult
+    public static func addTagToSelectedItem(
+        _ rawTag: String,
+        detail: WorkspaceItemDetail,
+        store: TypicaWorkspaceStore,
+        layout: WorkspaceLayoutState
+    ) -> Bool {
+        let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return false
+        }
         let isDirty = layout.isEditorDraftDirty
-        if let updated = try? store.addTagToSelectedItem(
-            rawTag,
+        guard let updated = try? store.addTagToSelectedItem(
+            trimmed,
             titleDraft: isDirty ? layout.editorTitleDraft : nil,
             contentDraft: isDirty ? layout.editorContentDraft : nil,
             baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
-        ) {
-            layout.applyItemDetail(updated)
+        ) else {
+            return false
+        }
+        layout.applyItemDetail(updated)
+        return true
+    }
+
+    private func addTagToSelectedItem(_ rawTag: String, detail: WorkspaceItemDetail) {
+        if Self.addTagToSelectedItem(rawTag, detail: detail, store: store, layout: layout) {
             newItemTagName = ""
         }
     }
