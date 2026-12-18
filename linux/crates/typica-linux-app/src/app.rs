@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use gtk4::gdk;
@@ -23,7 +23,7 @@ use typica_linux_core::{
     ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket,
     TokenRevokeTicket, WorkspaceSearchHit,
 };
-use typica_model::{AiIndexStatus, EncryptionMode, ItemKind};
+use typica_model::{AiIndexStatus, EncryptionMode, ItemKind, ItemRevision};
 
 use crate::auth_dialog::{
     SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
@@ -129,6 +129,11 @@ struct AppContext {
     security_badge: gtk4::Label,
     inspector_box: gtk4::Box,
     inspector_meta_label: gtk4::Label,
+    revisions_section_box: gtk4::Box,
+    revisions_notice_label: gtk4::Label,
+    revisions_scroller: gtk4::ScrolledWindow,
+    revisions_list: gtk4::ListBox,
+    self_weak: Option<Weak<RefCell<Self>>>,
     ai_section_box: gtk4::Box,
     ai_policy_banner_label: gtk4::Label,
     ai_status_badge: gtk4::Label,
@@ -243,6 +248,63 @@ fn format_ai_global_policy_banner(
 
 fn can_refresh_ai_status(ai_state: &AiIndexState, sync_ready: bool, app_locked: bool) -> bool {
     !app_locked && sync_ready && !ai_state.is_vault_blocked && !ai_state.is_loading_status
+}
+
+fn format_revision_timestamp(ts_ms: i64) -> String {
+    if ts_ms < 0 {
+        return format!("{ts_ms} ms");
+    }
+    let total_secs = ts_ms / 1000;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+fn format_revision_row_header(rev: &ItemRevision, is_current: bool) -> String {
+    let actor = if rev.actor.trim().is_empty() {
+        "owner"
+    } else {
+        rev.actor.trim()
+    };
+    if is_current {
+        format!("Rev {} (Current) · {}", rev.revision, actor)
+    } else {
+        format!("Rev {} · {}", rev.revision, actor)
+    }
+}
+
+fn format_revision_row_title(rev: &ItemRevision) -> &str {
+    let trimmed = rev.title.trim();
+    if trimmed.is_empty() {
+        "Untitled"
+    } else {
+        trimmed
+    }
+}
+
+fn format_revisions_notice(vault_locked: bool, revision_count: usize) -> Option<&'static str> {
+    if vault_locked {
+        Some(
+            "Privacy Vault (e2ee_v1) is locked. Unlock the vault in Security settings to inspect or restore encrypted revisions.",
+        )
+    } else if revision_count == 0 {
+        Some("No revision history yet.")
+    } else {
+        None
+    }
 }
 
 fn can_trigger_ai_reindex(
@@ -1134,12 +1196,22 @@ impl AppContext {
     fn refresh_inspector(&self) {
         self.inspector_box
             .set_visible(self.workspace.layout().is_inspector_open);
+        if self.workspace.is_app_locked() {
+            self.inspector_meta_label.set_text("Workspace locked");
+            self.ai_section_box.set_visible(false);
+            self.revisions_section_box.set_visible(false);
+            clear_list_box(&self.revisions_list);
+            return;
+        }
         let Some(item_id) = self.workspace.layout().draft.selected_item_id.as_deref() else {
             self.inspector_meta_label.set_text("No item selected");
             self.ai_section_box.set_visible(false);
+            self.revisions_section_box.set_visible(false);
+            clear_list_box(&self.revisions_list);
             return;
         };
-        if let Ok(Some(detail)) = self.workspace.get_item_snapshot(item_id) {
+        let detail = self.workspace.get_item_snapshot(item_id).ok().flatten();
+        if let Some(ref detail) = detail {
             let tags: Vec<&str> = detail.tags.iter().map(|t| t.name.as_str()).collect();
             let summary = format!(
                 "ID: {}\nKind: {}\nRevision: {}\nTags: {}\nBacklinks: {}\nOutgoing: {}",
@@ -1211,6 +1283,81 @@ impl AppContext {
             });
             self.ai_policy_btn.set_visible(true);
             self.ai_policy_btn.set_sensitive(!app_locked);
+        }
+
+        self.revisions_section_box.set_visible(true);
+        clear_list_box(&self.revisions_list);
+        let vault_locked = self.workspace.is_selected_revisions_vault_locked()
+            || detail.as_ref().is_some_and(|d| d.decryption_locked);
+        let revisions = self.workspace.selected_revisions();
+        if let Some(notice) = format_revisions_notice(vault_locked, revisions.len()) {
+            self.revisions_notice_label.set_text(notice);
+            self.revisions_notice_label.set_visible(true);
+            self.revisions_scroller.set_visible(false);
+        } else {
+            self.revisions_notice_label.set_text("");
+            self.revisions_notice_label.set_visible(false);
+            self.revisions_scroller.set_visible(true);
+            let current_revision = detail.as_ref().map(|d| d.item.revision);
+            for rev in revisions {
+                let is_current = current_revision == Some(rev.revision);
+                let row = gtk4::ListBoxRow::new();
+                row.set_widget_name(&format!("rev:{}", rev.revision));
+
+                let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                row_box.set_margin_top(4);
+                row_box.set_margin_bottom(4);
+                row_box.set_margin_start(6);
+                row_box.set_margin_end(6);
+
+                let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                text_col.set_hexpand(true);
+
+                let header_label =
+                    gtk4::Label::new(Some(&format_revision_row_header(rev, is_current)));
+                header_label.set_halign(gtk4::Align::Start);
+                header_label.set_wrap(true);
+                text_col.append(&header_label);
+
+                let title_label = gtk4::Label::new(Some(format_revision_row_title(rev)));
+                title_label.set_halign(gtk4::Align::Start);
+                title_label.set_wrap(true);
+                text_col.append(&title_label);
+
+                let time_label = gtk4::Label::new(Some(&format_revision_timestamp(rev.created_at)));
+                time_label.set_halign(gtk4::Align::Start);
+                time_label.set_wrap(true);
+                time_label.add_css_class("dim-label");
+                text_col.append(&time_label);
+
+                row_box.append(&text_col);
+
+                if is_current {
+                    let current_badge = gtk4::Label::new(Some("Current"));
+                    current_badge.set_valign(gtk4::Align::Center);
+                    current_badge.add_css_class("typica-vim-badge");
+                    current_badge.add_css_class("dim-label");
+                    row_box.append(&current_badge);
+                } else {
+                    let restore_btn = gtk4::Button::with_label("Restore");
+                    restore_btn.set_valign(gtk4::Align::Center);
+                    let rev_num = rev.revision;
+                    if let Some(ref ctx_weak) = self.self_weak {
+                        let ctx_for_btn = ctx_weak.clone();
+                        restore_btn.connect_clicked(move |_| {
+                            if let Some(ctx_rc) = ctx_for_btn.upgrade() {
+                                AppContext::restore_selected_revision(&ctx_rc, rev_num);
+                            }
+                        });
+                    } else {
+                        restore_btn.set_sensitive(false);
+                    }
+                    row_box.append(&restore_btn);
+                }
+
+                row.set_child(Some(&row_box));
+                self.revisions_list.append(&row);
+            }
         }
     }
 
@@ -1575,6 +1722,36 @@ impl AppContext {
         });
     }
 
+    fn restore_selected_revision(ctx: &Rc<RefCell<Self>>, revision: u64) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            match guard.workspace.restore_selected_item_revision(revision) {
+                Ok(restored) => {
+                    guard.set_info_status(&format!(
+                        "Restored revision {} as revision {}.",
+                        revision, restored.item.revision
+                    ));
+                    guard.refresh_item_list(None);
+                    true
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Restore failed: {err}"));
+                    guard.refresh_inspector();
+                    false
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
     fn trigger_ai_status_refresh(ctx: &Rc<RefCell<Self>>) {
         let (runner, handle) = {
             let mut guard = ctx.borrow_mut();
@@ -1820,6 +1997,24 @@ impl AppContext {
                 let should_refresh_ai = {
                     let mut guard = ctx.borrow_mut();
                     guard.workspace.layout_mut().toggle_inspector();
+                    guard.refresh_inspector();
+                    !guard.workspace.is_app_locked()
+                        && guard.workspace.layout().is_inspector_open
+                        && guard.workspace.layout().draft.selected_item_id.is_some()
+                        && !guard.workspace.ai_state().is_vault_blocked
+                        && (guard.workspace.is_signed_in() || guard.workspace.is_sync_configured())
+                };
+                if should_refresh_ai {
+                    Self::trigger_ai_status_refresh(ctx);
+                }
+                true
+            }
+            CommandId::ItemRevisions => {
+                let should_refresh_ai = {
+                    let mut guard = ctx.borrow_mut();
+                    if !guard.workspace.layout().is_inspector_open {
+                        guard.workspace.layout_mut().toggle_inspector();
+                    }
                     guard.refresh_inspector();
                     !guard.workspace.is_app_locked()
                         && guard.workspace.layout().is_inspector_open
@@ -2541,9 +2736,32 @@ pub fn build_application() -> adw::Application {
         ai_section_box.append(&ai_buttons_box);
         ai_section_box.append(&ai_policy_btn);
         ai_section_box.set_visible(false);
+        let revisions_title_label = gtk4::Label::new(Some("Revisions"));
+        revisions_title_label.set_halign(gtk4::Align::Start);
+        revisions_title_label.add_css_class("heading");
+        let revisions_notice_label = gtk4::Label::new(None);
+        revisions_notice_label.set_halign(gtk4::Align::Start);
+        revisions_notice_label.set_wrap(true);
+        revisions_notice_label.add_css_class("typica-status-banner");
+        revisions_notice_label.set_visible(false);
+        let revisions_list = gtk4::ListBox::new();
+        revisions_list.set_selection_mode(gtk4::SelectionMode::None);
+        revisions_list.add_css_class("typica-viewer-card");
+        let revisions_scroller = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .child(&revisions_list)
+            .build();
+        let revisions_section_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        revisions_section_box.set_vexpand(true);
+        revisions_section_box.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+        revisions_section_box.append(&revisions_title_label);
+        revisions_section_box.append(&revisions_notice_label);
+        revisions_section_box.append(&revisions_scroller);
+        revisions_section_box.set_visible(false);
         let inspector_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         inspector_box.add_css_class("typica-inspector");
-        inspector_box.set_width_request(240);
+        inspector_box.set_width_request(260);
         inspector_box.set_margin_top(12);
         inspector_box.set_margin_bottom(12);
         inspector_box.set_margin_start(12);
@@ -2551,6 +2769,7 @@ pub fn build_application() -> adw::Application {
         inspector_box.set_visible(false);
         inspector_box.append(&inspector_meta_label);
         inspector_box.append(&ai_section_box);
+        inspector_box.append(&revisions_section_box);
 
         let detail_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
         detail_paned.set_start_child(Some(&editor_column));
@@ -2621,6 +2840,11 @@ pub fn build_application() -> adw::Application {
             security_badge,
             inspector_box,
             inspector_meta_label,
+            revisions_section_box,
+            revisions_notice_label,
+            revisions_scroller,
+            revisions_list,
+            self_weak: None,
             ai_section_box,
             ai_policy_banner_label,
             ai_status_badge,
@@ -2639,6 +2863,7 @@ pub fn build_application() -> adw::Application {
             sync_in_flight: false,
             sync_programmatic_edit: sync_programmatic_edit.clone(),
         }));
+        ctx.borrow_mut().self_weak = Some(Rc::downgrade(&ctx));
         *draft_content_sink.borrow_mut() = Some(ctx.clone());
 
         {
@@ -3461,5 +3686,53 @@ mod tests {
             false
         ));
         assert!(!can_refresh_ai_status(&ai_state, true, false));
+    }
+
+    #[test]
+    fn revision_inspector_formatters_and_vault_locked_notice_behave_cleanly() {
+        let rev = ItemRevision {
+            id: "r1".to_string(),
+            item_id: "i1".to_string(),
+            revision: 3,
+            kind: Some(ItemKind::Markdown),
+            mime_type: Some("text/markdown".to_string()),
+            title: "  Design Notes  ".to_string(),
+            content_inline: Some("body".to_string()),
+            blob_sha256: None,
+            metadata: serde_json::json!({}),
+            encryption_mode: EncryptionMode::None,
+            encryption_meta: None,
+            actor: "owner".to_string(),
+            created_at: 0,
+        };
+        assert_eq!(format_revision_timestamp(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(
+            format_revision_timestamp(1_700_000_000_000),
+            "2023-11-14 22:13:20 UTC"
+        );
+        assert_eq!(
+            format_revision_row_header(&rev, true),
+            "Rev 3 (Current) · owner"
+        );
+        assert_eq!(format_revision_row_header(&rev, false), "Rev 3 · owner");
+        assert_eq!(format_revision_row_title(&rev), "Design Notes");
+
+        let mut blank_title_rev = rev.clone();
+        blank_title_rev.title = "   ".to_string();
+        blank_title_rev.actor = "".to_string();
+        assert_eq!(format_revision_row_title(&blank_title_rev), "Untitled");
+        assert_eq!(
+            format_revision_row_header(&blank_title_rev, false),
+            "Rev 3 · owner"
+        );
+
+        let locked_notice = format_revisions_notice(true, 0).expect("locked notice");
+        assert!(locked_notice.contains("e2ee_v1"));
+        assert!(locked_notice.contains("Unlock"));
+        assert_eq!(
+            format_revisions_notice(false, 0),
+            Some("No revision history yet.")
+        );
+        assert_eq!(format_revisions_notice(false, 2), None);
     }
 }

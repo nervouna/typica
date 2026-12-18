@@ -648,6 +648,8 @@ pub struct LinuxWorkspaceState {
     ai_state: AiIndexState,
     config_state: WorkspaceConfigState,
     sealed_pending_draft: Option<SealedPendingDraft>,
+    selected_revisions: Vec<ItemRevision>,
+    selected_revisions_vault_locked: bool,
     vault_configured: bool,
     vault_unlocked: bool,
     pin_configured: bool,
@@ -735,6 +737,8 @@ impl LinuxWorkspaceState {
             ai_state: AiIndexState::default(),
             config_state: WorkspaceConfigState::default(),
             sealed_pending_draft: None,
+            selected_revisions: Vec::new(),
+            selected_revisions_vault_locked: false,
             vault_configured: false,
             vault_unlocked: false,
             pin_configured: false,
@@ -831,6 +835,14 @@ impl LinuxWorkspaceState {
 
     pub fn config_state_mut(&mut self) -> &mut WorkspaceConfigState {
         &mut self.config_state
+    }
+
+    pub fn selected_revisions(&self) -> &[ItemRevision] {
+        &self.selected_revisions
+    }
+
+    pub fn is_selected_revisions_vault_locked(&self) -> bool {
+        self.selected_revisions_vault_locked
     }
 
     pub fn vault_configured(&self) -> bool {
@@ -964,6 +976,7 @@ impl LinuxWorkspaceState {
         let ai_global_policy = if self.app_locked {
             self.ai_state.reset_for_lock_or_logout();
             self.config_state.reset_for_lock_or_logout();
+            self.clear_selected_revisions();
             AiGlobalPolicy::from_config_entry(None)
         } else {
             self.config_state.sync_endpoint(
@@ -977,6 +990,7 @@ impl LinuxWorkspaceState {
                 .unwrap_or(false);
             self.ai_state
                 .prepare_active_item_context(last_open_item_id.as_deref(), is_vault);
+            self.refresh_selected_revisions()?;
             self.config_state.ai_global_policy.clone()
         };
 
@@ -1104,6 +1118,7 @@ impl LinuxWorkspaceState {
     ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
         if self.layout.draft.selected_item_id.as_deref() == item_id {
             self.graph_state.cancel_resolve();
+            self.refresh_selected_revisions()?;
             return match item_id {
                 Some(id) => self.get_item_snapshot(id),
                 None => Ok(None),
@@ -1128,6 +1143,7 @@ impl LinuxWorkspaceState {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
             self.ai_state.prepare_active_item_context(None, false);
+            self.clear_selected_revisions();
             self.set_last_open_item_id(None)?;
             return Ok(None);
         };
@@ -1154,6 +1170,7 @@ impl LinuxWorkspaceState {
         if detail.is_some() {
             self.set_last_open_item_id(Some(id.to_string()))?;
         }
+        self.refresh_selected_revisions()?;
         Ok(detail)
     }
 
@@ -1509,6 +1526,9 @@ impl LinuxWorkspaceState {
         let view = self.to_item_view_detail(updated)?;
         self.search_state.invalidate_results();
         self.reload_filtered_items()?;
+        if self.layout.draft.selected_item_id.as_deref() == Some(id) {
+            self.refresh_selected_revisions()?;
+        }
         Ok(view)
     }
 
@@ -1540,6 +1560,7 @@ impl LinuxWorkspaceState {
         ) {
             Ok(saved) => {
                 self.layout.draft.apply_detail(Some(&saved));
+                self.refresh_selected_revisions()?;
                 Ok(SaveDraftOutcome::Saved(saved))
             }
             Err(LinuxCoreError::Storage(StorageError::RevisionConflict { actual, .. })) => {
@@ -1590,6 +1611,7 @@ impl LinuxWorkspaceState {
         )?;
         let latest = self.get_item_snapshot(&item_id)?;
         self.layout.draft.apply_detail(latest.as_ref());
+        self.refresh_selected_revisions()?;
         Ok(created)
     }
 
@@ -1625,6 +1647,7 @@ impl LinuxWorkspaceState {
         self.storage.enqueue_outbox(&mutation, ts)?;
         if self.layout.draft.selected_item_id.as_deref() == Some(id) {
             self.layout.draft.select_none();
+            self.clear_selected_revisions();
         }
         if self.share_state.active_item_id.as_deref() == Some(id) {
             self.layout.close_share_sheet();
@@ -1742,6 +1765,9 @@ impl LinuxWorkspaceState {
             let view = self.to_item_view_detail(restored)?;
             self.search_state.invalidate_results();
             self.reload_filtered_items()?;
+            if self.layout.draft.selected_item_id.as_deref() == Some(item_id) {
+                self.refresh_selected_revisions()?;
+            }
             return Ok(view);
         }
 
@@ -1772,7 +1798,137 @@ impl LinuxWorkspaceState {
         let view = self.to_item_view_detail(restored)?;
         self.search_state.invalidate_results();
         self.reload_filtered_items()?;
+        if self.layout.draft.selected_item_id.as_deref() == Some(item_id) {
+            self.refresh_selected_revisions()?;
+        }
         Ok(view)
+    }
+
+    pub fn restore_selected_item_revision(
+        &mut self,
+        revision: u64,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.restore_selected_item_revision_with_actor(revision, "owner")
+    }
+
+    pub fn restore_selected_item_revision_with_actor(
+        &mut self,
+        revision: u64,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let item_id =
+            self.layout.draft.selected_item_id.clone().ok_or_else(|| {
+                LinuxCoreError::InvalidInput("no active item selected".to_string())
+            })?;
+        if self.layout.draft.locked
+            || (!self.is_vault_unlocked() && self.is_item_id_vault_isolated(&item_id)?)
+        {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before restoring an E2EE or vault item revision"
+                    .to_string(),
+            ));
+        }
+        let existing = self
+            .storage
+            .get_item(&item_id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {item_id}")))?;
+        let target_rev = self
+            .storage
+            .get_item_revision(&item_id, revision)?
+            .ok_or_else(|| {
+                LinuxCoreError::NotFound(format!("item revision not found: {item_id}@{revision}"))
+            })?;
+        let in_vault = self.is_vault_folder(existing.folder_id.as_deref())?;
+        let was_or_is_e2ee = existing.encryption_mode == EncryptionMode::E2eeV1
+            || target_rev.encryption_mode == EncryptionMode::E2eeV1
+            || in_vault;
+        if was_or_is_e2ee && !self.is_vault_unlocked() {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before restoring an E2EE or vault item revision"
+                    .to_string(),
+            ));
+        }
+        if let Some(conflict) = self.layout.draft.conflict.clone() {
+            return Err(LinuxCoreError::Conflict(format!(
+                "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                conflict.item_id, conflict.base_revision, conflict.incoming_revision
+            )));
+        }
+        match self.save_dirty_draft(actor)? {
+            SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
+            SaveDraftOutcome::ConflictDetected { conflict } => {
+                return Err(LinuxCoreError::Conflict(format!(
+                    "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                    conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                )));
+            }
+        }
+        let restored = self.restore_item_revision(&item_id, revision, actor)?;
+        self.layout.draft.apply_detail(Some(&restored));
+        self.layout.reset_cursor_tracking();
+        self.refresh_selected_revisions()?;
+        Ok(restored)
+    }
+
+    fn clear_selected_revisions(&mut self) {
+        self.selected_revisions.clear();
+        self.selected_revisions_vault_locked = false;
+    }
+
+    fn refresh_selected_revisions(&mut self) -> Result<(), LinuxCoreError> {
+        if self.app_locked {
+            self.clear_selected_revisions();
+            return Ok(());
+        }
+        let Some(item_id) = self.layout.draft.selected_item_id.clone() else {
+            self.clear_selected_revisions();
+            return Ok(());
+        };
+        if self.layout.draft.locked
+            || (!self.is_vault_unlocked() && self.is_item_id_vault_isolated(&item_id)?)
+        {
+            self.selected_revisions.clear();
+            self.selected_revisions_vault_locked = true;
+            return Ok(());
+        }
+        let Some(base_item) = self.storage.get_item(&item_id)? else {
+            self.clear_selected_revisions();
+            return Ok(());
+        };
+        let raw = self.storage.list_item_revisions(&item_id)?;
+        let mut resolved = Vec::with_capacity(raw.len());
+        for mut rev in raw {
+            if rev.encryption_mode == EncryptionMode::E2eeV1 {
+                if !self.is_vault_unlocked() {
+                    self.selected_revisions.clear();
+                    self.selected_revisions_vault_locked = true;
+                    return Ok(());
+                }
+                let mut candidate = base_item.clone();
+                candidate.id = rev.item_id.clone();
+                candidate.title = rev.title.clone();
+                candidate.content_inline = rev.content_inline.clone();
+                candidate.encryption_mode = rev.encryption_mode;
+                candidate.encryption_meta = rev.encryption_meta.clone();
+                let dec = self.decrypt_for_view_snapshot(&candidate)?;
+                if dec.locked {
+                    rev.title = ENCRYPTED_TITLE_PLACEHOLDER.to_string();
+                    rev.content_inline = None;
+                } else {
+                    if let Some(title) = dec.title {
+                        rev.title = title;
+                    }
+                    if let Some(content) = dec.content {
+                        rev.content_inline = content;
+                    }
+                }
+            }
+            resolved.push(rev);
+        }
+        self.selected_revisions = resolved;
+        self.selected_revisions_vault_locked = false;
+        Ok(())
     }
 
     pub fn get_backlinks(&self, item_id: &str) -> Result<Vec<ItemLinkNeighbor>, LinuxCoreError> {
@@ -2024,6 +2180,7 @@ impl LinuxWorkspaceState {
             self.layout.draft.reconcile(detail.as_ref());
         }
         self.reload_filtered_items()?;
+        self.refresh_selected_revisions()?;
         Ok(true)
     }
 
@@ -2114,6 +2271,7 @@ impl LinuxWorkspaceState {
             self.layout.draft.reconcile(detail.as_ref());
         }
         self.reload_filtered_items()?;
+        self.refresh_selected_revisions()?;
         Ok(VaultSetupOutput {
             vault_kdf_salt: new_bundle.vault_kdf_salt,
             vault_key_check: new_bundle.vault_key_check,
@@ -2155,6 +2313,7 @@ impl LinuxWorkspaceState {
             self.layout.draft.reconcile(detail.as_ref());
         }
         self.reload_filtered_items()?;
+        self.refresh_selected_revisions()?;
         Ok(true)
     }
 
@@ -2194,6 +2353,7 @@ impl LinuxWorkspaceState {
             let detail = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(detail.as_ref());
         }
+        self.refresh_selected_revisions()?;
         self.reload_filtered_items()
     }
 
@@ -2259,6 +2419,7 @@ impl LinuxWorkspaceState {
         self.ai_state.reset_for_lock_or_logout();
         self.config_state.reset_for_lock_or_logout();
         self.app_locked = true;
+        self.clear_selected_revisions();
         Ok(())
     }
 
@@ -2290,6 +2451,7 @@ impl LinuxWorkspaceState {
             self.current_sync_config_generation(),
         );
         self.reload_cached_config_state()?;
+        self.refresh_selected_revisions()?;
         Ok(true)
     }
 
@@ -2639,6 +2801,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.refresh_selected_revisions()?;
         Ok(SyncReport {
             pulled_changes: rep.entries_applied as u64,
             pushed_acked: 0,
@@ -2683,6 +2846,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.refresh_selected_revisions()?;
         Ok(SyncReport {
             pulled_changes: 0,
             pushed_acked: rep.applied_count as u64,
@@ -2735,6 +2899,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.refresh_selected_revisions()?;
         Ok(res.report)
     }
 
@@ -2794,6 +2959,7 @@ impl LinuxWorkspaceState {
             let latest = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(latest.as_ref());
         }
+        self.refresh_selected_revisions()?;
         Ok(SyncReport {
             pulled_changes: res.pulled_changes,
             pushed_acked: res.pushed_acked,
