@@ -69,10 +69,12 @@ pub(crate) fn format_folder_row_label(folder: &Folder, all_folders: &[Folder]) -
     )
 }
 
+pub(crate) type ParentChoice = (Option<String>, String);
+
 pub(crate) fn build_parent_folder_choices(
     all_folders: &[Folder],
     exclude_folder_id: Option<&str>,
-) -> Vec<(Option<String>, String)> {
+) -> Vec<ParentChoice> {
     let mut excluded = HashSet::new();
     if let Some(root_id) = exclude_folder_id {
         let mut queue = vec![root_id.to_string()];
@@ -118,6 +120,8 @@ fn clear_list_box(list: &gtk4::ListBox) {
 
 type RefreshUiCallback = Rc<dyn Fn()>;
 type RefreshUiSlot = RefCell<Option<RefreshUiCallback>>;
+type ParentChoiceList = Rc<RefCell<Vec<ParentChoice>>>;
+type BannerStateSlot = Rc<RefCell<Option<(String, bool)>>>;
 
 fn invoke_refresh_ui(weak: &Weak<RefreshUiSlot>) {
     let Some(cell) = weak.upgrade() else {
@@ -231,12 +235,10 @@ pub fn present_folder_manager_dialog<C: OrganizeUiContext + 'static>(
     dialog.set_child(Some(&toolbar_view));
 
     let selected_folder_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-    let create_parent_choices: Rc<RefCell<Vec<(Option<String>, String)>>> =
-        Rc::new(RefCell::new(Vec::new()));
-    let edit_parent_choices: Rc<RefCell<Vec<(Option<String>, String)>>> =
-        Rc::new(RefCell::new(Vec::new()));
+    let create_parent_choices: ParentChoiceList = Rc::new(RefCell::new(Vec::new()));
+    let edit_parent_choices: ParentChoiceList = Rc::new(RefCell::new(Vec::new()));
     let sync_flag = Rc::new(Cell::new(false));
-    let banner_state: Rc<RefCell<Option<(String, bool)>>> = Rc::new(RefCell::new(None));
+    let banner_state: BannerStateSlot = Rc::new(RefCell::new(None));
     let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
 
     let refresh_ui: RefreshUiCallback = {
@@ -435,7 +437,8 @@ pub fn present_folder_manager_dialog<C: OrganizeUiContext + 'static>(
                 ai_index_policy: Some(ai_policy_from_index(edit_ai_dd.selected())),
                 ..Default::default()
             };
-            match ctx_ref.borrow_mut().update_folder(&fid, patch) {
+            let res = ctx_ref.borrow_mut().update_folder(&fid, patch);
+            match res {
                 Ok(updated) => {
                     *banner_state.borrow_mut() =
                         Some((format!("Updated folder '{}'.", updated.name), false));
@@ -462,7 +465,8 @@ pub fn present_folder_manager_dialog<C: OrganizeUiContext + 'static>(
             let Some(fid) = selected_folder_id.borrow().clone() else {
                 return;
             };
-            match ctx_ref.borrow_mut().delete_folder(&fid, permanent) {
+            let res = ctx_ref.borrow_mut().delete_folder(&fid, permanent);
+            match res {
                 Ok(()) => {
                     *selected_folder_id.borrow_mut() = None;
                     *banner_state.borrow_mut() = Some((verb.to_string(), false));
@@ -562,7 +566,7 @@ pub fn present_tag_manager_dialog<C: OrganizeUiContext + 'static>(
     toolbar_view.set_content(Some(&scroller));
     dialog.set_child(Some(&toolbar_view));
 
-    let banner_state: Rc<RefCell<Option<(String, bool)>>> = Rc::new(RefCell::new(None));
+    let banner_state: BannerStateSlot = Rc::new(RefCell::new(None));
     let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
 
     let refresh_ui: RefreshUiCallback = {
@@ -624,7 +628,8 @@ pub fn present_tag_manager_dialog<C: OrganizeUiContext + 'static>(
                         let r_weak = refresh_weak.clone();
                         let dw = dlg_weak.clone();
                         filter_btn.connect_clicked(move |_| {
-                            match ctx_inner.borrow_mut().select_tag_filter(&t_name) {
+                            let res = ctx_inner.borrow_mut().select_tag_filter(&t_name);
+                            match res {
                                 Ok(()) => {
                                     on_ch();
                                     if let Some(d) = dw.upgrade() {
@@ -648,7 +653,8 @@ pub fn present_tag_manager_dialog<C: OrganizeUiContext + 'static>(
                         let b_state = banner_state.clone();
                         let r_weak = refresh_weak.clone();
                         trash_btn.connect_clicked(move |_| {
-                            match ctx_inner.borrow_mut().delete_tag(&tid, false) {
+                            let res = ctx_inner.borrow_mut().delete_tag(&tid, false);
+                            match res {
                                 Ok(()) => {
                                     *b_state.borrow_mut() =
                                         Some(("Moved tag to trash.".to_string(), false));
@@ -672,7 +678,8 @@ pub fn present_tag_manager_dialog<C: OrganizeUiContext + 'static>(
                         let b_state = banner_state.clone();
                         let r_weak = refresh_weak.clone();
                         purge_btn.connect_clicked(move |_| {
-                            match ctx_inner.borrow_mut().delete_tag(&tid, true) {
+                            let res = ctx_inner.borrow_mut().delete_tag(&tid, true);
+                            match res {
                                 Ok(()) => {
                                     *b_state.borrow_mut() =
                                         Some(("Permanently purged tag.".to_string(), false));
@@ -710,7 +717,8 @@ pub fn present_tag_manager_dialog<C: OrganizeUiContext + 'static>(
             let name = name_row.text().trim().to_string();
             let color_txt = color_row.text().trim().to_string();
             let color_opt = (!color_txt.is_empty()).then_some(color_txt.as_str());
-            match ctx_ref.borrow_mut().create_tag(&name, color_opt) {
+            let res = ctx_ref.borrow_mut().create_tag(&name, color_opt);
+            match res {
                 Ok(created) => {
                     name_row.set_text("");
                     color_row.set_text("");

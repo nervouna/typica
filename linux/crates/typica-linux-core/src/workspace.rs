@@ -1788,21 +1788,93 @@ impl LinuxWorkspaceState {
     ) -> Result<ItemViewDetail, LinuxCoreError> {
         self.ensure_workspace_unlocked()?;
         self.ensure_not_vault_rotating()?;
-        let existing = self
+        let _ = actor;
+        let existing_detail = self
             .storage
-            .get_item(id)?
+            .get_item_detail(id)?
             .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {id}")))?;
+        let existing = &existing_detail.item;
         if existing.deleted_at.is_none() {
             return Err(LinuxCoreError::InvalidInput(format!(
                 "item {id} is not in trash"
             )));
         }
-        let restored = self.restore_item_revision(id, existing.revision, actor)?;
+        let in_vault = self.is_vault_folder(existing.folder_id.as_deref())?;
+        let is_e2ee = existing.encryption_mode == EncryptionMode::E2eeV1 || in_vault;
+        if is_e2ee && !self.is_vault_unlocked() {
+            return Err(LinuxCoreError::VaultLocked(
+                "vault must be unlocked before restoring an E2EE or vault item".to_string(),
+            ));
+        }
+
+        let ts = now_ms();
+        let prev_revision = existing.revision;
+        let mut restored_item = existing.clone();
+        restored_item.deleted_at = None;
+        restored_item.revision = prev_revision + 1;
+        restored_item.updated_at = ts;
+
+        let mut decrypted_for_index: Option<(String, Option<String>)> = None;
+        if restored_item.encryption_mode == EncryptionMode::E2eeV1 {
+            let dec = self.decrypt_for_view(&restored_item)?;
+            if dec.locked {
+                return Err(LinuxCoreError::VaultLocked(
+                    "vault must be unlocked before restoring an E2EE or vault item".to_string(),
+                ));
+            }
+            decrypted_for_index =
+                Some((dec.title.unwrap_or_default(), dec.content.unwrap_or(None)));
+        } else if in_vault {
+            if restored_item.blob_sha256.is_some() {
+                return Err(LinuxCoreError::InvalidInput(
+                    "cannot restore unencrypted blob-backed item inside a vault folder".to_string(),
+                ));
+            }
+            let plain_title = restored_item.title.clone();
+            let plain_content = restored_item.content_inline.clone();
+            let (ph, enc_content, meta_val) = self.encrypt_inline_fields(
+                id,
+                &plain_title,
+                plain_content.as_deref(),
+                "vault must be unlocked before restoring into a vault folder",
+            )?;
+            restored_item.title = ph;
+            restored_item.content_inline = enc_content;
+            restored_item.encryption_mode = EncryptionMode::E2eeV1;
+            restored_item.encryption_meta = Some(meta_val);
+            restored_item.ai_index_status = AiIndexStatus::Disabled;
+            decrypted_for_index = Some((plain_title, plain_content));
+        }
+
+        let tag_ids: Vec<String> = existing_detail.tags.iter().map(|t| t.id.clone()).collect();
+        let links: Vec<ItemLink> = existing_detail
+            .outgoing_links
+            .iter()
+            .map(|l| ItemLink {
+                source_item_id: l.source_item_id.clone(),
+                target_item_id: l.target_item_id.clone(),
+                link_type: l.link_type,
+                context_snippet: l.context_snippet.clone(),
+            })
+            .collect();
+        self.storage.upsert_item(&restored_item, &tag_ids, &links)?;
+        let restored = self
+            .storage
+            .get_item_detail(id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {id}")))?;
+        self.sync_links_for_item(&restored.item)?;
+        if let Some((plain_title, plain_content)) = decrypted_for_index {
+            self.update_vault_index_for_detail(&restored, plain_title, plain_content)?;
+        }
+        self.enqueue_item_upsert(&restored, Some(prev_revision), ts)?;
+        let view = self.to_item_view_detail(restored)?;
+        self.search_state.invalidate_results();
+        self.reload_filtered_items()?;
         if self.layout.draft.selected_item_id.as_deref() == Some(id) {
-            self.layout.draft.apply_detail(Some(&restored));
+            self.layout.draft.apply_detail(Some(&view));
             self.refresh_selected_revisions()?;
         }
-        Ok(restored)
+        Ok(view)
     }
 
     pub fn create_item(

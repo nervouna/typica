@@ -996,3 +996,112 @@ fn synced_keymap_mode_and_overrides_apply_live_across_save_conflict_offline_and_
     assert_eq!(ctrl_m_startup.commands.len(), 1);
     assert_eq!(ctrl_m_startup.commands[0].command, CommandId::SyncTrigger);
 }
+
+#[test]
+fn synced_trash_item_restores_without_local_revision_and_enqueues_upsert() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let remote_id = "remote-trashed-item-1";
+
+    let server = MockServer::start(move |req: RecordedRequest| {
+        let path = req.path.split('?').next().unwrap_or(&req.path).to_string();
+        async move {
+            if req.method == "GET" && path == "/v1/sync/delta" {
+                return MockHttpResponse::json(
+                    200,
+                    json!({
+                        "since_seq": 0,
+                        "latest_seq": 1,
+                        "has_more": false,
+                        "entries": [
+                            {
+                                "seq": 1,
+                                "entity_type": "item",
+                                "entity_id": remote_id,
+                                "op": "upsert",
+                                "payload": null,
+                                "created_at": 3000
+                            }
+                        ],
+                        "entities": {
+                            "items": [
+                                {
+                                    "id": remote_id,
+                                    "folder_id": null,
+                                    "kind": "markdown",
+                                    "mime_type": "text/markdown",
+                                    "title": "Remotely Trashed Note",
+                                    "content_inline": "Restorable body",
+                                    "blob_sha256": null,
+                                    "encryption_mode": "none",
+                                    "encryption_meta": null,
+                                    "ai_index_status": "pending",
+                                    "byte_size": 15,
+                                    "metadata": {},
+                                    "pinned": false,
+                                    "revision": 4,
+                                    "created_at": 1000,
+                                    "updated_at": 3000,
+                                    "deleted_at": 3000,
+                                    "tags": [],
+                                    "backlinks": [],
+                                    "outgoing_links": []
+                                }
+                            ],
+                            "folders": [],
+                            "tags": [],
+                            "config": []
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            MockHttpResponse::json(404, "{}")
+        }
+    });
+
+    let mut ws = LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring)
+        .expect("open workspace");
+    ws.bootstrap_cold_start(50).expect("bootstrap");
+    ws.configure_sync(&server.base_url, Some("tok-sync-trash".to_string()))
+        .expect("configure sync");
+    let report = ws.pull_now().expect("pull remote trashed item");
+    assert_eq!(report.pulled_changes, 1);
+
+    assert!(
+        ws.list_item_revisions(remote_id)
+            .expect("list revisions")
+            .is_empty()
+    );
+    let trash = ws.list_trash_items().expect("list trash");
+    assert_eq!(trash.len(), 1);
+    assert_eq!(trash[0].id, remote_id);
+    assert!(trash[0].deleted_at.is_some());
+
+    let restored = ws
+        .restore_item_from_trash(remote_id, "owner")
+        .expect("restore synced trash item without local revision");
+    assert!(restored.item.deleted_at.is_none());
+    assert_eq!(restored.item.revision, 5);
+    assert_eq!(restored.item.title, "Remotely Trashed Note");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("Restorable body")
+    );
+    assert!(
+        ws.list_trash_items()
+            .expect("trash empty after restore")
+            .is_empty()
+    );
+
+    let storage = Storage::open(&db_path).expect("reopen storage");
+    let outbox = storage.peek_outbox(50, i64::MAX).expect("peek outbox");
+    assert!(outbox.iter().any(|m| {
+        m.entity_type == SyncEntityType::Item
+            && m.entity_id.as_deref() == Some(remote_id)
+            && m.op == SyncOp::Upsert
+            && m.base_revision == Some(4)
+    }));
+}

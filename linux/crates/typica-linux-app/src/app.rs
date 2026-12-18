@@ -1843,6 +1843,25 @@ impl AppContext {
         );
     }
 
+    fn save_dirty_draft_before(&mut self, action: &str) -> bool {
+        match self.workspace.save_dirty_draft("owner") {
+            Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => true,
+            Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
+                self.set_error_status(&format!(
+                    "Save conflict on item {} (incoming rev {})",
+                    conflict.item_id, conflict.incoming_revision
+                ));
+                self.refresh_inspector();
+                false
+            }
+            Err(err) => {
+                self.set_error_status(&format!("Failed to save draft before {action}: {err}"));
+                self.refresh_inspector();
+                false
+            }
+        }
+    }
+
     fn move_selected_item_to_folder(ctx: &Rc<RefCell<Self>>) {
         let should_sync = {
             let mut guard = ctx.borrow_mut();
@@ -1858,19 +1877,8 @@ impl AppContext {
                 .borrow()
                 .get(idx)
                 .and_then(|(id, _)| id.clone());
-            match guard.workspace.save_dirty_draft("owner") {
-                Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {}
-                Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
-                    guard.set_error_status(&format!(
-                        "Save conflict on item {} (incoming rev {})",
-                        conflict.item_id, conflict.incoming_revision
-                    ));
-                    return;
-                }
-                Err(err) => {
-                    guard.set_error_status(&format!("Failed to save draft before moving: {err}"));
-                    return;
-                }
+            if !guard.save_dirty_draft_before("moving") {
+                return;
             }
             let Some(current) = guard.workspace.get_item_snapshot(&item_id).ok().flatten() else {
                 return;
@@ -1914,19 +1922,8 @@ impl AppContext {
             let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
                 return;
             };
-            match guard.workspace.save_dirty_draft("owner") {
-                Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => {}
-                Ok(SaveDraftOutcome::ConflictDetected { conflict }) => {
-                    guard.set_error_status(&format!(
-                        "Save conflict on item {} (incoming rev {})",
-                        conflict.item_id, conflict.incoming_revision
-                    ));
-                    return;
-                }
-                Err(err) => {
-                    guard.set_error_status(&format!("Failed to save draft before tagging: {err}"));
-                    return;
-                }
+            if !guard.save_dirty_draft_before("tagging") {
+                return;
             }
             let Some(current) = guard.workspace.get_item_snapshot(&item_id).ok().flatten() else {
                 return;
@@ -1986,6 +1983,9 @@ impl AppContext {
             let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
                 return;
             };
+            if !guard.save_dirty_draft_before("trashing") {
+                return;
+            }
             match guard.workspace.delete_item(&item_id, false, "owner") {
                 Ok(()) => {
                     guard.set_info_status("Moved item to Trash.");
@@ -1996,6 +1996,7 @@ impl AppContext {
                 }
                 Err(err) => {
                     guard.set_error_status(&format!("Move to Trash failed: {err}"));
+                    guard.refresh_inspector();
                     false
                 }
             }
