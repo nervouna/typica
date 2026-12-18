@@ -1159,6 +1159,7 @@ impl CommandId {
             | Self::VimYankLine
             | Self::VimPutAfter
             | Self::VimPutBefore
+            | Self::VimRepeatLast
             | Self::EmacsKillLine
             | Self::EmacsKillRegion
             | Self::EmacsCopyRegion
@@ -1252,7 +1253,6 @@ impl CommandId {
             | Self::VimOutdentLine
             | Self::VimUndo
             | Self::VimRedo
-            | Self::VimRepeatLast
             | Self::VimJoinLines
             | Self::VimReplaceChar
             | Self::VimSearchForward

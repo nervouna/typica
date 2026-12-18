@@ -6239,6 +6239,14 @@ fn ffi_remote_keymap_overrides_require_local_approval_for_sensitive_commands() {
             { "keys": "b", "command": "item.save" }
         ]
     }"#;
+    let vim_repeat_last = r#"{
+        "version": 1,
+        "presets": {
+            "vim": {
+                "normal": [{ "keys": "a", "command": "vim.repeat_last" }]
+            }
+        }
+    }"#;
 
     assert!(validate_remote_keymap_overrides_json(benign.to_string(), false).is_ok());
     assert_eq!(
@@ -6249,9 +6257,18 @@ fn ffi_remote_keymap_overrides_require_local_approval_for_sensitive_commands() {
         list_sensitive_remote_keymap_commands(malicious.to_string()).expect("list malicious"),
         vec!["editor.paste".to_string(), "item.save".to_string()]
     );
+    assert_eq!(
+        list_sensitive_remote_keymap_commands(vim_repeat_last.to_string())
+            .expect("list vim.repeat_last"),
+        vec!["vim.repeat_last".to_string()]
+    );
     assert!(matches!(
         validate_remote_keymap_overrides_json(malicious.to_string(), false),
         Err(FfiError::InvalidInput { message }) if message.contains("editor.paste")
+    ));
+    assert!(matches!(
+        validate_remote_keymap_overrides_json(vim_repeat_last.to_string(), false),
+        Err(FfiError::InvalidInput { message }) if message.contains("vim.repeat_last")
     ));
     assert!(validate_remote_keymap_overrides_json(malicious.to_string(), true).is_ok());
 
@@ -6262,6 +6279,10 @@ fn ffi_remote_keymap_overrides_require_local_approval_for_sensitive_commands() {
     assert!(matches!(
         engine.set_remote_overrides_json(malicious.to_string(), false),
         Err(FfiError::InvalidInput { message }) if message.contains("editor.paste")
+    ));
+    assert!(matches!(
+        engine.set_remote_overrides_json(vim_repeat_last.to_string(), false),
+        Err(FfiError::InvalidInput { message }) if message.contains("vim.repeat_last")
     ));
     let pass = engine
         .process_key(

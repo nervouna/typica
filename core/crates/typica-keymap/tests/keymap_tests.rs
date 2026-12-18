@@ -1044,6 +1044,10 @@ fn remote_overrides_reject_sensitive_commands_until_locally_approved() {
             "vim.put_after",
         ),
         (
+            r#"{"version":1,"presets":{"vim":{"normal":[{"keys":"a","command":"vim.repeat_last"}]}}}"#,
+            "vim.repeat_last",
+        ),
+        (
             r#"{"version":1,"presets":{"vim":{"insert":[{"keys":"a","command":"editor.copy"}]}}}"#,
             "editor.copy",
         ),
@@ -1084,9 +1088,19 @@ fn remote_overrides_reject_sensitive_commands_until_locally_approved() {
             "emacs.execute_extended_command",
         ),
     ];
+    assert!(CommandId::VimRepeatLast.is_sensitive_for_remote_override());
     for (json, expected_cmd) in layer_cases {
+        let parsed = KeymapOverrides::from_json_str(json).expect("local overrides parse");
+        assert!(matches!(
+            parsed.validate_for_remote_activation(false),
+            Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == expected_cmd
+        ));
         assert!(matches!(
             KeymapOverrides::from_remote_json_str(json, false),
+            Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == expected_cmd
+        ));
+        assert!(matches!(
+            engine.set_remote_overrides_json(json, false),
             Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == expected_cmd
         ));
     }
