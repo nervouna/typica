@@ -17,11 +17,12 @@ use typica_linux_core::{
     ConfigSaveRunner, ConfigSaveTicket, CreateAuthTokenRequest, CreatePublicShareRequest,
     CreatedAuthTokenResponse, GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner,
     GraphResolveTicket, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyController,
-    KeyModifiers, LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState,
-    PublicShareRecord, RevokeAuthTokenResponse, RevokePublicShareResponse, SaveDraftOutcome,
-    SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
-    ShareRevokeTicket, ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket,
-    TokenRevokeTicket, WorkspaceSearchHit,
+    KeyModifiers, LayoutMode, LinuxCoreError, LinuxItemCreate, LinuxSyncRunner,
+    LinuxVaultRotationRunner, LinuxWorkspaceState, PublicShareRecord, RevokeAuthTokenResponse,
+    RevokePublicShareResponse, SaveDraftOutcome, SearchMode, SecretKeyring, ShareCreateTicket,
+    ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, SyncReport, SyncRunOutcome,
+    ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
+    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
 };
 use typica_model::{AiIndexStatus, EncryptionMode, ItemKind, ItemRevision};
 
@@ -617,7 +618,9 @@ impl ShareUiContext for AppContext {
 
 impl SecurityUiContext for AppContext {
     fn snapshot_status(&self) -> SecurityStatusSnapshot {
-        SecurityStatusSnapshot::from_workspace(&self.workspace)
+        let mut snap = SecurityStatusSnapshot::from_workspace(&self.workspace);
+        snap.sync_in_flight = self.sync_in_flight;
+        snap
     }
 
     fn configure_pat(&mut self, endpoint: &str, token: &str) -> Result<(), String> {
@@ -708,16 +711,51 @@ impl SecurityUiContext for AppContext {
         Ok(())
     }
 
-    fn recover_vault(&mut self, recovery: &str, new_pass: &str) -> Result<String, String> {
-        let out = self
-            .workspace
-            .recover_vault_with_recovery_key(recovery, new_pass)
-            .map_err(|e| e.to_string())?;
-        Ok(format!(
-            "New 24-Word Recovery Key:\n{}\n\nNew Base32 Recovery Key:\n{}",
-            out.recovery_words.join(" "),
-            out.recovery_base32_grouped
-        ))
+    fn unlock_vault_recovery(&mut self, recovery: &str) -> Result<bool, String> {
+        self.workspace
+            .unlock_vault_with_recovery_key(recovery)
+            .map_err(|e| e.to_string())
+    }
+
+    fn begin_recover_vault(
+        &mut self,
+        recovery: &str,
+        new_pass: &str,
+    ) -> Result<LinuxVaultRotationRunner, LinuxCoreError> {
+        self.workspace
+            .begin_recover_vault_with_remote_sync(recovery, new_pass)
+    }
+
+    fn finish_recover_vault(
+        &mut self,
+        execution: VaultRotationExecution,
+    ) -> Result<VaultRotationOutcome, LinuxCoreError> {
+        self.workspace
+            .finish_recover_vault_with_remote_sync(execution)
+    }
+
+    fn begin_sync_now(&mut self) -> Result<LinuxSyncRunner, LinuxCoreError> {
+        if self.workspace.is_app_locked() {
+            return Err(LinuxCoreError::Auth(
+                "Workspace is locked. Enter your local PIN first.".to_string(),
+            ));
+        }
+        if self.sync_in_flight {
+            return Err(LinuxCoreError::Conflict(
+                "Sync is already in progress.".to_string(),
+            ));
+        }
+        let runner = self.workspace.begin_sync_now()?;
+        self.sync_in_flight = true;
+        Ok(runner)
+    }
+
+    fn finish_sync_now(
+        &mut self,
+        outcome: Result<SyncRunOutcome, LinuxCoreError>,
+    ) -> Result<SyncReport, LinuxCoreError> {
+        self.sync_in_flight = false;
+        self.workspace.finish_sync_now(outcome)
     }
 
     fn snapshot_tokens(&self) -> TokenDialogSnapshot {
@@ -835,6 +873,8 @@ impl AppContext {
     fn update_security_badge(&self) {
         let vault_txt = if !self.workspace.vault_configured() {
             "Vault: Off"
+        } else if self.workspace.is_vault_rotation_in_progress() {
+            "Vault: Rotating..."
         } else if self.workspace.is_vault_unlocked() {
             "Vault: Unlocked"
         } else {
