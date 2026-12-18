@@ -537,4 +537,58 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
         let lockedOverridesSave = await ctx.store.saveKeymapOverrides("{\"version\":1}")
         XCTAssertNil(lockedOverridesSave)
     }
+
+    func testEmptyTagSubmissionPreservesDirtyEditorDrafts() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let created = try ctx.store.createItem(
+            title: "Original Title",
+            content: "Original Body",
+            tagNames: ["initial"]
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(created.item.id))
+        guard let detail = ctx.store.selectedItemDetail else {
+            return XCTFail("Expected selectedItemDetail after selecting created item")
+        }
+
+        ctx.layout.editorTitleDraft = "Unsaved Title Draft"
+        ctx.layout.editorContentDraft = "Unsaved Body Draft"
+        XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+
+        for emptyInput in ["", "   ", "\n\t  "] {
+            let added = TypicaWorkspaceView.addTagToSelectedItem(
+                emptyInput,
+                detail: detail,
+                store: ctx.store,
+                layout: ctx.layout
+            )
+            XCTAssertFalse(added)
+            XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+            XCTAssertEqual(ctx.layout.editorTitleDraft, "Unsaved Title Draft")
+            XCTAssertEqual(ctx.layout.editorContentDraft, "Unsaved Body Draft")
+            XCTAssertEqual(ctx.layout.editorDraftBaseRevision, created.item.revision)
+            XCTAssertEqual(ctx.store.selectedItemDetail?.item.revision, created.item.revision)
+            XCTAssertEqual(ctx.store.selectedItemDetail?.item.title, "Original Title")
+            XCTAssertEqual(ctx.store.selectedItemDetail?.item.contentInline, "Original Body")
+            XCTAssertEqual(ctx.store.selectedItemDetail?.tags.map(\.name), ["initial"])
+        }
+
+        let validAdded = TypicaWorkspaceView.addTagToSelectedItem(
+            "  follow-up  ",
+            detail: detail,
+            store: ctx.store,
+            layout: ctx.layout
+        )
+        XCTAssertTrue(validAdded)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+        XCTAssertEqual(ctx.layout.editorTitleDraft, "Unsaved Title Draft")
+        XCTAssertEqual(ctx.layout.editorContentDraft, "Unsaved Body Draft")
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.title, "Unsaved Title Draft")
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.contentInline, "Unsaved Body Draft")
+        XCTAssertEqual(
+            Set(ctx.store.selectedItemDetail?.tags.map(\.name) ?? []),
+            Set(["initial", "follow-up"])
+        )
+    }
 }
