@@ -161,6 +161,7 @@ struct MockState {
     revisions: HashMap<String, Vec<Value>>,
     last_vault_setup_body: Option<Value>,
     drop_next_push_response: bool,
+    omit_push_item_payloads: bool,
     blob_presign_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
@@ -207,6 +208,7 @@ impl MockState {
             revisions: HashMap::new(),
             last_vault_setup_body: None,
             drop_next_push_response: false,
+            omit_push_item_payloads: false,
             blob_presign_gate: None,
         }
     }
@@ -895,7 +897,7 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         payload: Some(json!({ "permanent": permanent })),
                         created_at: 9_999,
                     });
-                    let res = json!({
+                    let mut res = json!({
                         "client_mutation_id": m.client_mutation_id,
                         "status": "applied",
                         "replayed": false,
@@ -903,10 +905,16 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         "entity_id": entity_id,
                         "op": "delete",
                         "seq": seq,
-                        "revision": if permanent { Value::Null } else { json!(item_detail.item.revision) },
                         "permanent": permanent,
                         "deleted_at": 9_999
                     });
+                    if !state.omit_push_item_payloads {
+                        res["revision"] = if permanent {
+                            Value::Null
+                        } else {
+                            json!(item_detail.item.revision)
+                        };
+                    }
                     state
                         .applied_mutations
                         .insert(m.client_mutation_id.clone(), res.clone());
@@ -1067,7 +1075,7 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                             payload: Some(json!({ "revision": updated.item.revision })),
                             created_at: 4_000,
                         });
-                        let res = json!({
+                        let mut res = json!({
                             "client_mutation_id": m.client_mutation_id,
                             "status": "applied",
                             "replayed": false,
@@ -1075,9 +1083,11 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                             "entity_id": entity_id,
                             "op": "upsert",
                             "seq": seq,
-                            "revision": updated.item.revision,
-                            "item": updated
                         });
+                        if !state.omit_push_item_payloads {
+                            res["revision"] = json!(updated.item.revision);
+                            res["item"] = serde_json::to_value(&updated).unwrap();
+                        }
                         state
                             .applied_mutations
                             .insert(m.client_mutation_id.clone(), res.clone());
@@ -1204,7 +1214,7 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         payload: Some(json!({ "revision": 1 })),
                         created_at: 1_000,
                     });
-                    let res = json!({
+                    let mut res = json!({
                         "client_mutation_id": m.client_mutation_id,
                         "status": "applied",
                         "replayed": false,
@@ -1212,9 +1222,11 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
                         "entity_id": entity_id,
                         "op": "upsert",
                         "seq": seq,
-                        "revision": 1,
-                        "item": created
                     });
+                    if !state.omit_push_item_payloads {
+                        res["revision"] = json!(1);
+                        res["item"] = serde_json::to_value(&created).unwrap();
+                    }
                     state
                         .applied_mutations
                         .insert(m.client_mutation_id.clone(), res.clone());
@@ -8699,5 +8711,196 @@ async fn deleted_outbox_entry_before_claim_is_not_transmitted() {
     assert!(!req_body.contains("NeverTransmitTitle"));
     assert!(!req_body.contains("NeverTransmitBody"));
     drop(s);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn batch_push_soft_delete_followed_by_restore_preserves_restored_item_without_item_payloads()
+{
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("delete-then-restore-batch.db");
+    let storage = Arc::new(Storage::open(&db_path).unwrap());
+
+    let target = storage
+        .create_item(
+            ItemCreate {
+                id: Some("link-target-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Target".to_owned()),
+                content_inline: Some("Target body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            90,
+        )
+        .unwrap();
+
+    let item = storage
+        .create_item(
+            ItemCreate {
+                id: Some("restore-seq-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("Original Title".to_owned()),
+                content_inline: Some("Original Body".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    storage
+        .set_item_links(
+            &item.item.id,
+            &[ItemLink {
+                source_item_id: item.item.id.clone(),
+                target_item_id: target.item.id.clone(),
+                link_type: LinkType::Reference,
+                context_snippet: Some("ref".to_owned()),
+            }],
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-seq-create".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": item.item.id,
+                    "kind": "markdown",
+                    "title": "Original Title",
+                    "content_inline": "Original Body",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    storage
+        .delete_item(&item.item.id, false, "owner", 200)
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-seq-delete".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.item.id.clone()),
+                op: SyncOp::Delete,
+                base_revision: Some(1),
+                permanent: Some(false),
+                data: None,
+                payload: None,
+            },
+            200,
+        )
+        .unwrap();
+
+    let restored = storage
+        .restore_item_revision(&item.item.id, 1, "owner", 300)
+        .unwrap();
+    assert_eq!(restored.item.revision, 3);
+    assert_eq!(restored.item.deleted_at, None);
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-seq-restore".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: Some(2),
+                permanent: None,
+                data: Some(json!({
+                    "id": item.item.id,
+                    "kind": "markdown",
+                    "title": "Original Title",
+                    "content_inline": "Original Body",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            300,
+        )
+        .unwrap();
+
+    let server = MockServer::start("tok_restore_seq").await;
+    server.state.lock().unwrap().omit_push_item_payloads = true;
+    let mut cfg = SyncClientConfig::new(server.base_url.clone());
+    cfg.bearer_token = Some("tok_restore_seq".to_owned());
+    let client = SyncHttpClient::new(cfg).unwrap();
+
+    let rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 400)
+        .await
+        .unwrap();
+    assert_eq!(rep.applied_count, 3);
+    assert_eq!(rep.conflict_count, 0);
+    assert_eq!(rep.retried_count, 0);
+    assert_eq!(rep.failed_count, 0);
+
+    let after_batch = storage.get_item_detail(&item.item.id).unwrap().unwrap();
+    assert_eq!(after_batch.item.deleted_at, None);
+    assert_eq!(after_batch.item.revision, 3);
+    assert_eq!(after_batch.item.title, "Original Title");
+    assert_eq!(after_batch.outgoing_links.len(), 1);
+    assert_eq!(after_batch.outgoing_links[0].target_item_id, target.item.id);
+
+    storage
+        .delete_item(&item.item.id, false, "owner", 500)
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-seq-standalone-delete".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.item.id.clone()),
+                op: SyncOp::Delete,
+                base_revision: Some(3),
+                permanent: Some(false),
+                data: None,
+                payload: None,
+            },
+            500,
+        )
+        .unwrap();
+
+    let standalone_rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 600)
+        .await
+        .unwrap();
+    assert_eq!(standalone_rep.applied_count, 1);
+    assert_eq!(standalone_rep.conflict_count, 0);
+
+    let after_delete = storage.get_item_detail(&item.item.id).unwrap().unwrap();
+    assert_eq!(after_delete.item.deleted_at, Some(9_999));
+    assert_eq!(after_delete.item.revision, 4);
+    assert_eq!(after_delete.outgoing_links.len(), 1);
+    assert_eq!(
+        after_delete.outgoing_links[0].target_item_id,
+        target.item.id
+    );
+
     server.shutdown();
 }

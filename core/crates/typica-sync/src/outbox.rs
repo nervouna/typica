@@ -6,7 +6,7 @@ use crate::reconcile::{
     delete_folder_permanent_idempotent, delete_item_permanent_idempotent,
     delete_tag_permanent_idempotent, sync_valid_outgoing_links, upsert_folders_topological,
     upsert_item_detail_for_applied_push, upsert_item_detail_safely,
-    upsert_item_detail_unconditional, upsert_tag_reconciled, valid_outgoing_links,
+    upsert_item_detail_unconditional, upsert_tag_reconciled,
 };
 use crate::types::{
     OutboxPushReport, PushMutationOutcome, PushMutationResult, PushMutationStatus, PushOutcomeKind,
@@ -474,10 +474,9 @@ fn persist_applied_result(
                     if let Some(rev) = res.revision {
                         detail.item.revision = rev;
                     }
-                    let tag_ids: Vec<String> = detail.tags.iter().map(|t| t.id.clone()).collect();
-                    let links =
-                        valid_outgoing_links(storage, &detail.item.id, &detail.outgoing_links)?;
-                    storage.upsert_item(&detail.item, &tag_ids, &links)?;
+                    if upsert_item_detail_for_applied_push(storage, &detail, outbox_id, now_ms)? {
+                        sync_valid_outgoing_links(storage, std::slice::from_ref(&detail))?;
+                    }
                 }
             }
             SyncEntityType::Folder => {
