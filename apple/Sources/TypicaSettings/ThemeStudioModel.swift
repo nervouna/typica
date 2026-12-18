@@ -388,6 +388,41 @@ public final class ThemeStudioViewModel {
         }
     }
 
+    public var pendingRemoteKeymapOverrides: PendingRemoteKeymapOverrides? {
+        store.pendingRemoteKeymapOverrides
+    }
+
+    @discardableResult
+    public func approvePendingRemoteKeymapOverrides() -> Bool {
+        do {
+            let approved = try store.approvePendingRemoteKeymapOverrides()
+            refreshKeymapFromStore()
+            validationError = nil
+            if let approved {
+                statusMessage = store.keymapConfigStatusMessage
+                    ?? "Approved remote keymap.overrides (rev \(approved.revision))."
+                return true
+            }
+            return false
+        } catch {
+            validationError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func rejectPendingRemoteKeymapOverrides() -> Bool {
+        let rejected = store.rejectPendingRemoteKeymapOverrides()
+        refreshKeymapFromStore()
+        validationError = nil
+        if let rejected {
+            statusMessage = store.keymapConfigStatusMessage
+                ?? "Rejected remote keymap.overrides (rev \(rejected.revision)); keeping previous overrides."
+            return true
+        }
+        return false
+    }
+
     @discardableResult
     public func saveKeymapOverrides() async -> Bool {
         guard validateKeymapOverridesDraft() else {

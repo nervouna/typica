@@ -288,6 +288,12 @@ public struct TypicaWorkspaceView: View {
     private var compactShell: some View {
         NavigationStack(path: $layout.compactPath) {
             List {
+                if let pending = store.pendingRemoteKeymapOverrides {
+                    Section("Pending Keymap Approval") {
+                        remoteKeymapApprovalBanner(pending)
+                            .listRowInsets(EdgeInsets())
+                    }
+                }
                 Section("Quick Filters") {
                     Button {
                         selectFolder(nil)
@@ -907,6 +913,10 @@ public struct TypicaWorkspaceView: View {
                 .padding(.vertical, 8)
                 .background(Color(typicaHex: store.activeTheme.tokens.error).opacity(0.12))
                 .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+            }
+
+            if let pending = store.pendingRemoteKeymapOverrides {
+                remoteKeymapApprovalBanner(pending)
             }
 
             Group {
@@ -2031,5 +2041,42 @@ public struct TypicaWorkspaceView: View {
         ) {
             layout.applyItemDetail(updated)
         }
+    }
+
+    private func remoteKeymapApprovalBanner(_ pending: PendingRemoteKeymapOverrides) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Remote keymap overrides require approval (rev \(pending.revision))")
+                    .font(.caption.weight(.semibold))
+                if !pending.sensitiveCommands.isEmpty {
+                    Text("Sensitive commands: \(pending.sensitiveCommands.joined(separator: ", "))")
+                        .font(.caption2.monospaced())
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            Button("Reject", role: .destructive) {
+                _ = store.rejectPendingRemoteKeymapOverrides()
+            }
+            .buttonStyle(.bordered)
+            .font(.caption)
+            .disabled(store.isAppLocked)
+
+            Button("Approve") {
+                do {
+                    _ = try store.approvePendingRemoteKeymapOverrides()
+                } catch {
+                    store.lastError = error.localizedDescription
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .font(.caption)
+            .disabled(store.isAppLocked)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(typicaHex: store.activeTheme.tokens.warning).opacity(0.14))
     }
 }

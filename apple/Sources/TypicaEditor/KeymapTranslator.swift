@@ -264,6 +264,7 @@ public final class TypicaKeymapCoordinator: TypicaWorkspaceStoreObserver {
 
     public private(set) var keymapMode: KeymapMode
     public private(set) var overridesJson: String?
+    public private(set) var overridesAreLocallyApproved: Bool
     public private(set) var vimMode: EditorVimMode
     public private(set) var pendingHint: String?
     public private(set) var commandBuffer: String
@@ -278,6 +279,7 @@ public final class TypicaKeymapCoordinator: TypicaWorkspaceStoreObserver {
         self.inputSourceCoordinator = inputSourceCoordinator
         self.keymapMode = mode
         self.overridesJson = nil
+        self.overridesAreLocallyApproved = false
         self.vimMode = EditorVimMode(ffi: ffiEngine.vimMode())
         self.pendingHint = nil
         self.commandBuffer = ffiEngine.commandBuffer()
@@ -288,7 +290,11 @@ public final class TypicaKeymapCoordinator: TypicaWorkspaceStoreObserver {
 
     public func bind(to store: TypicaWorkspaceStore) {
         store.addObserver(self)
-        try? apply(mode: store.keymapMode, overridesJson: store.keymapOverridesJson)
+        try? apply(
+            mode: store.keymapMode,
+            remoteOverridesJson: store.keymapOverridesJson,
+            locallyApproved: store.isActiveKeymapOverridesLocallyApproved
+        )
     }
 
     public func setMode(_ mode: KeymapMode) {
@@ -308,22 +314,50 @@ public final class TypicaKeymapCoordinator: TypicaWorkspaceStoreObserver {
     public func setOverridesJson(_ json: String) throws {
         try engine.setOverridesJson(json: json)
         overridesJson = json
+        overridesAreLocallyApproved = true
+    }
+
+    public func setRemoteOverridesJson(_ json: String, locallyApproved: Bool) throws {
+        try engine.setRemoteOverridesJson(json: json, locallyApproved: locallyApproved)
+        overridesJson = json
+        overridesAreLocallyApproved = locallyApproved
     }
 
     public func applyOverridesJson(_ json: String?) throws {
         let trimmed = json?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmed, !trimmed.isEmpty, trimmed != "null" {
-            guard overridesJson != trimmed else {
+            guard overridesJson != trimmed || !overridesAreLocallyApproved else {
                 return
             }
             try engine.setOverridesJson(json: trimmed)
             overridesJson = trimmed
+            overridesAreLocallyApproved = true
         } else {
             guard overridesJson != nil else {
                 return
             }
             try engine.setOverridesJson(json: "{\"version\":1}")
             overridesJson = nil
+            overridesAreLocallyApproved = false
+        }
+    }
+
+    public func applyRemoteOverridesJson(_ json: String?, locallyApproved: Bool) throws {
+        let trimmed = json?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty, trimmed != "null" {
+            if overridesJson == trimmed && overridesAreLocallyApproved == locallyApproved {
+                return
+            }
+            try engine.setRemoteOverridesJson(json: trimmed, locallyApproved: locallyApproved)
+            overridesJson = trimmed
+            overridesAreLocallyApproved = locallyApproved
+        } else {
+            guard overridesJson != nil else {
+                return
+            }
+            try engine.setRemoteOverridesJson(json: "{\"version\":1}", locallyApproved: locallyApproved)
+            overridesJson = nil
+            overridesAreLocallyApproved = false
         }
     }
 
@@ -332,12 +366,25 @@ public final class TypicaKeymapCoordinator: TypicaWorkspaceStoreObserver {
         try applyOverridesJson(overridesJson)
     }
 
+    public func apply(
+        mode: KeymapMode,
+        remoteOverridesJson: String?,
+        locallyApproved: Bool
+    ) throws {
+        setMode(mode)
+        try applyRemoteOverridesJson(remoteOverridesJson, locallyApproved: locallyApproved)
+    }
+
     public func workspaceStore(
         _ store: TypicaWorkspaceStore,
         didUpdateKeymapMode mode: KeymapMode,
         overridesJson: String?
     ) {
-        try? apply(mode: mode, overridesJson: overridesJson)
+        try? apply(
+            mode: mode,
+            remoteOverridesJson: overridesJson,
+            locallyApproved: store.isActiveKeymapOverridesLocallyApproved
+        )
     }
 
     public func processKey(

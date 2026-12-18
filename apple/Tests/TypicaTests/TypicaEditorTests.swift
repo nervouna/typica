@@ -1594,4 +1594,77 @@ final class TypicaEditorTests: XCTestCase {
         XCTAssertEqual(textView.bufferText, "# iOS Heading\n\nUpdated text")
     }
     #endif
+
+    @MainActor
+    func testRemoteKeymapOverridesRejectsUnapprovedSensitiveCommandsAndPreservesPriorOverrides() throws {
+        let safeOverrides = "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+p\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Prior\",\"url\":\"https://prior.example\"}}]}"
+        let sensitiveOverrides = "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"},{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}]}"
+
+        XCTAssertEqual(try TypicaWorkspaceBridge.listSensitiveRemoteKeymapCommands(safeOverrides), [])
+        XCTAssertEqual(
+            try TypicaWorkspaceBridge.listSensitiveRemoteKeymapCommands(sensitiveOverrides),
+            ["item.delete", "app.lock_vault"]
+        )
+        XCTAssertNoThrow(
+            try TypicaWorkspaceBridge.validateRemoteKeymapOverridesJSON(safeOverrides, locallyApproved: false)
+        )
+        XCTAssertThrowsError(
+            try TypicaWorkspaceBridge.validateRemoteKeymapOverridesJSON(sensitiveOverrides, locallyApproved: false)
+        )
+        XCTAssertNoThrow(
+            try TypicaWorkspaceBridge.validateRemoteKeymapOverridesJSON(sensitiveOverrides, locallyApproved: true)
+        )
+
+        let coordinator = TypicaKeymapCoordinator(mode: .default)
+        try coordinator.setRemoteOverridesJson(safeOverrides, locallyApproved: false)
+        XCTAssertEqual(coordinator.overridesJson, safeOverrides)
+
+        let target = TestableTextBuffer(text: "")
+        var workspaceCommands: [String] = []
+        let executor = TypicaCommandExecutor(onWorkspaceCommand: { workspaceCommands.append($0) })
+
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "p", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.text, "[Prior](https://prior.example)")
+
+        XCTAssertThrowsError(
+            try coordinator.setRemoteOverridesJson(sensitiveOverrides, locallyApproved: false)
+        )
+        XCTAssertEqual(coordinator.overridesJson, safeOverrides)
+
+        target.text = ""
+        target.selectedUTF16Range = NSRange(location: 0, length: 0)
+        _ = try executor.handleKey(
+            HardwareKeyInput(key: "p", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(target.text, "[Prior](https://prior.example)")
+
+        let unapprovedResult = try executor.handleKey(
+            HardwareKeyInput(key: "d", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertFalse(unapprovedResult.commands.contains("item.delete"))
+        XCTAssertFalse(workspaceCommands.contains("item.delete"))
+
+        try coordinator.setRemoteOverridesJson(sensitiveOverrides, locallyApproved: true)
+        XCTAssertEqual(coordinator.overridesJson, sensitiveOverrides)
+
+        let approvedDelete = try executor.handleKey(
+            HardwareKeyInput(key: "d", ctrl: true, alt: true),
+            hasMarkedText: false,
+            coordinator: coordinator,
+            target: target
+        )
+        XCTAssertEqual(approvedDelete.commands, ["item.delete"])
+        XCTAssertTrue(workspaceCommands.contains("item.delete"))
+    }
 }

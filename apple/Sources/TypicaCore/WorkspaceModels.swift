@@ -1617,3 +1617,25 @@ public struct WorkspaceAiGlobalPolicy: Equatable, Hashable, Sendable {
         self.updatedAt = ffi.updatedAt
     }
 }
+
+public struct PendingRemoteKeymapOverrides: Equatable, Hashable, Sendable, Codable {
+    public let valueJson: String
+    public let revision: UInt64
+    public let updatedAt: Int64
+    public let payloadDigest: String
+    public let sensitiveCommands: [String]
+
+    public init(
+        valueJson: String,
+        revision: UInt64,
+        updatedAt: Int64,
+        payloadDigest: String,
+        sensitiveCommands: [String]
+    ) {
+        self.valueJson = valueJson
+        self.revision = revision
+        self.updatedAt = updatedAt
+        self.payloadDigest = payloadDigest
+        self.sensitiveCommands = sensitiveCommands
+    }
+}
