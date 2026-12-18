@@ -187,6 +187,39 @@ public sealed class FolderTagTrashAndKeymapSyncTests : IDisposable
     }
 
     [Fact]
+    public void DistinctCaseTagsArePreservedWhenAddingSettingAndRemoving()
+    {
+        var (bridge, store, _, _) = CreateWorkspace("distinct-case-tags");
+        using var _b = bridge;
+        using var _s = store;
+
+        var upperWork = store.CreateTag("Work")!;
+        var lowerWork = store.CreateTag("work")!;
+        Assert.NotEqual(upperWork.Id, lowerWork.Id);
+
+        var note = store.CreateItem("Case Note", "Body", tagNames: ["Work"])!;
+        Assert.Equal(["Work"], note.Tags.Select(t => t.Name).ToArray());
+
+        Assert.True(store.AddTagToSelectedItem("work"));
+        Assert.Equal(
+            ["Work", "work"],
+            store.SelectedItemDetail!.Tags.Select(t => t.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+
+        Assert.False(store.RemoveTagFromSelectedItem("WORK"));
+        Assert.Equal(
+            ["Work", "work"],
+            store.SelectedItemDetail!.Tags.Select(t => t.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+
+        Assert.True(store.RemoveTagFromSelectedItem("Work"));
+        Assert.Equal(["work"], store.SelectedItemDetail!.Tags.Select(t => t.Name).ToArray());
+
+        Assert.True(store.SetSelectedItemTags(["Work", "work", "Work"]));
+        Assert.Equal(
+            ["Work", "work"],
+            store.SelectedItemDetail!.Tags.Select(t => t.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+    }
+
+    [Fact]
     public void TrashListingBeyond200ActiveItemsRestoreAndPermanentPurge()
     {
         var (bridge, store, _, dispatcher) = CreateWorkspace("trash");

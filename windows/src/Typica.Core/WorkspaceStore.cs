@@ -1694,7 +1694,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         {
             return false;
         }
-        if (SelectedItemDetail.Tags.Any(t => string.Equals(t.Name, trimmed, StringComparison.OrdinalIgnoreCase)))
+        if (SelectedItemDetail.Tags.Any(t => string.Equals(t.Name, trimmed, StringComparison.Ordinal)))
         {
             return true;
         }
@@ -1705,7 +1705,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
         var current = SelectedItemDetail;
         var nextTags = current.Tags.Select(t => t.Name).ToList();
-        if (!nextTags.Any(t => string.Equals(t, trimmed, StringComparison.OrdinalIgnoreCase)))
+        if (!nextTags.Any(t => string.Equals(t, trimmed, StringComparison.Ordinal)))
         {
             nextTags.Add(trimmed);
         }
@@ -1724,7 +1724,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         {
             return false;
         }
-        if (!SelectedItemDetail.Tags.Any(t => string.Equals(t.Name, trimmed, StringComparison.OrdinalIgnoreCase)))
+        if (!SelectedItemDetail.Tags.Any(t => string.Equals(t.Name, trimmed, StringComparison.Ordinal)))
         {
             return false;
         }
@@ -1736,7 +1736,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         var current = SelectedItemDetail;
         var nextTags = current.Tags
             .Select(t => t.Name)
-            .Where(t => !string.Equals(t, trimmed, StringComparison.OrdinalIgnoreCase))
+            .Where(t => !string.Equals(t, trimmed, StringComparison.Ordinal))
             .ToList();
 
         return ApplyTagsToSelectedItem(current, nextTags);
@@ -1760,7 +1760,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
         var current = SelectedItemDetail;
         var normalized = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var raw in tagNames)
         {
             var trimmed = raw?.Trim() ?? string.Empty;
