@@ -514,4 +514,274 @@ public sealed class FolderTagTrashAndKeymapSyncTests : IDisposable
         Assert.True(dispatcher.Execute("trash.open"));
         Assert.True(store.TrashOnlyFilter);
     }
+
+    [Fact]
+    public async Task RemoteSensitiveKeymapOverridesRequireLocalApprovalAcrossFetchSyncWatchLockAndRestart()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_remote_keymap_approval");
+        var root = Path.Combine(_tempRoot, "keymap-remote-approval");
+        var dbPath = Path.Combine(root, "workspace.db");
+        var blobsDir = Path.Combine(root, "blobs");
+
+        var bridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir);
+        await using var syncCoordinator = new SyncHubCoordinator(bridge);
+        var store = new WorkspaceStore(bridge, syncCoordinator);
+        store.BootstrapColdStart();
+
+        var dispatchedCommands = new List<string>();
+        var executor = new TypicaEditingCommandExecutor(cmd => dispatchedCommands.Add(cmd));
+        var buffer = new TestableTextBuffer(string.Empty);
+        var controller = new TypicaKeymapController(
+            FfiKeymapMode.Default,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+        controller.BindToStore(store);
+
+        const string localBaselineJson =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+b\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Local\",\"url\":\"https://local.example\"}},{\"keys\":\"Ctrl+Alt+s\",\"command\":\"item.save\"}]}";
+
+        try
+        {
+            store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_remote_keymap_approval", "win-approval-test"));
+
+            var savedLocal = await store.SaveKeymapOverridesAsync(localBaselineJson);
+            Assert.NotNull(savedLocal);
+            Assert.Null(store.PendingRemoteKeymapOverrides);
+            Assert.Equal(savedLocal.ValueJson, store.KeymapOverridesJson);
+            Assert.True(store.IsActiveKeymapOverridesLocallyApproved);
+            Assert.Equal(store.KeymapOverridesJson, controller.OverridesJson);
+
+            _ = executor.HandleKey(new KeyInputEvent("s", Ctrl: true, Alt: true), controller, buffer);
+            Assert.Contains("item.save", dispatchedCommands);
+
+            const string remoteSensitiveV5 =
+                "{\"version\":1,\"imeAutoSwitch\":true,\"disabled\":[],\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"},{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}],\"presets\":{}}";
+            server.SetConfigEntry(WorkspaceStore.KeymapOverridesConfigKey, remoteSensitiveV5, revision: 5, updatedAt: 5000);
+
+            await store.RefreshKeymapConfigAsync();
+            Assert.Equal(5UL, store.KeymapOverridesEntry?.Revision);
+            Assert.Equal(5UL, store.PendingRemoteKeymapOverrides?.Revision);
+            Assert.Equal(
+                new[] { "item.delete", "app.lock_vault" },
+                store.PendingRemoteKeymapOverrides?.SensitiveCommands);
+            Assert.Equal(savedLocal.ValueJson, store.KeymapOverridesJson);
+            Assert.Equal(savedLocal.ValueJson, controller.OverridesJson);
+            Assert.True(store.IsActiveKeymapOverridesLocallyApproved);
+
+            dispatchedCommands.Clear();
+            var unapprovedResult = executor.HandleKey(new KeyInputEvent("d", Ctrl: true, Alt: true), controller, buffer);
+            Assert.DoesNotContain("item.delete", unapprovedResult.Commands);
+            Assert.DoesNotContain("item.delete", dispatchedCommands);
+
+            buffer.Reset(string.Empty);
+            _ = executor.HandleKey(new KeyInputEvent("b", Ctrl: true, Alt: true), controller, buffer);
+            Assert.Equal("[Local](https://local.example)", buffer.BufferText);
+
+            bridge.SetupVault("vault-approval-pass");
+            store.LockVault();
+            Assert.Null(store.PendingRemoteKeymapOverrides);
+            Assert.Null(store.KeymapOverridesJson);
+
+            Assert.True(store.UnlockVault("vault-approval-pass"));
+            Assert.Equal(5UL, store.PendingRemoteKeymapOverrides?.Revision);
+            Assert.Equal(
+                new[] { "item.delete", "app.lock_vault" },
+                store.PendingRemoteKeymapOverrides?.SensitiveCommands);
+            Assert.Equal(savedLocal.ValueJson, store.KeymapOverridesJson);
+            Assert.Equal(savedLocal.ValueJson, controller.OverridesJson);
+        }
+        finally
+        {
+            controller.Dispose();
+            await store.DisposeAsync();
+            bridge.Dispose();
+        }
+
+        using (var reopenedBridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir))
+        await using (var reopenedSync = new SyncHubCoordinator(reopenedBridge))
+        await using (var reopenedStore = new WorkspaceStore(reopenedBridge, reopenedSync))
+        using (var reopenedController = new TypicaKeymapController(FfiKeymapMode.Default))
+        {
+            reopenedStore.BootstrapColdStart();
+            Assert.True(reopenedStore.UnlockVault("vault-approval-pass"));
+            reopenedController.BindToStore(reopenedStore);
+            reopenedStore.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_remote_keymap_approval", "win-approval-test"));
+
+            Assert.Equal(5UL, reopenedStore.PendingRemoteKeymapOverrides?.Revision);
+            Assert.Equal(
+                new[] { "item.delete", "app.lock_vault" },
+                reopenedStore.PendingRemoteKeymapOverrides?.SensitiveCommands);
+            Assert.Equal(TypicaWorkspaceBridge.FormatJson(localBaselineJson, pretty: false), reopenedStore.KeymapOverridesJson);
+            Assert.Equal(reopenedStore.KeymapOverridesJson, reopenedController.OverridesJson);
+
+            var rejected = reopenedStore.RejectPendingRemoteKeymapOverrides();
+            Assert.NotNull(rejected);
+            Assert.Null(reopenedStore.PendingRemoteKeymapOverrides);
+            Assert.Equal(TypicaWorkspaceBridge.FormatJson(localBaselineJson, pretty: false), reopenedStore.KeymapOverridesJson);
+
+            await reopenedStore.RefreshKeymapConfigAsync();
+            Assert.Null(reopenedStore.PendingRemoteKeymapOverrides);
+            Assert.Equal(TypicaWorkspaceBridge.FormatJson(localBaselineJson, pretty: false), reopenedStore.KeymapOverridesJson);
+
+            const string remoteSensitiveV6 =
+                "{\"version\":1,\"imeAutoSwitch\":true,\"disabled\":[],\"global\":[{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}],\"presets\":{}}";
+            server.SeedConfigDelta(WorkspaceStore.KeymapOverridesConfigKey, remoteSensitiveV6, revision: 6, updatedAt: 6000);
+            var syncReport = await reopenedStore.TriggerBackgroundSyncAsync();
+            Assert.NotNull(syncReport);
+            Assert.Equal(6UL, reopenedStore.PendingRemoteKeymapOverrides?.Revision);
+            Assert.Equal(new[] { "app.lock_vault" }, reopenedStore.PendingRemoteKeymapOverrides?.SensitiveCommands);
+            Assert.Equal(TypicaWorkspaceBridge.FormatJson(localBaselineJson, pretty: false), reopenedStore.KeymapOverridesJson);
+
+            var approved = reopenedStore.ApprovePendingRemoteKeymapOverrides();
+            Assert.NotNull(approved);
+            Assert.Null(reopenedStore.PendingRemoteKeymapOverrides);
+            Assert.True(reopenedStore.IsActiveKeymapOverridesLocallyApproved);
+            Assert.Equal(approved.ValueJson, reopenedStore.KeymapOverridesJson);
+            Assert.Equal(reopenedStore.KeymapOverridesJson, reopenedController.OverridesJson);
+
+            var approvedCommands = new List<string>();
+            var approvedExecutor = new TypicaEditingCommandExecutor(cmd => approvedCommands.Add(cmd));
+            var approvedBuffer = new TestableTextBuffer(string.Empty);
+            _ = approvedExecutor.HandleKey(new KeyInputEvent("l", Ctrl: true, Alt: true), reopenedController, approvedBuffer);
+            Assert.Contains("app.lock_vault", approvedCommands);
+        }
+
+        using (var persistedBridge = TypicaWorkspaceBridge.Open(dbPath, blobsDir))
+        await using (var persistedSync = new SyncHubCoordinator(persistedBridge))
+        await using (var persistedStore = new WorkspaceStore(persistedBridge, persistedSync))
+        using (var persistedController = new TypicaKeymapController(FfiKeymapMode.Default))
+        {
+            persistedStore.BootstrapColdStart();
+            Assert.True(persistedStore.UnlockVault("vault-approval-pass"));
+            persistedController.BindToStore(persistedStore);
+            persistedStore.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_remote_keymap_approval", "win-approval-test"));
+
+            Assert.Null(persistedStore.PendingRemoteKeymapOverrides);
+            Assert.True(persistedStore.IsActiveKeymapOverridesLocallyApproved);
+            Assert.Contains("app.lock_vault", persistedStore.KeymapOverridesJson);
+            Assert.Equal(persistedStore.KeymapOverridesJson, persistedController.OverridesJson);
+
+            var deltaCountBeforeWatch = server.RequestCount("GET", "/v1/sync/delta");
+            var watchTask = persistedStore.WatchSyncOnceAsync(maxEvents: 1, timeoutSecs: 5, pullOnly: true);
+            Assert.True(await server.WaitForWebSocketClientAsync(TimeSpan.FromSeconds(5)));
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+            while (DateTime.UtcNow < deadline && server.RequestCount("GET", "/v1/sync/delta") <= deltaCountBeforeWatch)
+            {
+                await Task.Delay(15);
+            }
+
+            const string remoteSensitiveV7 =
+                "{\"version\":1,\"imeAutoSwitch\":true,\"disabled\":[],\"global\":[{\"keys\":\"Ctrl+Alt+e\",\"command\":\"item.export\"}],\"presets\":{}}";
+            var watchDelta = server.SeedConfigDelta(WorkspaceStore.KeymapOverridesConfigKey, remoteSensitiveV7, revision: 7, updatedAt: 7000);
+            server.BroadcastConfigEvent(watchDelta);
+            var watchReport = await watchTask;
+            Assert.NotNull(watchReport);
+            Assert.Equal(7UL, persistedStore.PendingRemoteKeymapOverrides?.Revision);
+            Assert.Equal(new[] { "item.export" }, persistedStore.PendingRemoteKeymapOverrides?.SensitiveCommands);
+            Assert.Contains("app.lock_vault", persistedStore.KeymapOverridesJson);
+
+            const string localNewJson = "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+n\",\"command\":\"item.new\"}]}";
+            var savedOverride = await persistedStore.SaveKeymapOverridesAsync(localNewJson);
+            Assert.NotNull(savedOverride);
+            Assert.Null(persistedStore.PendingRemoteKeymapOverrides);
+            Assert.True(persistedStore.IsActiveKeymapOverridesLocallyApproved);
+            Assert.Contains("item.new", persistedStore.KeymapOverridesJson);
+            Assert.Equal(persistedStore.KeymapOverridesJson, persistedController.OverridesJson);
+        }
+    }
+
+    [Fact]
+    public async Task LocalKeymapSaveOnlyGrantsApprovalWhenPutResponseMatchesSubmittedPayload()
+    {
+        using var server = new MockSyncHttpAndWsServer("pat_keymap_put_digest");
+        var (bridge, store, _, _) = CreateWorkspace("keymap-put-digest");
+        await using var syncCoordinator = new SyncHubCoordinator(bridge);
+        store.AttachSyncCoordinator(syncCoordinator);
+        using var _b = bridge;
+        using var _s = store;
+
+        var dispatchedCommands = new List<string>();
+        var executor = new TypicaEditingCommandExecutor(cmd => dispatchedCommands.Add(cmd));
+        var buffer = new TestableTextBuffer(string.Empty);
+        using var controller = new TypicaKeymapController(
+            FfiKeymapMode.Default,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+        controller.BindToStore(store);
+
+        store.ConfigureSync(new WorkspaceSyncConfiguration(server.BaseUrl, "pat_keymap_put_digest", "win-put-digest-test"));
+
+        const string baselineSubmitted =
+            "{\"version\":1,\"imeAutoSwitch\":true,\"global\":[{\"keys\":\"Ctrl+Alt+b\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Base\",\"url\":\"https://base.example\"}}]}";
+        const string baselineReordered =
+            "{\"global\":[{\"args\":{\"url\":\"https://base.example\",\"text\":\"Base\"},\"command\":\"editor.insert_link\",\"keys\":\"Ctrl+Alt+b\"}],\"imeAutoSwitch\":true,\"version\":1}";
+        const string submittedSafe =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+k\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Safe\",\"url\":\"https://safe.example\"}}]}";
+        const string mismatchedSensitive =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"},{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}]}";
+        const string mismatchedExport =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+e\",\"command\":\"item.export\"}]}";
+        const string submittedSensitive =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+n\",\"command\":\"item.new\"}]}";
+        const string submittedSensitiveReordered =
+            "{\"global\":[{\"command\":\"item.new\",\"keys\":\"Ctrl+Alt+n\"}],\"version\":1}";
+
+        server.QueueConfigPutResponseOverride(WorkspaceStore.KeymapOverridesConfigKey, baselineReordered, revision: 1);
+        var savedBaseline = await store.SaveKeymapOverridesAsync(baselineSubmitted);
+        Assert.NotNull(savedBaseline);
+        Assert.Null(store.PendingRemoteKeymapOverrides);
+        Assert.True(store.IsActiveKeymapOverridesLocallyApproved);
+        var expectedBaseline = TypicaWorkspaceBridge.FormatJson(baselineReordered, pretty: false);
+        Assert.Equal(expectedBaseline, store.KeymapOverridesJson);
+        Assert.Equal(expectedBaseline, controller.OverridesJson);
+
+        server.QueueConfigPutResponseOverride(WorkspaceStore.KeymapOverridesConfigKey, mismatchedSensitive, revision: 2);
+        var mismatchedSave = await store.SaveKeymapOverridesAsync(submittedSafe);
+        Assert.NotNull(mismatchedSave);
+        Assert.Equal(2UL, store.PendingRemoteKeymapOverrides?.Revision);
+        Assert.Equal(
+            new[] { "item.delete", "app.lock_vault" },
+            store.PendingRemoteKeymapOverrides?.SensitiveCommands);
+        Assert.Equal(expectedBaseline, store.KeymapOverridesJson);
+        Assert.Equal(expectedBaseline, controller.OverridesJson);
+        Assert.True(store.IsActiveKeymapOverridesLocallyApproved);
+        Assert.Equal("Remote keymap.overrides (rev 2) requires local approval.", store.KeymapConfigStatusMessage);
+
+        var blockedDelete = executor.HandleKey(new KeyInputEvent("d", Ctrl: true, Alt: true), controller, buffer);
+        Assert.DoesNotContain("item.delete", blockedDelete.Commands);
+        Assert.DoesNotContain("item.delete", dispatchedCommands);
+
+        buffer.Reset(string.Empty);
+        _ = executor.HandleKey(new KeyInputEvent("b", Ctrl: true, Alt: true), controller, buffer);
+        Assert.Equal("[Base](https://base.example)", buffer.BufferText);
+
+        server.QueueConfigPutResponseOverride(WorkspaceStore.KeymapOverridesConfigKey, mismatchedExport, revision: 3);
+        var genericMismatchedPut = await store.PutRemoteConfigAsync(
+            WorkspaceStore.KeymapOverridesConfigKey,
+            submittedSafe,
+            baseRevision: 2);
+        Assert.NotNull(genericMismatchedPut);
+        Assert.Equal(3UL, store.PendingRemoteKeymapOverrides?.Revision);
+        Assert.Equal(new[] { "item.export" }, store.PendingRemoteKeymapOverrides?.SensitiveCommands);
+        Assert.Equal(expectedBaseline, store.KeymapOverridesJson);
+        Assert.Equal(expectedBaseline, controller.OverridesJson);
+        Assert.Equal("Remote keymap.overrides (rev 3) requires local approval.", store.KeymapConfigStatusMessage);
+
+        var blockedExport = executor.HandleKey(new KeyInputEvent("e", Ctrl: true, Alt: true), controller, buffer);
+        Assert.DoesNotContain("item.export", blockedExport.Commands);
+
+        server.QueueConfigPutResponseOverride(WorkspaceStore.KeymapOverridesConfigKey, submittedSensitiveReordered, revision: 4);
+        var matchedGenericPut = await store.PutRemoteConfigAsync(
+            WorkspaceStore.KeymapOverridesConfigKey,
+            submittedSensitive,
+            baseRevision: 3);
+        Assert.NotNull(matchedGenericPut);
+        Assert.Null(store.PendingRemoteKeymapOverrides);
+        Assert.True(store.IsActiveKeymapOverridesLocallyApproved);
+        var expectedSensitive = TypicaWorkspaceBridge.FormatJson(submittedSensitiveReordered, pretty: false);
+        Assert.Equal(expectedSensitive, store.KeymapOverridesJson);
+        Assert.Equal(expectedSensitive, controller.OverridesJson);
+
+        var approvedNew = executor.HandleKey(new KeyInputEvent("n", Ctrl: true, Alt: true), controller, buffer);
+        Assert.Contains("item.new", approvedNew.Commands);
+    }
 }

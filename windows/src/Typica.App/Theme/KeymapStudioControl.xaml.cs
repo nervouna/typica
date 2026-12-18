@@ -50,12 +50,15 @@ public sealed partial class KeymapStudioControl : UserControl
             or nameof(WorkspaceStore.KeymapOverridesJson)
             or nameof(WorkspaceStore.KeymapModeEntry)
             or nameof(WorkspaceStore.KeymapOverridesEntry)
+            or nameof(WorkspaceStore.PendingRemoteKeymapOverrides)
+            or nameof(WorkspaceStore.IsActiveKeymapOverridesLocallyApproved)
             or nameof(WorkspaceStore.KeymapConfigIsCachedFallback)
             or nameof(WorkspaceStore.IsLoadingKeymapConfig)
             or nameof(WorkspaceStore.IsSavingKeymapConfig)
             or nameof(WorkspaceStore.KeymapConfigStatusMessage)
             or nameof(WorkspaceStore.KeymapConfigError)
             or nameof(WorkspaceStore.KeymapConfigConflict)
+            or nameof(WorkspaceStore.IsVaultLockedScreenActive)
             or nameof(WorkspaceStore.IsSyncConfigured)))
         {
             return;
@@ -102,10 +105,27 @@ public sealed partial class KeymapStudioControl : UserControl
             KeymapMetaText.Text = $"keymap.mode: {modeRev} | keymap.overrides: {overridesRev} | {sourceLabel}";
 
             var busy = _store.IsLoadingKeymapConfig || _store.IsSavingKeymapConfig;
+            var pending = _store.PendingRemoteKeymapOverrides;
+            if (pending is not null && !_store.IsVaultLockedScreenActive)
+            {
+                PendingRemoteApprovalTitleText.Text = $"Pending Remote Keymap Overrides (rev {pending.Revision})";
+                PendingRemoteSensitiveCommandsText.Text = pending.SensitiveCommands.Count > 0
+                    ? $"Sensitive commands: {string.Join(", ", pending.SensitiveCommands)}"
+                    : "Sensitive commands detected.";
+                PendingRemoteSensitiveCommandsText.Visibility = Visibility.Visible;
+                PendingRemoteApprovalPanel.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                PendingRemoteApprovalPanel.Visibility = Visibility.Collapsed;
+            }
+
             KeymapModeComboBox.IsEnabled = !busy;
             SaveKeymapModeButton.IsEnabled = !busy;
             FetchRemoteButton.IsEnabled = !busy;
             SaveOverridesButton.IsEnabled = !busy;
+            ApprovePendingRemoteButton.IsEnabled = !busy && pending is not null && !_store.IsVaultLockedScreenActive;
+            RejectPendingRemoteButton.IsEnabled = !busy && pending is not null && !_store.IsVaultLockedScreenActive;
 
             UpdateBanner();
             ValidateDraft(showValidStatus: true);
@@ -145,6 +165,16 @@ public sealed partial class KeymapStudioControl : UserControl
             KeymapStatusInfoBar.Severity = InfoBarSeverity.Informational;
             KeymapStatusInfoBar.Title = _store.IsSavingKeymapConfig ? "Saving keymap config..." : "Syncing keymap config...";
             KeymapStatusInfoBar.Message = string.Empty;
+            KeymapStatusInfoBar.IsOpen = true;
+            return;
+        }
+
+        if (_store.PendingRemoteKeymapOverrides is { } pendingRemote)
+        {
+            KeymapStatusInfoBar.Severity = InfoBarSeverity.Warning;
+            KeymapStatusInfoBar.Title = "Pending remote keymap approval";
+            KeymapStatusInfoBar.Message =
+                $"Remote keymap.overrides (rev {pendingRemote.Revision}) binds sensitive commands and is held pending local approval.";
             KeymapStatusInfoBar.IsOpen = true;
             return;
         }
@@ -266,6 +296,40 @@ public sealed partial class KeymapStudioControl : UserControl
             {
                 BindFromStore(resetDraft: false);
             }
+        }
+    }
+
+    private void OnApprovePendingRemoteClick(object sender, RoutedEventArgs e)
+    {
+        if (_detached || _store.IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        var approved = _store.ApprovePendingRemoteKeymapOverrides();
+        if (!_detached)
+        {
+            if (approved is not null)
+            {
+                _draftDirty = false;
+                BindFromStore(resetDraft: true);
+            }
+            else
+            {
+                BindFromStore(resetDraft: false);
+            }
+        }
+    }
+
+    private void OnRejectPendingRemoteClick(object sender, RoutedEventArgs e)
+    {
+        if (_detached || _store.IsVaultLockedScreenActive)
+        {
+            return;
+        }
+        _ = _store.RejectPendingRemoteKeymapOverrides();
+        if (!_detached)
+        {
+            BindFromStore(resetDraft: false);
         }
     }
 

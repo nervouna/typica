@@ -2092,4 +2092,73 @@ interface TypicaWorkspace {
             "EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_set_ai_global_enabled\""
         ));
     }
+
+    #[test]
+    fn generates_remote_keymap_approval_bindings_from_udl() {
+        let udl = r#"
+namespace typica_ffi {
+    [Throws=FfiError]
+    void validate_remote_keymap_overrides_json(string json, boolean locally_approved);
+    [Throws=FfiError]
+    sequence<string> list_sensitive_remote_keymap_commands(string json);
+};
+
+[Error]
+enum FfiError {
+    "InvalidInput",
+};
+
+interface FfiKeymapEngine {
+    [Throws=FfiError]
+    void set_overrides_json(string json);
+    [Throws=FfiError]
+    void set_remote_overrides_json(string json, boolean locally_approved);
+};
+"#;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let crate_dir = std::env::temp_dir().join(format!("typica_cs_bindgen_keymap_{nanos}"));
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"typica_ffi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let udl_path = src_dir.join("typica_ffi.udl");
+        fs::write(&udl_path, udl).unwrap();
+        let utf8_path = Utf8PathBuf::from_path_buf(udl_path).unwrap();
+
+        let loader = BindgenLoader::new(BindgenPaths::default(), GlobalConfig::default());
+        let metadata = loader.load_metadata(&utf8_path).unwrap();
+        let initial_root = loader
+            .load_pipeline_initial_root(&utf8_path, metadata)
+            .unwrap();
+        let root = general::pipeline("cs").execute(initial_root).unwrap();
+        let _ = fs::remove_dir_all(&crate_dir);
+
+        let cs = generate_cs(&root, Some("typica_ffi"));
+        assert!(cs.contains("public void SetOverridesJson(string json)"));
+        assert!(
+            cs.contains("public void SetRemoteOverridesJson(string json, bool locallyApproved)")
+        );
+        assert!(
+            cs.contains("public static void ValidateRemoteKeymapOverridesJson(string json, bool locallyApproved)")
+        );
+        assert!(cs.contains(
+            "public static IReadOnlyList<string> ListSensitiveRemoteKeymapCommands(string json)"
+        ));
+        assert!(cs.contains("internal static class FfiConverterSequenceString"));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_method_ffikeymapengine_set_remote_overrides_json\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_func_validate_remote_keymap_overrides_json\""
+        ));
+        assert!(cs.contains(
+            "EntryPoint = \"uniffi_typica_ffi_fn_func_list_sensitive_remote_keymap_commands\""
+        ));
+    }
 }

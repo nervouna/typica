@@ -26,6 +26,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     private readonly TypicaWorkspaceBridge _bridge;
     private readonly Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>> _localGraphExecutor;
+    private readonly IKeymapApprovalStore _keymapApprovalStore;
+    private readonly object _keymapApprovalLock = new();
     private SyncHubCoordinator? _syncCoordinator;
     private Action<Action>? _uiDispatcher;
 
@@ -35,6 +37,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private string? _keymapOverridesJson;
     private FfiConfigEntry? _keymapModeEntry;
     private FfiConfigEntry? _keymapOverridesEntry;
+    private PendingRemoteKeymapOverrides? _pendingRemoteKeymapOverrides;
+    private bool _isActiveKeymapOverridesLocallyApproved;
     private bool _keymapConfigIsCachedFallback;
     private bool _isLoadingKeymapConfig;
     private bool _isSavingKeymapConfig;
@@ -124,12 +128,16 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         TypicaWorkspaceBridge bridge,
         SyncHubCoordinator? syncCoordinator = null,
         Action<Action>? uiDispatcher = null,
-        Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>>? localGraphExecutor = null)
+        Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>>? localGraphExecutor = null,
+        IKeymapApprovalStore? keymapApprovalStore = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _uiDispatcher = uiDispatcher;
         _localGraphExecutor = localGraphExecutor ?? ((folderId, includeVault, ct) =>
             _bridge.QueryGraphAsync(folderId, includeVault, ct));
+        _keymapApprovalStore = keymapApprovalStore ?? new FileKeymapApprovalStore(
+            _bridge.ConfigDirectory,
+            _bridge.WorkspaceIdentifier);
         if (syncCoordinator is not null)
         {
             AttachSyncCoordinator(syncCoordinator, uiDispatcher);
@@ -388,6 +396,18 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     {
         get => _keymapOverridesEntry;
         private set => SetField(ref _keymapOverridesEntry, value);
+    }
+
+    public PendingRemoteKeymapOverrides? PendingRemoteKeymapOverrides
+    {
+        get => _pendingRemoteKeymapOverrides;
+        private set => SetField(ref _pendingRemoteKeymapOverrides, value);
+    }
+
+    public bool IsActiveKeymapOverridesLocallyApproved
+    {
+        get => _isActiveKeymapOverridesLocallyApproved;
+        private set => SetField(ref _isActiveKeymapOverridesLocallyApproved, value);
     }
 
     public bool KeymapConfigIsCachedFallback
@@ -2537,7 +2557,31 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     _keymapMutationEpoch++;
                     KeymapConfigConflict = null;
                     KeymapConfigError = null;
-                    SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                    if (string.Equals(updated.Key, KeymapOverridesConfigKey, StringComparison.Ordinal))
+                    {
+                        KeymapMode = _bridge.ResolveConfiguredKeymapMode(KeymapMode);
+                        KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+                        var matchesSubmitted = DoesReturnedKeymapOverridesMatchSubmitted(valueJson, updated.ValueJson);
+                        var evaluated = ApplyKeymapOverridesEntry(updated, isLocalSave: matchesSubmitted);
+                        KeymapConfigIsCachedFallback = false;
+                        if (evaluated.PendingRemote is { } pending)
+                        {
+                            KeymapConfigStatusMessage = $"Remote keymap.overrides (rev {pending.Revision}) requires local approval.";
+                            ConfigMessage = $"Saved '{updated.Key}' (rev {updated.Revision}); remote keymap.overrides requires local approval.";
+                        }
+                        else if (!matchesSubmitted)
+                        {
+                            KeymapConfigStatusMessage = $"Remote keymap.overrides (rev {updated.Revision}) differed from submitted payload.";
+                        }
+                        else
+                        {
+                            KeymapConfigStatusMessage = $"Synced keymap.overrides (rev {updated.Revision}).";
+                        }
+                    }
+                    else
+                    {
+                        SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                    }
                     NotifyKeymapChanged();
                 }
                 return updated;
@@ -2849,6 +2893,90 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         KeymapConfigConflict = null;
     }
 
+    public PendingRemoteKeymapOverrides? ApprovePendingRemoteKeymapOverrides()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return null;
+        }
+
+        PendingRemoteKeymapOverrides? pending;
+        lock (_keymapApprovalLock)
+        {
+            pending = _pendingRemoteKeymapOverrides;
+            if (pending is null)
+            {
+                return null;
+            }
+
+            try
+            {
+                TypicaWorkspaceBridge.ValidateRemoteKeymapOverridesJson(pending.ValueJson, locallyApproved: true);
+            }
+            catch (Exception ex)
+            {
+                KeymapConfigError = ex.Message;
+                return null;
+            }
+
+            var state = _keymapApprovalStore.Load();
+            _keymapApprovalStore.Save(state with
+            {
+                Approved = new KeymapApprovalRecord(pending.Revision, pending.PayloadDigest),
+                Rejected = null,
+                ApprovedOverridesJson = pending.ValueJson,
+                ActiveOverridesLocallyApproved = true,
+                PendingLocalSavePayloadDigest = null
+            });
+        }
+
+        PendingRemoteKeymapOverrides = null;
+        KeymapOverridesJson = pending.ValueJson;
+        IsActiveKeymapOverridesLocallyApproved = true;
+        KeymapConfigError = null;
+        KeymapConfigConflict = null;
+        KeymapConfigStatusMessage = $"Approved remote keymap.overrides (rev {pending.Revision}).";
+        NotifyKeymapChanged();
+        return pending;
+    }
+
+    public PendingRemoteKeymapOverrides? RejectPendingRemoteKeymapOverrides()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return null;
+        }
+
+        PendingRemoteKeymapOverrides? pending;
+        string? restoredJson;
+        bool restoredApproved;
+        lock (_keymapApprovalLock)
+        {
+            pending = _pendingRemoteKeymapOverrides;
+            if (pending is null)
+            {
+                return null;
+            }
+
+            var state = _keymapApprovalStore.Load();
+            _keymapApprovalStore.Save(state with
+            {
+                Rejected = new KeymapApprovalRecord(pending.Revision, pending.PayloadDigest)
+            });
+            restoredJson = state.ApprovedOverridesJson;
+            restoredApproved = state.ActiveOverridesLocallyApproved;
+        }
+
+        PendingRemoteKeymapOverrides = null;
+        KeymapOverridesJson = restoredJson;
+        IsActiveKeymapOverridesLocallyApproved = restoredApproved;
+        KeymapConfigError = null;
+        KeymapConfigConflict = null;
+        KeymapConfigStatusMessage = $"Rejected remote keymap.overrides (rev {pending.Revision}); keeping previous overrides.";
+        NotifyKeymapChanged();
+        return pending;
+    }
+
     public async Task RefreshKeymapConfigAsync(CancellationToken cancellationToken = default)
     {
         if (_disposed || IsVaultLockedScreenActive)
@@ -2914,10 +3042,16 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     }
                 }
 
-                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: false);
+                KeymapMode = _bridge.ResolveConfiguredKeymapMode(KeymapMode);
+                KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+                var resolvedOverridesEntry = overridesEntry ?? ResolveKeymapOverridesEntryForApproval();
+                var evaluated = ApplyKeymapOverridesEntry(resolvedOverridesEntry, isLocalSave: false);
+                KeymapConfigIsCachedFallback = false;
                 KeymapConfigError = null;
                 KeymapConfigConflict = null;
-                KeymapConfigStatusMessage = "Synced keymap config.";
+                KeymapConfigStatusMessage = evaluated.PendingRemote is { } pending
+                    ? $"Remote keymap.overrides (rev {pending.Revision}) requires local approval."
+                    : "Synced keymap config.";
                 NotifyKeymapChanged();
             }
             catch (OperationCanceledException)
@@ -3153,13 +3287,17 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                     return null;
                 }
                 _keymapMutationEpoch++;
-                KeymapOverridesEntry = updated;
-                KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson() ?? candidate;
+                var matchesSubmitted = DoesReturnedKeymapOverridesMatchSubmitted(candidate, updated.ValueJson);
+                var evaluated = ApplyKeymapOverridesEntry(updated, isLocalSave: matchesSubmitted);
                 KeymapConfigIsCachedFallback = false;
                 KeymapConfigConflict = null;
                 ActiveConfigConflict = null;
                 KeymapConfigError = null;
-                KeymapConfigStatusMessage = $"Synced keymap.overrides (rev {updated.Revision}).";
+                KeymapConfigStatusMessage = evaluated.PendingRemote is { } pending
+                    ? $"Remote keymap.overrides (rev {pending.Revision}) requires local approval."
+                    : !matchesSubmitted
+                        ? $"Remote keymap.overrides (rev {updated.Revision}) differed from submitted payload."
+                        : $"Synced keymap.overrides (rev {updated.Revision}).";
                 NotifyKeymapChanged();
                 return updated;
             }
@@ -3707,11 +3845,6 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private void ApplyColdStartSnapshot(FfiColdStartSnapshot snapshot)
     {
         ActiveTheme = snapshot.Theme;
-        KeymapMode = _bridge.ResolveConfiguredKeymapMode(snapshot.KeymapMode);
-        KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
-        KeymapOverridesEntry = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
-        KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson();
-        KeymapConfigIsCachedFallback = false;
         VaultConfigured = snapshot.VaultConfigured;
         VaultUnlocked = snapshot.VaultUnlocked;
         PinConfigured = snapshot.PinConfigured;
@@ -3720,11 +3853,22 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         LastSyncedSeq = snapshot.LastSyncedSeq;
         if (!IsVaultLockedScreenActive)
         {
+            KeymapMode = _bridge.ResolveConfiguredKeymapMode(snapshot.KeymapMode);
+            KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+            _ = ApplyKeymapOverridesEntry(ResolveKeymapOverridesEntryForApproval(), isLocalSave: false);
+            KeymapConfigIsCachedFallback = false;
             LoadCachedAiGlobalPolicySafe();
             NotifyKeymapChanged();
         }
         else
         {
+            KeymapMode = FfiKeymapMode.Default;
+            KeymapModeEntry = null;
+            KeymapOverridesEntry = null;
+            KeymapOverridesJson = null;
+            PendingRemoteKeymapOverrides = null;
+            IsActiveKeymapOverridesLocallyApproved = false;
+            KeymapConfigIsCachedFallback = false;
             AiGlobalPolicy = DefaultAiGlobalPolicy;
         }
         SyncStatus = snapshot.OutboxPending > 0 ? SyncStatusState.Offline : SyncStatusState.Idle;
@@ -4067,6 +4211,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             KeymapOverridesJson = null;
             KeymapModeEntry = null;
             KeymapOverridesEntry = null;
+            PendingRemoteKeymapOverrides = null;
+            IsActiveKeymapOverridesLocallyApproved = false;
             KeymapConfigIsCachedFallback = false;
             NotifyKeymapChanged();
         }
@@ -4095,8 +4241,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
         KeymapMode = _bridge.ResolveConfiguredKeymapMode(fallbackMode);
         KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
-        KeymapOverridesEntry = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
-        KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson();
+        _ = ApplyKeymapOverridesEntry(ResolveKeymapOverridesEntryForApproval(), isLocalSave: false);
         KeymapConfigIsCachedFallback = isCachedFallback && (KeymapModeEntry is not null || KeymapOverridesEntry is not null);
     }
 
@@ -4128,31 +4273,276 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             var previousOverrides = _keymapOverridesJson;
             var previousModeEntry = _keymapModeEntry;
             var previousOverridesEntry = _keymapOverridesEntry;
+            var previousPending = _pendingRemoteKeymapOverrides;
+            var previousApproved = _isActiveKeymapOverridesLocallyApproved;
 
             var nextMode = _bridge.ResolveConfiguredKeymapMode(previousMode);
             var nextModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
-            var nextOverridesEntry = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
-            var nextOverrides = _bridge.ResolveConfiguredKeymapOverridesJson();
+            var nextOverridesEntry = ResolveKeymapOverridesEntryForApproval();
+            var evaluated = EvaluateKeymapOverridesEntry(nextOverridesEntry, isLocalSave: false);
 
             if (nextMode != previousMode
-                || !string.Equals(nextOverrides, previousOverrides, StringComparison.Ordinal)
+                || !string.Equals(evaluated.ActiveOverridesJson, previousOverrides, StringComparison.Ordinal)
                 || !Equals(nextModeEntry, previousModeEntry)
-                || !Equals(nextOverridesEntry, previousOverridesEntry))
+                || !Equals(nextOverridesEntry, previousOverridesEntry)
+                || !PendingRemoteEquals(evaluated.PendingRemote, previousPending)
+                || evaluated.IsLocallyApproved != previousApproved)
             {
                 _keymapMutationEpoch++;
                 KeymapMode = nextMode;
                 KeymapModeEntry = nextModeEntry;
                 KeymapOverridesEntry = nextOverridesEntry;
-                KeymapOverridesJson = nextOverrides;
+                KeymapOverridesJson = evaluated.ActiveOverridesJson;
+                PendingRemoteKeymapOverrides = evaluated.PendingRemote;
+                IsActiveKeymapOverridesLocallyApproved = evaluated.IsLocallyApproved;
                 KeymapConfigIsCachedFallback = false;
                 KeymapConfigConflict = null;
                 KeymapConfigError = null;
-                KeymapConfigStatusMessage = "Synced keymap config.";
+                KeymapConfigStatusMessage = evaluated.PendingRemote is { } pending
+                    ? $"Remote keymap.overrides (rev {pending.Revision}) requires local approval."
+                    : "Synced keymap config.";
                 NotifyKeymapChanged();
             }
         }
         catch
         {
+        }
+    }
+
+    private readonly record struct EvaluatedKeymapOverrides(
+        string? ActiveOverridesJson,
+        bool IsLocallyApproved,
+        PendingRemoteKeymapOverrides? PendingRemote
+    );
+
+    private static bool PendingRemoteEquals(
+        PendingRemoteKeymapOverrides? left,
+        PendingRemoteKeymapOverrides? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+        if (left is null || right is null)
+        {
+            return false;
+        }
+        return left.Revision == right.Revision
+            && string.Equals(left.PayloadDigest, right.PayloadDigest, StringComparison.Ordinal)
+            && string.Equals(left.ValueJson, right.ValueJson, StringComparison.Ordinal);
+    }
+
+    private ulong SafeOutboxPendingCount()
+    {
+        try
+        {
+            return _bridge.OutboxPendingCount();
+        }
+        catch
+        {
+            return 1;
+        }
+    }
+
+    private FfiConfigEntry? ResolveKeymapOverridesEntryForApproval()
+    {
+        var cached = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
+        if (cached is not null)
+        {
+            return cached;
+        }
+        var raw = _bridge.GetConfig(KeymapOverridesConfigKey)?.Trim();
+        if (string.IsNullOrEmpty(raw) || string.Equals(raw, "null", StringComparison.Ordinal))
+        {
+            return null;
+        }
+        return new FfiConfigEntry(KeymapOverridesConfigKey, raw, 0, 0);
+    }
+
+    private static bool DoesReturnedKeymapOverridesMatchSubmitted(
+        string submittedJson,
+        string returnedValueJson)
+    {
+        var submittedTrimmed = submittedJson?.Trim() ?? string.Empty;
+        var returnedTrimmed = returnedValueJson?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(submittedTrimmed)
+            || string.Equals(submittedTrimmed, "null", StringComparison.Ordinal)
+            || string.IsNullOrEmpty(returnedTrimmed)
+            || string.Equals(returnedTrimmed, "null", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            TypicaWorkspaceBridge.ValidateKeymapOverridesJson(submittedTrimmed);
+            TypicaWorkspaceBridge.ValidateKeymapOverridesJson(returnedTrimmed);
+        }
+        catch
+        {
+            return false;
+        }
+
+        return string.Equals(
+            FileKeymapApprovalStore.ComputeCanonicalPayloadDigest(returnedTrimmed),
+            FileKeymapApprovalStore.ComputeCanonicalPayloadDigest(submittedTrimmed),
+            StringComparison.Ordinal);
+    }
+
+    private EvaluatedKeymapOverrides ApplyKeymapOverridesEntry(FfiConfigEntry? entry, bool isLocalSave)
+    {
+        var evaluated = EvaluateKeymapOverridesEntry(entry, isLocalSave);
+        KeymapOverridesEntry = entry;
+        KeymapOverridesJson = evaluated.ActiveOverridesJson;
+        PendingRemoteKeymapOverrides = evaluated.PendingRemote;
+        IsActiveKeymapOverridesLocallyApproved = evaluated.IsLocallyApproved;
+        return evaluated;
+    }
+
+    private EvaluatedKeymapOverrides EvaluateKeymapOverridesEntry(FfiConfigEntry? entry, bool isLocalSave)
+    {
+        lock (_keymapApprovalLock)
+        {
+            var state = _keymapApprovalStore.Load();
+            if (entry is null)
+            {
+                _keymapApprovalStore.Save(state with
+                {
+                    ApprovedOverridesJson = null,
+                    ActiveOverridesLocallyApproved = false,
+                    PendingLocalSavePayloadDigest = null
+                });
+                return new EvaluatedKeymapOverrides(null, false, null);
+            }
+
+            var trimmed = entry.ValueJson.Trim();
+            if (string.IsNullOrEmpty(trimmed) || string.Equals(trimmed, "null", StringComparison.Ordinal))
+            {
+                _keymapApprovalStore.Save(state with
+                {
+                    ApprovedOverridesJson = null,
+                    ActiveOverridesLocallyApproved = false,
+                    PendingLocalSavePayloadDigest = null
+                });
+                return new EvaluatedKeymapOverrides(null, false, null);
+            }
+
+            try
+            {
+                TypicaWorkspaceBridge.ValidateKeymapOverridesJson(trimmed);
+            }
+            catch
+            {
+                return new EvaluatedKeymapOverrides(
+                    state.ApprovedOverridesJson,
+                    state.ActiveOverridesLocallyApproved,
+                    null);
+            }
+
+            var digest = FileKeymapApprovalStore.ComputeCanonicalPayloadDigest(trimmed);
+            var record = new KeymapApprovalRecord(entry.Revision, digest);
+
+            if (isLocalSave)
+            {
+                var syncConfigured = IsSyncConfigured || _syncCoordinator?.CurrentConfiguration is not null;
+                var pendingDigest = !syncConfigured || SafeOutboxPendingCount() > 0 ? digest : null;
+                _keymapApprovalStore.Save(state with
+                {
+                    Approved = record,
+                    Rejected = null,
+                    ApprovedOverridesJson = trimmed,
+                    ActiveOverridesLocallyApproved = true,
+                    PendingLocalSavePayloadDigest = pendingDigest
+                });
+                return new EvaluatedKeymapOverrides(trimmed, true, null);
+            }
+
+            if (string.Equals(state.PendingLocalSavePayloadDigest, digest, StringComparison.Ordinal))
+            {
+                var nextPendingDigest = SafeOutboxPendingCount() == 0
+                    ? null
+                    : state.PendingLocalSavePayloadDigest;
+                _keymapApprovalStore.Save(state with
+                {
+                    Approved = record,
+                    Rejected = null,
+                    ApprovedOverridesJson = trimmed,
+                    ActiveOverridesLocallyApproved = true,
+                    PendingLocalSavePayloadDigest = nextPendingDigest
+                });
+                return new EvaluatedKeymapOverrides(trimmed, true, null);
+            }
+
+            IReadOnlyList<string> sensitiveCommands;
+            try
+            {
+                sensitiveCommands = TypicaWorkspaceBridge.ListSensitiveRemoteKeymapCommands(trimmed);
+            }
+            catch
+            {
+                sensitiveCommands = Array.Empty<string>();
+            }
+
+            bool isRemoteValidUnapproved;
+            try
+            {
+                TypicaWorkspaceBridge.ValidateRemoteKeymapOverridesJson(trimmed, locallyApproved: false);
+                isRemoteValidUnapproved = true;
+            }
+            catch
+            {
+                isRemoteValidUnapproved = false;
+            }
+
+            if (isRemoteValidUnapproved && sensitiveCommands.Count == 0)
+            {
+                _keymapApprovalStore.Save(state with
+                {
+                    ApprovedOverridesJson = trimmed,
+                    ActiveOverridesLocallyApproved = false,
+                    PendingLocalSavePayloadDigest = null
+                });
+                return new EvaluatedKeymapOverrides(trimmed, false, null);
+            }
+
+            if (state.Approved == record)
+            {
+                try
+                {
+                    TypicaWorkspaceBridge.ValidateRemoteKeymapOverridesJson(trimmed, locallyApproved: true);
+                    _keymapApprovalStore.Save(state with
+                    {
+                        ApprovedOverridesJson = trimmed,
+                        ActiveOverridesLocallyApproved = true
+                    });
+                    return new EvaluatedKeymapOverrides(trimmed, true, null);
+                }
+                catch
+                {
+                    return new EvaluatedKeymapOverrides(
+                        state.ApprovedOverridesJson,
+                        state.ActiveOverridesLocallyApproved,
+                        null);
+                }
+            }
+
+            if (state.Rejected == record)
+            {
+                return new EvaluatedKeymapOverrides(
+                    state.ApprovedOverridesJson,
+                    state.ActiveOverridesLocallyApproved,
+                    null);
+            }
+
+            return new EvaluatedKeymapOverrides(
+                state.ApprovedOverridesJson,
+                state.ActiveOverridesLocallyApproved,
+                new PendingRemoteKeymapOverrides(
+                    trimmed,
+                    entry.Revision,
+                    entry.UpdatedAt,
+                    digest,
+                    sensitiveCommands));
         }
     }
 
@@ -4243,9 +4633,13 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         try
         {
             _ = _bridge.SetConfig(KeymapOverridesConfigKey, candidateJson, baseRevision);
-            var cached = _bridge.GetCachedConfig(KeymapOverridesConfigKey);
-            KeymapOverridesEntry = cached;
-            KeymapOverridesJson = _bridge.ResolveConfiguredKeymapOverridesJson() ?? candidateJson;
+            var cached = _bridge.GetCachedConfig(KeymapOverridesConfigKey)
+                ?? new FfiConfigEntry(
+                    KeymapOverridesConfigKey,
+                    candidateJson,
+                    (KeymapOverridesEntry?.Revision ?? 0) + 1,
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            _ = ApplyKeymapOverridesEntry(cached, isLocalSave: true);
             KeymapConfigIsCachedFallback = true;
             KeymapConfigConflict = null;
             ActiveConfigConflict = null;
@@ -4417,7 +4811,29 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 KeymapConfigConflict = null;
                 KeymapConfigError = null;
                 KeymapConfigStatusMessage = message;
-                SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+                if (string.Equals(trimmedKey, KeymapOverridesConfigKey, StringComparison.Ordinal))
+                {
+                    KeymapMode = _bridge.ResolveConfiguredKeymapMode(KeymapMode);
+                    KeymapModeEntry = _bridge.GetCachedConfig(KeymapModeConfigKey);
+                    var isValid = false;
+                    if (cached is not null)
+                    {
+                        try
+                        {
+                            TypicaWorkspaceBridge.ValidateKeymapOverridesJson(cached.ValueJson.Trim());
+                            isValid = true;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    _ = ApplyKeymapOverridesEntry(cached, isLocalSave: isValid);
+                    KeymapConfigIsCachedFallback = true;
+                }
+                else
+                {
+                    SyncKeymapFromLocalCache(KeymapMode, isCachedFallback: true);
+                }
                 NotifyKeymapChanged();
             }
             return cached;

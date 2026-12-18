@@ -263,6 +263,7 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
@@ -287,8 +288,49 @@
                 </InfoBar>
 
                 <Border
-                    x:Name="TrashItemBanner"
+                    x:Name="RemoteKeymapApprovalBanner"
                     Grid.Row="2"
+                    Padding="10,8"
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    Visibility="Collapsed">
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                            <TextBlock
+                                x:Name="RemoteKeymapApprovalTitleText"
+                                FontWeight="SemiBold"
+                                TextWrapping="Wrap" />
+                            <TextBlock
+                                x:Name="RemoteKeymapApprovalCommandsText"
+                                FontFamily="Cascadia Mono, Consolas"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
+                        </StackPanel>
+                        <Button
+                            x:Name="ApproveRemoteKeymapButton"
+                            Grid.Column="1"
+                            Style="{ThemeResource AccentButtonStyle}"
+                            Content="Approve"
+                            Click="OnApproveRemoteKeymapClick" />
+                        <Button
+                            x:Name="RejectRemoteKeymapButton"
+                            Grid.Column="2"
+                            Content="Reject"
+                            Click="OnRejectRemoteKeymapClick" />
+                    </Grid>
+                </Border>
+
+                <Border
+                    x:Name="TrashItemBanner"
+                    Grid.Row="3"
                     Padding="10,8"
                     CornerRadius="6"
                     BorderThickness="1"
@@ -320,7 +362,7 @@
                     </Grid>
                 </Border>
 
-                <Grid Grid.Row="3" ColumnSpacing="8">
+                <Grid Grid.Row="4" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -344,7 +386,7 @@
 
                 <viewers:ViewerHostControl
                     x:Name="ContentViewerHost"
-                    Grid.Row="4" />
+                    Grid.Row="5" />
             </Grid>
 
             <Grid

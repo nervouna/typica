@@ -8,6 +8,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -82,7 +83,45 @@
             </Grid>
         </Border>
 
-        <Grid Grid.Row="2" RowSpacing="6">
+        <Border
+            x:Name="PendingRemoteApprovalPanel"
+            Grid.Row="2"
+            Padding="12"
+            CornerRadius="8"
+            BorderThickness="1"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            Visibility="Collapsed">
+            <StackPanel Spacing="8">
+                <TextBlock
+                    x:Name="PendingRemoteApprovalTitleText"
+                    FontWeight="SemiBold"
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    Text="This synced keymap update binds sensitive commands and is held until you approve it. Current active overrides remain in effect."
+                    FontSize="12"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    x:Name="PendingRemoteSensitiveCommandsText"
+                    FontFamily="Cascadia Mono, Consolas"
+                    FontSize="12"
+                    TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button
+                        x:Name="ApprovePendingRemoteButton"
+                        Style="{ThemeResource AccentButtonStyle}"
+                        Content="Approve &amp; Activate"
+                        Click="OnApprovePendingRemoteClick" />
+                    <Button
+                        x:Name="RejectPendingRemoteButton"
+                        Content="Reject"
+                        Click="OnRejectPendingRemoteClick" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <Grid Grid.Row="3" RowSpacing="6">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
@@ -112,7 +151,7 @@
                 TextWrapping="Wrap" />
         </Grid>
 
-        <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+        <StackPanel Grid.Row="4" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
             <Button
                 x:Name="ValidateOverridesButton"
                 Content="Validate JSON"

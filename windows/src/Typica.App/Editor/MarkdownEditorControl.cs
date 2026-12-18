@@ -90,7 +90,8 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
         Action<string>? onWorkspaceCommand = null,
         Action<string>? onTextCommitted = null,
         Func<IntPtr>? hwndProvider = null,
-        string? keymapOverridesJson = null)
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true)
     {
         _coordinator?.Dispose();
         _coordinator = new TsfRichEditBoxCoordinator(
@@ -100,7 +101,8 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
             onWorkspaceCommand,
             onTextCommitted,
             hwndProvider,
-            keymapOverridesJson);
+            keymapOverridesJson,
+            keymapOverridesLocallyApproved);
         _coordinator.StateChanged += RefreshBadges;
         _isSyncingKeymap = true;
         try
@@ -119,7 +121,7 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
         RefreshBadges();
     }
 
-    public void UpdateKeymapConfig(FfiKeymapMode keymapMode, string? keymapOverridesJson)
+    public void UpdateKeymapConfig(FfiKeymapMode keymapMode, string? keymapOverridesJson, bool locallyApproved = false)
     {
         _isSyncingKeymap = true;
         try
@@ -130,7 +132,7 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
                 FfiKeymapMode.Emacs => 2,
                 _ => 0
             };
-            _coordinator?.SetKeymapConfig(keymapMode, keymapOverridesJson);
+            _coordinator?.SetKeymapConfig(keymapMode, keymapOverridesJson, locallyApproved);
         }
         finally
         {
