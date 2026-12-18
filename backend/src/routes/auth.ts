@@ -24,6 +24,7 @@ import {
   extractChallengeFromClientData,
   getPasswordLoginRateLimitKeys,
   hashPassword,
+  isOwnerSession,
   issueSessionToken,
   listTokens,
   parseStoredOriginList,
@@ -746,6 +747,16 @@ authRoutes.post("/tokens", requireAuth(), requireScopes("owner"), async (c) => {
   }
   const { name, token_type, scopes, folder_scope, expires_in_seconds, expires_at } =
     bodyResult.data;
+
+  if (token_type === "session" && !isOwnerSession(c.get("auth"))) {
+    return c.json(
+      {
+        error: "Forbidden",
+        message: "Issuing session tokens requires an owner session",
+      },
+      403,
+    );
+  }
 
   const uniqueScopes = Array.from(new Set(scopes));
   const normalizedFolderScope = folder_scope ?? null;

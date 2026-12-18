@@ -895,6 +895,160 @@ describe("Scoped tokens and folder allowlist middleware", () => {
     expect(revokedRes.status).toBe(401);
   });
 
+  it("restricts POST /v1/auth/tokens session issuance to owner sessions", async () => {
+    const ownerSessionToken = await setupOwnerAndGetToken();
+
+    const ownerPatRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerSessionToken}`,
+      },
+      body: JSON.stringify({
+        name: "Owner PAT",
+        token_type: "pat",
+        scopes: ["owner"],
+      }),
+    });
+    expect(ownerPatRes.status).toBe(201);
+    const ownerPat = await ownerPatRes.json<{ token: string; token_type: string }>();
+    expect(ownerPat.token_type).toBe("pat");
+
+    const ownerMcpRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerSessionToken}`,
+      },
+      body: JSON.stringify({
+        name: "Owner MCP",
+        token_type: "mcp",
+        scopes: ["owner"],
+      }),
+    });
+    expect(ownerMcpRes.status).toBe(201);
+    const ownerMcp = await ownerMcpRes.json<{ token: string; token_type: string }>();
+    expect(ownerMcp.token_type).toBe("mcp");
+
+    const mintedSessionRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerSessionToken}`,
+      },
+      body: JSON.stringify({
+        name: "Minted Session",
+        token_type: "session",
+        scopes: ["owner"],
+      }),
+    });
+    expect(mintedSessionRes.status).toBe(201);
+    const mintedSession = await mintedSessionRes.json<{ token: string; token_type: string }>();
+    expect(mintedSession.token_type).toBe("session");
+
+    const loginRes = await exports.default.fetch("http://localhost:8787/v1/auth/login/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "correct-horse-battery-staple",
+        device_name: "Interactive Client",
+      }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginSession = await loginRes.json<{ token: string; token_type: string }>();
+    expect(loginSession.token_type).toBe("session");
+
+    const sessionFromLoginRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${loginSession.token}`,
+      },
+      body: JSON.stringify({
+        name: "Delegated Session",
+        token_type: "session",
+        scopes: ["owner"],
+      }),
+    });
+    expect(sessionFromLoginRes.status).toBe(201);
+
+    for (const [label, credential] of [
+      ["pat", ownerPat.token],
+      ["mcp", ownerMcp.token],
+    ]) {
+      const patFromOwner = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${credential}`,
+        },
+        body: JSON.stringify({
+          name: `Child PAT from ${label}`,
+          token_type: "pat",
+          scopes: ["items:read"],
+        }),
+      });
+      expect(patFromOwner.status).toBe(201);
+
+      const mcpFromOwner = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${credential}`,
+        },
+        body: JSON.stringify({
+          name: `Child MCP from ${label}`,
+          token_type: "mcp",
+          scopes: ["items:read"],
+        }),
+      });
+      expect(mcpFromOwner.status).toBe(201);
+
+      const escalatedSessionRes = await exports.default.fetch(
+        "http://localhost:8787/v1/auth/tokens",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${credential}`,
+          },
+          body: JSON.stringify({
+            name: `Escalated Session from ${label}`,
+            token_type: "session",
+            scopes: ["owner"],
+          }),
+        },
+      );
+      expect(escalatedSessionRes.status).toBe(403);
+      expect(await escalatedSessionRes.json()).toEqual({
+        error: "Forbidden",
+        message: "Issuing session tokens requires an owner session",
+      });
+
+      const nonOwnerSessionFromNonSessionRes = await exports.default.fetch(
+        "http://localhost:8787/v1/auth/tokens",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${credential}`,
+          },
+          body: JSON.stringify({
+            name: `Scoped Session from ${label}`,
+            token_type: "session",
+            scopes: ["items:read"],
+          }),
+        },
+      );
+      expect(nonOwnerSessionFromNonSessionRes.status).toBe(403);
+      expect(await nonOwnerSessionFromNonSessionRes.json()).toEqual({
+        error: "Forbidden",
+        message: "Issuing session tokens requires an owner session",
+      });
+    }
+  });
+
   it("enforces all token scopes, expiration, and folder allowlists in middleware", async () => {
     const ownerToken = await setupOwnerAndGetToken();
 
