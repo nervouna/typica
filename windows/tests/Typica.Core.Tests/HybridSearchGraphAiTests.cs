@@ -269,13 +269,19 @@ public sealed class HybridSearchGraphAiTests : IDisposable
             Assert.Equal(WorkspaceSearchMode.Hybrid, store.SearchMode);
             Assert.True(store.SearchHits.All(h => h.IsRemote));
 
-            var missingOutcome = await editor.SelectItemAsync("remote-only-hit");
+            var missingOutcome = await RunAndWaitForHybridSearchRefreshAsync(
+                store,
+                () => editor.SelectItemAsync("remote-only-hit"));
+            Assert.False(store.IsSearching);
             Assert.Equal(SelectItemOutcome.NotFound, missingOutcome);
             Assert.Equal(publicNote.Item.Id, store.SelectedItemDetail?.Item.Id);
             Assert.NotNull(store.LastError);
 
             server.SeedItem("remote-only-hit", "markdown", "text/markdown", "Remote Only Search Hit", "Pulled from server on click");
-            var pulledOutcome = await editor.SelectItemAsync("remote-only-hit");
+            var pulledOutcome = await RunAndWaitForHybridSearchRefreshAsync(
+                store,
+                () => editor.SelectItemAsync("remote-only-hit"));
+            Assert.False(store.IsSearching);
             Assert.Equal(SelectItemOutcome.Switched, pulledOutcome);
             Assert.Equal("remote-only-hit", store.SelectedItemDetail?.Item.Id);
             Assert.Equal("Pulled from server on click", store.SelectedItemDetail?.Item.ContentInline);
@@ -1543,7 +1549,20 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         Assert.Equal(2UL, bridge.GetCachedConfig("custom.key")?.Revision);
     }
 
-    private static async Task RunAndWaitForHybridSearchRefreshAsync(WorkspaceStore store, Action action)
+    private static Task RunAndWaitForHybridSearchRefreshAsync(WorkspaceStore store, Action action)
+    {
+        return RunAndWaitForHybridSearchRefreshAsync(
+            store,
+            () =>
+            {
+                action();
+                return Task.FromResult(true);
+            });
+    }
+
+    private static async Task<T> RunAndWaitForHybridSearchRefreshAsync<T>(
+        WorkspaceStore store,
+        Func<Task<T>> action)
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Handler(object? _, System.ComponentModel.PropertyChangedEventArgs args)
@@ -1557,8 +1576,9 @@ public sealed class HybridSearchGraphAiTests : IDisposable
         store.PropertyChanged += Handler;
         try
         {
-            action();
+            var result = await action();
             await tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return result;
         }
         finally
         {
