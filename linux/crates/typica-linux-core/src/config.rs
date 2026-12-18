@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -94,6 +94,7 @@ pub struct ConfigLoadTicket {
     pub epoch: u64,
     pub generation: u64,
     pub mutation_epoch: u64,
+    pub key_incarnation: u64,
     pub sync_config_generation: u64,
     pub endpoint: Option<String>,
     pub key: String,
@@ -103,6 +104,7 @@ pub struct ConfigLoadTicket {
 pub struct ConfigSaveTicket {
     pub epoch: u64,
     pub generation: u64,
+    pub key_incarnation: u64,
     pub ai_global_write_generation: Option<u64>,
     pub sync_config_generation: u64,
     pub endpoint: Option<String>,
@@ -116,6 +118,7 @@ pub struct AiGlobalPolicyLoadTicket {
     pub epoch: u64,
     pub generation: u64,
     pub mutation_epoch: u64,
+    pub key_incarnation: u64,
     pub sync_config_generation: u64,
     pub endpoint: Option<String>,
 }
@@ -124,6 +127,7 @@ pub struct AiGlobalPolicyLoadTicket {
 pub struct AiGlobalPolicyUpdateTicket {
     pub epoch: u64,
     pub generation: u64,
+    pub key_incarnation: u64,
     pub ai_global_write_generation: u64,
     pub sync_config_generation: u64,
     pub endpoint: Option<String>,
@@ -301,6 +305,7 @@ pub struct WorkspaceConfigState {
     config_mutation_epoch: u64,
     ai_global_write_generation: u64,
     applied_revisions: BTreeMap<String, u64>,
+    key_incarnations: BTreeMap<String, u64>,
     active_endpoint: Option<String>,
     active_sync_config_generation: u64,
 }
@@ -333,6 +338,7 @@ impl Default for WorkspaceConfigState {
             config_mutation_epoch: 0,
             ai_global_write_generation: 0,
             applied_revisions: BTreeMap::new(),
+            key_incarnations: BTreeMap::new(),
             active_endpoint: None,
             active_sync_config_generation: 0,
         }
@@ -368,6 +374,7 @@ impl WorkspaceConfigState {
         self.config_mutation_epoch = self.config_mutation_epoch.saturating_add(1);
         self.ai_global_write_generation = self.ai_global_write_generation.saturating_add(1);
         self.applied_revisions.clear();
+        self.key_incarnations.clear();
         self.active_endpoint = None;
         self.active_sync_config_generation = 0;
         self.ai_global_policy = AiGlobalPolicy::from_config_entry(None);
@@ -413,6 +420,27 @@ impl WorkspaceConfigState {
             .is_some_and(|applied| revision < applied)
     }
 
+    pub(crate) fn key_incarnation(&self, key: &str) -> u64 {
+        self.key_incarnations.get(key).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn is_key_incarnation_current(&self, key: &str, incarnation: u64) -> bool {
+        self.key_incarnation(key) == incarnation
+    }
+
+    pub(crate) fn reset_key_incarnation_on_delete(&mut self, key: &str) {
+        self.applied_revisions.remove(key);
+        let next = self.key_incarnation(key).saturating_add(1);
+        self.key_incarnations.insert(key.to_string(), next);
+        if self
+            .inspected_config
+            .as_ref()
+            .is_some_and(|entry| entry.key == key)
+        {
+            self.inspected_config = None;
+        }
+    }
+
     pub(crate) fn bump_config_mutation_epoch(&mut self, key: &str) {
         self.config_mutation_epoch = self.config_mutation_epoch.saturating_add(1);
         if key == AI_GLOBAL_ENABLED_KEY {
@@ -430,22 +458,56 @@ impl WorkspaceConfigState {
         storage: &Storage,
         sync_configured: bool,
     ) -> Result<(), LinuxCoreError> {
-        self.cached_configs = storage.list_configs(None)?;
+        let mut listed = storage.list_configs(None)?;
         if sync_configured {
-            let synced_revs: Vec<(String, u64)> = self
-                .cached_configs
-                .iter()
-                .filter(|entry| {
-                    !storage
-                        .has_pending_config_outbox(&entry.key)
-                        .unwrap_or(false)
-                })
-                .map(|entry| (entry.key.clone(), entry.revision))
+            let mut previous_entries: BTreeMap<String, ConfigEntry> = BTreeMap::new();
+            for entry in &self.cached_configs {
+                previous_entries.insert(entry.key.clone(), entry.clone());
+            }
+            if let Some(inspected) = &self.inspected_config {
+                let replace = previous_entries
+                    .get(&inspected.key)
+                    .is_none_or(|prev| inspected.revision > prev.revision);
+                if replace {
+                    previous_entries.insert(inspected.key.clone(), inspected.clone());
+                }
+            }
+            let mut present_keys = BTreeSet::new();
+            let mut synced_revs: Vec<(String, u64)> = Vec::new();
+            for entry in &mut listed {
+                present_keys.insert(entry.key.clone());
+                if !storage
+                    .has_pending_config_outbox(&entry.key)
+                    .unwrap_or(false)
+                {
+                    if let Some(&prev) = self.applied_revisions.get(&entry.key)
+                        && entry.revision < prev
+                    {
+                        if let Some(prev_entry) = previous_entries.get(&entry.key)
+                            && prev_entry.revision >= prev
+                            && storage.upsert_config_from_sync(prev_entry).is_ok()
+                        {
+                            *entry = prev_entry.clone();
+                        }
+                        continue;
+                    }
+                    synced_revs.push((entry.key.clone(), entry.revision));
+                }
+            }
+            let deleted_keys: Vec<String> = self
+                .applied_revisions
+                .keys()
+                .filter(|k| !present_keys.contains(k.as_str()))
+                .cloned()
                 .collect();
+            for key in deleted_keys {
+                self.reset_key_incarnation_on_delete(&key);
+            }
             for (key, revision) in synced_revs {
                 self.record_applied_revision(&key, revision);
             }
         }
+        self.cached_configs = listed;
         if !self.is_updating_ai_policy && !self.is_saving_ai_policy_config() {
             let entry = storage.get_config(AI_GLOBAL_ENABLED_KEY)?;
             let policy = AiGlobalPolicy::from_config_entry(entry.as_ref());
@@ -475,6 +537,7 @@ impl WorkspaceConfigState {
             epoch: self.state_epoch,
             generation: self.config_read_generation,
             mutation_epoch: self.config_mutation_epoch,
+            key_incarnation: self.key_incarnation(key),
             sync_config_generation,
             endpoint,
             key: key.to_string(),
@@ -511,6 +574,7 @@ impl WorkspaceConfigState {
         ConfigSaveTicket {
             epoch: self.state_epoch,
             generation: self.config_write_generation,
+            key_incarnation: self.key_incarnation(key),
             ai_global_write_generation,
             sync_config_generation,
             endpoint,
@@ -537,6 +601,7 @@ impl WorkspaceConfigState {
             epoch: self.state_epoch,
             generation: self.policy_read_generation,
             mutation_epoch: self.policy_mutation_epoch,
+            key_incarnation: self.key_incarnation(AI_GLOBAL_ENABLED_KEY),
             sync_config_generation,
             endpoint,
         }
@@ -561,6 +626,7 @@ impl WorkspaceConfigState {
         AiGlobalPolicyUpdateTicket {
             epoch: self.state_epoch,
             generation: self.policy_write_generation,
+            key_incarnation: self.key_incarnation(AI_GLOBAL_ENABLED_KEY),
             ai_global_write_generation: self.ai_global_write_generation,
             sync_config_generation,
             endpoint,
@@ -639,6 +705,7 @@ impl WorkspaceConfigState {
         }
         self.is_loading_config = false;
         if ticket.mutation_epoch != self.config_mutation_epoch
+            || !self.is_key_incarnation_current(&ticket.key, ticket.key_incarnation)
             || self.is_saving_config
             || (ticket.key == AI_GLOBAL_ENABLED_KEY && self.is_updating_ai_policy)
         {
@@ -663,8 +730,13 @@ impl WorkspaceConfigState {
                         self.config_error = Some(sanitize_error(&err.to_string(), bearer_token));
                         return true;
                     }
-                    if let Some(entry) = &entry_opt {
-                        self.record_applied_revision(&entry.key, entry.revision);
+                    match &entry_opt {
+                        Some(entry) => {
+                            self.record_applied_revision(&entry.key, entry.revision);
+                        }
+                        None => {
+                            self.reset_key_incarnation_on_delete(&ticket.key);
+                        }
                     }
                 }
                 let final_entry = if pending {
@@ -728,6 +800,7 @@ impl WorkspaceConfigState {
         }
         self.is_loading_ai_policy = false;
         if ticket.mutation_epoch != self.policy_mutation_epoch
+            || !self.is_key_incarnation_current(AI_GLOBAL_ENABLED_KEY, ticket.key_incarnation)
             || self.is_updating_ai_policy
             || self.is_saving_ai_policy_config()
         {
@@ -752,8 +825,13 @@ impl WorkspaceConfigState {
                         self.ai_policy_error = Some(sanitize_error(&err.to_string(), bearer_token));
                         return true;
                     }
-                    if let Some(entry) = &entry_opt {
-                        self.record_applied_revision(&entry.key, entry.revision);
+                    match &entry_opt {
+                        Some(entry) => {
+                            self.record_applied_revision(&entry.key, entry.revision);
+                        }
+                        None => {
+                            self.reset_key_incarnation_on_delete(AI_GLOBAL_ENABLED_KEY);
+                        }
                     }
                 }
                 let effective_entry = if pending {
