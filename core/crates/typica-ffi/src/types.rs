@@ -5,8 +5,8 @@ use typica_model::{
 };
 use typica_storage::{GraphEdge, GraphNode, GraphSnapshot, LocalSearchHit};
 use typica_sync::{
-    AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse, RemoteSearchHit, RemoteSearchMode,
-    RemoteSearchResponse, VaultRotationReport,
+    AiGlobalPolicy, AiIndexStatusResponse, AiReindexResponse, IncompleteVaultRotation,
+    RemoteSearchHit, RemoteSearchMode, RemoteSearchResponse, VaultRotationReport,
 };
 
 use crate::keymap::FfiKeymapMode;
@@ -408,6 +408,9 @@ pub struct FfiVaultRotationResult {
     pub rekeyed_revisions_count: u64,
     pub synced_remote: bool,
     pub pushed_acked: u64,
+    pub pending_outbox: u64,
+    pub incomplete_remote_rotation: bool,
+    pub push_error: Option<String>,
 }
 
 impl From<VaultRotationReport> for FfiVaultRotationResult {
@@ -421,6 +424,28 @@ impl From<VaultRotationReport> for FfiVaultRotationResult {
             rekeyed_revisions_count: report.rekeyed_revisions_count as u64,
             synced_remote: report.synced_remote,
             pushed_acked: report.pushed_acked as u64,
+            pending_outbox: 0,
+            incomplete_remote_rotation: false,
+            push_error: None,
+        }
+    }
+}
+
+impl From<IncompleteVaultRotation> for FfiVaultRotationResult {
+    fn from(info: IncompleteVaultRotation) -> Self {
+        let push_error = Some(info.to_string());
+        Self {
+            vault_kdf_salt: info.vault_kdf_salt,
+            vault_key_check: info.vault_key_check,
+            recovery_key_mnemonic: info.recovery_key_mnemonic,
+            recovery_key_base32: info.recovery_key_base32,
+            rekeyed_items: info.rekeyed_items as u64,
+            rekeyed_revisions_count: info.rekeyed_revisions_count as u64,
+            synced_remote: false,
+            pushed_acked: info.applied_count as u64,
+            pending_outbox: info.pending_outbox as u64,
+            incomplete_remote_rotation: true,
+            push_error,
         }
     }
 }

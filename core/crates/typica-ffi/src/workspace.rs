@@ -1587,7 +1587,7 @@ impl TypicaWorkspace {
             }
             Err(SyncError::IncompleteVaultRotation(info)) => {
                 let _ = self.install_vault_index(Some(info.new_vmk.clone()));
-                Err(SyncError::IncompleteVaultRotation(info).into())
+                Ok(FfiVaultRotationResult::from(*info))
             }
             Err(err) => {
                 let _ = self.refresh_vault_index_if_unlocked();

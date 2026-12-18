@@ -5591,6 +5591,9 @@ fn ffi_recover_vault_with_remote_sync_pulls_rekeys_revisions_and_pushes() {
     assert_eq!(rotated.rekeyed_revisions_count, 2);
     assert!(rotated.synced_remote);
     assert_eq!(rotated.pushed_acked, 1);
+    assert_eq!(rotated.pending_outbox, 0);
+    assert!(!rotated.incomplete_remote_rotation);
+    assert!(rotated.push_error.is_none());
     assert_ne!(rotated.vault_kdf_salt, setup_a.vault_kdf_salt);
     assert_ne!(rotated.recovery_key_base32, setup_a.recovery_key_base32);
     assert!(ws_b.is_vault_unlocked());
@@ -5694,7 +5697,8 @@ fn ffi_recover_vault_with_remote_sync_pulls_rekeys_revisions_and_pushes() {
 }
 
 #[test]
-fn ffi_recover_vault_with_remote_sync_returns_incomplete_error_and_recovers_via_sync() {
+fn ffi_recover_vault_with_remote_sync_returns_partial_result_preserving_recovery_key_and_recovers_via_sync()
+ {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir
         .path()
@@ -5755,24 +5759,32 @@ fn ffi_recover_vault_with_remote_sync_returns_incomplete_error_and_recovers_via_
     }
 
     ws.lock_vault();
-    let err = ws
+    let res = ws
         .recover_vault_with_remote_sync(
-            setup.recovery_key_base32,
+            setup.recovery_key_base32.clone(),
             "PassTwo!456".to_string(),
             "apple".to_string(),
         )
-        .expect_err("post-rotation push failure must return structured error");
-    match &err {
-        FfiError::Conflict { message } => {
-            assert!(
-                message.contains("incomplete_remote_rotation")
-                    && message.contains("pending_outbox: 1")
-                    && message.contains("outbox"),
-                "unexpected error message: {message}"
-            );
-        }
-        other => panic!("expected FfiError::Conflict, got {other:?}"),
-    }
+        .expect("post-rotation push failure must return partial rotation result");
+    assert!(res.incomplete_remote_rotation);
+    assert!(!res.synced_remote);
+    assert_eq!(res.pending_outbox, 1);
+    assert_eq!(res.rekeyed_items, 1);
+    let push_err = res
+        .push_error
+        .as_deref()
+        .expect("push_error must be present");
+    assert!(
+        push_err.contains("incomplete_remote_rotation")
+            && push_err.contains("pending_outbox: 1")
+            && push_err.contains("outbox"),
+        "unexpected push_error: {push_err}"
+    );
+    assert!(!res.recovery_key_mnemonic.is_empty());
+    assert!(!res.recovery_key_base32.is_empty());
+    assert_ne!(res.recovery_key_base32, setup.recovery_key_base32);
+    assert_ne!(res.recovery_key_mnemonic, setup.recovery_key_mnemonic);
+    assert_ne!(res.vault_kdf_salt, setup.vault_kdf_salt);
 
     assert_eq!(ws.outbox_pending_count().unwrap(), 1);
     assert!(ws.is_vault_unlocked());
@@ -5793,6 +5805,24 @@ fn ffi_recover_vault_with_remote_sync_returns_incomplete_error_and_recovers_via_
             .unwrap()
             .to_string();
     assert_ne!(post_wrapped, pre_wrapped);
+
+    ws.lock_vault();
+    assert!(!ws.is_vault_unlocked());
+    assert!(
+        ws.unlock_vault_with_recovery_key(res.recovery_key_base32.clone())
+            .expect("new recovery base32 unlocks")
+    );
+    ws.lock_vault();
+    assert!(
+        ws.unlock_vault_with_recovery_key(res.recovery_key_mnemonic.clone())
+            .expect("new recovery mnemonic unlocks")
+    );
+    let detail = ws
+        .get_item("e2ee-incomplete-1".to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.item.title, "Incomplete Secret");
+    assert_eq!(detail.item.content_inline.as_deref(), Some("Body"));
 
     server.shutdown();
 }
