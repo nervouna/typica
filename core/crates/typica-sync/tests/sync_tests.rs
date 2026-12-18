@@ -160,6 +160,8 @@ struct MockState {
     vault_params: Option<Value>,
     revisions: HashMap<String, Vec<Value>>,
     last_vault_setup_body: Option<Value>,
+    drop_next_push_response: bool,
+    blob_presign_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 impl MockState {
@@ -204,6 +206,8 @@ impl MockState {
             vault_params: None,
             revisions: HashMap::new(),
             last_vault_setup_body: None,
+            drop_next_push_response: false,
+            blob_presign_gate: None,
         }
     }
 
@@ -451,6 +455,16 @@ async fn handle_connection(
         headers,
         body,
     };
+
+    let gate = if req.method == "POST" && req.path == "/v1/blobs/presign" {
+        state.lock().unwrap().blob_presign_gate.take()
+    } else {
+        None
+    };
+    if let Some((entered, release)) = gate {
+        entered.notify_one();
+        release.notified().await;
+    }
 
     let response = dispatch_http_request(&state, req);
     let reason = match response.status {
@@ -1461,6 +1475,10 @@ fn handle_push(state: &mut MockState, body: &[u8]) -> MockHttpResponse {
         conflicts,
         latest_seq: state.seq,
     };
+    if state.drop_next_push_response {
+        state.drop_next_push_response = false;
+        return MockHttpResponse::json(503, &json!({ "error": "response lost after commit" }));
+    }
     MockHttpResponse::json(200, &serde_json::to_value(resp).unwrap())
 }
 
@@ -8178,5 +8196,508 @@ async fn sync_pushes_folder_upsert_and_tag_delete_mutations() {
         assert!(!s.tags.contains_key(&tag_perm.id));
     }
 
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn vault_transition_is_blocked_while_outbox_claimed_during_blob_upload() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("claim-during-blob.db");
+    let blobs_dir = dir.path().join("blobs");
+    let storage = Arc::new(Storage::open(&db_path).unwrap());
+    let cache = BlobCache::new(&blobs_dir, 4 * 1024 * 1024).unwrap();
+    let blob_entry = cache
+        .put(&storage, None, b"blob-payload-for-claim", false, 100)
+        .unwrap();
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: blob_entry.sha256.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&blob_entry.sha256).unwrap(),
+            mime_type: "text/plain".to_owned(),
+            byte_size: blob_entry.byte_size,
+            is_encrypted: false,
+            thumb_r2_key: None,
+            created_at: 100,
+        })
+        .unwrap();
+
+    let bundle = setup_vault_credentials("claim-pass", KdfParams::interactive()).unwrap();
+    let vault = storage
+        .create_folder(
+            typica_model::FolderCreate {
+                id: Some("vault-claim-blob".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: None,
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let plain_item = storage
+        .create_item(
+            ItemCreate {
+                id: Some("plain-race-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("RacePlainTitle".to_owned()),
+                content_inline: Some("RacePlainBody".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-blob-head".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some("blob-item-head".to_owned()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": "blob-item-head",
+                    "kind": "file",
+                    "title": "Blob Head",
+                    "blob_sha256": blob_entry.sha256,
+                    "mime_type": "text/plain",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-plain-race".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(plain_item.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": plain_item.item.id,
+                    "kind": "markdown",
+                    "title": "RacePlainTitle",
+                    "content_inline": "RacePlainBody",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            101,
+        )
+        .unwrap();
+
+    let server = MockServer::start("tok_claim_blob").await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    server.state.lock().unwrap().blob_presign_gate =
+        Some((Arc::clone(&entered), Arc::clone(&release)));
+
+    let mut cfg = SyncClientConfig::new(server.base_url.clone());
+    cfg.bearer_token = Some("tok_claim_blob".to_owned());
+    let client = SyncHttpClient::new(cfg).unwrap();
+    let engine = SyncEngine::new(
+        client,
+        Arc::clone(&storage),
+        SyncEngineConfig {
+            blobs_dir: Some(blobs_dir),
+            blob_max_bytes: 4 * 1024 * 1024,
+            ..SyncEngineConfig::default()
+        },
+    )
+    .unwrap();
+
+    let push_task = tokio::spawn(async move { engine.push_now().await });
+    entered.notified().await;
+
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &plain_item.item.id,
+        "RacePlainTitle",
+        Some("RacePlainBody"),
+    )
+    .unwrap();
+    let blocked = storage.patch_item_for_vault_transition(
+        &plain_item.item.id,
+        typica_model::ItemPatch {
+            base_revision: 1,
+            folder_id: Some(Some(vault.id.clone())),
+            kind: None,
+            mime_type: None,
+            title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+            content_inline: Some(enc.content_inline),
+            blob_sha256: None,
+            metadata: None,
+            extracted_text: Some(None),
+            encryption_mode: Some(EncryptionMode::E2eeV1),
+            encryption_meta: Some(Some(serde_json::to_value(&enc.encryption_meta).unwrap())),
+            ai_index_status: Some(AiIndexStatus::Disabled),
+            pinned: None,
+            tags: None,
+            tag_ids: None,
+        },
+        "owner",
+        120,
+        typica_storage::VaultTransitionOptions {
+            vmk: &bundle.vmk,
+            key_id: "vk_1",
+            client_mutation_id: "m-vault-race",
+            fallback_base_revision: None,
+        },
+    );
+    assert!(matches!(
+        blocked,
+        Err(typica_storage::StorageError::Conflict(_))
+    ));
+    assert_eq!(
+        storage
+            .get_outbox_entry("m-plain-race")
+            .unwrap()
+            .unwrap()
+            .status,
+        OutboxStatus::InFlight
+    );
+
+    release.notify_one();
+    let rep = push_task.await.unwrap().unwrap();
+    assert_eq!(rep.applied_count, 2);
+    assert_eq!(storage.count_outbox_pending().unwrap(), 0);
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn lost_response_plaintext_mutation_must_reconcile_before_vault_move() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("lost-response-vault.db");
+    let storage = Arc::new(Storage::open(&db_path).unwrap());
+    let bundle = setup_vault_credentials("lost-resp-pass", KdfParams::interactive()).unwrap();
+    let vault = storage
+        .create_folder(
+            typica_model::FolderCreate {
+                id: Some("vault-lost-resp".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: None,
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let item = storage
+        .create_item(
+            ItemCreate {
+                id: Some("lost-resp-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("LostRespTitle".to_owned()),
+                content_inline: Some("LostRespBody".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-lost-plain-1".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": item.item.id,
+                    "kind": "markdown",
+                    "title": "LostRespTitle",
+                    "content_inline": "LostRespBody",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+
+    let server = MockServer::start("tok_lost_resp").await;
+    server.state.lock().unwrap().drop_next_push_response = true;
+
+    let mut cfg = SyncClientConfig::new(server.base_url.clone());
+    cfg.bearer_token = Some("tok_lost_resp".to_owned());
+    let client = SyncHttpClient::new(cfg).unwrap();
+    let push_cfg = OutboxPushConfig {
+        batch_size: 10,
+        base_backoff_ms: 0,
+        max_backoff_ms: 0,
+        max_attempts: None,
+        prune_acked: false,
+    };
+
+    let first_push = push_outbox_once(&client, &storage, &push_cfg, 200)
+        .await
+        .unwrap();
+    assert_eq!(first_push.retried_count, 1);
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .items
+            .contains_key(&item.item.id)
+    );
+    let retried = storage.get_outbox_entry("m-lost-plain-1").unwrap().unwrap();
+    assert_eq!(retried.status, OutboxStatus::Pending);
+    assert_eq!(retried.attempt_count, 1);
+
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &item.item.id,
+        "LostRespTitle",
+        Some("LostRespBody"),
+    )
+    .unwrap();
+    let make_patch = || typica_model::ItemPatch {
+        base_revision: 1,
+        folder_id: Some(Some(vault.id.clone())),
+        kind: None,
+        mime_type: None,
+        title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+        content_inline: Some(enc.content_inline.clone()),
+        blob_sha256: None,
+        metadata: None,
+        extracted_text: Some(None),
+        encryption_mode: Some(EncryptionMode::E2eeV1),
+        encryption_meta: Some(Some(serde_json::to_value(&enc.encryption_meta).unwrap())),
+        ai_index_status: Some(AiIndexStatus::Disabled),
+        pinned: None,
+        tags: None,
+        tag_ids: None,
+    };
+
+    let blocked = storage.patch_item_for_vault_transition(
+        &item.item.id,
+        make_patch(),
+        "owner",
+        210,
+        typica_storage::VaultTransitionOptions {
+            vmk: &bundle.vmk,
+            key_id: "vk_1",
+            client_mutation_id: "m-vault-too-early",
+            fallback_base_revision: None,
+        },
+    );
+    assert!(matches!(
+        blocked,
+        Err(typica_storage::StorageError::Conflict(_))
+    ));
+
+    let reconcile_push = push_outbox_once(&client, &storage, &push_cfg, 220)
+        .await
+        .unwrap();
+    assert_eq!(reconcile_push.applied_count, 1);
+    assert!(matches!(
+        reconcile_push.outcomes[0].kind,
+        PushOutcomeKind::Applied { replayed: true, .. }
+    ));
+
+    let moved = storage
+        .patch_item_for_vault_transition(
+            &item.item.id,
+            make_patch(),
+            "owner",
+            230,
+            typica_storage::VaultTransitionOptions {
+                vmk: &bundle.vmk,
+                key_id: "vk_1",
+                client_mutation_id: "m-vault-after-reconcile",
+                fallback_base_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(moved.item.revision, 2);
+    assert_eq!(
+        storage
+            .get_outbox_entry("m-vault-after-reconcile")
+            .unwrap()
+            .unwrap()
+            .base_revision,
+        Some(1)
+    );
+
+    let final_push = push_outbox_once(&client, &storage, &push_cfg, 240)
+        .await
+        .unwrap();
+    assert_eq!(final_push.applied_count, 1);
+    assert_eq!(final_push.conflict_count, 0);
+    {
+        let s = server.state.lock().unwrap();
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[&item.item.id].item.revision, 2);
+        assert_eq!(
+            s.items[&item.item.id].item.encryption_mode,
+            EncryptionMode::E2eeV1
+        );
+    }
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn deleted_outbox_entry_before_claim_is_not_transmitted() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("deleted-before-claim.db");
+    let storage = Arc::new(Storage::open(&db_path).unwrap());
+    let bundle = setup_vault_credentials("delete-claim-pass", KdfParams::interactive()).unwrap();
+    let vault = storage
+        .create_folder(
+            typica_model::FolderCreate {
+                id: Some("vault-del-claim".to_owned()),
+                parent_id: None,
+                name: "Vault".to_owned(),
+                icon: None,
+                sort_order: None,
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .unwrap();
+    let item = storage
+        .create_item(
+            ItemCreate {
+                id: Some("del-claim-item".to_owned()),
+                folder_id: None,
+                kind: ItemKind::Markdown,
+                mime_type: None,
+                title: Some("NeverTransmitTitle".to_owned()),
+                content_inline: Some("NeverTransmitBody".to_owned()),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: None,
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            100,
+        )
+        .unwrap();
+    storage
+        .enqueue_outbox(
+            &PushMutation {
+                client_mutation_id: "m-plain-deleted".to_owned(),
+                entity_type: SyncEntityType::Item,
+                entity_id: Some(item.item.id.clone()),
+                op: SyncOp::Upsert,
+                base_revision: None,
+                permanent: None,
+                data: Some(json!({
+                    "id": item.item.id,
+                    "kind": "markdown",
+                    "title": "NeverTransmitTitle",
+                    "content_inline": "NeverTransmitBody",
+                    "encryption_mode": "none"
+                })),
+                payload: None,
+            },
+            100,
+        )
+        .unwrap();
+    let enc = encrypt_inline_item(
+        &bundle.vmk,
+        "vk_1",
+        &item.item.id,
+        "NeverTransmitTitle",
+        Some("NeverTransmitBody"),
+    )
+    .unwrap();
+    storage
+        .patch_item_for_vault_transition(
+            &item.item.id,
+            typica_model::ItemPatch {
+                base_revision: 1,
+                folder_id: Some(Some(vault.id.clone())),
+                kind: None,
+                mime_type: None,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_owned()),
+                content_inline: Some(enc.content_inline),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: Some(None),
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(serde_json::to_value(&enc.encryption_meta).unwrap())),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            },
+            "owner",
+            110,
+            typica_storage::VaultTransitionOptions {
+                vmk: &bundle.vmk,
+                key_id: "vk_1",
+                client_mutation_id: "m-vault-replacement",
+                fallback_base_revision: None,
+            },
+        )
+        .unwrap();
+
+    let server = MockServer::start("tok_del_claim").await;
+    server
+        .state
+        .lock()
+        .unwrap()
+        .folders
+        .insert(vault.id.clone(), vault.clone());
+    let mut cfg = SyncClientConfig::new(server.base_url.clone());
+    cfg.bearer_token = Some("tok_del_claim".to_owned());
+    let client = SyncHttpClient::new(cfg).unwrap();
+    let rep = push_outbox_once(&client, &storage, &OutboxPushConfig::default(), 200)
+        .await
+        .unwrap();
+    assert_eq!(rep.applied_count, 1);
+    assert_eq!(rep.outcomes[0].client_mutation_id, "m-vault-replacement");
+    let s = server.state.lock().unwrap();
+    assert!(!s.applied_mutations.contains_key("m-plain-deleted"));
+    let req_body = s
+        .requests
+        .iter()
+        .find(|r| r.path == "/v1/sync/push")
+        .map(|r| String::from_utf8_lossy(&r.body).to_string())
+        .unwrap();
+    assert!(!req_body.contains("NeverTransmitTitle"));
+    assert!(!req_body.contains("NeverTransmitBody"));
+    drop(s);
     server.shutdown();
 }

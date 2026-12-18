@@ -1763,7 +1763,28 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         base_revision: existing.item.revision,
     };
 
-    let updated = state.storage.patch_item(item_id, patch, MCP_ACTOR, ts)?;
+    let transitioned_to_e2ee = !was_e2ee && should_be_e2ee;
+    let updated = if transitioned_to_e2ee {
+        let vmk = state
+            .vmk
+            .as_ref()
+            .ok_or_else(|| CliError::VaultLocked("vault is locked".to_string()))?;
+        let mutation_id = new_uuid()?;
+        state.storage.patch_item_for_vault_transition(
+            item_id,
+            patch,
+            MCP_ACTOR,
+            ts,
+            typica_storage::VaultTransitionOptions {
+                vmk,
+                key_id: crate::config::SYNC_STATE_DEFAULT_KEY_ID,
+                client_mutation_id: &mutation_id,
+                fallback_base_revision: None,
+            },
+        )?
+    } else {
+        state.storage.patch_item(item_id, patch, MCP_ACTOR, ts)?
+    };
     sync_links_for_item(&state.storage, &updated.item, None)?;
 
     if should_be_e2ee && let Some(idx) = state.vault_index.as_mut() {
@@ -1777,7 +1798,9 @@ fn tool_update_item(state: &mut McpState, args: &Value) -> Result<Value, ToolDis
         )?;
     }
 
-    enqueue_item_upsert(&state.storage, &updated, Some(existing.item.revision), ts)?;
+    if !transitioned_to_e2ee {
+        enqueue_item_upsert(&state.storage, &updated, Some(existing.item.revision), ts)?;
+    }
 
     let out_tags: Vec<String> = updated.tags.into_iter().map(|t| t.name).collect();
     Ok(json!({
@@ -1919,28 +1942,43 @@ fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, To
             &target_rev.title,
             target_rev.content_inline.as_deref(),
         )?;
-        let restored = state.storage.patch_item(
-            item_id,
-            ItemPatch {
-                base_revision: existing.revision,
-                folder_id: None,
-                kind: target_rev.kind,
-                mime_type: target_rev.mime_type,
-                title: Some(ph),
-                content_inline: Some(enc_content),
-                blob_sha256: Some(target_rev.blob_sha256),
-                metadata: Some(target_rev.metadata),
-                extracted_text: Some(None),
-                encryption_mode: Some(EncryptionMode::E2eeV1),
-                encryption_meta: Some(Some(meta)),
-                ai_index_status: Some(AiIndexStatus::Disabled),
-                pinned: None,
-                tags: None,
-                tag_ids: None,
-            },
-            MCP_ACTOR,
-            ts,
-        )?;
+        let item_patch = ItemPatch {
+            base_revision: existing.revision,
+            folder_id: None,
+            kind: target_rev.kind,
+            mime_type: target_rev.mime_type,
+            title: Some(ph),
+            content_inline: Some(enc_content),
+            blob_sha256: Some(target_rev.blob_sha256),
+            metadata: Some(target_rev.metadata),
+            extracted_text: Some(None),
+            encryption_mode: Some(EncryptionMode::E2eeV1),
+            encryption_meta: Some(Some(meta)),
+            ai_index_status: Some(AiIndexStatus::Disabled),
+            pinned: None,
+            tags: None,
+            tag_ids: None,
+        };
+        let transitioned_to_e2ee = existing.encryption_mode == EncryptionMode::None;
+        let restored = if transitioned_to_e2ee {
+            let mutation_id = new_uuid()?;
+            state.storage.patch_item_for_vault_transition(
+                item_id,
+                item_patch,
+                MCP_ACTOR,
+                ts,
+                typica_storage::VaultTransitionOptions {
+                    vmk,
+                    key_id: crate::config::SYNC_STATE_DEFAULT_KEY_ID,
+                    client_mutation_id: &mutation_id,
+                    fallback_base_revision: None,
+                },
+            )?
+        } else {
+            state
+                .storage
+                .patch_item(item_id, item_patch, MCP_ACTOR, ts)?
+        };
         sync_links_for_item(&state.storage, &restored.item, None)?;
         if let Some(idx) = state.vault_index.as_mut() {
             let tag_ids: Vec<String> = restored.tags.iter().map(|t| t.id.clone()).collect();
@@ -1952,7 +1990,9 @@ fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, To
                 &tag_ids,
             )?;
         }
-        enqueue_item_upsert(&state.storage, &restored, Some(existing.revision), ts)?;
+        if !transitioned_to_e2ee {
+            enqueue_item_upsert(&state.storage, &restored, Some(existing.revision), ts)?;
+        }
         return Ok(json!({
             "id": restored.item.id,
             "title": target_rev.title,

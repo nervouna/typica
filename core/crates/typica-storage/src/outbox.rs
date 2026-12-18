@@ -2,7 +2,9 @@ use crate::error::StorageError;
 use crate::models::{OutboxEntry, OutboxStatus};
 use crate::storage::Storage;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{OptionalExtension, Row, Transaction, params, params_from_iter};
+use rusqlite::{
+    OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter,
+};
 use std::str::FromStr;
 use typica_model::{PushMutation, SyncEntityType, SyncOp};
 
@@ -190,6 +192,65 @@ impl Storage {
         Ok(changed)
     }
 
+    pub fn claim_due_outbox(
+        &self,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Vec<OutboxEntry>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stmt = tx.prepare(
+            "SELECT id, client_mutation_id, entity_type, entity_id, op, base_revision, permanent,
+                    data_json, payload_json, status, attempt_count, next_retry_at, last_error,
+                    created_at, updated_at
+             FROM mutation_outbox
+             WHERE status = 'pending'
+             ORDER BY id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], row_to_outbox_entry)?;
+        let mut claimed = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if entry.next_retry_at > now_ms {
+                break;
+            }
+            claimed.push(entry);
+        }
+        drop(stmt);
+        if claimed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut placeholders = Vec::with_capacity(claimed.len());
+        let mut values = Vec::with_capacity(claimed.len() + 1);
+        values.push(SqlValue::Integer(now_ms));
+        for (idx, entry) in claimed.iter().enumerate() {
+            placeholders.push(format!("?{}", idx + 2));
+            values.push(SqlValue::Integer(entry.id));
+        }
+        let sql = format!(
+            "UPDATE mutation_outbox
+             SET status = 'in_flight', updated_at = ?1
+             WHERE status = 'pending' AND id IN ({})",
+            placeholders.join(", ")
+        );
+        let changed = tx.execute(&sql, params_from_iter(values))?;
+        if changed != claimed.len() {
+            return Err(StorageError::Conflict(
+                "outbox entries changed while claiming batch".to_owned(),
+            ));
+        }
+        tx.commit()?;
+        for entry in &mut claimed {
+            entry.status = OutboxStatus::InFlight;
+            entry.updated_at = now_ms;
+        }
+        Ok(claimed)
+    }
+
     pub fn mark_outbox_acked(
         &self,
         client_mutation_id: &str,
@@ -286,6 +347,68 @@ impl Storage {
              WHERE status = 'in_flight'",
             [now_ms],
         )?;
+        Ok(changed)
+    }
+
+    pub fn requeue_in_flight_ids(&self, ids: &[i64], now_ms: i64) -> Result<usize, StorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn()?;
+        let mut placeholders = Vec::with_capacity(ids.len());
+        let mut values = Vec::with_capacity(ids.len() + 1);
+        values.push(SqlValue::Integer(now_ms));
+        for (idx, id) in ids.iter().enumerate() {
+            placeholders.push(format!("?{}", idx + 2));
+            values.push(SqlValue::Integer(*id));
+        }
+        let sql = format!(
+            "UPDATE mutation_outbox
+             SET status = 'pending', updated_at = ?1
+             WHERE status = 'in_flight' AND id IN ({})",
+            placeholders.join(", ")
+        );
+        let changed = conn.execute(&sql, params_from_iter(values))?;
+        Ok(changed)
+    }
+
+    pub fn requeue_in_flight_with_error(
+        &self,
+        ids: Option<&[i64]>,
+        error: &str,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let conn = self.lock_conn()?;
+        let changed = match ids {
+            None => conn.execute(
+                "UPDATE mutation_outbox
+                 SET status = 'pending',
+                     last_error = COALESCE(last_error, ?1),
+                     updated_at = ?2
+                 WHERE status = 'in_flight'",
+                params![error, now_ms],
+            )?,
+            Some([]) => 0,
+            Some(slice) => {
+                let mut placeholders = Vec::with_capacity(slice.len());
+                let mut values = Vec::with_capacity(slice.len() + 2);
+                values.push(SqlValue::Text(error.to_owned()));
+                values.push(SqlValue::Integer(now_ms));
+                for (idx, id) in slice.iter().enumerate() {
+                    placeholders.push(format!("?{}", idx + 3));
+                    values.push(SqlValue::Integer(*id));
+                }
+                let sql = format!(
+                    "UPDATE mutation_outbox
+                     SET status = 'pending',
+                         last_error = COALESCE(last_error, ?1),
+                         updated_at = ?2
+                     WHERE status = 'in_flight' AND id IN ({})",
+                    placeholders.join(", ")
+                );
+                conn.execute(&sql, params_from_iter(values))?
+            }
+        };
         Ok(changed)
     }
 

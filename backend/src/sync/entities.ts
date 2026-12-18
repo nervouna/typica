@@ -441,6 +441,36 @@ export function buildItemRevisionStatement(
     );
 }
 
+export function buildVaultScrubStatements(
+  db: D1Database,
+  params: {
+    itemId: string;
+    folderId: string | null;
+  },
+  existsCondition: { sql: string; bindings: Array<string | number | null> },
+): D1PreparedStatement[] {
+  return [
+    db
+      .prepare(
+        `UPDATE item_revisions SET title = '[Encrypted]', content_inline = NULL, blob_sha256 = NULL, metadata_json = '{}' WHERE item_id = ? AND encryption_mode = 'none' AND ${existsCondition.sql}`,
+      )
+      .bind(params.itemId, ...existsCondition.bindings),
+    db
+      .prepare(
+        `UPDATE sync_mutations SET folder_id = ?, result_json = json_object('client_mutation_id', client_mutation_id, 'status', status, 'replayed', json('false'), 'entity_type', entity_type, 'entity_id', entity_id, 'op', op, 'seq', seq, 'redacted', json('true')) WHERE entity_type = 'item' AND (entity_id = ? OR json_extract(result_json, '$.conflict_item_id') = ? OR json_extract(result_json, '$.conflict_item.id') = ? OR json_extract(result_json, '$.conflict.conflict_item_id') = ? OR json_extract(result_json, '$.conflict.conflict_item.id') = ?) AND ${existsCondition.sql}`,
+      )
+      .bind(
+        params.folderId,
+        params.itemId,
+        params.itemId,
+        params.itemId,
+        params.itemId,
+        params.itemId,
+        ...existsCondition.bindings,
+      ),
+  ];
+}
+
 export async function wouldCreateCycle(
   db: D1Database,
   folderId: string,

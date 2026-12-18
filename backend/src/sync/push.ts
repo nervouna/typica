@@ -25,6 +25,7 @@ import {
   buildItemInsertStatement,
   buildItemRevisionStatement,
   buildTagCreateStatements,
+  buildVaultScrubStatements,
   collectTagFtsStatements,
   fetchItemRow,
   fetchItemTags,
@@ -973,9 +974,14 @@ async function updateItemMutation(
   const nextByteSize = nextContentInline !== null ? utf8ByteLength(nextContentInline) : nextBlobSize;
   const nextMetadataJson =
     input.metadata !== undefined ? JSON.stringify(input.metadata) : existing.metadata_json;
-  const nextExtractedText =
-    input.extracted_text !== undefined ? input.extracted_text : existing.extracted_text;
   const nextEncryptionMode = input.encryption_mode ?? existing.encryption_mode;
+  const transitionsToE2ee = existing.encryption_mode === "none" && nextEncryptionMode === "e2ee_v1";
+  const nextExtractedText =
+    nextEncryptionMode === "e2ee_v1"
+      ? null
+      : input.extracted_text !== undefined
+        ? input.extracted_text
+        : existing.extracted_text;
   const nextEncryptionMetaJson =
     input.encryption_meta !== undefined
       ? input.encryption_meta === null
@@ -1106,6 +1112,13 @@ async function updateItemMutation(
         : [];
       const linkStatements = buildItemLinkStatementsFromPlan(env.DB, linkPlan, syncLogGuard);
       const ftsStatements = buildFtsSyncStatementsFromPlan(env.DB, ftsPlan, syncLogGuard);
+      const vaultScrubStatements: D1PreparedStatement[] = transitionsToE2ee
+        ? buildVaultScrubStatements(
+            env.DB,
+            { itemId, folderId: nextFolderId },
+            syncLogGuard,
+          )
+        : [];
 
       const batchResults = await env.DB.batch([
         buildConditionalSyncLogStatement(
@@ -1156,6 +1169,7 @@ async function updateItemMutation(
           },
           syncLogGuard,
         ),
+        ...vaultScrubStatements,
         ...tagStatements,
         ...linkStatements,
         ...ftsStatements,
