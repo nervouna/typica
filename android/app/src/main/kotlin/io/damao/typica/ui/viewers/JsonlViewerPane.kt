@@ -44,6 +44,7 @@ fun JsonlViewerPane(
     itemId: String,
     sourceText: String,
     onSourceChange: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -166,7 +167,8 @@ fun JsonlViewerPane(
         if (mode == JsonlViewerMode.SOURCE) {
             OutlinedTextField(
                 value = sourceText,
-                onValueChange = onSourceChange,
+                onValueChange = { if (!readOnly) onSourceChange(it) },
+                readOnly = readOnly,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)

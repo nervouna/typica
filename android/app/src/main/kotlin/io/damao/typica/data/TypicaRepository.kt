@@ -11,6 +11,7 @@ import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiFolder
+import uniffi.typica_ffi.FfiFolderPatch
 import uniffi.typica_ffi.FfiGraphSnapshot
 import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemCreate
@@ -36,6 +37,7 @@ import uniffi.typica_ffi.builtinThemePresets
 import uniffi.typica_ffi.listKeymapCommands
 import uniffi.typica_ffi.resolveCustomThemeJson
 import uniffi.typica_ffi.resolveTheme
+import uniffi.typica_ffi.validateKeymapOverridesJson as ffiValidateKeymapOverridesJson
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
@@ -97,6 +99,8 @@ class TypicaRepository(
         const val ACTIVE_THEME_CONFIG_KEY = "theme.active"
         const val CUSTOM_THEME_INDEX_CONFIG_KEY = "theme.custom.index"
         const val KEYMAP_MODE_CONFIG_KEY = "editor.keymap_mode"
+        const val KEYMAP_MODE_REMOTE_CONFIG_KEY = "keymap.mode"
+        const val KEYMAP_OVERRIDES_CONFIG_KEY = "keymap.overrides"
         const val AI_GLOBAL_ENABLED_CONFIG_KEY = "ai.global_enabled"
         const val MAX_CONFIG_KEY_LENGTH = 128
         val BUILTIN_THEME_IDS = setOf("light", "dark", "high-contrast")
@@ -191,6 +195,20 @@ class TypicaRepository(
         return workspace.createFolder(name, parentId, isVault)
     }
 
+    fun updateFolder(
+        id: String,
+        patch: FfiFolderPatch,
+    ): FfiFolder {
+        return workspace.updateFolder(id, patch)
+    }
+
+    fun deleteFolder(
+        id: String,
+        permanent: Boolean = false,
+    ) {
+        workspace.deleteFolder(id, permanent)
+    }
+
     fun listTags(
         query: String? = null,
         includeDeleted: Boolean = false,
@@ -203,6 +221,13 @@ class TypicaRepository(
         color: String? = null,
     ): FfiTag {
         return workspace.createTag(name, color)
+    }
+
+    fun deleteTag(
+        id: String,
+        permanent: Boolean = false,
+    ) {
+        workspace.deleteTag(id, permanent)
     }
 
     fun listItems(
@@ -263,6 +288,44 @@ class TypicaRepository(
             offset += batchSize
         }
         return matches
+    }
+
+    fun listTrashedItems(
+        kind: FfiItemKind? = null,
+        limit: UInt = 200u,
+        pageSize: UInt = 200u,
+    ): List<FfiItem> {
+        val target = limit.toInt()
+        if (target <= 0) {
+            return emptyList()
+        }
+        val batchSize = pageSize.coerceAtLeast(1u)
+        val trashed = mutableListOf<FfiItem>()
+        var offset = 0u
+        while (trashed.size < target) {
+            val page = listItems(
+                kind = kind,
+                includeDeleted = true,
+                limit = batchSize,
+                offset = offset,
+            )
+            if (page.isEmpty()) {
+                break
+            }
+            for (item in page) {
+                if (item.deletedAt != null) {
+                    trashed.add(item)
+                    if (trashed.size >= target) {
+                        break
+                    }
+                }
+            }
+            if (page.size < batchSize.toInt()) {
+                break
+            }
+            offset += batchSize
+        }
+        return trashed
     }
 
     fun getItem(id: String): FfiItemDetail? {
@@ -1214,13 +1277,61 @@ class TypicaRepository(
         return listKeymapCommands()
     }
 
-    fun setKeymapMode(mode: FfiKeymapMode): FfiKeymapMode {
-        val raw = when (mode) {
+    fun validateKeymapOverridesJson(json: String) {
+        ffiValidateKeymapOverridesJson(json)
+    }
+
+    fun encodeKeymapModeJson(mode: FfiKeymapMode): String {
+        return when (mode) {
             FfiKeymapMode.DEFAULT -> "\"default\""
             FfiKeymapMode.VIM -> "\"vim\""
             FfiKeymapMode.EMACS -> "\"emacs\""
         }
+    }
+
+    fun parseKeymapModeJson(rawJson: String?): FfiKeymapMode? {
+        val raw = rawJson?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val parsed = runCatching { TypicaJsonCodec.parse(raw) }.getOrNull()
+        val str = TypicaJsonCodec.asString(parsed)?.trim()?.lowercase() ?: return null
+        return when (str) {
+            "default" -> FfiKeymapMode.DEFAULT
+            "vim" -> FfiKeymapMode.VIM
+            "emacs" -> FfiKeymapMode.EMACS
+            else -> null
+        }
+    }
+
+    fun resolveConfiguredKeymapMode(fallback: FfiKeymapMode): FfiKeymapMode {
+        for (key in listOf(KEYMAP_MODE_REMOTE_CONFIG_KEY, KEYMAP_MODE_CONFIG_KEY)) {
+            val rawJson = runCatching { getCachedConfig(key)?.valueJson }.getOrNull()
+                ?: runCatching { getConfig(key) }.getOrNull()
+            val mode = parseKeymapModeJson(rawJson)
+            if (mode != null) {
+                return mode
+            }
+        }
+        return fallback
+    }
+
+    fun resolveConfiguredKeymapOverridesJson(): String? {
+        val rawJson = runCatching { getCachedConfig(KEYMAP_OVERRIDES_CONFIG_KEY)?.valueJson }.getOrNull()
+            ?: runCatching { getConfig(KEYMAP_OVERRIDES_CONFIG_KEY) }.getOrNull()
+            ?: return null
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty() || trimmed == "null") {
+            return null
+        }
+        return if (runCatching { validateKeymapOverridesJson(trimmed) }.isSuccess) {
+            trimmed
+        } else {
+            null
+        }
+    }
+
+    fun setKeymapMode(mode: FfiKeymapMode): FfiKeymapMode {
+        val raw = encodeKeymapModeJson(mode)
         setConfig(KEYMAP_MODE_CONFIG_KEY, raw, null)
+        setConfig(KEYMAP_MODE_REMOTE_CONFIG_KEY, raw, null)
         return mode
     }
 

@@ -201,6 +201,11 @@ fun TypicaWorkspaceScreen(
                     modifier = modifier,
                     thumbnailLoader = workspaceState::loadBlobThumbnail,
                     remoteBlobFetcher = workspaceState::fetchBlobOrThrow,
+                    onMoveToFolder = workspaceState::moveSelectedItemToFolder,
+                    onAddTag = workspaceState::addTagToSelectedItem,
+                    onRemoveTag = workspaceState::removeTagFromSelectedItem,
+                    onRestoreTrashedItem = workspaceState::restoreTrashedItem,
+                    onDeleteItemPermanently = { itemId -> workspaceState.deleteItem(itemId, permanent = true) },
                 )
             }
         }
@@ -256,6 +261,7 @@ fun TypicaWorkspaceScreen(
                                 state.folders.firstOrNull { it.id == state.selectedFolderId }?.name ?: "Typica"
                             state.selectedTagName != null -> "#${state.selectedTagName}"
                             state.pinnedOnly -> "Pinned"
+                            state.trashOnly -> "Trash"
                             else -> "Typica"
                         }
                         Text(titleText)
@@ -329,7 +335,8 @@ fun TypicaWorkspaceScreen(
             floatingActionButton = {
                 if (state.layoutMode == AdaptiveLayoutMode.COMPACT &&
                     state.compactRoute != CompactRoute.EDITOR &&
-                    state.compactRoute != CompactRoute.GRAPH
+                    state.compactRoute != CompactRoute.GRAPH &&
+                    !state.trashOnly
                 ) {
                     FloatingActionButton(onClick = { workspaceState.createNote() }) {
                         Icon(Icons.Default.Add, contentDescription = "Quick Capture")
@@ -358,6 +365,14 @@ fun TypicaWorkspaceScreen(
                                 onOpenConfigSheet = workspaceState::openConfigSheet,
                                 onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                 modifier = Modifier.fillMaxSize(),
+                                onSelectTrash = workspaceState::selectTrash,
+                                onCreateFolderWithParent = { name, parentId, isVault ->
+                                    workspaceState.createFolder(name, parentId = parentId, isVault = isVault)
+                                },
+                                onUpdateFolder = workspaceState::updateFolder,
+                                onDeleteFolder = workspaceState::deleteFolder,
+                                onCreateTag = workspaceState::createTag,
+                                onDeleteTag = workspaceState::deleteTag,
                             )
                             CompactRoute.ITEM_LIST -> ItemListPane(
                                 state = state,
@@ -368,6 +383,11 @@ fun TypicaWorkspaceScreen(
                                 onCreateNote = { workspaceState.createNote() },
                                 onListScrollChanged = workspaceState::updateListScroll,
                                 modifier = Modifier.fillMaxSize(),
+                                onRestoreTrashedItem = workspaceState::restoreTrashedItem,
+                                onDeleteItemPermanently = { workspaceState.deleteItem(it, permanent = true) },
+                                onDeleteFolderPermanently = { workspaceState.deleteFolder(it, permanent = true) },
+                                onDeleteTagPermanently = { workspaceState.deleteTag(it, permanent = true) },
+                                onPurgeTrash = workspaceState::purgeTrash,
                             )
                             CompactRoute.EDITOR -> editorContent(state, Modifier.fillMaxSize())
                             CompactRoute.GRAPH -> graphContent(state, Modifier.fillMaxSize())
@@ -397,6 +417,14 @@ fun TypicaWorkspaceScreen(
                                     onOpenConfigSheet = workspaceState::openConfigSheet,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                     modifier = Modifier.weight(0.35f),
+                                    onSelectTrash = workspaceState::selectTrash,
+                                    onCreateFolderWithParent = { name, parentId, isVault ->
+                                        workspaceState.createFolder(name, parentId = parentId, isVault = isVault)
+                                    },
+                                    onUpdateFolder = workspaceState::updateFolder,
+                                    onDeleteFolder = workspaceState::deleteFolder,
+                                    onCreateTag = workspaceState::createTag,
+                                    onDeleteTag = workspaceState::deleteTag,
                                 )
                                 VerticalDivider(color = colors.border)
                             }
@@ -409,6 +437,11 @@ fun TypicaWorkspaceScreen(
                                 onCreateNote = { workspaceState.createNote() },
                                 onListScrollChanged = workspaceState::updateListScroll,
                                 modifier = Modifier.weight(leftWeight),
+                                onRestoreTrashedItem = workspaceState::restoreTrashedItem,
+                                onDeleteItemPermanently = { workspaceState.deleteItem(it, permanent = true) },
+                                onDeleteFolderPermanently = { workspaceState.deleteFolder(it, permanent = true) },
+                                onDeleteTagPermanently = { workspaceState.deleteTag(it, permanent = true) },
+                                onPurgeTrash = workspaceState::purgeTrash,
                             )
                             if (hingeGap > 0.dp) {
                                 Spacer(modifier = Modifier.width(hingeGap))
@@ -439,6 +472,14 @@ fun TypicaWorkspaceScreen(
                                     onOpenConfigSheet = workspaceState::openConfigSheet,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
                                     modifier = Modifier.width(240.dp),
+                                    onSelectTrash = workspaceState::selectTrash,
+                                    onCreateFolderWithParent = { name, parentId, isVault ->
+                                        workspaceState.createFolder(name, parentId = parentId, isVault = isVault)
+                                    },
+                                    onUpdateFolder = workspaceState::updateFolder,
+                                    onDeleteFolder = workspaceState::deleteFolder,
+                                    onCreateTag = workspaceState::createTag,
+                                    onDeleteTag = workspaceState::deleteTag,
                                 )
                                 VerticalDivider(color = colors.border)
                             }
@@ -451,6 +492,11 @@ fun TypicaWorkspaceScreen(
                                 onCreateNote = { workspaceState.createNote() },
                                 onListScrollChanged = workspaceState::updateListScroll,
                                 modifier = Modifier.width(300.dp),
+                                onRestoreTrashedItem = workspaceState::restoreTrashedItem,
+                                onDeleteItemPermanently = { workspaceState.deleteItem(it, permanent = true) },
+                                onDeleteFolderPermanently = { workspaceState.deleteFolder(it, permanent = true) },
+                                onDeleteTagPermanently = { workspaceState.deleteTag(it, permanent = true) },
+                                onPurgeTrash = workspaceState::purgeTrash,
                             )
                             VerticalDivider(color = colors.border)
                             if (state.isGraphVisible) {
@@ -476,6 +522,9 @@ fun TypicaWorkspaceScreen(
                                     onRefreshRevisions = workspaceState::refreshRevisions,
                                     onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
                                     modifier = Modifier.width(260.dp),
+                                    onMoveToFolder = workspaceState::moveSelectedItemToFolder,
+                                    onAddTag = workspaceState::addTagToSelectedItem,
+                                    onRemoveTag = workspaceState::removeTagFromSelectedItem,
                                 )
                             }
                         }

@@ -50,6 +50,7 @@ fun JsonViewerPane(
     itemId: String,
     sourceText: String,
     onSourceChange: (String) -> Unit,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalTypicaColors.current
@@ -98,16 +99,22 @@ fun JsonViewerPane(
                     label = { Text(m.title) },
                 )
             }
-            OutlinedButton(onClick = {
-                model.formatSource(sourceText, pretty = true)?.let { onSourceChange(it) }
-                version += 1
-            }) {
+            OutlinedButton(
+                enabled = !readOnly,
+                onClick = {
+                    model.formatSource(sourceText, pretty = true)?.let { onSourceChange(it) }
+                    version += 1
+                },
+            ) {
                 Text("Pretty")
             }
-            OutlinedButton(onClick = {
-                model.formatSource(sourceText, pretty = false)?.let { onSourceChange(it) }
-                version += 1
-            }) {
+            OutlinedButton(
+                enabled = !readOnly,
+                onClick = {
+                    model.formatSource(sourceText, pretty = false)?.let { onSourceChange(it) }
+                    version += 1
+                },
+            ) {
                 Text("Compact")
             }
             OutlinedButton(onClick = {
@@ -195,7 +202,8 @@ fun JsonViewerPane(
             StructuredViewerMode.SOURCE -> {
                 OutlinedTextField(
                     value = sourceText,
-                    onValueChange = onSourceChange,
+                    onValueChange = { if (!readOnly) onSourceChange(it) },
+                    readOnly = readOnly,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)
@@ -217,7 +225,8 @@ fun JsonViewerPane(
                 Spacer(modifier = Modifier.height(4.dp))
                 OutlinedTextField(
                     value = sourceText,
-                    onValueChange = onSourceChange,
+                    onValueChange = { if (!readOnly) onSourceChange(it) },
+                    readOnly = readOnly,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f)

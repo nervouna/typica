@@ -49,6 +49,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.damao.typica.data.JsonValue
+import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.ExternalSyncDecision
 import io.damao.typica.editor.HardwareKeyInput
@@ -267,6 +269,17 @@ internal object KeymapInvocationDispatcher {
                 val lineStart = lineStartIndex(state.text, cursor)
                 val updated = StringBuilder(state.text).insert(lineStart, '\n').toString()
                 ApplyOutcome(TextBufferState(updated, lineStart), handled = true)
+            }
+            "editor.insert_link" -> {
+                val parsedArgs = invocation.argsJson?.let { raw ->
+                    runCatching { TypicaJsonCodec.parse(raw) as? JsonValue.Object }.getOrNull()
+                }
+                val linkText = TypicaJsonCodec.asString(parsedArgs?.entries?.get("text"))?.ifBlank { null } ?: "link"
+                val linkUrl = TypicaJsonCodec.asString(parsedArgs?.entries?.get("url"))?.ifBlank { null } ?: "https://"
+                val snippet = "[$linkText]($linkUrl)"
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val updated = StringBuilder(state.text).insert(cursor, snippet).toString()
+                ApplyOutcome(TextBufferState(updated, cursor + snippet.length), handled = true)
             }
             else -> ApplyOutcome(state, handled = false)
         }
@@ -603,9 +616,12 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     private val appliedMarkdownSpans = mutableListOf<Any>()
 
     var isApplyingExternalState = false
+    var isReadOnlyMode = false
     var isMarkdownEnabled = true
     var activeTheme: FfiResolvedTheme? = null
     var activeColors: TypicaColors? = null
+
+    private val editableKeyListener = keyListener
 
     var onDraftChange: ((String, Int, Int, Int?, Int?) -> Unit)? = null
     var onSelectionUpdate: ((Int, Int) -> Unit)? = null
@@ -633,7 +649,7 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                 val comp = readComposingRange(editable)
                 imeGuard.updateObservedComposition(comp?.first, comp?.second, editable.length)
                 applyMarkdownDecorations(editable, comp)
-                if (!isApplyingExternalState) {
+                if (!isApplyingExternalState && !isReadOnlyMode) {
                     val selStart = selectionStart.coerceIn(0, editable.length)
                     val selEnd = selectionEnd.coerceIn(0, editable.length)
                     onDraftChange?.invoke(
@@ -649,6 +665,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        if (isReadOnlyMode) {
+            return null
+        }
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         return object : InputConnectionWrapper(base, true) {
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
@@ -706,6 +725,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     }
 
     override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+        if (isReadOnlyMode) {
+            return super.dispatchKeyEventPreIme(event)
+        }
         val editable = text
         val comp = editable?.let { readComposingRange(it) }
         val hasComp = comp != null || imeGuard.hasActiveComposition
@@ -728,6 +750,22 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
         isMarkdownEnabled = markdownEnabled
         activeTheme = theme
         activeColors = colors
+        isReadOnlyMode = draft.isReadOnly
+        if (draft.isReadOnly) {
+            keyListener = null
+            isCursorVisible = false
+            showSoftInputOnFocus = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+        } else {
+            if (keyListener !== editableKeyListener) {
+                keyListener = editableKeyListener
+            }
+            isCursorVisible = true
+            showSoftInputOnFocus = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
 
         val baseSizeSp = (theme?.typography?.fontSize ?: 15.0).toFloat().coerceIn(12f, 24f)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, baseSizeSp)
@@ -777,6 +815,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     }
 
     fun applyBufferEdit(nextState: TextBufferState) {
+        if (isReadOnlyMode) {
+            return
+        }
         val editable = text ?: return
         isApplyingExternalState = true
         try {
@@ -910,9 +951,17 @@ fun TypicaMarkdownImeEditor(
     onFocusChanged: (Boolean) -> Unit,
     onExecuteCommand: (String) -> Unit,
     modifier: Modifier = Modifier,
+    keymapOverridesJson: String? = null,
 ) {
     val colors = LocalTypicaColors.current
-    val keymapBridge = remember { AndroidKeymapBridge(keymapMode) }
+    val keymapBridge = remember {
+        AndroidKeymapBridge(
+            initialMode = keymapMode,
+            initialOverridesJson = runCatching {
+                keymapOverridesJson?.let { AndroidKeymapBridge.normalizeOverridesJson(it) }
+            }.getOrNull(),
+        )
+    }
     var vimModeBadge by remember { mutableStateOf(keymapBridge.vimMode) }
     var pendingHint by remember { mutableStateOf<String?>(null) }
     var commandBuffer by remember { mutableStateOf("") }
@@ -924,8 +973,9 @@ fun TypicaMarkdownImeEditor(
         }
     }
 
-    if (keymapBridge.keymapMode != keymapMode) {
-        keymapBridge.setMode(keymapMode)
+    val normalizedIncomingOverrides = AndroidKeymapBridge.normalizeOverridesJson(keymapOverridesJson)
+    if (keymapBridge.keymapMode != keymapMode || keymapBridge.overridesJson != normalizedIncomingOverrides) {
+        runCatching { keymapBridge.applyConfig(keymapMode, normalizedIncomingOverrides) }
         vimModeBadge = keymapBridge.vimMode
         pendingHint = keymapBridge.pendingHint
         commandBuffer = keymapBridge.commandBuffer
@@ -950,6 +1000,7 @@ fun TypicaMarkdownImeEditor(
                 FilterChip(
                     selected = keymapMode == mode,
                     onClick = { onKeymapModeChange(mode) },
+                    enabled = !draft.isReadOnly,
                     label = { Text(label) },
                 )
             }
@@ -1022,26 +1073,30 @@ fun TypicaMarkdownImeEditor(
             update = { view ->
                 editTextRef = view
                 view.hint = if (isMarkdown) "Write Markdown..." else "Write text..."
-                view.onDraftChange = onContentChange
+                view.onDraftChange = if (draft.isReadOnly) null else onContentChange
                 view.onSelectionUpdate = onSelectionChange
                 view.onScrollUpdate = onScrollChanged
-                view.onHardwareKey = { keyInput, hasActiveComp ->
-                    val result = keymapBridge.processKey(keyInput, hasActiveComp)
-                    vimModeBadge = result.vimMode
-                    pendingHint = result.pendingHint
-                    commandBuffer = result.commandBuffer
-                    KeymapInvocationDispatcher.dispatchResult(
-                        readState = {
-                            TextBufferState(
-                                text = view.text?.toString().orEmpty(),
-                                cursor = view.selectionStart.coerceAtLeast(0),
-                            )
-                        },
-                        result = result,
-                        applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
-                        onExecuteCommand = onExecuteCommand,
-                    )
-                    result.consumed
+                view.onHardwareKey = if (draft.isReadOnly) {
+                    null
+                } else {
+                    { keyInput, hasActiveComp ->
+                        val result = keymapBridge.processKey(keyInput, hasActiveComp)
+                        vimModeBadge = result.vimMode
+                        pendingHint = result.pendingHint
+                        commandBuffer = result.commandBuffer
+                        KeymapInvocationDispatcher.dispatchResult(
+                            readState = {
+                                TextBufferState(
+                                    text = view.text?.toString().orEmpty(),
+                                    cursor = view.selectionStart.coerceAtLeast(0),
+                                )
+                            },
+                            result = result,
+                            applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
+                            onExecuteCommand = onExecuteCommand,
+                        )
+                        result.consumed
+                    }
                 }
                 view.applyExternalDraft(
                     draft = draft,
