@@ -94,6 +94,23 @@ public struct WorkspaceCommandDispatcher {
     }
 
     @discardableResult
+    public func restoreTrashedItem(id: String) -> WorkspaceItemDetail? {
+        guard !store.isAppLocked else {
+            return nil
+        }
+        do {
+            let restored = try store.restoreTrashedItem(id: id)
+            if let restored, store.selectedItemId == restored.item.id {
+                layout.applyItemDetail(restored)
+            }
+            return restored
+        } catch {
+            store.lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
     public func selectItem(_ itemId: String?) -> Bool {
         guard !store.isAppLocked else {
             return false

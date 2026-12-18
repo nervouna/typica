@@ -183,6 +183,78 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
         XCTAssertFalse(remainingWithDeleted.contains(where: { $0.id == trashedSecond.item.id }))
     }
 
+    func testSelectTrashClearsActiveSearch() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        _ = try ctx.store.createItem(title: "Searchable Alpha", content: "alpha body")
+        let trashedNote = try ctx.store.createItem(title: "Deleted Beta", content: "beta body")
+        try ctx.store.deleteItem(id: trashedNote.item.id, permanent: false)
+
+        ctx.store.performSearch("Alpha")
+        XCTAssertEqual(ctx.store.searchQuery, "Alpha")
+        XCTAssertFalse(ctx.store.searchHits.isEmpty)
+
+        ctx.store.selectTrashFilter()
+        XCTAssertTrue(ctx.store.trashOnlyFilter)
+        XCTAssertEqual(ctx.store.searchQuery, "")
+        XCTAssertTrue(ctx.store.searchHits.isEmpty)
+        XCTAssertFalse(ctx.store.isSearching)
+        XCTAssertNil(ctx.store.searchUsedModeLabel)
+        XCTAssertNil(ctx.store.searchNotice)
+        XCTAssertEqual(ctx.store.items.map(\.id), [trashedNote.item.id])
+    }
+
+    func testRestoreTrashedItemSelectionAlignmentAndDraftPreservation() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let activeNote = try ctx.store.createItem(title: "Active Note", content: "Active body")
+        let trashedNote = try ctx.store.createItem(title: "Trashed Note", content: "Trashed body")
+        try ctx.store.deleteItem(id: trashedNote.item.id, permanent: false)
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(activeNote.item.id))
+        ctx.layout.editorTitleDraft = "Unsaved Active Title"
+        ctx.layout.editorContentDraft = "Unsaved Active Body"
+        XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+
+        ctx.store.selectTrashFilter()
+        let restoredNonSelected = ctx.dispatcher.restoreTrashedItem(id: trashedNote.item.id)
+        XCTAssertEqual(restoredNonSelected?.item.id, trashedNote.item.id)
+        XCTAssertNil(restoredNonSelected?.item.deletedAt)
+        XCTAssertEqual(ctx.store.selectedItemId, activeNote.item.id)
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.id, activeNote.item.id)
+        XCTAssertEqual(ctx.layout.selectedItemId, activeNote.item.id)
+        XCTAssertEqual(ctx.layout.editorTitleDraft, "Unsaved Active Title")
+        XCTAssertEqual(ctx.layout.editorContentDraft, "Unsaved Active Body")
+        XCTAssertTrue(ctx.dispatcher.saveCurrentDraft())
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.title, "Unsaved Active Title")
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.contentInline, "Unsaved Active Body")
+
+        try ctx.store.deleteItem(id: trashedNote.item.id, permanent: false)
+        XCTAssertTrue(ctx.dispatcher.selectItem(nil))
+        XCTAssertNil(ctx.store.selectedItemId)
+        XCTAssertNil(ctx.layout.selectedItemId)
+        let restoredWhenUnselected = ctx.dispatcher.restoreTrashedItem(id: trashedNote.item.id)
+        XCTAssertEqual(restoredWhenUnselected?.item.id, trashedNote.item.id)
+        XCTAssertNil(restoredWhenUnselected?.item.deletedAt)
+        XCTAssertNil(ctx.store.selectedItemId)
+        XCTAssertNil(ctx.layout.selectedItemId)
+
+        try ctx.store.deleteItem(id: trashedNote.item.id, permanent: false)
+        ctx.store.selectTrashFilter()
+        XCTAssertTrue(ctx.dispatcher.selectItem(trashedNote.item.id))
+        XCTAssertNotNil(ctx.store.selectedItemDetail?.item.deletedAt)
+        let restoredSelected = ctx.dispatcher.restoreTrashedItem(id: trashedNote.item.id)
+        XCTAssertEqual(restoredSelected?.item.id, trashedNote.item.id)
+        XCTAssertNil(restoredSelected?.item.deletedAt)
+        XCTAssertEqual(ctx.store.selectedItemId, trashedNote.item.id)
+        XCTAssertNil(ctx.store.selectedItemDetail?.item.deletedAt)
+        XCTAssertEqual(ctx.layout.selectedItemId, trashedNote.item.id)
+        XCTAssertEqual(ctx.layout.editorDraftBaseRevision, restoredSelected?.item.revision)
+        XCTAssertTrue(ctx.dispatcher.saveCurrentDraft())
+    }
+
     func testKeymapValidationSyncConflictOfflineFallbackAndLiveTranslatorApplication() async throws {
         let validOverrides = "{\"version\":1,\"imeAutoSwitch\":true,\"disabled\":[],\"global\":[{\"keys\":\"Ctrl+Alt+t\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Typica\",\"url\":\"https://typica.dev\"}}],\"presets\":{\"default\":{\"bindings\":[]},\"vim\":{\"normal\":[]},\"emacs\":{\"bindings\":[]}}}"
         XCTAssertNoThrow(try TypicaWorkspaceBridge.validateKeymapOverridesJSON(validOverrides))

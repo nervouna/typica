@@ -788,9 +788,7 @@ public struct TypicaWorkspaceView: View {
                             .contextMenu {
                                 if item.deletedAt != nil {
                                     Button("Restore") {
-                                        if let restored = try? store.restoreTrashedItem(id: item.id) {
-                                            layout.applyItemDetail(restored)
-                                        }
+                                        _ = dispatcher.restoreTrashedItem(id: item.id)
                                     }
                                     Button("Delete Permanently", role: .destructive) {
                                         try? store.deleteItem(id: item.id, permanent: true)
@@ -919,9 +917,7 @@ public struct TypicaWorkspaceView: View {
                                 .font(.caption.weight(.medium))
                             Spacer()
                             Button("Restore") {
-                                if let restored = try? store.restoreTrashedItem(id: detail.item.id) {
-                                    layout.applyItemDetail(restored)
-                                }
+                                _ = dispatcher.restoreTrashedItem(id: detail.item.id)
                             }
                             .buttonStyle(.bordered)
                             .font(.caption)

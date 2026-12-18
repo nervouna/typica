@@ -397,6 +397,7 @@ public final class TypicaWorkspaceStore {
         pinnedOnlyFilter = false
         selectedFolderId = nil
         selectedTagName = nil
+        clearSearchState()
         do {
             try reloadFilteredItems()
             lastError = nil
@@ -2260,15 +2261,7 @@ public final class TypicaWorkspaceStore {
         vaultLockGeneration &+= 1
         bridge.lockVault()
         vaultUnlocked = bridge.isVaultUnlocked()
-        searchTask?.cancel()
-        searchTask = nil
-        searchGeneration &+= 1
-        isSearching = false
-        searchQuery = ""
-        searchHits = []
-        searchIsDegradedFallback = false
-        searchUsedModeLabel = nil
-        searchNotice = nil
+        clearSearchState()
         cancelGraphLoadInternal(resetSnapshot: false)
         stripVaultNodesFromGraph()
         if let selectedItemDetail, isItemVaultIsolated(selectedItemDetail.item) {
@@ -2351,9 +2344,7 @@ public final class TypicaWorkspaceStore {
         hasAuthenticatedPinGateThisSession = false
         isAppLocked = true
         lockedSnapshot = nil
-        searchTask?.cancel()
-        searchTask = nil
-        searchGeneration &+= 1
+        clearSearchState()
         cancelGraphLoadInternal(resetSnapshot: true)
         folders = []
         tags = []
@@ -2366,12 +2357,6 @@ public final class TypicaWorkspaceStore {
         trashOnlyFilter = false
         selectedItemId = nil
         selectedItemDetail = nil
-        searchQuery = ""
-        searchHits = []
-        isSearching = false
-        searchIsDegradedFallback = false
-        searchUsedModeLabel = nil
-        searchNotice = nil
         resetAiStatusState()
         resetItemRevisionsState()
         resetConfigAndAiPolicyState(resetPolicyToDefault: true)
@@ -2938,9 +2923,7 @@ public final class TypicaWorkspaceStore {
         if shouldLock {
             isAppLocked = true
             lockedSnapshot = snapshot
-            searchTask?.cancel()
-            searchTask = nil
-            searchGeneration &+= 1
+            clearSearchState()
             cancelGraphLoadInternal(resetSnapshot: true)
             folders = []
             tags = []
@@ -2950,12 +2933,6 @@ public final class TypicaWorkspaceStore {
             trashOnlyFilter = false
             selectedItemId = nil
             selectedItemDetail = nil
-            searchQuery = ""
-            searchHits = []
-            isSearching = false
-            searchIsDegradedFallback = false
-            searchUsedModeLabel = nil
-            searchNotice = nil
             resetAiStatusState()
             resetItemRevisionsState()
             resetConfigAndAiPolicyState(resetPolicyToDefault: true)
@@ -2972,15 +2949,7 @@ public final class TypicaWorkspaceStore {
         if !snapshot.vaultUnlocked {
             if wasUnlocked {
                 cancelGraphLoadInternal(resetSnapshot: false)
-                searchTask?.cancel()
-                searchTask = nil
-                searchGeneration &+= 1
-                isSearching = false
-                searchQuery = ""
-                searchHits = []
-                searchIsDegradedFallback = false
-                searchUsedModeLabel = nil
-                searchNotice = nil
+                clearSearchState()
             } else if searchHits.contains(where: { $0.fromVault }) {
                 searchHits.removeAll { $0.fromVault }
             }
@@ -3129,6 +3098,18 @@ public final class TypicaWorkspaceStore {
         for observer in snapshotObservers {
             observer.workspaceStore(self, didUpdateFilterSelectedFolderId: selectedFolderId)
         }
+    }
+
+    private func clearSearchState() {
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        isSearching = false
+        searchQuery = ""
+        searchHits = []
+        searchIsDegradedFallback = false
+        searchUsedModeLabel = nil
+        searchNotice = nil
     }
 
     private func refreshSearchHitsIfActive() throws {
