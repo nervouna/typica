@@ -86,6 +86,24 @@ impl KeymapEngine {
         self.set_overrides(overrides)
     }
 
+    pub fn set_remote_overrides(
+        &mut self,
+        overrides: KeymapOverrides,
+        locally_approved: bool,
+    ) -> Result<(), KeymapError> {
+        overrides.validate_for_remote_activation(locally_approved)?;
+        self.set_overrides(overrides)
+    }
+
+    pub fn set_remote_overrides_json(
+        &mut self,
+        json: &str,
+        locally_approved: bool,
+    ) -> Result<(), KeymapError> {
+        let overrides = KeymapOverrides::from_remote_json_str(json, locally_approved)?;
+        self.set_overrides(overrides)
+    }
+
     pub fn vim(&self) -> &VimEngine {
         &self.vim_engine
     }

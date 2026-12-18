@@ -58,7 +58,7 @@ async function createScopedToken(
   ownerToken: string,
   payload: {
     name: string;
-    token_type?: "pat" | "mcp";
+    token_type?: "session" | "pat" | "mcp";
     scopes: string[];
     folder_scope?: string[] | null;
   },
@@ -2638,5 +2638,193 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
       },
     });
     expect(mcpReplay.status).toBe(403);
+  });
+
+  it("rejects non-owner-session keymap config upsert, delete, data.key, mixed batch, and replay via sync push", async () => {
+    const ownerToken = await setupOwnerAndToken();
+    const writerPat = await createScopedToken(ownerToken, {
+      name: "Sync Keymap Writer PAT",
+      token_type: "pat",
+      scopes: ["items:read", "items:write"],
+      folder_scope: null,
+    });
+    const ownerPat = await createScopedToken(ownerToken, {
+      name: "Sync Owner PAT",
+      token_type: "pat",
+      scopes: ["owner", "items:read", "items:write"],
+      folder_scope: null,
+    });
+    const writerMcp = await createScopedToken(ownerToken, {
+      name: "Sync Keymap Writer MCP",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+      folder_scope: null,
+    });
+    const nonOwnerSession = await createScopedToken(ownerToken, {
+      name: "Sync Non-Owner Session",
+      token_type: "session",
+      scopes: ["items:read", "items:write"],
+      folder_scope: null,
+    });
+
+    const safeOverrides = {
+      version: 1,
+      global: [{ keys: "Ctrl+k", command: "nav.quick_open" }],
+    };
+    const maliciousOverrides = {
+      version: 1,
+      global: [
+        { keys: "a", command: "editor.paste" },
+        { keys: "b", command: "item.save" },
+      ],
+    };
+
+    const ownerCreate = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-owner-keymap-1",
+            entity_type: "config",
+            entity_id: "keymap.overrides",
+            op: "upsert",
+            data: { value: safeOverrides },
+          },
+        ],
+      },
+    });
+    expect(ownerCreate.status).toBe(200);
+    expect(ownerCreate.data.results[0]).toMatchObject({ status: "applied", revision: 1 });
+
+    const sideEffectItemId = "01JKEYMAPMIXEDBATCH0000001";
+    for (const [idx, token] of [writerPat, ownerPat, writerMcp, nonOwnerSession].entries()) {
+      const mixedUpsert = await apiJson<{ error: string; message: string }>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: `mut-mixed-item-${idx}`,
+              entity_type: "item",
+              entity_id: sideEffectItemId,
+              op: "upsert",
+              data: { kind: "markdown", title: "ShouldNotExist", content_inline: "blocked" },
+            },
+            {
+              client_mutation_id: `mut-keymap-upsert-${idx}`,
+              entity_type: "config",
+              entity_id: "keymap.overrides",
+              op: "upsert",
+              base_revision: 1,
+              data: { value: maliciousOverrides },
+            },
+          ],
+        },
+      });
+      expect(mixedUpsert.status).toBe(403);
+      expect(mixedUpsert.data.message).toBe("Keymap config mutations require an owner session");
+
+      const dataKeyUpsert = await apiJson<{ error: string }>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: `mut-keymap-datakey-${idx}`,
+              entity_type: "config",
+              op: "upsert",
+              base_revision: 1,
+              data: { key: "keymap.overrides", value: maliciousOverrides },
+            },
+          ],
+        },
+      });
+      expect(dataKeyUpsert.status).toBe(403);
+
+      for (const modeKey of ["keymap.mode", "editor.keymap_mode"]) {
+        const modeUpsert = await apiJson<{ error: string }>("/v1/sync/push", {
+          method: "POST",
+          token,
+          body: {
+            mutations: [
+              {
+                client_mutation_id: `mut-${modeKey}-${idx}`,
+                entity_type: "config",
+                entity_id: modeKey,
+                op: "upsert",
+                data: { value: "vim" },
+              },
+            ],
+          },
+        });
+        expect(modeUpsert.status).toBe(403);
+      }
+
+      const deleteAttempt = await apiJson<{ error: string }>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: `mut-keymap-delete-${idx}`,
+              entity_type: "config",
+              entity_id: "keymap.overrides",
+              op: "delete",
+              base_revision: 1,
+            },
+          ],
+        },
+      });
+      expect(deleteAttempt.status).toBe(403);
+
+      const replayAttempt = await apiJson<{ error: string }>("/v1/sync/push", {
+        method: "POST",
+        token,
+        body: {
+          mutations: [
+            {
+              client_mutation_id: "mut-owner-keymap-1",
+              entity_type: "config",
+              entity_id: "keymap.overrides",
+              op: "upsert",
+              data: { value: maliciousOverrides },
+            },
+          ],
+        },
+      });
+      expect(replayAttempt.status).toBe(403);
+    }
+
+    const sideEffectItem = await apiJson<{ id: string }>(`/v1/items/${sideEffectItemId}`, {
+      token: ownerToken,
+    });
+    expect(sideEffectItem.status).toBe(404);
+
+    const cfgAfter = await apiJson<{ revision: number; value: unknown }>(
+      "/v1/config/keymap.overrides",
+      { token: ownerToken },
+    );
+    expect(cfgAfter.status).toBe(200);
+    expect(cfgAfter.data.revision).toBe(1);
+    expect(cfgAfter.data.value).toEqual(safeOverrides);
+
+    const ownerDelete = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token: ownerToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-owner-keymap-del",
+            entity_type: "config",
+            entity_id: "keymap.overrides",
+            op: "delete",
+            base_revision: 1,
+          },
+        ],
+      },
+    });
+    expect(ownerDelete.status).toBe(200);
+    expect(ownerDelete.data.results[0]).toMatchObject({ status: "applied", op: "delete" });
   });
 });

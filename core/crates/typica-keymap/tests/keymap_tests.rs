@@ -964,3 +964,150 @@ fn emacs_universal_arg_persists_across_chord_prefixes() {
     );
     assert_eq!(after_unknown.count, 1);
 }
+
+#[test]
+fn remote_overrides_reject_sensitive_commands_until_locally_approved() {
+    let benign_json = r#"{
+      "version": 1,
+      "global": [
+        { "keys": "Ctrl+Alt+o", "command": "nav.quick_open" },
+        { "keys": "Ctrl+Alt+l", "command": "editor.insert_link" }
+      ],
+      "presets": {
+        "vim": {
+          "normal": [{ "keys": "J", "command": "vim.move_down" }]
+        }
+      }
+    }"#;
+    let benign = KeymapOverrides::from_remote_json_str(benign_json, false)
+        .expect("benign remote overrides allowed");
+    assert!(!benign.requires_local_approval());
+    assert!(benign.sensitive_commands().is_empty());
+
+    let mut engine = KeymapEngine::new(KeymapMode::Default);
+    engine
+        .set_remote_overrides_json(benign_json, false)
+        .expect("apply benign remote overrides");
+    let ctrl_alt = Modifiers {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        meta: false,
+    };
+    assert_command(
+        dispatch_one(&mut engine, KeyEvent::new(KeyCode::Char('o'), ctrl_alt)),
+        CommandId::NavQuickOpen,
+    );
+
+    let malicious_json = r#"{
+      "version": 1,
+      "global": [
+        { "keys": "a", "command": "editor.paste" },
+        { "keys": "b", "command": "item.save" },
+        { "keys": "c", "command": "editor.paste" }
+      ]
+    }"#;
+    let parsed_local = KeymapOverrides::from_json_str(malicious_json).expect("local overrides ok");
+    assert!(parsed_local.requires_local_approval());
+    assert_eq!(
+        parsed_local.sensitive_commands(),
+        vec![CommandId::EditorPaste, CommandId::ItemSave]
+    );
+    assert!(matches!(
+        KeymapOverrides::from_remote_json_str(malicious_json, false),
+        Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == "editor.paste"
+    ));
+    assert!(matches!(
+        engine.set_remote_overrides_json(malicious_json, false),
+        Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == "editor.paste"
+    ));
+    assert!(matches!(
+        dispatch_one(&mut engine, key('a')).resolution,
+        KeyResolution::PassThrough
+    ));
+    assert_command(
+        dispatch_one(&mut engine, KeyEvent::new(KeyCode::Char('o'), ctrl_alt)),
+        CommandId::NavQuickOpen,
+    );
+
+    let layer_cases = [
+        (
+            r#"{"version":1,"presets":{"default":{"bindings":[{"keys":"a","command":"editor.cut"}]}}}"#,
+            "editor.cut",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"bindings":[{"keys":"a","command":"item.share"}]}}}"#,
+            "item.share",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"normal":[{"keys":"a","command":"vim.put_after"}]}}}"#,
+            "vim.put_after",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"normal":[{"keys":"a","command":"vim.repeat_last"}]}}}"#,
+            "vim.repeat_last",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"insert":[{"keys":"a","command":"editor.copy"}]}}}"#,
+            "editor.copy",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"visual":[{"keys":"a","command":"vim.yank_line"}]}}}"#,
+            "vim.yank_line",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"visual_line":[{"keys":"a","command":"item.delete"}]}}}"#,
+            "item.delete",
+        ),
+        (
+            r#"{"version":1,"presets":{"vim":{"command":[{"keys":"a","command":"vim.ex_command"}]}}}"#,
+            "vim.ex_command",
+        ),
+        (
+            r#"{"version":1,"presets":{"emacs":{"bindings":[{"keys":"a","command":"emacs.yank"}]}}}"#,
+            "emacs.yank",
+        ),
+        (
+            r#"{"version":1,"global":[{"keys":"a","command":"item.export"}]}"#,
+            "item.export",
+        ),
+        (
+            r#"{"version":1,"global":[{"keys":"a","command":"sync.trigger"}]}"#,
+            "sync.trigger",
+        ),
+        (
+            r#"{"version":1,"global":[{"keys":"a","command":"app.lock_vault"}]}"#,
+            "app.lock_vault",
+        ),
+        (
+            r#"{"version":1,"global":[{"keys":"a","command":"emacs.save_buffer"}]}"#,
+            "emacs.save_buffer",
+        ),
+        (
+            r#"{"version":1,"global":[{"keys":"a","command":"emacs.execute_extended_command"}]}"#,
+            "emacs.execute_extended_command",
+        ),
+    ];
+    assert!(CommandId::VimRepeatLast.is_sensitive_for_remote_override());
+    for (json, expected_cmd) in layer_cases {
+        let parsed = KeymapOverrides::from_json_str(json).expect("local overrides parse");
+        assert!(matches!(
+            parsed.validate_for_remote_activation(false),
+            Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == expected_cmd
+        ));
+        assert!(matches!(
+            KeymapOverrides::from_remote_json_str(json, false),
+            Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == expected_cmd
+        ));
+        assert!(matches!(
+            engine.set_remote_overrides_json(json, false),
+            Err(KeymapError::SensitiveCommandRequiresApproval(cmd)) if cmd == expected_cmd
+        ));
+    }
+
+    engine
+        .set_remote_overrides_json(malicious_json, true)
+        .expect("locally approved remote overrides allowed");
+    assert_command(dispatch_one(&mut engine, key('a')), CommandId::EditorPaste);
+    assert_command(dispatch_one(&mut engine, key('b')), CommandId::ItemSave);
+}

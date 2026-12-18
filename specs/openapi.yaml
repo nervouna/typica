@@ -649,6 +649,8 @@ paths:
       responses:
         "200":
           description: Config updated
+        "403":
+          description: Forbidden (folder-scoped token, or non-owner-session token for keymap config keys)
         "409":
           description: Revision conflict
   /v1/shares:

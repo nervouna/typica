@@ -1,7 +1,7 @@
 import { ulid } from "ulidx";
 import { z } from "zod";
 import { enqueueAiReindex } from "../ai/pipeline";
-import { hasScope, isFolderAllowed, type AuthContext } from "../auth/index";
+import { hasScope, isFolderAllowed, isOwnerSession, type AuthContext } from "../auth/index";
 import { buildFtsSyncStatements, buildFtsSyncStatementsFromPlan, prepareFtsSyncPlan } from "../lib/fts";
 import {
   AI_INDEX_STATUSES,
@@ -30,6 +30,7 @@ import {
   fetchItemRow,
   fetchItemTags,
   formatUtcConflictTimestamp,
+  isKeymapConfigKey,
   resolveTagAssignments,
   serializeConfig,
   serializeFolder,
@@ -245,6 +246,16 @@ async function lookupStoredMutation(
       throw new PushHttpError(403, { error: "Forbidden", message: "Folder access denied" });
     }
   }
+  if (
+    stored.entity_type === "config" &&
+    isKeymapConfigKey(stored.entity_id) &&
+    !isOwnerSession(auth)
+  ) {
+    throw new PushHttpError(403, {
+      error: "Forbidden",
+      message: "Keymap config mutations require an owner session",
+    });
+  }
   const parsed = JSON.parse(stored.result_json) as Record<string, unknown>;
   return { ...parsed, replayed: true };
 }
@@ -265,6 +276,17 @@ async function preflightBatchAuth(
       });
     }
     if (auth.folderScope === null) {
+      if (
+        mutation.entity_type === "config" &&
+        entityId &&
+        isKeymapConfigKey(entityId) &&
+        !isOwnerSession(auth)
+      ) {
+        throw new PushHttpError(403, {
+          error: "Forbidden",
+          message: "Keymap config mutations require an owner session",
+        });
+      }
       continue;
     }
     if (mutation.entity_type === "config") {
@@ -1817,6 +1839,12 @@ async function applyConfigMutation(
   const key = resolveEntityId(mutation, data);
   if (!key || key.length > 128) {
     throw new PushHttpError(400, { error: "Invalid config key" });
+  }
+  if (isKeymapConfigKey(key) && !isOwnerSession(auth)) {
+    throw new PushHttpError(403, {
+      error: "Forbidden",
+      message: "Keymap config mutations require an owner session",
+    });
   }
   const now = Date.now();
   const baseRevision = resolveBaseRevision(mutation, data);

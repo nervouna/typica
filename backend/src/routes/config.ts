@@ -1,12 +1,13 @@
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import {
+  isOwnerSession,
   requireAuth,
   requireScopes,
   type AppEnv,
 } from "../auth/index";
 import { parseJsonBody } from "../lib/http";
-import { serializeConfig, type ConfigRow } from "../sync/entities";
+import { isKeymapConfigKey, serializeConfig, type ConfigRow } from "../sync/entities";
 import {
   buildConditionalSyncLogStatement,
   buildSyncLogStatement,
@@ -66,6 +67,15 @@ configRoutes.put(
     const key = c.req.param("key").trim();
     if (!key || key.length > 128) {
       return c.json({ error: "Invalid config key" }, 400);
+    }
+    if (isKeymapConfigKey(key) && !isOwnerSession(c.get("auth"))) {
+      return c.json(
+        {
+          error: "Forbidden",
+          message: "Keymap config writes require an owner session",
+        },
+        403,
+      );
     }
 
     const bodyResult = await parseJsonBody(c, putConfigSchema);

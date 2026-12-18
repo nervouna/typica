@@ -18,9 +18,10 @@ use typica_ffi::{
     FfiThemeAppearance, FfiVaultRotationResult, FfiVimMode, FfiVimMotion, FfiVimOperator,
     FfiVimTextObject, FfiWatchReport, TypicaWorkspace, apply_json_patch_json,
     builtin_theme_presets, evaluate_jsonpath_json, extract_links, format_json,
-    list_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file, query_xml_nodes,
-    resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file, validate_json,
-    validate_keymap_overrides_json,
+    list_keymap_commands, list_sensitive_remote_keymap_commands, query_jsonl_text,
+    query_jsonl_viewport_from_file, query_xml_nodes, resolve_custom_theme_json, resolve_theme,
+    sniff_jsonl_schema_from_file, validate_json, validate_keymap_overrides_json,
+    validate_remote_keymap_overrides_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -6223,6 +6224,96 @@ fn ffi_validate_keymap_overrides_json_accepts_valid_and_rejects_malformed() {
         validate_keymap_overrides_json(unknown_field.to_string()),
         Err(FfiError::InvalidInput { .. })
     ));
+}
+
+#[test]
+fn ffi_remote_keymap_overrides_require_local_approval_for_sensitive_commands() {
+    let benign = r#"{
+        "version": 1,
+        "global": [{ "keys": "Ctrl+Alt+o", "command": "nav.quick_open" }]
+    }"#;
+    let malicious = r#"{
+        "version": 1,
+        "global": [
+            { "keys": "a", "command": "editor.paste" },
+            { "keys": "b", "command": "item.save" }
+        ]
+    }"#;
+    let vim_repeat_last = r#"{
+        "version": 1,
+        "presets": {
+            "vim": {
+                "normal": [{ "keys": "a", "command": "vim.repeat_last" }]
+            }
+        }
+    }"#;
+
+    assert!(validate_remote_keymap_overrides_json(benign.to_string(), false).is_ok());
+    assert_eq!(
+        list_sensitive_remote_keymap_commands(benign.to_string()).expect("list benign"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        list_sensitive_remote_keymap_commands(malicious.to_string()).expect("list malicious"),
+        vec!["editor.paste".to_string(), "item.save".to_string()]
+    );
+    assert_eq!(
+        list_sensitive_remote_keymap_commands(vim_repeat_last.to_string())
+            .expect("list vim.repeat_last"),
+        vec!["vim.repeat_last".to_string()]
+    );
+    assert!(matches!(
+        validate_remote_keymap_overrides_json(malicious.to_string(), false),
+        Err(FfiError::InvalidInput { message }) if message.contains("editor.paste")
+    ));
+    assert!(matches!(
+        validate_remote_keymap_overrides_json(vim_repeat_last.to_string(), false),
+        Err(FfiError::InvalidInput { message }) if message.contains("vim.repeat_last")
+    ));
+    assert!(validate_remote_keymap_overrides_json(malicious.to_string(), true).is_ok());
+
+    let engine = FfiKeymapEngine::new(FfiKeymapMode::Default);
+    engine
+        .set_remote_overrides_json(benign.to_string(), false)
+        .expect("benign remote overrides apply");
+    assert!(matches!(
+        engine.set_remote_overrides_json(malicious.to_string(), false),
+        Err(FfiError::InvalidInput { message }) if message.contains("editor.paste")
+    ));
+    assert!(matches!(
+        engine.set_remote_overrides_json(vim_repeat_last.to_string(), false),
+        Err(FfiError::InvalidInput { message }) if message.contains("vim.repeat_last")
+    ));
+    let pass = engine
+        .process_key(
+            "a".to_string(),
+            FfiKeyModifiers {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        )
+        .expect("process a");
+    assert!(pass.commands.is_empty());
+    assert!(!pass.consumed);
+
+    engine
+        .set_remote_overrides_json(malicious.to_string(), true)
+        .expect("approved remote overrides apply");
+    let pasted = engine
+        .process_key(
+            "a".to_string(),
+            FfiKeyModifiers {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: false,
+            },
+        )
+        .expect("process approved a");
+    assert_eq!(pasted.commands, vec!["editor.paste".to_string()]);
+    assert!(pasted.consumed);
 }
 
 #[test]
