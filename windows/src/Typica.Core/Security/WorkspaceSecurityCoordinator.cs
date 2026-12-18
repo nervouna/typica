@@ -179,6 +179,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private readonly Func<DateTimeOffset> _utcNow;
     private readonly Func<Action, Task>? _uiDispatcher;
 
+    private readonly object _lockStateGate = new();
+    private readonly SemaphoreSlim _rotationGate = new(1, 1);
     private string? _endpointUrl;
     private string? _activeBearerToken;
     private string? _lastCreatedRawToken;
@@ -189,6 +191,14 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private ConflictNotice? _activeConflict;
     private SealedPendingDraft? _pendingOrdinaryDraft;
     private uint _lastColdStartLimit = 100;
+    private long _vaultLockEpoch;
+    private long _appLockEpoch;
+    private PrivacyVaultSetupOutcome? _pendingRecoverySetup;
+    private PrivacyVaultRotationOutcome? _lastVaultRotationResult;
+    private PrivacyVaultSetupOutcome? _deferredRecoverySetupWhileLocked;
+    private PrivacyVaultRotationOutcome? _deferredRotationResultWhileLocked;
+    private bool _hasIncompleteRemoteRotation;
+    private string? _incompleteRotationWarning;
 
     public WorkspaceSecurityCoordinator(
         TypicaWorkspaceBridge bridge,
@@ -228,6 +238,26 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                 {
                     _activeConflict = null;
                 }
+                if (_hasIncompleteRemoteRotation
+                    && !IsAppLocked
+                    && e.PropertyName is nameof(WorkspaceStore.OutboxPendingCount) or nameof(WorkspaceStore.SyncStatus)
+                    && _workspaceStore.SyncStatus == SyncStatusState.Synced
+                    && _workspaceStore.OutboxPendingCount == 0)
+                {
+                    _hasIncompleteRemoteRotation = false;
+                    _incompleteRotationWarning = null;
+                    if (_lastVaultRotationResult is { IncompleteRemoteRotation: true } current)
+                    {
+                        _lastVaultRotationResult = current with
+                        {
+                            SyncedRemote = true,
+                            PendingOutbox = 0,
+                            IncompleteRemoteRotation = false,
+                            PushError = null
+                        };
+                    }
+                    RaiseVaultChanged();
+                }
             };
         }
     }
@@ -257,6 +287,10 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     public bool IsVaultUnlocked => _privacyVault.IsVaultUnlocked;
     public bool HasSealedPendingDraft => _privacyVault.HasSealedPendingDraft;
+    public PrivacyVaultSetupOutcome? PendingRecoverySetup => IsAppLocked ? null : _pendingRecoverySetup;
+    public PrivacyVaultRotationOutcome? LastVaultRotationResult => IsAppLocked ? null : _lastVaultRotationResult;
+    public bool HasIncompleteRemoteRotation => !IsAppLocked && _hasIncompleteRemoteRotation;
+    public string? IncompleteRotationWarning => IsAppLocked ? null : _incompleteRotationWarning;
 
     public string DraftTitle => _workspaceStore?.DraftTitle ?? _draftTitle;
     public string DraftContent => _workspaceStore?.DraftContent ?? _draftContent;
@@ -310,7 +344,14 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _lastCreatedRawToken = null;
         _tokens = [];
         _secretStore.DeleteSecret(SecretAccountKeys.BearerToken);
-        _workspaceStore?.ClearSyncConfiguration();
+        if (_workspaceStore is not null)
+        {
+            _workspaceStore.ClearSyncConfiguration();
+        }
+        else
+        {
+            _bridge.ClearSyncConfigurationState();
+        }
         RaiseSessionChanged();
     }
 
@@ -437,9 +478,19 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         OnPropertyChanged(nameof(PinLockoutRemainingSeconds));
     }
 
+    public void LockApp(LockReason reason = LockReason.UserInitiated)
+    {
+        LockWorkspace(reason);
+    }
+
     public void LockWorkspace(LockReason reason = LockReason.UserInitiated)
     {
         SealDirtyDraftIfNeeded();
+        lock (_lockStateGate)
+        {
+            _appLockEpoch++;
+            _vaultLockEpoch++;
+        }
         _activeBearerToken = null;
         _lastCreatedRawToken = null;
         _tokens = [];
@@ -545,11 +596,22 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     public void LockVault()
     {
         SealDirtyDraftIfNeeded();
+        lock (_lockStateGate)
+        {
+            _vaultLockEpoch++;
+        }
         _privacyVault.LockVault();
         _workspaceStore?.LockVault();
         ClearDraftMirrors();
         RaiseVaultChanged();
         RaiseDraftChanged();
+    }
+
+    public void AcknowledgeRecoveryKeySaved()
+    {
+        _pendingRecoverySetup = null;
+        _deferredRecoverySetupWhileLocked = null;
+        RaiseVaultChanged();
     }
 
     public bool UnlockVaultWithPassphrase(string passphrase)
@@ -590,9 +652,213 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         {
             _biometricProtector.ClearProtectedVaultPassphrase();
         }
+        _pendingRecoverySetup = outcome;
         RestoreSealedDraftAndRefreshWorkspace();
         RaiseVaultChanged();
         return outcome;
+    }
+
+    public async Task<PrivacyVaultRotationOutcome> RecoverVaultWithRemoteSyncAsync(
+        string recoveryKey,
+        string newPassphrase,
+        CancellationToken cancellationToken = default)
+    {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before recovering or rotating the Privacy Vault.");
+        await _rotationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            RequireWorkspaceUnlocked("Workspace must be unlocked before recovering or rotating the Privacy Vault.");
+
+            long startAppEpoch;
+            long startVaultEpoch;
+            lock (_lockStateGate)
+            {
+                startAppEpoch = _appLockEpoch;
+                startVaultEpoch = _vaultLockEpoch;
+            }
+
+            var syncToRemote = _bridge.IsSyncConfigured || _workspaceStore?.HasAttachedSyncCoordinator == true;
+            var outcome = await _privacyVault.RecoverVaultWithRemoteSyncAsync(
+                recoveryKey,
+                newPassphrase,
+                syncToRemote: syncToRemote,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (_biometricProtector.HasProtectedVaultPassphrase())
+            {
+                _biometricProtector.ClearProtectedVaultPassphrase();
+            }
+
+            await DispatchToUiThreadAsync(() =>
+            {
+                long endAppEpoch;
+                long endVaultEpoch;
+                lock (_lockStateGate)
+                {
+                    endAppEpoch = _appLockEpoch;
+                    endVaultEpoch = _vaultLockEpoch;
+                }
+
+                var appLockedDuringRotation = IsAppLocked || endAppEpoch != startAppEpoch;
+                var vaultLockedDuringRotation = appLockedDuringRotation || endVaultEpoch != startVaultEpoch;
+
+                if (outcome.IncompleteRemoteRotation)
+                {
+                    _hasIncompleteRemoteRotation = true;
+                    _incompleteRotationWarning = BuildIncompleteRotationWarning(outcome);
+                }
+                else if (outcome.SyncedRemote && outcome.PendingOutbox == 0)
+                {
+                    _hasIncompleteRemoteRotation = false;
+                    _incompleteRotationWarning = null;
+                }
+
+                if (appLockedDuringRotation)
+                {
+                    _privacyVault.LockVault();
+                    _workspaceStore?.LockVault();
+                    ClearDraftMirrors();
+                    _deferredRecoverySetupWhileLocked = outcome.ToSetupOutcome();
+                    _deferredRotationResultWhileLocked = outcome;
+                }
+                else if (vaultLockedDuringRotation)
+                {
+                    _privacyVault.LockVault();
+                    _workspaceStore?.LockVault();
+                    ClearDraftMirrors();
+                    _pendingRecoverySetup = outcome.ToSetupOutcome();
+                    _lastVaultRotationResult = outcome;
+                    _workspaceStore?.ApplyRemoteVaultRotationState(
+                        outcome.PendingOutbox,
+                        outcome.SyncedRemote,
+                        outcome.IncompleteRemoteRotation,
+                        outcome.PushError);
+                }
+                else
+                {
+                    SealedPendingDraft? preservedLiveDraft = null;
+                    if (_workspaceStore is not null
+                        && !_privacyVault.HasSealedPendingDraft
+                        && (_workspaceStore.HasUnsavedChanges || _workspaceStore.ActiveConflict is not null))
+                    {
+                        preservedLiveDraft = new SealedPendingDraft(
+                            _workspaceStore.SelectedItemDetail?.Item.Id,
+                            _workspaceStore.DraftTitle,
+                            _workspaceStore.DraftContent,
+                            _workspaceStore.HasUnsavedChanges,
+                            _workspaceStore.ActiveConflict);
+                    }
+
+                    _pendingRecoverySetup = outcome.ToSetupOutcome();
+                    _lastVaultRotationResult = outcome;
+                    RestoreSealedDraftAndRefreshWorkspace();
+                    if (preservedLiveDraft is not null)
+                    {
+                        ApplyRestoredDraft(preservedLiveDraft);
+                    }
+                    _workspaceStore?.ApplyRemoteVaultRotationState(
+                        outcome.PendingOutbox,
+                        outcome.SyncedRemote,
+                        outcome.IncompleteRemoteRotation,
+                        outcome.PushError);
+                }
+
+                RaiseVaultChanged();
+            }).ConfigureAwait(false);
+
+            return outcome;
+        }
+        finally
+        {
+            _rotationGate.Release();
+        }
+    }
+
+    public async Task<FfiSyncReport> SyncIncompleteVaultRotationAsync(CancellationToken cancellationToken = default)
+    {
+        RequireWorkspaceUnlocked("Workspace must be unlocked before syncing incomplete vault rotation.");
+        if (!_bridge.IsSyncConfigured && _workspaceStore?.HasAttachedSyncCoordinator != true)
+        {
+            throw new InvalidOperationException("Remote sync is not configured.");
+        }
+
+        long startAppEpoch;
+        lock (_lockStateGate)
+        {
+            startAppEpoch = _appLockEpoch;
+        }
+
+        try
+        {
+            var report = _workspaceStore is not null
+                ? await _workspaceStore.TriggerSyncStrictAsync(cancellationToken).ConfigureAwait(false)
+                : await Task.Run(_bridge.SyncNow, cancellationToken).ConfigureAwait(false);
+
+            await DispatchToUiThreadAsync(() =>
+            {
+                long currentAppEpoch;
+                lock (_lockStateGate)
+                {
+                    currentAppEpoch = _appLockEpoch;
+                }
+
+                if (report.OutboxPending == 0)
+                {
+                    _hasIncompleteRemoteRotation = false;
+                    _incompleteRotationWarning = null;
+                    if (_lastVaultRotationResult is { IncompleteRemoteRotation: true } current)
+                    {
+                        _lastVaultRotationResult = current with
+                        {
+                            SyncedRemote = true,
+                            PendingOutbox = 0,
+                            IncompleteRemoteRotation = false,
+                            PushError = null
+                        };
+                    }
+                    if (_deferredRotationResultWhileLocked is { IncompleteRemoteRotation: true } deferred)
+                    {
+                        _deferredRotationResultWhileLocked = deferred with
+                        {
+                            SyncedRemote = true,
+                            PendingOutbox = 0,
+                            IncompleteRemoteRotation = false,
+                            PushError = null
+                        };
+                    }
+                }
+                else
+                {
+                    _hasIncompleteRemoteRotation = true;
+                    _incompleteRotationWarning =
+                        $"Local and remote vault credentials rotated, but {report.OutboxPending} rekeyed change(s) remain queued in outbox. Retry Sync to push them.";
+                }
+
+                if (!IsAppLocked && currentAppEpoch == startAppEpoch)
+                {
+                    _workspaceStore?.ApplyRemoteVaultRotationState(
+                        report.OutboxPending,
+                        syncedRemote: report.OutboxPending == 0,
+                        incompleteRemoteRotation: report.OutboxPending > 0,
+                        pushError: null);
+                }
+
+                RaiseVaultChanged();
+            }).ConfigureAwait(false);
+
+            return report;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await DispatchToUiThreadAsync(() =>
+            {
+                _hasIncompleteRemoteRotation = true;
+                _incompleteRotationWarning =
+                    $"Local and remote vault credentials rotated, but rekey push failed: {ex.Message}. Rekeyed items remain queued; retry Sync to complete remote rotation.";
+                RaiseVaultChanged();
+            }).ConfigureAwait(false);
+            throw;
+        }
     }
 
     public Task SaveProtectedVaultPassphraseAsync(string passphrase, CancellationToken cancellationToken = default)
@@ -629,6 +895,17 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             {
                 _workspaceStore.LockVault();
             }
+        }
+
+        if (_deferredRecoverySetupWhileLocked is not null)
+        {
+            _pendingRecoverySetup = _deferredRecoverySetupWhileLocked;
+            _deferredRecoverySetupWhileLocked = null;
+        }
+        if (_deferredRotationResultWhileLocked is not null)
+        {
+            _lastVaultRotationResult = _deferredRotationResultWhileLocked;
+            _deferredRotationResultWhileLocked = null;
         }
 
         RestorePendingDraftsAfterUnlock();
@@ -894,10 +1171,24 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         OnPropertyChanged(nameof(SelectedItemDetail));
     }
 
+    private static string BuildIncompleteRotationWarning(PrivacyVaultRotationOutcome outcome)
+    {
+        var baseWarning = outcome.PendingOutbox > 0
+            ? $"Local and remote vault credentials rotated, but {outcome.PendingOutbox} rekeyed change(s) failed to push to the server."
+            : "Local and remote vault credentials rotated, but remote item rekey push did not finish cleanly.";
+        return string.IsNullOrWhiteSpace(outcome.PushError)
+            ? $"{baseWarning} Save your new recovery key and run Sync Now to push queued items."
+            : $"{baseWarning} ({outcome.PushError}). Save your new recovery key and run Sync Now to finish.";
+    }
+
     private void RaiseVaultChanged()
     {
         OnPropertyChanged(nameof(IsVaultUnlocked));
         OnPropertyChanged(nameof(HasSealedPendingDraft));
+        OnPropertyChanged(nameof(PendingRecoverySetup));
+        OnPropertyChanged(nameof(LastVaultRotationResult));
+        OnPropertyChanged(nameof(HasIncompleteRemoteRotation));
+        OnPropertyChanged(nameof(IncompleteRotationWarning));
     }
 
     private void RaiseDraftChanged()

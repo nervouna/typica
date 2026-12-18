@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Typica.Core.Security;
@@ -8,21 +9,38 @@ public sealed partial class SecurityCenterControl : UserControl
 {
     private readonly WorkspaceSecurityCoordinator _coordinator;
     private bool _isBinding;
+    private bool _isVaultBusy;
+    private bool _detached;
 
     public SecurityCenterControl(WorkspaceSecurityCoordinator coordinator)
     {
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
         InitializeComponent();
+        _coordinator.PropertyChanged += OnCoordinatorPropertyChanged;
+        Unloaded += OnControlUnloaded;
         RefreshSummary();
     }
 
     public event EventHandler? LockWorkspaceRequested;
+
+    public void Detach()
+    {
+        if (_detached)
+        {
+            return;
+        }
+        _detached = true;
+        _coordinator.PropertyChanged -= OnCoordinatorPropertyChanged;
+        Unloaded -= OnControlUnloaded;
+    }
 
     public void ClearSensitiveState()
     {
         ClearSensitiveInputs();
         CreatedTokenSecretBox.Text = string.Empty;
         TokensListView.Items.Clear();
+        IncompleteRotationInfoBar.IsOpen = false;
+        IncompleteRotationInfoBar.Message = string.Empty;
         SecurityFeedbackText.Text = string.Empty;
     }
 
@@ -34,11 +52,38 @@ public sealed partial class SecurityCenterControl : UserControl
         ConfirmPinBox.Password = string.Empty;
         VaultPassphraseBox.Password = string.Empty;
         RecoveryKeyBox.Text = string.Empty;
+        RecoveryKeyBase32Box.Text = string.Empty;
+        RecoveryKeyBase32Box.Visibility = Visibility.Collapsed;
+        AcknowledgeRecoveryKeyButton.Visibility = Visibility.Collapsed;
         RotatedVaultPassphraseBox.Password = string.Empty;
+    }
+
+    private void OnControlUnloaded(object sender, RoutedEventArgs e)
+    {
+        Detach();
+    }
+
+    private void OnCoordinatorPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_detached)
+        {
+            return;
+        }
+        if (DispatcherQueue is { } dispatcher && !dispatcher.HasThreadAccess)
+        {
+            dispatcher.TryEnqueue(RefreshSummary);
+            return;
+        }
+        RefreshSummary();
     }
 
     private void RefreshSummary()
     {
+        if (_detached)
+        {
+            return;
+        }
+
         _isBinding = true;
         try
         {
@@ -53,6 +98,9 @@ public sealed partial class SecurityCenterControl : UserControl
                     ? $"Local PIN configured. Failed attempts: {_coordinator.PinFailedAttempts}, lockout: {_coordinator.PinLockoutRemainingSeconds}s."
                     : "Local PIN is not configured.";
                 VaultStatusText.Text = "Privacy Vault locked.";
+                IncompleteRotationInfoBar.IsOpen = false;
+                IncompleteRotationInfoBar.Message = string.Empty;
+                UpdateVaultActionButtonsEnabled();
                 return;
             }
 
@@ -69,6 +117,29 @@ public sealed partial class SecurityCenterControl : UserControl
                 ? $"Privacy Vault unlocked (Key {_coordinator.PrivacyVault.ActiveKeyId})."
                 : "Privacy Vault locked or unconfigured.";
 
+            if (_coordinator.HasIncompleteRemoteRotation)
+            {
+                IncompleteRotationInfoBar.Message = _coordinator.IncompleteRotationWarning
+                    ?? "Local and remote vault credentials rotated, but remote rekey push did not finish. Save your new recovery key and run Sync Now.";
+                IncompleteRotationInfoBar.IsOpen = true;
+            }
+            else
+            {
+                IncompleteRotationInfoBar.IsOpen = false;
+                IncompleteRotationInfoBar.Message = string.Empty;
+            }
+
+            if (_coordinator.PendingRecoverySetup is { } pending)
+            {
+                if (string.IsNullOrWhiteSpace(RecoveryKeyBox.Text))
+                {
+                    RecoveryKeyBox.Text = pending.RecoveryKeyMnemonic;
+                }
+                RecoveryKeyBase32Box.Text = pending.RecoveryKeyBase32;
+                RecoveryKeyBase32Box.Visibility = Visibility.Visible;
+                AcknowledgeRecoveryKeyButton.Visibility = Visibility.Visible;
+            }
+
             TokensListView.Items.Clear();
             foreach (var tok in _coordinator.Tokens)
             {
@@ -77,11 +148,21 @@ public sealed partial class SecurityCenterControl : UserControl
             }
 
             CreatedTokenSecretBox.Text = _coordinator.LastCreatedRawToken ?? string.Empty;
+            UpdateVaultActionButtonsEnabled();
         }
         finally
         {
             _isBinding = false;
         }
+    }
+
+    private void UpdateVaultActionButtonsEnabled()
+    {
+        var enabled = !_isVaultBusy;
+        UnlockWithRecoveryKeyButton.IsEnabled = enabled;
+        RotateVaultPassphraseButton.IsEnabled = enabled;
+        RetryRotationSyncButton.IsEnabled = enabled;
+        AcknowledgeRecoveryKeyButton.IsEnabled = enabled;
     }
 
     private bool EnsureUnlockedForAction()
@@ -361,9 +442,11 @@ public sealed partial class SecurityCenterControl : UserControl
         {
             var outcome = _coordinator.SetupVault(VaultPassphraseBox.Password);
             VaultPassphraseBox.Password = string.Empty;
-            RecoveryKeyBox.Text = outcome.RecoveryKeyMnemonic;
             RefreshSummary();
-            SecurityFeedbackText.Text = "Privacy Vault configured. Store the 24-word recovery key safely.";
+            RecoveryKeyBox.Text = outcome.RecoveryKeyMnemonic;
+            RecoveryKeyBase32Box.Text = outcome.RecoveryKeyBase32;
+            RecoveryKeyBase32Box.Visibility = Visibility.Visible;
+            SecurityFeedbackText.Text = "Privacy Vault configured. Store both the 24-word mnemonic and Base32 recovery key safely.";
         }
         catch (Exception ex)
         {
@@ -419,31 +502,143 @@ public sealed partial class SecurityCenterControl : UserControl
         {
             return;
         }
-        var ok = _coordinator.UnlockVaultWithRecoveryKey(RecoveryKeyBox.Text);
-        RecoveryKeyBox.Text = string.Empty;
-        RefreshSummary();
-        SecurityFeedbackText.Text = ok ? "Privacy Vault unlocked via recovery key." : "Invalid recovery key.";
-    }
-
-    private void OnRotateVaultPassphraseClick(object sender, RoutedEventArgs e)
-    {
-        if (!EnsureUnlockedForAction())
-        {
-            return;
-        }
         try
         {
-            var rotated = _coordinator.RecoverAndRotateVaultPassphrase(
-                RecoveryKeyBox.Text,
-                RotatedVaultPassphraseBox.Password);
-            RotatedVaultPassphraseBox.Password = string.Empty;
-            RecoveryKeyBox.Text = rotated.RecoveryKeyMnemonic;
+            var ok = _coordinator.UnlockVaultWithRecoveryKey(RecoveryKeyBox.Text.Trim());
+            if (ok)
+            {
+                RecoveryKeyBox.Text = string.Empty;
+                RecoveryKeyBase32Box.Text = string.Empty;
+                RecoveryKeyBase32Box.Visibility = Visibility.Collapsed;
+                AcknowledgeRecoveryKeyButton.Visibility = Visibility.Collapsed;
+            }
             RefreshSummary();
-            SecurityFeedbackText.Text = $"Vault recovered and rekeyed cleanly to {rotated.KeyId}.";
+            SecurityFeedbackText.Text = ok
+                ? "Privacy Vault unlocked via recovery key."
+                : "Invalid recovery key (expected 24-word BIP-39 mnemonic or Base32 key).";
         }
         catch (Exception ex)
         {
             SecurityFeedbackText.Text = ex.Message;
+        }
+    }
+
+    private void OnAcknowledgeRecoveryKeyClick(object sender, RoutedEventArgs e)
+    {
+        _coordinator.AcknowledgeRecoveryKeySaved();
+        RecoveryKeyBox.Text = string.Empty;
+        RecoveryKeyBase32Box.Text = string.Empty;
+        RecoveryKeyBase32Box.Visibility = Visibility.Collapsed;
+        AcknowledgeRecoveryKeyButton.Visibility = Visibility.Collapsed;
+        RefreshSummary();
+        SecurityFeedbackText.Text = _coordinator.HasIncompleteRemoteRotation
+            ? "Recovery key acknowledged. Run Sync Now to push queued rekeyed items."
+            : "Recovery key cleared from view.";
+    }
+
+    private async void OnRetryVaultRotationSyncClick(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureUnlockedForAction() || _isVaultBusy)
+        {
+            return;
+        }
+
+        _isVaultBusy = true;
+        UpdateVaultActionButtonsEnabled();
+        try
+        {
+            var report = await _coordinator.SyncIncompleteVaultRotationAsync();
+            if (_detached)
+            {
+                return;
+            }
+            RefreshSummary();
+            SecurityFeedbackText.Text = report.OutboxPending == 0
+                ? $"Remote vault rotation sync complete ({report.PushedAcked} mutation(s) pushed)."
+                : $"Sync finished with {report.OutboxPending} change(s) still queued.";
+        }
+        catch (Exception ex)
+        {
+            if (!_detached && !_coordinator.IsAppLocked)
+            {
+                RefreshSummary();
+                SecurityFeedbackText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            _isVaultBusy = false;
+            if (!_detached)
+            {
+                UpdateVaultActionButtonsEnabled();
+            }
+        }
+    }
+
+    private async void OnRotateVaultPassphraseClick(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureUnlockedForAction() || _isVaultBusy)
+        {
+            return;
+        }
+
+        var recoveryKey = RecoveryKeyBox.Text;
+        var newPassphrase = RotatedVaultPassphraseBox.Password;
+        _isVaultBusy = true;
+        UpdateVaultActionButtonsEnabled();
+        SecurityFeedbackText.Text = "Recovering and rekeying Privacy Vault...";
+
+        try
+        {
+            var rotated = await _coordinator.RecoverVaultWithRemoteSyncAsync(recoveryKey, newPassphrase);
+            if (_detached)
+            {
+                return;
+            }
+
+            RotatedVaultPassphraseBox.Password = string.Empty;
+            RefreshSummary();
+
+            if (_coordinator.IsAppLocked)
+            {
+                return;
+            }
+
+            RecoveryKeyBox.Text = rotated.RecoveryKeyMnemonic;
+            RecoveryKeyBase32Box.Text = rotated.RecoveryKeyBase32;
+            RecoveryKeyBase32Box.Visibility = Visibility.Visible;
+            AcknowledgeRecoveryKeyButton.Visibility = Visibility.Visible;
+
+            if (rotated.IncompleteRemoteRotation)
+            {
+                SecurityFeedbackText.Text = _coordinator.IncompleteRotationWarning
+                    ?? "Vault credentials rotated locally and remotely, but rekey push is incomplete. Save your new recovery key and click Sync Now.";
+            }
+            else if (rotated.SyncedRemote)
+            {
+                SecurityFeedbackText.Text =
+                    $"Vault recovered, rekeyed ({rotated.KeyId}, {rotated.RekeyedItems} item(s), {rotated.RekeyedRevisionsCount} revision(s)), and synced remotely. Save both recovery keys safely.";
+            }
+            else
+            {
+                SecurityFeedbackText.Text =
+                    $"Vault recovered and rekeyed locally ({rotated.KeyId}). Save both recovery keys safely.";
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_detached && !_coordinator.IsAppLocked)
+            {
+                SecurityFeedbackText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            _isVaultBusy = false;
+            if (!_detached)
+            {
+                UpdateVaultActionButtonsEnabled();
+            }
         }
     }
 

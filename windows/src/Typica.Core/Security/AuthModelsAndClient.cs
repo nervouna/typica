@@ -183,6 +183,27 @@ public sealed record VaultParamsResponse(
     [property: JsonPropertyName("vault_kdf_salt")] string? VaultKdfSalt,
     [property: JsonPropertyName("vault_key_check")] string? VaultKeyCheck);
 
+public sealed record RekeyedRemoteRevision(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("item_id")] string ItemId,
+    [property: JsonPropertyName("revision")] long Revision,
+    [property: JsonPropertyName("encryption_meta_json")] string EncryptionMetaJson,
+    [property: JsonPropertyName("content_inline"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ContentInline = null);
+
+public sealed record VaultSetupResponse(
+    [property: JsonPropertyName("configured")] bool Configured,
+    [property: JsonPropertyName("vault_kdf_salt")] string VaultKdfSalt,
+    [property: JsonPropertyName("vault_key_check")] string VaultKeyCheck,
+    [property: JsonPropertyName("updated_at")] long? UpdatedAt = null,
+    [property: JsonPropertyName("rekeyed_revisions")] long? RekeyedRevisions = null);
+
+public sealed record PutVaultSetupRequest(
+    [property: JsonPropertyName("vault_kdf_salt")] string VaultKdfSalt,
+    [property: JsonPropertyName("vault_key_check")] string VaultKeyCheck,
+    [property: JsonPropertyName("overwrite")] bool Overwrite,
+    [property: JsonPropertyName("rekeyed_revisions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<RekeyedRemoteRevision>? RekeyedRevisions = null);
+
 internal sealed record TokenListResponseEnvelope(
     [property: JsonPropertyName("tokens")] IReadOnlyList<AuthTokenRecord>? Tokens);
 
@@ -519,12 +540,29 @@ public sealed class TypicaAuthApiClient
             cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task PutVaultSetupAsync(
+    public Task<VaultSetupResponse> PutVaultSetupAsync(
+        string endpointUrl,
+        string bearerToken,
+        string vaultKdfSalt,
+        string vaultKeyCheck,
+        bool overwrite,
+        CancellationToken cancellationToken) =>
+        PutVaultSetupAsync(
+            endpointUrl,
+            bearerToken,
+            vaultKdfSalt,
+            vaultKeyCheck,
+            overwrite,
+            rekeyedRevisions: null,
+            cancellationToken);
+
+    public async Task<VaultSetupResponse> PutVaultSetupAsync(
         string endpointUrl,
         string bearerToken,
         string vaultKdfSalt,
         string vaultKeyCheck,
         bool overwrite = false,
+        IReadOnlyList<RekeyedRemoteRevision>? rekeyedRevisions = null,
         CancellationToken cancellationToken = default)
     {
         var baseUrl = EndpointValidator.NormalizeOrThrow(endpointUrl);
@@ -534,16 +572,39 @@ public sealed class TypicaAuthApiClient
             throw new AuthFlowException(AuthErrorKind.InvalidInput, "Vault KDF salt and key check are required.");
         }
 
-        await SendEmptyAsync(
+        IReadOnlyList<RekeyedRemoteRevision>? validatedRevisions = null;
+        if (rekeyedRevisions is { Count: > 0 })
+        {
+            if (!overwrite)
+            {
+                throw new ArgumentException("rekeyed_revisions requires overwrite = true.", nameof(overwrite));
+            }
+            var sanitized = new List<RekeyedRemoteRevision>(rekeyedRevisions.Count);
+            foreach (var rev in rekeyedRevisions)
+            {
+                ArgumentNullException.ThrowIfNull(rev);
+                ArgumentException.ThrowIfNullOrWhiteSpace(rev.Id, nameof(rekeyedRevisions));
+                ArgumentException.ThrowIfNullOrWhiteSpace(rev.ItemId, nameof(rekeyedRevisions));
+                if (rev.Revision < 1)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(rekeyedRevisions), "Revision number must be >= 1.");
+                }
+                ArgumentException.ThrowIfNullOrWhiteSpace(rev.EncryptionMetaJson, nameof(rekeyedRevisions));
+                sanitized.Add(rev);
+            }
+            validatedRevisions = sanitized;
+        }
+
+        return await SendJsonAsync<VaultSetupResponse>(
             HttpMethod.Put,
             $"{baseUrl}/v1/auth/vault/setup",
             bearerToken,
-            body: new
-            {
-                vault_kdf_salt = vaultKdfSalt,
-                vault_key_check = vaultKeyCheck,
-                overwrite
-            },
+            body: new PutVaultSetupRequest(
+                VaultKdfSalt: vaultKdfSalt,
+                VaultKeyCheck: vaultKeyCheck,
+                Overwrite: overwrite,
+                RekeyedRevisions: validatedRevisions),
+            extraHeaders: null,
             cancellationToken).ConfigureAwait(false);
     }
 

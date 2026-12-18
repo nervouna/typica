@@ -1258,6 +1258,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     public void ClearSyncConfiguration()
     {
         _syncEndpointGeneration++;
+        _bridge.ClearSyncConfigurationState();
         _syncCoordinator?.ClearConfiguration();
         ResetAiStatusState();
         ResetRemoteAiAndConfigInFlight(resetPolicyToDefault: false);
@@ -1269,6 +1270,69 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SyncStatusMessage = OutboxPendingCount > 0
             ? $"{OutboxPendingCount} local change(s)"
             : "Local ready";
+    }
+
+    internal bool HasAttachedSyncCoordinator =>
+        _syncCoordinator is not null && _syncCoordinator.CurrentConfiguration is not null;
+
+    internal async Task<FfiSyncReport> TriggerSyncStrictAsync(CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_syncCoordinator is not null && _syncCoordinator.CurrentConfiguration is not null)
+        {
+            var report = await _syncCoordinator.TriggerSyncAsync(cancellationToken).ConfigureAwait(false);
+            await _bridge.DrainPendingBlobThumbnailUploadsAsync(cancellationToken).ConfigureAwait(false);
+            return report;
+        }
+
+        var fallbackReport = await Task.Run(_bridge.SyncNow, cancellationToken).ConfigureAwait(false);
+        DispatchToUi(() => ApplySyncCompleted(fallbackReport));
+        return fallbackReport;
+    }
+
+    internal void ApplyRemoteVaultRotationState(
+        ulong pendingOutbox,
+        bool syncedRemote,
+        bool incompleteRemoteRotation,
+        string? pushError)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        VaultConfigured = true;
+        OutboxPendingCount = pendingOutbox;
+
+        if (incompleteRemoteRotation)
+        {
+            SyncStatus = SyncStatusState.Error;
+            SyncStatusMessage = string.IsNullOrWhiteSpace(pushError)
+                ? $"Rotation pending push ({pendingOutbox} queued)"
+                : $"Rotation push incomplete: {pushError}";
+            LastError = pushError;
+        }
+        else if (syncedRemote)
+        {
+            SyncStatus = SyncStatusState.Synced;
+            SyncStatusMessage = pendingOutbox > 0
+                ? $"Synced ({pendingOutbox} pending)"
+                : "Vault synced";
+            LastError = null;
+        }
+        else
+        {
+            SyncStatus = pendingOutbox > 0 ? SyncStatusState.Offline : SyncStatus;
+            if (pendingOutbox == 0)
+            {
+                LastError = null;
+            }
+        }
+
+        if (!IsVaultLockedScreenActive && VaultUnlocked)
+        {
+            RefreshFromStorage();
+        }
     }
 
     public async Task<FfiWatchReport?> WatchSyncOnceAsync(

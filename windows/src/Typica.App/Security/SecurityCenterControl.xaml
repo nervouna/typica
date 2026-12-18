@@ -160,6 +160,19 @@
                 <ScrollViewer Padding="0,8,12,0">
                     <StackPanel Spacing="10">
                         <TextBlock x:Name="VaultStatusText" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <InfoBar
+                            x:Name="IncompleteRotationInfoBar"
+                            IsOpen="False"
+                            IsClosable="False"
+                            Severity="Warning"
+                            Title="Incomplete remote vault rotation">
+                            <InfoBar.ActionButton>
+                                <Button
+                                    x:Name="RetryRotationSyncButton"
+                                    Content="Sync Now"
+                                    Click="OnRetryVaultRotationSyncClick" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
                         <PasswordBox
                             x:Name="VaultPassphraseBox"
                             Header="Vault Passphrase"
@@ -178,8 +191,24 @@
                             AcceptsReturn="False"
                             PlaceholderText="Generated recovery key or paste to recover/unlock" />
 
+                        <TextBox
+                            x:Name="RecoveryKeyBase32Box"
+                            Header="Recovery Key (Base32)"
+                            IsReadOnly="True"
+                            TextWrapping="Wrap"
+                            AcceptsReturn="False"
+                            Visibility="Collapsed" />
+
                         <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button Content="Unlock with Recovery Key" Click="OnUnlockVaultRecoveryClick" />
+                            <Button
+                                x:Name="UnlockWithRecoveryKeyButton"
+                                Content="Unlock with Recovery Key"
+                                Click="OnUnlockVaultRecoveryClick" />
+                            <Button
+                                x:Name="AcknowledgeRecoveryKeyButton"
+                                Content="I Saved My Recovery Key"
+                                Visibility="Collapsed"
+                                Click="OnAcknowledgeRecoveryKeyClick" />
                         </StackPanel>
 
                         <Grid ColumnSpacing="8">
@@ -193,6 +222,7 @@
                                 Header="New Passphrase for Recovery &amp; Rekey"
                                 PlaceholderText="New vault passphrase" />
                             <Button
+                                x:Name="RotateVaultPassphraseButton"
                                 Grid.Column="1"
                                 VerticalAlignment="Bottom"
                                 Content="Recover &amp; Rekey Vault"

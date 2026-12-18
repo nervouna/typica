@@ -28,7 +28,22 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     private string? _activeEndpointKey;
     private ulong _configEndpointGeneration;
     private ulong _nextConfigReadSeq;
+    private long _vaultLockEpoch;
+    private bool _isSyncConfigured;
     private bool _disposed;
+
+    internal bool IsSyncConfigured => Volatile.Read(ref _isSyncConfigured);
+
+    internal long VaultLockEpoch
+    {
+        get
+        {
+            lock (_configCacheGate)
+            {
+                return _vaultLockEpoch;
+            }
+        }
+    }
 
     private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier, string blobsDirectory)
     {
@@ -723,7 +738,13 @@ public sealed class TypicaWorkspaceBridge : IDisposable
                 }
             }
             _workspace.ConfigureSync(new FfiSyncConfig(normalizedBaseUrl, config.BearerToken, config.DeviceId));
+            Volatile.Write(ref _isSyncConfigured, true);
         }
+    }
+
+    internal void ClearSyncConfigurationState()
+    {
+        Volatile.Write(ref _isSyncConfigured, false);
     }
 
     public FfiSyncReport SyncNow()
@@ -1032,12 +1053,38 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return _workspace.RecoverVaultWithRecoveryKey(recoveryKey, newPassphrase);
     }
 
+    public FfiVaultRotationResult RecoverVaultWithRemoteSync(
+        string recoveryKey,
+        string newPassphrase,
+        string actor = DefaultActor)
+    {
+        ThrowIfDisposed();
+        return _workspace.RecoverVaultWithRemoteSync(recoveryKey, newPassphrase, actor);
+    }
+
+    public Task<FfiVaultRotationResult> RecoverVaultWithRemoteSyncAsync(
+        string recoveryKey,
+        string newPassphrase,
+        string actor = DefaultActor,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.Run(() =>
+        {
+            ThrowIfDisposed();
+            cancellationToken.ThrowIfCancellationRequested();
+            return _workspace.RecoverVaultWithRemoteSync(recoveryKey, newPassphrase, actor);
+        }, cancellationToken);
+    }
+
     public void LockVault()
     {
         ThrowIfDisposed();
         lock (_configCacheGate)
         {
             _configEndpointGeneration++;
+            _vaultLockEpoch++;
         }
         _workspace.LockVault();
     }
