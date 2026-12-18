@@ -564,6 +564,24 @@ public struct TypicaAuthView: View {
                 }
             }
 
+            if authStore.hasIncompleteRemoteRotationOutbox {
+                GroupBox("Pending Rekeyed Vault Sync") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Remote vault credentials rotated, but \(workspaceStore.syncStatus.outboxPending) rekeyed \(workspaceStore.syncStatus.outboxPending == 1 ? "item remains" : "items remain") in the outbox. Run Sync Now to finish uploading.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Button("Sync Now") {
+                            Task {
+                                await authStore.syncIncompleteVaultRotationOutbox()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(workspaceStore.syncStatus.isSyncing || authStore.isBusy)
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
             if let recovery = authStore.pendingRecoverySetup {
                 GroupBox("24-Word Privacy Vault Recovery Key") {
                     VStack(alignment: .leading, spacing: 10) {

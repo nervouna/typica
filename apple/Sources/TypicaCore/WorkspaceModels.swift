@@ -1045,11 +1045,95 @@ public struct WorkspaceVaultSetup: Hashable, Sendable {
     public let recoveryKeyMnemonic: String
     public let recoveryKeyBase32: String
 
+    public init(
+        vaultKdfSalt: String,
+        vaultKeyCheck: String,
+        recoveryKeyMnemonic: String,
+        recoveryKeyBase32: String
+    ) {
+        self.vaultKdfSalt = vaultKdfSalt
+        self.vaultKeyCheck = vaultKeyCheck
+        self.recoveryKeyMnemonic = recoveryKeyMnemonic
+        self.recoveryKeyBase32 = recoveryKeyBase32
+    }
+
     init(ffi: FfiVaultSetupResult) {
         self.vaultKdfSalt = ffi.vaultKdfSalt
         self.vaultKeyCheck = ffi.vaultKeyCheck
         self.recoveryKeyMnemonic = ffi.recoveryKeyMnemonic
         self.recoveryKeyBase32 = ffi.recoveryKeyBase32
+    }
+}
+
+public struct WorkspaceVaultRotationResult: Hashable, Sendable {
+    public let vaultKdfSalt: String
+    public let vaultKeyCheck: String
+    public let recoveryKeyMnemonic: String
+    public let recoveryKeyBase32: String
+    public let rekeyedItems: UInt64
+    public let rekeyedRevisionsCount: UInt64
+    public let syncedRemote: Bool
+    public let pushedAcked: UInt64
+    public let pendingOutbox: UInt64
+    public let incompleteRemoteRotation: Bool
+    public let pushError: String?
+
+    public init(
+        vaultKdfSalt: String,
+        vaultKeyCheck: String,
+        recoveryKeyMnemonic: String,
+        recoveryKeyBase32: String,
+        rekeyedItems: UInt64 = 0,
+        rekeyedRevisionsCount: UInt64 = 0,
+        syncedRemote: Bool = false,
+        pushedAcked: UInt64 = 0,
+        pendingOutbox: UInt64 = 0,
+        incompleteRemoteRotation: Bool = false,
+        pushError: String? = nil
+    ) {
+        self.vaultKdfSalt = vaultKdfSalt
+        self.vaultKeyCheck = vaultKeyCheck
+        self.recoveryKeyMnemonic = recoveryKeyMnemonic
+        self.recoveryKeyBase32 = recoveryKeyBase32
+        self.rekeyedItems = rekeyedItems
+        self.rekeyedRevisionsCount = rekeyedRevisionsCount
+        self.syncedRemote = syncedRemote
+        self.pushedAcked = pushedAcked
+        self.pendingOutbox = pendingOutbox
+        self.incompleteRemoteRotation = incompleteRemoteRotation
+        self.pushError = pushError
+    }
+
+    public init(setup: WorkspaceVaultSetup) {
+        self.init(
+            vaultKdfSalt: setup.vaultKdfSalt,
+            vaultKeyCheck: setup.vaultKeyCheck,
+            recoveryKeyMnemonic: setup.recoveryKeyMnemonic,
+            recoveryKeyBase32: setup.recoveryKeyBase32
+        )
+    }
+
+    init(ffi: FfiVaultRotationResult) {
+        self.vaultKdfSalt = ffi.vaultKdfSalt
+        self.vaultKeyCheck = ffi.vaultKeyCheck
+        self.recoveryKeyMnemonic = ffi.recoveryKeyMnemonic
+        self.recoveryKeyBase32 = ffi.recoveryKeyBase32
+        self.rekeyedItems = ffi.rekeyedItems
+        self.rekeyedRevisionsCount = ffi.rekeyedRevisionsCount
+        self.syncedRemote = ffi.syncedRemote
+        self.pushedAcked = ffi.pushedAcked
+        self.pendingOutbox = ffi.pendingOutbox
+        self.incompleteRemoteRotation = ffi.incompleteRemoteRotation
+        self.pushError = ffi.pushError
+    }
+
+    public var vaultSetup: WorkspaceVaultSetup {
+        WorkspaceVaultSetup(
+            vaultKdfSalt: vaultKdfSalt,
+            vaultKeyCheck: vaultKeyCheck,
+            recoveryKeyMnemonic: recoveryKeyMnemonic,
+            recoveryKeyBase32: recoveryKeyBase32
+        )
     }
 }
 

@@ -13,7 +13,6 @@ public final class TypicaAuthStore {
         static let vaultServerSyncPending = "typica.auth.vault_server_sync_pending"
         static let pendingVaultSalt = "typica.auth.pending_vault_salt"
         static let pendingVaultKeyCheck = "typica.auth.pending_vault_key_check"
-        static let pendingVaultOverwrite = "typica.auth.pending_vault_overwrite"
     }
 
     public let workspaceStore: TypicaWorkspaceStore
@@ -32,10 +31,15 @@ public final class TypicaAuthStore {
     public private(set) var biometricAppUnlockEnabled: Bool = true
     public private(set) var biometricVaultUnlockEnabled: Bool = false
     public private(set) var pendingRecoverySetup: WorkspaceVaultSetup?
+    public private(set) var lastVaultRotationResult: WorkspaceVaultRotationResult?
     public private(set) var vaultServerSyncPending: Bool = false
     public private(set) var isBusy: Bool = false
     public var statusMessage: String?
     public var errorMessage: String?
+
+    public var hasIncompleteRemoteRotationOutbox: Bool {
+        (lastVaultRotationResult?.incompleteRemoteRotation == true) && workspaceStore.syncStatus.outboxPending > 0
+    }
 
     public var normalizedEndpointURL: String {
         (try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL).absoluteString) ?? endpointURL
@@ -200,6 +204,7 @@ public final class TypicaAuthStore {
         isSignedIn = false
         tokens = []
         lastCreatedRawToken = nil
+        lastVaultRotationResult = nil
         defaults.removeObject(forKey: DefaultsKeys.username)
         statusMessage = "Signed out."
         errorMessage = nil
@@ -377,7 +382,6 @@ public final class TypicaAuthStore {
               let resolvedCheck, !resolvedCheck.isEmpty else {
             throw AuthFlowError.invalidInput("No pending Privacy Vault parameters to sync.")
         }
-        let overwrite = defaults.bool(forKey: DefaultsKeys.pendingVaultOverwrite)
         isBusy = true
         defer { isBusy = false }
         do {
@@ -386,7 +390,7 @@ public final class TypicaAuthStore {
                 token: token,
                 vaultKdfSalt: resolvedSalt,
                 vaultKeyCheck: resolvedCheck,
-                overwrite: overwrite
+                overwrite: false
             )
             setVaultServerSyncPending(false)
             statusMessage = "Synced Privacy Vault parameters to server."
@@ -465,7 +469,7 @@ public final class TypicaAuthStore {
         recoveryInput: String,
         newPassphrase: String,
         syncToServer: Bool = true
-    ) async throws -> WorkspaceVaultSetup {
+    ) async throws -> WorkspaceVaultRotationResult {
         let trimmedRecovery = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRecovery.isEmpty else {
             let error = AuthFlowError.invalidInput("Recovery key must not be empty.")
@@ -480,35 +484,67 @@ public final class TypicaAuthStore {
         isBusy = true
         defer { isBusy = false }
 
-        let syncCredentials: (endpoint: URL, token: String)?
+        let actor: String
+        if let username = signedInUsername?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !username.isEmpty {
+            actor = username
+        } else {
+            actor = "owner"
+        }
+
+        let useRemoteSync: Bool
         if syncToServer {
             if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
                let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
                !token.isEmpty {
-                syncCredentials = (endpoint, token)
+                do {
+                    try workspaceStore.configureSync(
+                        WorkspaceSyncConfig(
+                            baseUrl: endpoint.absoluteString,
+                            bearerToken: token,
+                            deviceId: "apple-client"
+                        )
+                    )
+                } catch {
+                    errorMessage = error.localizedDescription
+                    throw error
+                }
+                useRemoteSync = true
             } else if isSignedIn {
                 let authError = AuthFlowError.notSignedIn
                 errorMessage = authError.localizedDescription
                 throw authError
             } else {
-                syncCredentials = nil
+                useRemoteSync = workspaceStore.syncStatus.isConfigured
             }
         } else {
-            syncCredentials = nil
+            useRemoteSync = false
         }
 
-        let setup: WorkspaceVaultSetup
+        let result: WorkspaceVaultRotationResult
         do {
-            setup = try workspaceStore.recoverVaultWithRecoveryKey(
-                recoveryInput: trimmedRecovery,
-                newPassphrase: newPassphrase
-            )
+            if useRemoteSync {
+                result = try await workspaceStore.recoverVaultWithRemoteSync(
+                    recoveryInput: trimmedRecovery,
+                    newPassphrase: newPassphrase,
+                    actor: actor
+                )
+            } else {
+                let setup = try workspaceStore.recoverVaultWithRecoveryKey(
+                    recoveryInput: trimmedRecovery,
+                    newPassphrase: newPassphrase
+                )
+                result = WorkspaceVaultRotationResult(setup: setup)
+            }
         } catch {
             errorMessage = error.localizedDescription
             throw error
         }
 
-        pendingRecoverySetup = setup
+        pendingRecoverySetup = result.vaultSetup
+        lastVaultRotationResult = result
+        setVaultServerSyncPending(false)
+
         if biometricVaultUnlockEnabled {
             if biometrics.canEvaluateBiometrics() {
                 do {
@@ -529,33 +565,28 @@ public final class TypicaAuthStore {
             }
         }
 
-        if let syncCredentials {
-            setVaultServerSyncPending(
-                true,
-                salt: setup.vaultKdfSalt,
-                check: setup.vaultKeyCheck,
-                overwrite: true
-            )
-            do {
-                _ = try await apiClient.setupVaultParams(
-                    endpoint: syncCredentials.endpoint,
-                    token: syncCredentials.token,
-                    vaultKdfSalt: setup.vaultKdfSalt,
-                    vaultKeyCheck: setup.vaultKeyCheck,
-                    overwrite: true
-                )
-                setVaultServerSyncPending(false)
-            } catch {
-                errorMessage = error.localizedDescription
-                throw error
-            }
+        if result.incompleteRemoteRotation {
+            let pendingCount = result.pendingOutbox
+            let itemNoun = pendingCount == 1 ? "item remains" : "items remain"
+            statusMessage = "Privacy Vault passphrase rotated and remote credentials updated. Save your new 24-word recovery key."
+            errorMessage = "Remote vault credentials rotated, but \(pendingCount) rekeyed \(itemNoun) in the outbox. Run Sync Now to finish uploading."
         } else {
-            setVaultServerSyncPending(false)
+            statusMessage = "Privacy Vault passphrase rotated. Save your new 24-word recovery key."
+            errorMessage = nil
         }
+        return result
+    }
 
-        statusMessage = "Privacy Vault passphrase rotated. Save your new 24-word recovery key."
-        errorMessage = nil
-        return setup
+    public func syncIncompleteVaultRotationOutbox() async {
+        isBusy = true
+        defer { isBusy = false }
+        await workspaceStore.triggerSync()
+        if let syncError = workspaceStore.syncStatus.lastError, !syncError.isEmpty {
+            errorMessage = syncError
+        } else if workspaceStore.syncStatus.outboxPending == 0 {
+            errorMessage = nil
+            statusMessage = "Synced rekeyed Privacy Vault items to server."
+        }
     }
 
     public func enableBiometricVaultUnlock(passphrase: String) throws {
@@ -622,13 +653,11 @@ public final class TypicaAuthStore {
     private func setVaultServerSyncPending(
         _ pending: Bool,
         salt: String? = nil,
-        check: String? = nil,
-        overwrite: Bool = false
+        check: String? = nil
     ) {
         vaultServerSyncPending = pending
         defaults.set(pending, forKey: DefaultsKeys.vaultServerSyncPending)
         if pending {
-            defaults.set(overwrite, forKey: DefaultsKeys.pendingVaultOverwrite)
             if let salt, !salt.isEmpty {
                 defaults.set(salt, forKey: DefaultsKeys.pendingVaultSalt)
             }
@@ -638,7 +667,6 @@ public final class TypicaAuthStore {
         } else {
             defaults.removeObject(forKey: DefaultsKeys.pendingVaultSalt)
             defaults.removeObject(forKey: DefaultsKeys.pendingVaultKeyCheck)
-            defaults.removeObject(forKey: DefaultsKeys.pendingVaultOverwrite)
         }
     }
 

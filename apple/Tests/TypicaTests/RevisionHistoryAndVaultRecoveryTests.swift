@@ -389,6 +389,9 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
 
     @MainActor
     func testRecoverVaultWithRecoveryKeyRotatesPassphraseSyncsOverwriteTrueAndRespectsKeychainSetting() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "tok_rotate_1")
+        defer { server.stop() }
+
         let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
         let store = TypicaWorkspaceStore(bridge: bridge)
         try store.bootstrapColdStart()
@@ -399,31 +402,15 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let transport = MockRecoveryTransport { request in
-            let url = request.url!
-            if url.path == "/v1/auth/vault/params" && request.httpMethod == "GET" {
-                let payload = "{\"configured\":false,\"vault_kdf_salt\":null,\"vault_key_check\":null,\"updated_at\":1000}"
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
-            }
-            if url.path == "/v1/auth/vault/setup" && request.httpMethod == "PUT" {
-                let obj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
-                let salt = (obj?["vault_kdf_salt"] as? String) ?? ""
-                let check = (obj?["vault_key_check"] as? String) ?? ""
-                let payload = "{\"configured\":true,\"vault_kdf_salt\":\"\(salt)\",\"vault_key_check\":\"\(check)\",\"updated_at\":2000}"
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
-            }
-            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
-        }
-
         let authStore = TypicaAuthStore(
             workspaceStore: store,
             keychain: keychain,
             biometrics: MockRecoveryBiometrics(available: true, result: true),
             passkeyAuthorizer: MockRecoveryPasskeys(),
-            transport: transport,
+            transport: URLSessionAuthTransport(),
             settingsDefaults: defaults
         )
-        authStore.endpointURL = "https://notes.example.com"
+        authStore.endpointURL = server.baseURL
         authStore.loadPersistedSessionIfUnlocked()
 
         let initialSetup = try await authStore.setupPrivacyVault(passphrase: "initial-pass-123", syncToServer: true)
@@ -436,11 +423,17 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
             folderId: vaultFolder.id,
             encrypt: true
         )
+        await store.triggerSync()
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
+
         _ = try store.updateSelectedItem(
             title: "Secret V2",
             content: "Body V2",
             baseRevision: secret.item.revision
         )
+        await store.triggerSync()
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
+        XCTAssertEqual(server.itemRevisions(itemId: secret.item.id).count, 2)
 
         authStore.lockVault()
         XCTAssertFalse(store.vaultUnlocked)
@@ -472,22 +465,43 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
         }
         XCTAssertFalse(store.vaultUnlocked)
 
+        let reqStartIndex = server.recordedRequests().count
         let rotated = try await authStore.recoverVaultWithRecoveryKey(
             recoveryInput: initialSetup.recoveryKeyBase32,
             newPassphrase: "rotated-strong-pass-456"
         )
         XCTAssertNotEqual(rotated.recoveryKeyBase32, initialSetup.recoveryKeyBase32)
         XCTAssertEqual(rotated.recoveryKeyMnemonic.split(whereSeparator: { $0.isWhitespace }).count, 24)
-        XCTAssertEqual(authStore.pendingRecoverySetup, rotated)
+        XCTAssertEqual(rotated.rekeyedItems, 1)
+        XCTAssertEqual(rotated.rekeyedRevisionsCount, 2)
+        XCTAssertTrue(rotated.syncedRemote)
+        XCTAssertEqual(rotated.pushedAcked, 1)
+        XCTAssertEqual(rotated.pendingOutbox, 0)
+        XCTAssertFalse(rotated.incompleteRemoteRotation)
+        XCTAssertNil(rotated.pushError)
+        XCTAssertEqual(authStore.pendingRecoverySetup, rotated.vaultSetup)
         XCTAssertTrue(store.vaultUnlocked)
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
         XCTAssertFalse(authStore.vaultServerSyncPending)
+        XCTAssertFalse(authStore.hasIncompleteRemoteRotationOutbox)
+        XCTAssertNil(authStore.errorMessage)
         XCTAssertNil(try keychain.readString(account: TypicaKeychainAccounts.vaultPassphrase))
 
-        let setupPut = try XCTUnwrap(transport.requests().last(where: { $0.path == "/v1/auth/vault/setup" }))
-        let setupBody = try JSONSerialization.jsonObject(with: setupPut.body ?? Data()) as? [String: Any]
-        XCTAssertEqual(setupBody?["overwrite"] as? Bool, true)
-        XCTAssertEqual(setupBody?["vault_kdf_salt"] as? String, rotated.vaultKdfSalt)
-        XCTAssertEqual(setupBody?["vault_key_check"] as? String, rotated.vaultKeyCheck)
+        let rotationRequests = Array(server.recordedRequests().dropFirst(reqStartIndex))
+        XCTAssertTrue(rotationRequests.contains(where: { $0.method == "GET" && $0.path == "/v1/auth/vault/params" }))
+        XCTAssertTrue(rotationRequests.contains(where: { $0.method == "GET" && $0.path == "/v1/sync/delta" }))
+        XCTAssertTrue(rotationRequests.contains(where: { $0.method == "GET" && $0.path == "/v1/items/\(secret.item.id)/revisions" }))
+        XCTAssertTrue(rotationRequests.contains(where: { $0.method == "PUT" && $0.path == "/v1/auth/vault/setup" }))
+        XCTAssertTrue(rotationRequests.contains(where: { $0.method == "POST" && $0.path == "/v1/sync/push" }))
+
+        let setupBody = try XCTUnwrap(server.lastVaultSetupBody())
+        XCTAssertEqual(setupBody["overwrite"] as? Bool, true)
+        XCTAssertEqual(setupBody["vault_kdf_salt"] as? String, rotated.vaultKdfSalt)
+        XCTAssertEqual(setupBody["vault_key_check"] as? String, rotated.vaultKeyCheck)
+        let rekeyedRevs = try XCTUnwrap(setupBody["rekeyed_revisions"] as? [[String: Any]])
+        XCTAssertEqual(rekeyedRevs.count, 2)
+        XCTAssertTrue(rekeyedRevs.allSatisfy { ($0["item_id"] as? String) == secret.item.id })
+        XCTAssertEqual(server.currentVaultParams()?["vault_kdf_salt"] as? String, rotated.vaultKdfSalt)
 
         authStore.acknowledgeRecoveryKeySaved()
         XCTAssertNil(authStore.pendingRecoverySetup)
@@ -500,6 +514,8 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
         let restored = try store.restoreItemRevision(itemId: secret.item.id, revision: 1)
         XCTAssertEqual(restored.item.title, "Secret V1")
         XCTAssertEqual(restored.item.contentInline, "Body V1")
+        await store.triggerSync()
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
 
         try authStore.enableBiometricVaultUnlock(passphrase: "rotated-strong-pass-456")
         XCTAssertTrue(authStore.biometricVaultUnlockEnabled)
@@ -508,6 +524,7 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
             recoveryInput: rotated.recoveryKeyMnemonic,
             newPassphrase: "third-strong-pass-789"
         )
+        XCTAssertFalse(rotatedTwice.incompleteRemoteRotation)
         XCTAssertEqual(
             try keychain.readString(account: TypicaKeychainAccounts.vaultPassphrase),
             "third-strong-pass-789"
@@ -517,50 +534,189 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
         XCTAssertTrue(unlockedWithBio)
         authStore.acknowledgeRecoveryKeySaved()
 
-        transport.setHandler { request in
-            let url = request.url!
-            if url.path == "/v1/auth/vault/setup" && request.httpMethod == "PUT" {
-                return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data("{\"error\":\"unavailable\"}".utf8))
-            }
-            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
-        }
-
-        do {
-            _ = try await authStore.recoverVaultWithRecoveryKey(
-                recoveryInput: rotatedTwice.recoveryKeyBase32,
-                newPassphrase: "fourth-strong-pass-012"
-            )
-            XCTFail("Expected 503 error")
-        } catch let error as AuthFlowError {
-            XCTAssertEqual(error, .httpError(status: 503, message: "unavailable"))
-        }
-        XCTAssertTrue(authStore.vaultServerSyncPending)
-        XCTAssertNotNil(authStore.pendingRecoverySetup)
-
-        transport.setHandler { request in
-            let url = request.url!
-            if url.path == "/v1/auth/vault/setup" && request.httpMethod == "PUT" {
-                let obj = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
-                let salt = (obj?["vault_kdf_salt"] as? String) ?? ""
-                let check = (obj?["vault_key_check"] as? String) ?? ""
-                let payload = "{\"configured\":true,\"vault_kdf_salt\":\"\(salt)\",\"vault_key_check\":\"\(check)\",\"updated_at\":3000}"
-                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
-            }
-            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
-        }
-
-        try await authStore.retrySyncVaultParamsToServer()
-        XCTAssertFalse(authStore.vaultServerSyncPending)
-        let retryPut = try XCTUnwrap(transport.requests().last(where: { $0.path == "/v1/auth/vault/setup" }))
-        let retryBody = try JSONSerialization.jsonObject(with: retryPut.body ?? Data()) as? [String: Any]
-        XCTAssertEqual(retryBody?["overwrite"] as? Bool, true)
-
         let authView = TypicaAuthView(workspaceStore: store, authStore: authStore)
         _ = authView.body
         let layout = WorkspaceLayoutState(initialWidth: 1200)
         layout.isInspectorPresented = true
         let workspaceView = TypicaWorkspaceView(store: store, layout: layout, authStore: authStore)
         _ = workspaceView.body
+    }
+
+    @MainActor
+    func testRecoverVaultWithRemoteSyncIncompletePushPreservesRecoveryKeyAndFinishesOnSyncNow() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "tok_incomplete_1")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_incomplete_1", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-vault-incomplete-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockRecoveryBiometrics(available: true, result: true),
+            passkeyAuthorizer: MockRecoveryPasskeys(),
+            transport: URLSessionAuthTransport(),
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = server.baseURL
+        authStore.loadPersistedSessionIfUnlocked()
+
+        let initialSetup = try await authStore.setupPrivacyVault(passphrase: "incomplete-pass-1", syncToServer: true)
+        authStore.acknowledgeRecoveryKeySaved()
+        try authStore.enableBiometricVaultUnlock(passphrase: "incomplete-pass-1")
+
+        let secret = try store.createItem(
+            title: "Incomplete Secret",
+            content: "Secret body",
+            encrypt: true
+        )
+        await store.triggerSync()
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
+
+        let preWrapped = (server.itemRecord(id: secret.item.id)?["encryption_meta"] as? [String: Any])?["wrapped_dek"] as? String
+        XCTAssertNotNil(preWrapped)
+
+        server.enqueuePushResponse(status: 503, body: ["error": "Service Unavailable"])
+        authStore.lockVault()
+
+        let result = try await authStore.recoverVaultWithRecoveryKey(
+            recoveryInput: initialSetup.recoveryKeyBase32,
+            newPassphrase: "incomplete-pass-2"
+        )
+        XCTAssertTrue(result.incompleteRemoteRotation)
+        XCTAssertFalse(result.syncedRemote)
+        XCTAssertEqual(result.pendingOutbox, 1)
+        XCTAssertEqual(result.rekeyedItems, 1)
+        XCTAssertNotNil(result.pushError)
+        XCTAssertNotEqual(result.recoveryKeyBase32, initialSetup.recoveryKeyBase32)
+        XCTAssertNotEqual(result.recoveryKeyMnemonic, initialSetup.recoveryKeyMnemonic)
+        XCTAssertEqual(result.recoveryKeyMnemonic.split(whereSeparator: { $0.isWhitespace }).count, 24)
+
+        XCTAssertEqual(authStore.pendingRecoverySetup, result.vaultSetup)
+        XCTAssertTrue(authStore.hasIncompleteRemoteRotationOutbox)
+        XCTAssertFalse(authStore.vaultServerSyncPending)
+        XCTAssertNotNil(authStore.errorMessage)
+        XCTAssertNotNil(authStore.statusMessage)
+        XCTAssertEqual(
+            try keychain.readString(account: TypicaKeychainAccounts.vaultPassphrase),
+            "incomplete-pass-2"
+        )
+        XCTAssertTrue(store.isVaultUnlocked)
+        XCTAssertEqual(store.syncStatus.outboxPending, 1)
+        XCTAssertEqual(server.currentVaultParams()?["vault_kdf_salt"] as? String, result.vaultKdfSalt)
+
+        let authView = TypicaAuthView(workspaceStore: store, authStore: authStore)
+        _ = authView.body
+
+        authStore.acknowledgeRecoveryKeySaved()
+        XCTAssertNil(authStore.pendingRecoverySetup)
+        XCTAssertTrue(authStore.hasIncompleteRemoteRotationOutbox)
+
+        try await Task.sleep(nanoseconds: 650_000_000)
+        await authStore.syncIncompleteVaultRotationOutbox()
+
+        XCTAssertEqual(store.syncStatus.outboxPending, 0)
+        XCTAssertNil(store.syncStatus.lastError)
+        XCTAssertFalse(authStore.hasIncompleteRemoteRotationOutbox)
+        XCTAssertNil(authStore.errorMessage)
+        let postWrapped = (server.itemRecord(id: secret.item.id)?["encryption_meta"] as? [String: Any])?["wrapped_dek"] as? String
+        XCTAssertNotNil(postWrapped)
+        XCTAssertNotEqual(postWrapped, preWrapped)
+    }
+
+    @MainActor
+    func testRecoverVaultWithRemoteSyncRejectsMismatchAndDirtyPreRotationConflict() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "tok_conflict_1")
+        defer { server.stop() }
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("tok_conflict_1", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-vault-conflict-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockRecoveryBiometrics(),
+            passkeyAuthorizer: MockRecoveryPasskeys(),
+            transport: URLSessionAuthTransport(),
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = server.baseURL
+        authStore.loadPersistedSessionIfUnlocked()
+
+        let initialSetup = try await authStore.setupPrivacyVault(passphrase: "conflict-pass-1", syncToServer: true)
+        authStore.acknowledgeRecoveryKeySaved()
+
+        let otherBridge = try TypicaWorkspaceBridge(
+            inMemoryBlobsDirectoryURL: tempRoot.appendingPathComponent("other-server-blobs", isDirectory: true)
+        )
+        let otherSetup = try otherBridge.setupVault(passphrase: "other-server-pass")
+        server.setVaultParams(
+            configured: true,
+            vaultKdfSalt: otherSetup.vaultKdfSalt,
+            vaultKeyCheck: otherSetup.vaultKeyCheck
+        )
+
+        do {
+            _ = try await authStore.recoverVaultWithRecoveryKey(
+                recoveryInput: initialSetup.recoveryKeyMnemonic,
+                newPassphrase: "conflict-pass-2"
+            )
+            XCTFail("Expected conflict error for remote vault params mismatch")
+        } catch let error as WorkspaceError {
+            guard case .conflict = error else {
+                return XCTFail("Expected WorkspaceError.conflict, got \(error)")
+            }
+        }
+        XCTAssertEqual(server.requestCount(method: "PUT", path: "/v1/auth/vault/setup"), 1)
+
+        server.setVaultParams(
+            configured: true,
+            vaultKdfSalt: initialSetup.vaultKdfSalt,
+            vaultKeyCheck: initialSetup.vaultKeyCheck
+        )
+        _ = server.seedItem(
+            id: "dirty-item-1",
+            title: "Server Version",
+            contentInline: "server-body",
+            revision: 5
+        )
+        _ = try store.bridge.createItem(
+            WorkspaceItemCreate(
+                id: "dirty-item-1",
+                kind: .markdown,
+                title: "Local Dirty Version",
+                contentInline: "local-body"
+            )
+        )
+
+        do {
+            _ = try await authStore.recoverVaultWithRecoveryKey(
+                recoveryInput: initialSetup.recoveryKeyMnemonic,
+                newPassphrase: "conflict-pass-2"
+            )
+            XCTFail("Expected conflict error for dirty pre-rotation sync")
+        } catch let error as WorkspaceError {
+            guard case .conflict = error else {
+                return XCTFail("Expected WorkspaceError.conflict, got \(error)")
+            }
+        }
+        XCTAssertEqual(server.requestCount(method: "PUT", path: "/v1/auth/vault/setup"), 1)
+        XCTAssertNil(authStore.pendingRecoverySetup)
+        XCTAssertTrue(try authStore.unlockVault(passphrase: "conflict-pass-1"))
     }
 
     @MainActor
@@ -621,6 +777,10 @@ final class RevisionHistoryAndVaultRecoveryTests: XCTestCase {
             newPassphrase: "offline-pass-2"
         )
         XCTAssertNotEqual(rotated.recoveryKeyBase32, setup.recoveryKeyBase32)
+        XCTAssertFalse(rotated.syncedRemote)
+        XCTAssertFalse(rotated.incompleteRemoteRotation)
+        XCTAssertEqual(authStore.pendingRecoverySetup, rotated.vaultSetup)
+        XCTAssertFalse(authStore.hasIncompleteRemoteRotationOutbox)
         XCTAssertTrue(transport.requests().isEmpty)
         XCTAssertFalse(authStore.vaultServerSyncPending)
         XCTAssertTrue(store.isVaultUnlocked)

@@ -1791,6 +1791,69 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    @discardableResult
+    public func recoverVaultWithRemoteSync(
+        recoveryInput: String,
+        newPassphrase: String,
+        actor: String = "owner"
+    ) async throws -> WorkspaceVaultRotationResult {
+        if isAppLocked {
+            throw WorkspaceError.auth("Workspace is locked")
+        }
+        let trimmedRecovery = recoveryInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRecovery.isEmpty else {
+            let error = WorkspaceError.invalidInput("Recovery key must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        guard !newPassphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let error = WorkspaceError.invalidInput("New vault passphrase must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        do {
+            let result = try await bridge.recoverVaultWithRemoteSyncAsync(
+                recoveryInput: trimmedRecovery,
+                newPassphrase: newPassphrase,
+                actor: actor
+            )
+            vaultConfigured = true
+            vaultUnlocked = bridge.isVaultUnlocked()
+            syncStatus.outboxPending = (try? bridge.outboxPendingCount()) ?? result.pendingOutbox
+            if let snapshot = try? bridge.loadColdStartSnapshot(recentLimit: 1).snapshot {
+                syncStatus.lastSyncedSeq = snapshot.lastSyncedSeq
+            }
+            if !result.incompleteRemoteRotation {
+                syncStatus.lastSyncedAt = Date()
+                syncStatus.lastError = nil
+            } else if let pushError = result.pushError, !pushError.isEmpty {
+                syncStatus.lastError = pushError
+            }
+            if !isAppLocked {
+                folders = try bridge.listFolders()
+                tags = try bridge.listTags()
+                try reloadFilteredItems()
+                if let selectedItemId {
+                    selectedItemDetail = try bridge.getItem(id: selectedItemId)
+                }
+                scheduleItemRevisionsLoad(for: selectedItemDetail)
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    performSearch(searchQuery)
+                }
+                lastError = nil
+                notifySelectionUpdated()
+            }
+            return result
+        } catch {
+            vaultUnlocked = bridge.isVaultUnlocked()
+            if let pending = try? bridge.outboxPendingCount() {
+                syncStatus.outboxPending = pending
+            }
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
     public func refreshSelectedItemRevisions(for itemId: String? = nil) async {
         guard !isAppLocked else {
             resetItemRevisionsState()

@@ -343,6 +343,35 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         return WorkspaceVaultSetup(ffi: result)
     }
 
+    public func recoverVaultWithRemoteSync(
+        recoveryInput: String,
+        newPassphrase: String,
+        actor: String = "owner"
+    ) throws -> WorkspaceVaultRotationResult {
+        let result = try Self.mapFfiCall {
+            try workspace.recoverVaultWithRemoteSync(
+                recoveryInput: recoveryInput,
+                newPassphrase: newPassphrase,
+                actor: actor
+            )
+        }
+        return WorkspaceVaultRotationResult(ffi: result)
+    }
+
+    public func recoverVaultWithRemoteSyncAsync(
+        recoveryInput: String,
+        newPassphrase: String,
+        actor: String = "owner"
+    ) async throws -> WorkspaceVaultRotationResult {
+        try await Task.detached(priority: .userInitiated) {
+            try self.recoverVaultWithRemoteSync(
+                recoveryInput: recoveryInput,
+                newPassphrase: newPassphrase,
+                actor: actor
+            )
+        }.value
+    }
+
     public func lockVault() {
         workspace.lockVault()
     }
