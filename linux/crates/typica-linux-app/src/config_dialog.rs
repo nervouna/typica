@@ -5,11 +5,14 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use typica_keymap::KeymapMode;
 use typica_linux_core::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket,
     AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket, ConfigConflictNotice, ConfigEntry,
     ConfigFetchExecution, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution,
-    ConfigSaveRunner, ConfigSaveTicket, LinuxCoreError, validate_config_base_revision_input,
+    ConfigSaveRunner, ConfigSaveTicket, KEYMAP_MODE_CONFIG_KEY, KEYMAP_OVERRIDES_CONFIG_KEY,
+    LinuxCoreError, default_keymap_overrides_pretty_json, keymap_mode_as_str,
+    validate_config_base_revision_input, validate_keymap_overrides_json,
 };
 
 type RefreshUiCallback = Rc<dyn Fn()>;
@@ -40,6 +43,8 @@ pub struct WorkspaceConfigDialogSnapshot {
     pub ai_policy_message: Option<String>,
     pub ai_policy_error: Option<String>,
     pub ai_policy_conflict: Option<ConfigConflictNotice>,
+    pub keymap_mode: KeymapMode,
+    pub keymap_overrides_json: Option<String>,
     pub inspected_config: Option<ConfigEntry>,
     pub cached_configs: Vec<ConfigEntry>,
     pub is_loading_config: bool,
@@ -225,6 +230,154 @@ pub(crate) fn format_remote_config_banner(
     (None, false)
 }
 
+pub(crate) fn keymap_mode_index(mode: KeymapMode) -> u32 {
+    match mode {
+        KeymapMode::Default => 0,
+        KeymapMode::Vim => 1,
+        KeymapMode::Emacs => 2,
+    }
+}
+
+pub(crate) fn keymap_mode_from_index(idx: u32) -> KeymapMode {
+    match idx {
+        1 => KeymapMode::Vim,
+        2 => KeymapMode::Emacs,
+        _ => KeymapMode::Default,
+    }
+}
+
+pub(crate) fn keymap_mode_json_value(mode: KeymapMode) -> String {
+    format!("\"{}\"", keymap_mode_as_str(mode))
+}
+
+pub(crate) fn find_cached_config<'a>(
+    snap: &'a WorkspaceConfigDialogSnapshot,
+    key: &str,
+) -> Option<&'a ConfigEntry> {
+    snap.cached_configs.iter().find(|entry| entry.key == key)
+}
+
+pub(crate) fn cached_revision_for_key(
+    snap: &WorkspaceConfigDialogSnapshot,
+    key: &str,
+) -> Option<u64> {
+    find_cached_config(snap, key).map(|entry| entry.revision)
+}
+
+pub(crate) fn is_keymap_config_key(key: &str) -> bool {
+    key == KEYMAP_MODE_CONFIG_KEY || key == KEYMAP_OVERRIDES_CONFIG_KEY
+}
+
+pub(crate) fn format_keymap_key_status(
+    snap: &WorkspaceConfigDialogSnapshot,
+    key: &str,
+    default_desc: &str,
+) -> String {
+    if snap.is_app_locked {
+        return "Workspace locked".to_string();
+    }
+    let rev_text = cached_revision_for_key(snap, key)
+        .map(|r| format!("rev {r}"))
+        .unwrap_or_else(|| default_desc.to_string());
+    let mode_text = if snap.is_saving_config && snap.saving_config_key.as_deref() == Some(key) {
+        "Saving..."
+    } else if snap.is_loading_config {
+        "Syncing..."
+    } else if snap.config_is_cached_fallback
+        && snap.inspected_config.as_ref().is_some_and(|e| e.key == key)
+    {
+        "Cached (Offline)"
+    } else if snap.is_sync_configured {
+        "Ready"
+    } else {
+        "Local"
+    };
+    format!("{key}: {rev_text} · {mode_text}")
+}
+
+pub(crate) fn pretty_keymap_overrides_for_editor(snap: &WorkspaceConfigDialogSnapshot) -> String {
+    if let Some(entry) = find_cached_config(snap, KEYMAP_OVERRIDES_CONFIG_KEY)
+        && let Ok(pretty) = serde_json::to_string_pretty(&entry.value)
+    {
+        return pretty;
+    }
+    if let Some(ref raw) = snap.keymap_overrides_json
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw)
+        && let Ok(pretty) = serde_json::to_string_pretty(&val)
+    {
+        return pretty;
+    }
+    default_keymap_overrides_pretty_json()
+}
+
+pub(crate) fn validate_keymap_overrides_input(raw: &str) -> Result<(), String> {
+    validate_keymap_overrides_json(raw)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn can_save_keymap_mode(snap: &WorkspaceConfigDialogSnapshot) -> bool {
+    !snap.is_app_locked && !snap.is_loading_config && !snap.is_saving_config
+}
+
+pub(crate) fn can_save_keymap_overrides(
+    snap: &WorkspaceConfigDialogSnapshot,
+    raw_json: &str,
+) -> bool {
+    !snap.is_app_locked
+        && !snap.is_loading_config
+        && !snap.is_saving_config
+        && validate_keymap_overrides_input(raw_json).is_ok()
+}
+
+pub(crate) fn format_keymap_banner(
+    snap: &WorkspaceConfigDialogSnapshot,
+    local_notice: Option<&(String, bool)>,
+) -> (Option<String>, bool) {
+    if snap.is_app_locked {
+        return (None, false);
+    }
+    if let Some(ref conflict) = snap.config_conflict
+        && is_keymap_config_key(&conflict.key)
+    {
+        let base_str = conflict
+            .base_revision
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let server_str = conflict
+            .current_revision
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        return (
+            Some(format!(
+                "Revision conflict (409) on {} (sent rev {base_str}, server rev {server_str}): {}",
+                conflict.key, conflict.message
+            )),
+            true,
+        );
+    }
+    if let Some((msg, is_err)) = local_notice {
+        return (Some(msg.clone()), *is_err);
+    }
+    let keymap_related = snap
+        .saving_config_key
+        .as_deref()
+        .is_some_and(is_keymap_config_key)
+        || snap
+            .inspected_config
+            .as_ref()
+            .is_some_and(|e| is_keymap_config_key(&e.key));
+    if keymap_related {
+        if let Some(ref err) = snap.config_error {
+            return (Some(err.clone()), true);
+        }
+        if let Some(ref msg) = snap.config_message {
+            return (Some(msg.clone()), false);
+        }
+    }
+    (None, false)
+}
+
 pub(crate) fn format_config_entry_summary(entry: &ConfigEntry, is_cached_fallback: bool) -> String {
     let val = serde_json::to_string(&entry.value).unwrap_or_else(|_| entry.value.to_string());
     let tag = if is_cached_fallback { "cached" } else { "rev" };
@@ -300,6 +453,84 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
     ai_action_row.append(&ai_dismiss_btn);
     body.append(&ai_action_row);
 
+    let keymap_group = adw::PreferencesGroup::new();
+    keymap_group.set_title("Keymap Preset & Overrides (keymap.mode, keymap.overrides)");
+    let keymap_preset_dropdown = gtk4::DropDown::from_strings(&["Default", "Vim", "Emacs"]);
+    let keymap_preset_row = adw::ActionRow::new();
+    keymap_preset_row.set_title("Keymap Preset (keymap.mode)");
+    keymap_preset_row.add_suffix(&keymap_preset_dropdown);
+    keymap_group.add(&keymap_preset_row);
+    body.append(&keymap_group);
+
+    let keymap_mode_status_label = gtk4::Label::new(Some("keymap.mode: default"));
+    keymap_mode_status_label.set_halign(gtk4::Align::Start);
+    keymap_mode_status_label.add_css_class("dim-label");
+    body.append(&keymap_mode_status_label);
+
+    let keymap_mode_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let keymap_save_mode_btn = gtk4::Button::with_label("Save & Sync Mode");
+    keymap_save_mode_btn.add_css_class("suggested-action");
+    let keymap_refresh_btn = gtk4::Button::with_label("Refresh Keymap");
+    keymap_mode_btn_row.append(&keymap_save_mode_btn);
+    keymap_mode_btn_row.append(&keymap_refresh_btn);
+    body.append(&keymap_mode_btn_row);
+
+    let keymap_overrides_heading =
+        gtk4::Label::new(Some("Keymap Overrides JSON (keymap.overrides)"));
+    keymap_overrides_heading.set_halign(gtk4::Align::Start);
+    keymap_overrides_heading.add_css_class("heading");
+    body.append(&keymap_overrides_heading);
+
+    let keymap_overrides_status_label = gtk4::Label::new(Some("keymap.overrides: default"));
+    keymap_overrides_status_label.set_halign(gtk4::Align::Start);
+    keymap_overrides_status_label.add_css_class("dim-label");
+    body.append(&keymap_overrides_status_label);
+
+    let keymap_overrides_view = gtk4::TextView::new();
+    keymap_overrides_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+    keymap_overrides_view.set_height_request(160);
+    keymap_overrides_view.add_css_class("typica-mono-editor");
+    let keymap_overrides_buffer = keymap_overrides_view.buffer();
+    let keymap_overrides_scroller = gtk4::ScrolledWindow::builder()
+        .hexpand(true)
+        .height_request(160)
+        .child(&keymap_overrides_view)
+        .build();
+    body.append(&keymap_overrides_scroller);
+
+    let keymap_validation_label = gtk4::Label::new(None);
+    keymap_validation_label.set_halign(gtk4::Align::Start);
+    keymap_validation_label.set_wrap(true);
+    keymap_validation_label.add_css_class("typica-status-banner");
+    keymap_validation_label.set_visible(false);
+    body.append(&keymap_validation_label);
+
+    let keymap_overrides_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let keymap_validate_btn = gtk4::Button::with_label("Validate JSON");
+    let keymap_template_btn = gtk4::Button::with_label("Reset Template");
+    let keymap_save_overrides_btn = gtk4::Button::with_label("Save & Sync Overrides");
+    keymap_save_overrides_btn.add_css_class("suggested-action");
+    keymap_overrides_btn_row.append(&keymap_validate_btn);
+    keymap_overrides_btn_row.append(&keymap_template_btn);
+    keymap_overrides_btn_row.append(&keymap_save_overrides_btn);
+    body.append(&keymap_overrides_btn_row);
+
+    let keymap_banner = gtk4::Label::new(None);
+    keymap_banner.set_halign(gtk4::Align::Start);
+    keymap_banner.set_wrap(true);
+    keymap_banner.add_css_class("typica-status-banner");
+    keymap_banner.set_visible(false);
+    body.append(&keymap_banner);
+
+    let keymap_action_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let keymap_reload_conflict_btn = gtk4::Button::with_label("Reload Latest Keymap");
+    keymap_reload_conflict_btn.set_visible(false);
+    let keymap_dismiss_btn = gtk4::Button::with_label("Dismiss");
+    keymap_dismiss_btn.set_visible(false);
+    keymap_action_row.append(&keymap_reload_conflict_btn);
+    keymap_action_row.append(&keymap_dismiss_btn);
+    body.append(&keymap_action_row);
+
     let cfg_group = adw::PreferencesGroup::new();
     cfg_group.set_title("Remote Config (/v1/config/:key)");
     let cfg_key_row = adw::EntryRow::new();
@@ -368,6 +599,9 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
     dialog.set_child(Some(&toolbar_view));
 
     let sync_flag = Rc::new(Cell::new(false));
+    let keymap_preset_dirty = Rc::new(Cell::new(false));
+    let keymap_overrides_dirty = Rc::new(Cell::new(false));
+    let keymap_local_notice: Rc<RefCell<Option<(String, bool)>>> = Rc::new(RefCell::new(None));
     let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
 
     let trigger_refresh_policy: Rc<dyn Fn()> = {
@@ -465,6 +699,22 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
         let key_row_for_load = cfg_key_row.clone();
         let val_row_for_load = cfg_val_row.clone();
         let rev_row_for_load = cfg_rev_row.clone();
+        let keymap_preset_dropdown = keymap_preset_dropdown.clone();
+        let keymap_mode_status_label = keymap_mode_status_label.clone();
+        let keymap_save_mode_btn = keymap_save_mode_btn.clone();
+        let keymap_refresh_btn = keymap_refresh_btn.clone();
+        let keymap_overrides_status_label = keymap_overrides_status_label.clone();
+        let keymap_overrides_buffer = keymap_overrides_buffer.clone();
+        let keymap_validation_label = keymap_validation_label.clone();
+        let keymap_validate_btn = keymap_validate_btn.clone();
+        let keymap_template_btn = keymap_template_btn.clone();
+        let keymap_save_overrides_btn = keymap_save_overrides_btn.clone();
+        let keymap_banner = keymap_banner.clone();
+        let keymap_reload_conflict_btn = keymap_reload_conflict_btn.clone();
+        let keymap_dismiss_btn = keymap_dismiss_btn.clone();
+        let keymap_preset_dirty = keymap_preset_dirty.clone();
+        let keymap_overrides_dirty = keymap_overrides_dirty.clone();
+        let keymap_local_notice = keymap_local_notice.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
 
         Rc::new(move || {
@@ -556,6 +806,86 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
                 .set_visible(snap.config_conflict.is_some() && !key_txt.trim().is_empty());
             cfg_dismiss_btn
                 .set_visible(snap.config_error.is_some() && snap.config_conflict.is_none());
+
+            if !keymap_preset_dirty.get() {
+                keymap_preset_dropdown.set_selected(keymap_mode_index(snap.keymap_mode));
+            }
+            keymap_preset_dropdown.set_sensitive(!snap.is_app_locked);
+            keymap_mode_status_label.set_text(&format_keymap_key_status(
+                &snap,
+                KEYMAP_MODE_CONFIG_KEY,
+                keymap_mode_as_str(snap.keymap_mode),
+            ));
+            keymap_save_mode_btn.set_sensitive(can_save_keymap_mode(&snap));
+            keymap_refresh_btn.set_sensitive(can_save_keymap_mode(&snap));
+
+            keymap_overrides_status_label.set_text(&format_keymap_key_status(
+                &snap,
+                KEYMAP_OVERRIDES_CONFIG_KEY,
+                "default (unconfigured)",
+            ));
+            if !keymap_overrides_dirty.get() {
+                let target_json = pretty_keymap_overrides_for_editor(&snap);
+                let s_iter = keymap_overrides_buffer.start_iter();
+                let e_iter = keymap_overrides_buffer.end_iter();
+                if keymap_overrides_buffer
+                    .text(&s_iter, &e_iter, false)
+                    .as_str()
+                    != target_json
+                {
+                    keymap_overrides_buffer.set_text(&target_json);
+                }
+            }
+            let ov_start = keymap_overrides_buffer.start_iter();
+            let ov_end = keymap_overrides_buffer.end_iter();
+            let current_ov_text = keymap_overrides_buffer
+                .text(&ov_start, &ov_end, false)
+                .to_string();
+            match validate_keymap_overrides_input(&current_ov_text) {
+                Ok(()) => {
+                    keymap_validation_label.set_text("");
+                    keymap_validation_label.set_visible(false);
+                }
+                Err(err) => {
+                    keymap_validation_label.add_css_class("typica-status-error");
+                    keymap_validation_label.set_text(&err);
+                    keymap_validation_label.set_visible(true);
+                }
+            }
+            keymap_validate_btn.set_sensitive(!snap.is_app_locked);
+            keymap_template_btn.set_sensitive(!snap.is_app_locked);
+            keymap_save_overrides_btn
+                .set_sensitive(can_save_keymap_overrides(&snap, &current_ov_text));
+
+            let local_notice_guard = keymap_local_notice.borrow();
+            let (km_msg_opt, km_is_err) = format_keymap_banner(&snap, local_notice_guard.as_ref());
+            drop(local_notice_guard);
+            if km_is_err {
+                keymap_banner.add_css_class("typica-status-error");
+            } else {
+                keymap_banner.remove_css_class("typica-status-error");
+            }
+            if let Some(msg) = km_msg_opt {
+                keymap_banner.set_text(&msg);
+                keymap_banner.set_visible(true);
+            } else {
+                keymap_banner.set_text("");
+                keymap_banner.set_visible(false);
+            }
+            let has_keymap_conflict = snap
+                .config_conflict
+                .as_ref()
+                .is_some_and(|c| is_keymap_config_key(&c.key));
+            keymap_reload_conflict_btn.set_visible(has_keymap_conflict);
+            keymap_dismiss_btn.set_visible(
+                !has_keymap_conflict
+                    && (keymap_local_notice.borrow().is_some()
+                        || (snap.config_error.is_some()
+                            && snap
+                                .saving_config_key
+                                .as_deref()
+                                .is_some_and(is_keymap_config_key))),
+            );
 
             clear_list_box(&cached_list);
             if snap.cached_configs.is_empty() {
@@ -781,6 +1111,328 @@ pub fn present_workspace_config_dialog<C: WorkspaceConfigUiContext + 'static>(
     }
 
     {
+        let sync_flag = sync_flag.clone();
+        let dirty = keymap_preset_dirty.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        keymap_preset_dropdown.connect_selected_notify(move |_| {
+            if !sync_flag.get() {
+                dirty.set(true);
+                invoke_refresh_ui(&refresh_weak);
+            }
+        });
+    }
+    {
+        let sync_flag = sync_flag.clone();
+        let dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        keymap_overrides_buffer.connect_changed(move |_| {
+            if !sync_flag.get() {
+                dirty.set(true);
+                *notice.borrow_mut() = None;
+                invoke_refresh_ui(&refresh_weak);
+            }
+        });
+    }
+    {
+        let buf = keymap_overrides_buffer.clone();
+        let notice = keymap_local_notice.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        keymap_validate_btn.connect_clicked(move |_| {
+            let s = buf.start_iter();
+            let e = buf.end_iter();
+            let text = buf.text(&s, &e, false).to_string();
+            match validate_keymap_overrides_input(&text) {
+                Ok(()) => {
+                    *notice.borrow_mut() =
+                        Some(("Valid keymap.overrides JSON.".to_string(), false));
+                }
+                Err(err) => {
+                    *notice.borrow_mut() = Some((err, true));
+                }
+            }
+            invoke_refresh_ui(&refresh_weak);
+        });
+    }
+    {
+        let sync_flag = sync_flag.clone();
+        let buf = keymap_overrides_buffer.clone();
+        let dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        keymap_template_btn.connect_clicked(move |_| {
+            sync_flag.set(true);
+            buf.set_text(&default_keymap_overrides_pretty_json());
+            sync_flag.set(false);
+            dirty.set(true);
+            *notice.borrow_mut() = Some((
+                "Loaded default keymap.overrides template.".to_string(),
+                false,
+            ));
+            invoke_refresh_ui(&refresh_weak);
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let dd = keymap_preset_dropdown.clone();
+        let dirty = keymap_preset_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        keymap_save_mode_btn.connect_clicked(move |_| {
+            let snap = ctx_ref.borrow().snapshot_config();
+            if !can_save_keymap_mode(&snap) {
+                invoke_refresh_ui(&refresh_weak);
+                return;
+            }
+            *notice.borrow_mut() = None;
+            let mode = keymap_mode_from_index(dd.selected());
+            let json_val = keymap_mode_json_value(mode);
+            let base_rev = cached_revision_for_key(&snap, KEYMAP_MODE_CONFIG_KEY);
+            let runner_res = ctx_ref.borrow_mut().begin_put_remote_config(
+                KEYMAP_MODE_CONFIG_KEY,
+                &json_val,
+                base_rev,
+            );
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(runner) = runner_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let ticket = runner.ticket().clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = runner.run().await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            let on_changed_done = on_changed.clone();
+            let dirty_done = dirty.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    let applied = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_put_remote_config(&ticket, res)
+                    } else {
+                        false
+                    };
+                    if applied {
+                        let snap_after = ctx_done.borrow().snapshot_config();
+                        if snap_after.config_conflict.is_none() && snap_after.config_error.is_none()
+                        {
+                            dirty_done.set(false);
+                        }
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    if applied {
+                        on_changed_done();
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let buf = keymap_overrides_buffer.clone();
+        let dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        keymap_save_overrides_btn.connect_clicked(move |_| {
+            let s = buf.start_iter();
+            let e = buf.end_iter();
+            let raw_json = buf.text(&s, &e, false).to_string();
+            let snap = ctx_ref.borrow().snapshot_config();
+            if !can_save_keymap_overrides(&snap, &raw_json) {
+                invoke_refresh_ui(&refresh_weak);
+                return;
+            }
+            *notice.borrow_mut() = None;
+            let base_rev = cached_revision_for_key(&snap, KEYMAP_OVERRIDES_CONFIG_KEY);
+            let runner_res = ctx_ref.borrow_mut().begin_put_remote_config(
+                KEYMAP_OVERRIDES_CONFIG_KEY,
+                &raw_json,
+                base_rev,
+            );
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(runner) = runner_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let ticket = runner.ticket().clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = runner.run().await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            let on_changed_done = on_changed.clone();
+            let dirty_done = dirty.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    let applied = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_put_remote_config(&ticket, res)
+                    } else {
+                        false
+                    };
+                    if applied {
+                        let snap_after = ctx_done.borrow().snapshot_config();
+                        if snap_after.config_conflict.is_none() && snap_after.config_error.is_none()
+                        {
+                            dirty_done.set(false);
+                        }
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    if applied {
+                        on_changed_done();
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let preset_dirty = keymap_preset_dirty.clone();
+        let overrides_dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        keymap_refresh_btn.connect_clicked(move |_| {
+            *notice.borrow_mut() = None;
+            let runner_res = ctx_ref
+                .borrow_mut()
+                .begin_get_remote_config(KEYMAP_MODE_CONFIG_KEY);
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(runner) = runner_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let ticket = runner.ticket().clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = runner.run().await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            let on_changed_done = on_changed.clone();
+            let p_dirty = preset_dirty.clone();
+            let o_dirty = overrides_dirty.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    let applied_mode = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_get_remote_config(&ticket, res)
+                    } else {
+                        false
+                    };
+                    if applied_mode {
+                        p_dirty.set(false);
+                        on_changed_done();
+                    }
+                    invoke_refresh_ui(&refresh_done);
+
+                    let ov_runner_res = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.begin_get_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY)
+                    } else {
+                        return;
+                    };
+                    let Ok(ov_runner) = ov_runner_res else {
+                        invoke_refresh_ui(&refresh_done);
+                        return;
+                    };
+                    let ov_handle = ctx_done.borrow().tokio_handle();
+                    let ov_ticket = ov_runner.ticket().clone();
+                    let (ov_tx, ov_rx) = tokio::sync::oneshot::channel();
+                    ov_handle.spawn(async move {
+                        let res = ov_runner.run().await;
+                        let _ = ov_tx.send((ov_ticket, res));
+                    });
+                    if let Ok((ov_t, ov_res)) = ov_rx.await {
+                        let applied_ov = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                            guard.finish_get_remote_config(&ov_t, ov_res)
+                        } else {
+                            false
+                        };
+                        if applied_ov {
+                            o_dirty.set(false);
+                            on_changed_done();
+                        }
+                        invoke_refresh_ui(&refresh_done);
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let p_dirty = keymap_preset_dirty.clone();
+        let o_dirty = keymap_overrides_dirty.clone();
+        let notice = keymap_local_notice.clone();
+        keymap_reload_conflict_btn.connect_clicked(move |_| {
+            let key_opt = ctx_ref
+                .borrow()
+                .snapshot_config()
+                .config_conflict
+                .map(|c| c.key)
+                .filter(|k| is_keymap_config_key(k));
+            let Some(key) = key_opt else {
+                return;
+            };
+            *notice.borrow_mut() = None;
+            let runner_res = ctx_ref.borrow_mut().begin_get_remote_config(&key);
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(runner) = runner_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let ticket = runner.ticket().clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = runner.run().await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            let on_changed_done = on_changed.clone();
+            let p_dirty_done = p_dirty.clone();
+            let o_dirty_done = o_dirty.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    let applied = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_get_remote_config(&ticket, res)
+                    } else {
+                        false
+                    };
+                    if applied {
+                        if ticket.key == KEYMAP_MODE_CONFIG_KEY {
+                            p_dirty_done.set(false);
+                        } else if ticket.key == KEYMAP_OVERRIDES_CONFIG_KEY {
+                            o_dirty_done.set(false);
+                        }
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    if applied {
+                        on_changed_done();
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ctx_ref = ctx.clone();
+        let notice = keymap_local_notice.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        keymap_dismiss_btn.connect_clicked(move |_| {
+            *notice.borrow_mut() = None;
+            ctx_ref.borrow_mut().clear_config_feedback();
+            invoke_refresh_ui(&refresh_weak);
+        });
+    }
+
+    {
         let dlg_weak = glib::object::ObjectExt::downgrade(&dialog);
         close_btn.connect_clicked(move |_| {
             if let Some(dlg) = dlg_weak.upgrade() {
@@ -840,6 +1492,8 @@ mod tests {
             ai_policy_message: None,
             ai_policy_error: None,
             ai_policy_conflict: None,
+            keymap_mode: KeymapMode::Default,
+            keymap_overrides_json: None,
             inspected_config: None,
             cached_configs: Vec::new(),
             is_loading_config: false,
@@ -972,5 +1626,52 @@ mod tests {
         let (cfg_msg, cfg_err) = format_remote_config_banner(&snap);
         assert!(!cfg_err);
         assert_eq!(cfg_msg.as_deref(), Some("Saved locally."));
+    }
+
+    #[test]
+    fn keymap_studio_helpers_validate_overrides_and_surface_conflicts() {
+        let mut snap = sample_snapshot();
+        assert_eq!(keymap_mode_index(KeymapMode::Vim), 1);
+        assert_eq!(keymap_mode_from_index(2), KeymapMode::Emacs);
+        assert_eq!(keymap_mode_json_value(KeymapMode::Vim), "\"vim\"");
+        assert!(can_save_keymap_mode(&snap));
+
+        let valid_json =
+            r#"{"version":1,"global":[{"keys":"Ctrl+b","command":"nav.toggle_sidebar"}]}"#;
+        assert!(validate_keymap_overrides_input(valid_json).is_ok());
+        assert!(can_save_keymap_overrides(&snap, valid_json));
+        assert!(validate_keymap_overrides_input("{bad").is_err());
+        assert!(!can_save_keymap_overrides(&snap, "{bad"));
+        assert!(
+            validate_keymap_overrides_input(
+                r#"{"version":1,"global":[{"keys":"Ctrl+b","command":"nonexistent.cmd"}]}"#
+            )
+            .is_err()
+        );
+
+        snap.cached_configs.push(ConfigEntry {
+            key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            value: json!({ "version": 1, "global": [{ "keys": "Ctrl+b", "command": "nav.toggle_sidebar" }] }),
+            revision: 3,
+            updated_at: 200,
+        });
+        assert_eq!(
+            cached_revision_for_key(&snap, KEYMAP_OVERRIDES_CONFIG_KEY),
+            Some(3)
+        );
+        assert!(pretty_keymap_overrides_for_editor(&snap).contains("nav.toggle_sidebar"));
+
+        snap.config_conflict = Some(ConfigConflictNotice {
+            key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            base_revision: Some(2),
+            current_revision: Some(3),
+            current_entry: None,
+            message: "revision mismatch".to_string(),
+        });
+        let (km_msg, km_err) = format_keymap_banner(&snap, None);
+        assert!(km_err);
+        let km_text = km_msg.expect("keymap conflict banner");
+        assert!(km_text.contains("409"));
+        assert!(km_text.contains("keymap.overrides"));
     }
 }

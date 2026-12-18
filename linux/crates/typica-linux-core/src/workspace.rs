@@ -16,9 +16,9 @@ use typica_crypto::{
 use typica_formats::{MarkdownDocument, extract_links_from_text};
 use typica_keymap::{CommandId, KeymapMode};
 use typica_model::{
-    AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder, FolderCreate,
-    Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor, ItemPatch, ItemRevision,
-    PushMutation, SyncEntityType, SyncOp, Tag, TagSummary,
+    AiIndexPolicy, AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder,
+    FolderCreate, FolderPatch, Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor,
+    ItemPatch, ItemRevision, PushMutation, SyncEntityType, SyncOp, Tag, TagSummary,
 };
 use typica_storage::{
     BlobCache, DateFilterField, GraphSnapshot, ItemFilter, LocalSearchHit, LocalSearchQuery,
@@ -41,7 +41,9 @@ use crate::config::{
     AiGlobalPolicyOutcome, AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket,
     ConfigConflictInput, ConfigConflictNotice, ConfigEntry, ConfigFetchExecution,
     ConfigLoadOutcome, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution, ConfigSaveOutcome,
-    ConfigSaveRunner, ConfigSaveTicket, WorkspaceConfigState, validate_config_key,
+    ConfigSaveRunner, ConfigSaveTicket, KEYMAP_MODE_CONFIG_KEY, KEYMAP_OVERRIDES_CONFIG_KEY,
+    LEGACY_KEYMAP_MODE_CONFIG_KEY, WorkspaceConfigState, validate_config_key,
+    validate_keymap_config_value,
 };
 use crate::error::LinuxCoreError;
 use crate::keyring::{
@@ -79,8 +81,8 @@ const DEFAULT_VAULT_KEY_ID: &str = "vk_1";
 
 const CONFIG_THEME_ACTIVE: &str = "theme.active";
 const CONFIG_THEME_CUSTOM_PREFIX: &str = "theme.custom.";
-const CONFIG_KEYMAP_MODE: &str = "editor.keymap_mode";
-const CONFIG_KEYMAP_OVERRIDES: &str = "keymap.overrides";
+const CONFIG_KEYMAP_MODE: &str = KEYMAP_MODE_CONFIG_KEY;
+const CONFIG_KEYMAP_OVERRIDES: &str = KEYMAP_OVERRIDES_CONFIG_KEY;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -168,12 +170,25 @@ pub struct FilterCriteria {
     pub tag_name: Option<String>,
     pub pinned_only: bool,
     pub kind: Option<ItemKind>,
+    pub include_deleted: bool,
+    pub trash_only: bool,
 }
 
 impl FilterCriteria {
     pub fn normalized_folder_id(&self) -> Option<String> {
         normalize_folder_id(self.folder_id.as_deref())
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinuxFolderPatch {
+    pub name: Option<String>,
+    pub parent_id: Option<String>,
+    pub clear_parent: bool,
+    pub icon: Option<String>,
+    pub clear_icon: bool,
+    pub sort_order: Option<i64>,
+    pub ai_index_policy: Option<AiIndexPolicy>,
 }
 
 #[derive(Debug, Clone)]
@@ -888,6 +903,7 @@ pub struct LinuxWorkspaceState {
     filter: FilterCriteria,
     active_theme: ResolvedTheme,
     keymap_mode: KeymapMode,
+    keymap_overrides_json: Option<String>,
     layout: AdaptiveLayoutState,
     share_state: PublicShareState,
     token_state: TokenManagementState,
@@ -982,6 +998,7 @@ impl LinuxWorkspaceState {
             filter: FilterCriteria::default(),
             active_theme,
             keymap_mode: KeymapMode::Default,
+            keymap_overrides_json: None,
             layout: AdaptiveLayoutState::default(),
             share_state: PublicShareState::default(),
             token_state: TokenManagementState::default(),
@@ -1033,6 +1050,10 @@ impl LinuxWorkspaceState {
 
     pub fn keymap_mode(&self) -> KeymapMode {
         self.keymap_mode
+    }
+
+    pub fn keymap_overrides_json(&self) -> Option<&str> {
+        self.keymap_overrides_json.as_deref()
     }
 
     pub fn layout(&self) -> &AdaptiveLayoutState {
@@ -1224,11 +1245,7 @@ impl LinuxWorkspaceState {
         let tags = self.storage.list_tags(None, false)?;
         let active_theme = self.resolve_active_theme()?;
         let keymap_mode = self.resolve_keymap_mode()?;
-        let keymap_overrides_json = self
-            .storage
-            .get_config(CONFIG_KEYMAP_OVERRIDES)?
-            .map(|e| serde_json::to_string(&e.value))
-            .transpose()?;
+        let keymap_overrides_json = self.resolve_keymap_overrides_json()?;
         let vault_configured = self
             .storage
             .get_sync_state(SYNC_STATE_VAULT_SALT)?
@@ -1254,6 +1271,7 @@ impl LinuxWorkspaceState {
         self.items = recent_items.clone();
         self.active_theme = active_theme.clone();
         self.keymap_mode = keymap_mode;
+        self.keymap_overrides_json = keymap_overrides_json.clone();
         self.vault_configured = vault_configured;
         self.vault_unlocked = vault_unlocked;
         self.pin_configured = pin_configured;
@@ -1339,6 +1357,8 @@ impl LinuxWorkspaceState {
         self.filter.folder_id = folder_id.clone();
         self.filter.tag_name = None;
         self.filter.pinned_only = false;
+        self.filter.include_deleted = false;
+        self.filter.trash_only = false;
         self.layout.selected_folder_id = folder_id;
         self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
@@ -1350,6 +1370,8 @@ impl LinuxWorkspaceState {
         self.filter.tag_name = tag_name;
         self.filter.folder_id = None;
         self.filter.pinned_only = false;
+        self.filter.include_deleted = false;
+        self.filter.trash_only = false;
         self.layout.selected_folder_id = None;
         self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
         self.reload_filtered_items()
@@ -1362,9 +1384,32 @@ impl LinuxWorkspaceState {
         if pinned_only {
             self.filter.folder_id = None;
             self.filter.tag_name = None;
+            self.filter.include_deleted = false;
+            self.filter.trash_only = false;
             self.layout.selected_folder_id = None;
         }
         self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
+        self.reload_filtered_items()
+    }
+
+    pub fn select_trash(&mut self) -> Result<(), LinuxCoreError> {
+        let prev_kind = self.filter.kind;
+        let prev_folder_id = self.filter.folder_id.clone();
+        self.filter.folder_id = None;
+        self.filter.tag_name = None;
+        self.filter.pinned_only = false;
+        self.filter.include_deleted = true;
+        self.filter.trash_only = true;
+        self.layout.selected_folder_id = None;
+        self.invalidate_search_if_scope_changed(prev_kind, prev_folder_id.as_deref());
+        self.reload_filtered_items()
+    }
+
+    pub fn set_include_deleted(&mut self, include_deleted: bool) -> Result<(), LinuxCoreError> {
+        self.filter.include_deleted = include_deleted;
+        if !include_deleted {
+            self.filter.trash_only = false;
+        }
         self.reload_filtered_items()
     }
 
@@ -1377,16 +1422,27 @@ impl LinuxWorkspaceState {
     }
 
     pub fn reload_filtered_items(&mut self) -> Result<(), LinuxCoreError> {
-        let raw = self.storage.list_items(&ItemFilter {
-            folder_id: self.filter.folder_id.clone(),
-            kind: self.filter.kind,
-            tag: self.filter.tag_name.clone(),
-            pinned: self.filter.pinned_only.then_some(true),
-            include_deleted: false,
-            limit: 200,
-            offset: 0,
-            ..Default::default()
-        })?;
+        let raw = if self.filter.trash_only {
+            self.list_all_items(ItemFilter {
+                kind: self.filter.kind,
+                include_deleted: true,
+                ..Default::default()
+            })?
+            .into_iter()
+            .filter(|item| item.deleted_at.is_some())
+            .collect()
+        } else {
+            self.storage.list_items(&ItemFilter {
+                folder_id: self.filter.folder_id.clone(),
+                kind: self.filter.kind,
+                tag: self.filter.tag_name.clone(),
+                pinned: self.filter.pinned_only.then_some(true),
+                include_deleted: self.filter.include_deleted,
+                limit: 200,
+                offset: 0,
+                ..Default::default()
+            })?
+        };
         let mut views = Vec::with_capacity(raw.len());
         for item in raw {
             views.push(self.to_item_view(item)?);
@@ -1397,6 +1453,59 @@ impl LinuxWorkspaceState {
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         self.last_synced_seq = self.storage.last_synced_seq()?;
         Ok(())
+    }
+
+    pub fn list_items(
+        &self,
+        include_deleted: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ItemView>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let raw = self.storage.list_items(&ItemFilter {
+            include_deleted,
+            limit: limit.max(1),
+            offset,
+            ..Default::default()
+        })?;
+        let mut views = Vec::with_capacity(raw.len());
+        for item in raw {
+            views.push(self.to_item_view(item)?);
+        }
+        Ok(views)
+    }
+
+    pub fn list_trash_items(&self) -> Result<Vec<ItemView>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let raw = self.list_all_items(ItemFilter {
+            include_deleted: true,
+            ..Default::default()
+        })?;
+        let mut views = Vec::new();
+        for item in raw {
+            if item.deleted_at.is_some() {
+                views.push(self.to_item_view(item)?);
+            }
+        }
+        Ok(views)
+    }
+
+    pub fn list_folders(
+        &self,
+        parent_id: Option<&str>,
+        include_deleted: bool,
+    ) -> Result<Vec<Folder>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        Ok(self.storage.list_folders(parent_id, include_deleted)?)
+    }
+
+    pub fn list_tags(
+        &self,
+        query: Option<&str>,
+        include_deleted: bool,
+    ) -> Result<Vec<Tag>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        Ok(self.storage.list_tags(query, include_deleted)?)
     }
 
     pub fn select_item(
@@ -1479,6 +1588,17 @@ impl LinuxWorkspaceState {
         parent_id: Option<String>,
         is_vault: bool,
     ) -> Result<Folder, LinuxCoreError> {
+        self.create_folder_with_policy(name, parent_id, is_vault, AiIndexPolicy::Inherit)
+    }
+
+    pub fn create_folder_with_policy(
+        &mut self,
+        name: &str,
+        parent_id: Option<String>,
+        is_vault: bool,
+        ai_index_policy: AiIndexPolicy,
+    ) -> Result<Folder, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
         self.ensure_not_vault_rotating()?;
         let ts = now_ms();
         let id = new_uuid()?;
@@ -1490,65 +1610,199 @@ impl LinuxWorkspaceState {
                 icon: None,
                 sort_order: Some(0),
                 is_vault: Some(is_vault),
-                ai_index_policy: None,
+                ai_index_policy: Some(ai_index_policy),
             },
             ts,
         )?;
-        let mutation = PushMutation {
-            client_mutation_id: new_uuid()?,
-            entity_type: SyncEntityType::Folder,
-            entity_id: Some(created.id.clone()),
-            op: SyncOp::Upsert,
-            base_revision: None,
-            permanent: None,
-            data: Some(serde_json::to_value(&created)?),
-            payload: None,
-        };
-        self.storage.enqueue_outbox(&mutation, ts)?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Folder,
+            created.id.clone(),
+            SyncOp::Upsert,
+            None,
+            Some(serde_json::to_value(&created)?),
+            ts,
+        )?;
         self.folders = self.storage.list_folders(None, false)?;
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         Ok(created)
     }
 
+    pub fn update_folder(
+        &mut self,
+        id: &str,
+        patch: LinuxFolderPatch,
+    ) -> Result<Folder, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        if patch.clear_parent && patch.parent_id.is_some() {
+            return Err(LinuxCoreError::InvalidInput(
+                "clear_parent and parent_id cannot both be set".to_string(),
+            ));
+        }
+        if patch.clear_icon && patch.icon.is_some() {
+            return Err(LinuxCoreError::InvalidInput(
+                "clear_icon and icon cannot both be set".to_string(),
+            ));
+        }
+        if !patch.clear_parent
+            && let Some(ref pid) = patch.parent_id
+        {
+            self.ensure_folder_move_preserves_vault_isolation(id, pid)?;
+        }
+        let parent_id = if patch.clear_parent {
+            Some(None)
+        } else {
+            patch.parent_id.map(Some)
+        };
+        let icon = if patch.clear_icon {
+            Some(None)
+        } else {
+            patch.icon.map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            })
+        };
+        let ts = now_ms();
+        let updated = self.storage.patch_folder(
+            id,
+            FolderPatch {
+                parent_id,
+                name: patch.name,
+                icon,
+                sort_order: patch.sort_order,
+                is_vault: None,
+                ai_index_policy: patch.ai_index_policy,
+            },
+            ts,
+        )?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Folder,
+            updated.id.clone(),
+            SyncOp::Upsert,
+            None,
+            Some(serde_json::to_value(&updated)?),
+            ts,
+        )?;
+        self.search_state.invalidate_results();
+        self.reload_filtered_items()?;
+        Ok(updated)
+    }
+
     pub fn delete_folder(&mut self, id: &str, permanent: bool) -> Result<(), LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
         self.ensure_not_vault_rotating()?;
         let existing = self.storage.get_folder(id)?;
         let ts = now_ms();
         self.storage.delete_folder(id, permanent, ts)?;
         if existing.is_some() {
-            let mutation = PushMutation {
-                client_mutation_id: new_uuid()?,
-                entity_type: SyncEntityType::Folder,
-                entity_id: Some(id.to_string()),
-                op: SyncOp::Delete,
-                base_revision: None,
-                permanent: Some(permanent),
-                data: None,
-                payload: None,
-            };
-            self.storage.enqueue_outbox(&mutation, ts)?;
+            self.enqueue_entity_mutation(
+                SyncEntityType::Folder,
+                id.to_string(),
+                SyncOp::Delete,
+                Some(permanent),
+                None,
+                ts,
+            )?;
         }
+        if self.filter.folder_id.as_deref() == Some(id) {
+            self.filter.folder_id = None;
+            self.layout.selected_folder_id = None;
+        }
+        self.search_state.invalidate_results();
         self.reload_filtered_items()
     }
 
     pub fn create_tag(&mut self, name: &str, color: Option<&str>) -> Result<Tag, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
         self.ensure_not_vault_rotating()?;
         let ts = now_ms();
         let created = self.storage.create_tag(None, name, color, ts)?;
-        let mutation = PushMutation {
-            client_mutation_id: new_uuid()?,
-            entity_type: SyncEntityType::Tag,
-            entity_id: Some(created.id.clone()),
-            op: SyncOp::Upsert,
-            base_revision: None,
-            permanent: None,
-            data: Some(serde_json::to_value(&created)?),
-            payload: None,
-        };
-        self.storage.enqueue_outbox(&mutation, ts)?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Tag,
+            created.id.clone(),
+            SyncOp::Upsert,
+            None,
+            Some(serde_json::to_value(&created)?),
+            ts,
+        )?;
         self.tags = self.storage.list_tags(None, false)?;
         self.outbox_pending = self.storage.count_outbox_pending()? as u64;
         Ok(created)
+    }
+
+    pub fn delete_tag(&mut self, id: &str, permanent: bool) -> Result<(), LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        let existing = self.storage.get_tag(id)?;
+        let ts = now_ms();
+        self.storage.delete_tag(id, permanent, ts)?;
+        self.enqueue_entity_mutation(
+            SyncEntityType::Tag,
+            id.to_string(),
+            SyncOp::Delete,
+            Some(permanent),
+            None,
+            ts,
+        )?;
+        if let Some(tag) = existing
+            && self.filter.tag_name.as_deref() == Some(tag.name.as_str())
+        {
+            self.filter.tag_name = None;
+        }
+        self.refresh_vault_index_if_unlocked()?;
+        self.search_state.invalidate_results();
+        self.reload_filtered_items()
+    }
+
+    pub fn set_item_tags(
+        &mut self,
+        id: &str,
+        base_revision: u64,
+        tag_names: Vec<String>,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let updated = self.patch_item(
+            id,
+            LinuxItemPatch {
+                base_revision,
+                tag_names: Some(tag_names),
+                ..Default::default()
+            },
+            actor,
+        )?;
+        if self.layout.draft.selected_item_id.as_deref() == Some(id) {
+            self.layout.draft.reconcile(Some(&updated));
+        }
+        Ok(updated)
+    }
+
+    pub fn restore_item_from_trash(
+        &mut self,
+        id: &str,
+        actor: &str,
+    ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        let existing = self
+            .storage
+            .get_item(id)?
+            .ok_or_else(|| LinuxCoreError::NotFound(format!("item not found: {id}")))?;
+        if existing.deleted_at.is_none() {
+            return Err(LinuxCoreError::InvalidInput(format!(
+                "item {id} is not in trash"
+            )));
+        }
+        let restored = self.restore_item_revision(id, existing.revision, actor)?;
+        if self.layout.draft.selected_item_id.as_deref() == Some(id) {
+            self.layout.draft.apply_detail(Some(&restored));
+            self.refresh_selected_revisions()?;
+        }
+        Ok(restored)
     }
 
     pub fn create_item(
@@ -2961,6 +3215,7 @@ impl LinuxWorkspaceState {
         self.graph_state.reset_for_lock_or_logout();
         self.ai_state.reset_for_lock_or_logout();
         self.config_state.reset_for_lock_or_logout();
+        self.keymap_overrides_json = None;
         self.app_locked = true;
         self.clear_selected_revisions();
         Ok(())
@@ -3549,7 +3804,11 @@ impl LinuxWorkspaceState {
     }
 
     fn resolve_keymap_mode(&self) -> Result<KeymapMode, LinuxCoreError> {
-        if let Some(entry) = self.storage.get_config(CONFIG_KEYMAP_MODE)?
+        let entry = self
+            .storage
+            .get_config(CONFIG_KEYMAP_MODE)?
+            .or(self.storage.get_config(LEGACY_KEYMAP_MODE_CONFIG_KEY)?);
+        if let Some(entry) = entry
             && let Some(mode_str) = entry.value.as_str()
         {
             return Ok(match mode_str {
@@ -3559,6 +3818,90 @@ impl LinuxWorkspaceState {
             });
         }
         Ok(KeymapMode::Default)
+    }
+
+    fn resolve_keymap_overrides_json(&self) -> Result<Option<String>, LinuxCoreError> {
+        match self.storage.get_config(CONFIG_KEYMAP_OVERRIDES)? {
+            Some(entry) if !entry.value.is_null() => Ok(Some(serde_json::to_string(&entry.value)?)),
+            _ => Ok(None),
+        }
+    }
+
+    fn refresh_derived_keymap_state(&mut self) -> Result<(), LinuxCoreError> {
+        self.keymap_mode = self.resolve_keymap_mode()?;
+        self.keymap_overrides_json = self.resolve_keymap_overrides_json()?;
+        Ok(())
+    }
+
+    fn enqueue_entity_mutation(
+        &self,
+        entity_type: SyncEntityType,
+        entity_id: String,
+        op: SyncOp,
+        permanent: Option<bool>,
+        data: Option<Value>,
+        ts: i64,
+    ) -> Result<(), LinuxCoreError> {
+        let mutation = PushMutation {
+            client_mutation_id: new_uuid()?,
+            entity_type,
+            entity_id: Some(entity_id),
+            op,
+            base_revision: None,
+            permanent,
+            data,
+            payload: None,
+        };
+        self.storage.enqueue_outbox(&mutation, ts)?;
+        Ok(())
+    }
+
+    fn ensure_folder_move_preserves_vault_isolation(
+        &self,
+        folder_id: &str,
+        new_parent_id: &str,
+    ) -> Result<(), LinuxCoreError> {
+        let trimmed_parent = new_parent_id.trim();
+        if trimmed_parent.is_empty() || trimmed_parent == folder_id {
+            return Ok(());
+        }
+        if !self.storage.is_vault_folder(Some(trimmed_parent))?
+            || self.storage.is_vault_folder(Some(folder_id))?
+        {
+            return Ok(());
+        }
+        let all_folders = self.storage.list_folders(None, true)?;
+        let mut subtree = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = vec![folder_id.to_owned()];
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            subtree.push(cur.clone());
+            for f in &all_folders {
+                if f.parent_id.as_deref() == Some(cur.as_str()) {
+                    queue.push(f.id.clone());
+                }
+            }
+        }
+        for fid in subtree {
+            let unencrypted = self.storage.list_items(&ItemFilter {
+                folder_id: Some(fid),
+                encryption_mode: Some(EncryptionMode::None),
+                include_deleted: true,
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })?;
+            if !unencrypted.is_empty() {
+                return Err(LinuxCoreError::InvalidInput(
+                    "cannot move folder containing unencrypted items into a vault folder"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn enqueue_config_upsert(
@@ -3593,14 +3936,18 @@ impl LinuxWorkspaceState {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some(existing) = self.storage.get_tag_by_name(trimmed)? {
+            if let Some(existing) = self.storage.get_tag_by_name(trimmed)?
+                && existing.deleted_at.is_none()
+            {
                 if !ids.contains(&existing.id) {
                     ids.push(existing.id);
                 }
             } else {
                 let created = self.storage.create_tag(None, trimmed, None, ts)?;
                 let created_id = created.id.clone();
-                ids.push(created_id.clone());
+                if !ids.contains(&created_id) {
+                    ids.push(created_id.clone());
+                }
                 let mutation = PushMutation {
                     client_mutation_id: new_uuid()?,
                     entity_type: SyncEntityType::Tag,
@@ -5348,14 +5695,18 @@ impl LinuxWorkspaceState {
         let endpoint = self.current_sync_endpoint();
         let sync_gen = self.current_sync_config_generation();
         let token = self.current_sync_token();
-        self.config_state.finish_config_read_impl(
+        let applied = self.config_state.finish_config_read_impl(
             ticket,
             result,
             &self.storage,
             endpoint,
             sync_gen,
             token.as_deref(),
-        )
+        );
+        if applied {
+            let _ = self.refresh_derived_keymap_state();
+        }
+        applied
     }
 
     pub fn get_remote_config(&mut self, key: &str) -> Result<ConfigLoadOutcome, LinuxCoreError> {
@@ -5404,6 +5755,10 @@ impl LinuxWorkspaceState {
             }
         };
         if let Err(err) = WorkspaceConfigState::parse_json_value(value_json) {
+            self.config_state.config_error = Some(err.to_string());
+            return Err(err);
+        }
+        if let Err(err) = validate_keymap_config_value(&trimmed, value_json) {
             self.config_state.config_error = Some(err.to_string());
             return Err(err);
         }
@@ -5499,6 +5854,7 @@ impl LinuxWorkspaceState {
                 }
             }
         }
+        let _ = self.refresh_derived_keymap_state();
         true
     }
 
@@ -5711,6 +6067,7 @@ impl LinuxWorkspaceState {
                     Some(sanitize_error(&err.to_string(), token.as_deref()));
             }
         }
+        let _ = self.refresh_derived_keymap_state();
         true
     }
 
@@ -5838,7 +6195,8 @@ impl LinuxWorkspaceState {
         }
         let sync_ready = self.is_signed_in || self.is_sync_configured();
         self.config_state
-            .reload_cached_from_storage(&self.storage, sync_ready)
+            .reload_cached_from_storage(&self.storage, sync_ready)?;
+        self.refresh_derived_keymap_state()
     }
 
     fn current_sync_config_generation(&self) -> u64 {

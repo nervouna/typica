@@ -22,7 +22,9 @@ pub use config::{
     AiGlobalPolicyOutcome, AiGlobalPolicyUpdateRunner, AiGlobalPolicyUpdateTicket,
     ConfigConflictNotice, ConfigEntry, ConfigFetchExecution, ConfigLoadOutcome, ConfigLoadRunner,
     ConfigLoadTicket, ConfigSaveExecution, ConfigSaveOutcome, ConfigSaveRunner, ConfigSaveTicket,
-    WorkspaceConfigState, validate_config_base_revision_input, validate_config_key,
+    KEYMAP_MODE_CONFIG_KEY, KEYMAP_OVERRIDES_CONFIG_KEY, LEGACY_KEYMAP_MODE_CONFIG_KEY,
+    WorkspaceConfigState, parse_keymap_mode_value, validate_config_base_revision_input,
+    validate_config_key, validate_keymap_config_value,
 };
 pub use error::LinuxCoreError;
 #[cfg(target_os = "linux")]
@@ -32,8 +34,10 @@ pub use ime::{
     InputMethodDescriptor, NoOpImeSwitcher, PreeditState,
 };
 pub use keymap::{
-    CommandMatch, KeyController, KeyDispatchOutcome, KeyModifiers, lookup_command, rank_commands,
-    rank_commands_from, translate_gdk_keyval,
+    CommandMatch, KeyController, KeyDispatchOutcome, KeyModifiers, LinuxKeymapController,
+    default_keymap_overrides_pretty_json, keymap_mode_as_str, lookup_command,
+    parse_keymap_mode_str, rank_commands, rank_commands_from, translate_gdk_keyval,
+    validate_keymap_overrides_json,
 };
 #[cfg(target_os = "linux")]
 pub use keyring::SecretServiceKeyring;
@@ -80,9 +84,9 @@ pub use viewers::{
     StructuredViewerMode, XmlTreeModel, XmlTreeNode, XmlViewerMode, parse_csv_table,
 };
 pub use workspace::{
-    ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxBlobService, LinuxItemCreate,
-    LinuxItemPatch, LinuxSyncRunner, LinuxVaultRotationRunner, LinuxWatchRunner,
-    LinuxWorkspaceState, SaveDraftOutcome, SyncConfiguration, SyncReport, SyncRunOutcome,
-    VaultRotationExecution, VaultRotationOutcome, VaultRotationTicket, WatchReport,
+    ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxBlobService,
+    LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxSyncRunner, LinuxVaultRotationRunner,
+    LinuxWatchRunner, LinuxWorkspaceState, SaveDraftOutcome, SyncConfiguration, SyncReport,
+    SyncRunOutcome, VaultRotationExecution, VaultRotationOutcome, VaultRotationTicket, WatchReport,
     WatchRunOutcome,
 };
