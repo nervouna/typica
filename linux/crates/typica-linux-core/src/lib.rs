@@ -81,6 +81,8 @@ pub use viewers::{
 };
 pub use workspace::{
     ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxBlobService, LinuxItemCreate,
-    LinuxItemPatch, LinuxSyncRunner, LinuxWatchRunner, LinuxWorkspaceState, SaveDraftOutcome,
-    SyncConfiguration, SyncReport, SyncRunOutcome, WatchReport, WatchRunOutcome,
+    LinuxItemPatch, LinuxSyncRunner, LinuxVaultRotationRunner, LinuxWatchRunner,
+    LinuxWorkspaceState, SaveDraftOutcome, SyncConfiguration, SyncReport, SyncRunOutcome,
+    VaultRotationExecution, VaultRotationOutcome, VaultRotationTicket, WatchReport,
+    WatchRunOutcome,
 };
