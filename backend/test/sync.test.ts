@@ -197,6 +197,7 @@ type PushResponse = {
     client_mutation_id: string;
     status: "applied" | "conflict";
     replayed: boolean;
+    redacted?: boolean;
     entity_type: "item" | "folder" | "tag" | "config";
     entity_id: string;
     op: "upsert" | "delete";
@@ -2354,5 +2355,288 @@ describe("Sync ordering, lease recovery, delete revision guard, and partial push
       },
     });
     expect(replayRedacted.status).toBe(403);
+  });
+
+  it("redacts prior conflict sync_mutations when moving a plaintext conflict copy to vault via sync push", async () => {
+    const token = await setupOwnerAndToken();
+    const vaultFolder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token,
+      body: { name: "Conflict Vault Push", is_vault: true },
+    });
+    expect(vaultFolder.status).toBe(201);
+
+    const origItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        id: "item-conflict-orig-push",
+        kind: "markdown",
+        title: "OriginalPlainTitlePush",
+        content_inline: "OriginalPlainBodyPush",
+      },
+    });
+    expect(origItem.status).toBe(201);
+
+    const updateOrig = await apiJson<{ revision: number }>(`/v1/items/${origItem.data.id}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        title: "OriginalUpdatedTitlePush",
+        content_inline: "OriginalUpdatedBodyPush",
+      },
+    });
+    expect(updateOrig.status).toBe(200);
+
+    const conflictPush = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-copy-push",
+            entity_type: "item",
+            entity_id: origItem.data.id,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              kind: "markdown",
+              title: "ConflictCopyPushSecretTitle",
+              content_inline: "ConflictCopyPushSecretBody",
+            },
+          },
+        ],
+      },
+    });
+    expect(conflictPush.status).toBe(200);
+    expect(conflictPush.data.results[0].status).toBe("conflict");
+    const conflictItemId = conflictPush.data.results[0].conflict_item_id!;
+    expect(conflictItemId).toBeTruthy();
+
+    const moveConflict = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-move-conflict-into-vault-push",
+            entity_type: "item",
+            entity_id: conflictItemId,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              folder_id: vaultFolder.data.id,
+              title: "[Encrypted]",
+              content_inline: "cipher-conflict-push",
+              encryption_mode: "e2ee_v1",
+              encryption_meta: { version: "e2ee_v1", wrapped_dek: "wdek-c1", key_id: "vk_1" },
+            },
+          },
+        ],
+      },
+    });
+    expect(moveConflict.status).toBe(200);
+    expect(moveConflict.data.results[0].status).toBe("applied");
+
+    const storedConflictMut = await testEnv.DB.prepare(
+      "SELECT folder_id, result_json FROM sync_mutations WHERE client_mutation_id = ?",
+    )
+      .bind("mut-conflict-copy-push")
+      .first<{ folder_id: string | null; result_json: string }>();
+    expect(storedConflictMut?.folder_id).toBe(vaultFolder.data.id);
+    expect(storedConflictMut?.result_json).not.toContain("ConflictCopyPushSecretTitle");
+    expect(storedConflictMut?.result_json).not.toContain("ConflictCopyPushSecretBody");
+    expect(JSON.parse(storedConflictMut?.result_json ?? "{}")).toMatchObject({
+      redacted: true,
+      replayed: false,
+    });
+
+    const ownerReplay = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-copy-push",
+            entity_type: "item",
+            entity_id: origItem.data.id,
+            op: "upsert",
+            data: { kind: "markdown", title: "ReplayProbe" },
+          },
+        ],
+      },
+    });
+    expect(ownerReplay.status).toBe(200);
+    expect(ownerReplay.data.results[0]).toMatchObject({
+      client_mutation_id: "mut-conflict-copy-push",
+      status: "conflict",
+      replayed: true,
+      redacted: true,
+    });
+    expect(ownerReplay.data.results[0].conflict_item).toBeUndefined();
+    expect(ownerReplay.data.results[0].conflict).toBeUndefined();
+    expect(JSON.stringify(ownerReplay.data)).not.toContain("ConflictCopyPushSecretTitle");
+    expect(JSON.stringify(ownerReplay.data)).not.toContain("ConflictCopyPushSecretBody");
+
+    const mcpToken = await createScopedToken(token, {
+      name: "ConflictVaultPushMcp",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+    });
+    const mcpReplay = await apiJson<{ error: string }>("/v1/sync/push", {
+      method: "POST",
+      token: mcpToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-copy-push",
+            entity_type: "item",
+            entity_id: origItem.data.id,
+            op: "upsert",
+            data: { kind: "markdown", title: "McpReplayProbe" },
+          },
+        ],
+      },
+    });
+    expect(mcpReplay.status).toBe(403);
+  });
+
+  it("redacts prior conflict sync_mutations when moving a plaintext conflict copy to vault via PATCH", async () => {
+    const token = await setupOwnerAndToken();
+    const vaultFolder = await apiJson<{ id: string }>("/v1/folders", {
+      method: "POST",
+      token,
+      body: { name: "Conflict Vault Patch", is_vault: true },
+    });
+    expect(vaultFolder.status).toBe(201);
+
+    const origItem = await apiJson<{ id: string }>("/v1/items", {
+      method: "POST",
+      token,
+      body: {
+        id: "item-conflict-orig-rest",
+        kind: "markdown",
+        title: "OriginalPlainTitleRest",
+        content_inline: "OriginalPlainBodyRest",
+      },
+    });
+    expect(origItem.status).toBe(201);
+
+    const updateOrig = await apiJson<{ revision: number }>(`/v1/items/${origItem.data.id}`, {
+      method: "PATCH",
+      token,
+      body: {
+        base_revision: 1,
+        title: "OriginalUpdatedTitleRest",
+        content_inline: "OriginalUpdatedBodyRest",
+      },
+    });
+    expect(updateOrig.status).toBe(200);
+
+    const conflictPush = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-copy-rest",
+            entity_type: "item",
+            entity_id: origItem.data.id,
+            op: "upsert",
+            base_revision: 1,
+            data: {
+              kind: "markdown",
+              title: "ConflictCopyRestSecretTitle",
+              content_inline: "ConflictCopyRestSecretBody",
+            },
+          },
+        ],
+      },
+    });
+    expect(conflictPush.status).toBe(200);
+    expect(conflictPush.data.results[0].status).toBe("conflict");
+    const conflictItemId = conflictPush.data.results[0].conflict_item_id!;
+    expect(conflictItemId).toBeTruthy();
+
+    const patchConflict = await apiJson<{ id: string; encryption_mode: string }>(
+      `/v1/items/${conflictItemId}`,
+      {
+        method: "PATCH",
+        token,
+        body: {
+          base_revision: 1,
+          folder_id: vaultFolder.data.id,
+          title: "[Encrypted]",
+          content_inline: "cipher-conflict-rest",
+          encryption_mode: "e2ee_v1",
+          encryption_meta: { version: "e2ee_v1", wrapped_dek: "wdek-c2", key_id: "vk_1" },
+        },
+      },
+    );
+    expect(patchConflict.status).toBe(200);
+    expect(patchConflict.data.encryption_mode).toBe("e2ee_v1");
+
+    const storedConflictMut = await testEnv.DB.prepare(
+      "SELECT folder_id, result_json FROM sync_mutations WHERE client_mutation_id = ?",
+    )
+      .bind("mut-conflict-copy-rest")
+      .first<{ folder_id: string | null; result_json: string }>();
+    expect(storedConflictMut?.folder_id).toBe(vaultFolder.data.id);
+    expect(storedConflictMut?.result_json).not.toContain("ConflictCopyRestSecretTitle");
+    expect(storedConflictMut?.result_json).not.toContain("ConflictCopyRestSecretBody");
+    expect(JSON.parse(storedConflictMut?.result_json ?? "{}")).toMatchObject({
+      redacted: true,
+      replayed: false,
+    });
+
+    const ownerReplay = await apiJson<PushResponse>("/v1/sync/push", {
+      method: "POST",
+      token,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-copy-rest",
+            entity_type: "item",
+            entity_id: origItem.data.id,
+            op: "upsert",
+            data: { kind: "markdown", title: "ReplayProbe" },
+          },
+        ],
+      },
+    });
+    expect(ownerReplay.status).toBe(200);
+    expect(ownerReplay.data.results[0]).toMatchObject({
+      client_mutation_id: "mut-conflict-copy-rest",
+      status: "conflict",
+      replayed: true,
+      redacted: true,
+    });
+    expect(ownerReplay.data.results[0].conflict_item).toBeUndefined();
+    expect(ownerReplay.data.results[0].conflict).toBeUndefined();
+    expect(JSON.stringify(ownerReplay.data)).not.toContain("ConflictCopyRestSecretTitle");
+    expect(JSON.stringify(ownerReplay.data)).not.toContain("ConflictCopyRestSecretBody");
+
+    const mcpToken = await createScopedToken(token, {
+      name: "ConflictVaultRestMcp",
+      token_type: "mcp",
+      scopes: ["items:read", "items:write"],
+    });
+    const mcpReplay = await apiJson<{ error: string }>("/v1/sync/push", {
+      method: "POST",
+      token: mcpToken,
+      body: {
+        mutations: [
+          {
+            client_mutation_id: "mut-conflict-copy-rest",
+            entity_type: "item",
+            entity_id: origItem.data.id,
+            op: "upsert",
+            data: { kind: "markdown", title: "McpReplayProbe" },
+          },
+        ],
+      },
+    });
+    expect(mcpReplay.status).toBe(403);
   });
 });

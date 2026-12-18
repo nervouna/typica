@@ -38,6 +38,7 @@ import {
   buildFullItemResponse,
   buildItemInsertStatement,
   buildItemRevisionStatement,
+  buildVaultScrubStatements,
   fetchItemLinks,
   fetchItemRow,
   inlineLimitResponse,
@@ -756,14 +757,11 @@ itemRoutes.patch("/:id", requireAuth(), requireScopes("items:write"), async (c) 
   const existsSql = "EXISTS (SELECT 1 FROM items WHERE id = ? AND revision = ?)";
   const existsBindings = [itemId, nextRevision];
   const vaultScrubStatements: D1PreparedStatement[] = transitionsToE2ee
-    ? [
-        c.env.DB.prepare(
-          `UPDATE item_revisions SET title = '[Encrypted]', content_inline = NULL, blob_sha256 = NULL, metadata_json = '{}' WHERE item_id = ? AND encryption_mode = 'none' AND ${existsSql}`,
-        ).bind(itemId, ...existsBindings),
-        c.env.DB.prepare(
-          `UPDATE sync_mutations SET folder_id = ?, result_json = json_object('client_mutation_id', client_mutation_id, 'status', status, 'replayed', json('false'), 'entity_type', entity_type, 'entity_id', entity_id, 'op', op, 'seq', seq, 'redacted', json('true')) WHERE entity_type = 'item' AND entity_id = ? AND ${existsSql}`,
-        ).bind(nextFolderId, itemId, ...existsBindings),
-      ]
+    ? buildVaultScrubStatements(
+        c.env.DB,
+        { itemId, folderId: nextFolderId },
+        { sql: existsSql, bindings: existsBindings },
+      )
     : [];
 
   let updatedOk = false;

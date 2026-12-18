@@ -25,6 +25,7 @@ import {
   buildItemInsertStatement,
   buildItemRevisionStatement,
   buildTagCreateStatements,
+  buildVaultScrubStatements,
   collectTagFtsStatements,
   fetchItemRow,
   fetchItemTags,
@@ -1112,14 +1113,11 @@ async function updateItemMutation(
       const linkStatements = buildItemLinkStatementsFromPlan(env.DB, linkPlan, syncLogGuard);
       const ftsStatements = buildFtsSyncStatementsFromPlan(env.DB, ftsPlan, syncLogGuard);
       const vaultScrubStatements: D1PreparedStatement[] = transitionsToE2ee
-        ? [
-            env.DB.prepare(
-              `UPDATE item_revisions SET title = '[Encrypted]', content_inline = NULL, blob_sha256 = NULL, metadata_json = '{}' WHERE item_id = ? AND encryption_mode = 'none' AND ${syncLogGuard.sql}`,
-            ).bind(itemId, ...syncLogGuard.bindings),
-            env.DB.prepare(
-              `UPDATE sync_mutations SET folder_id = ?, result_json = json_object('client_mutation_id', client_mutation_id, 'status', status, 'replayed', json('false'), 'entity_type', entity_type, 'entity_id', entity_id, 'op', op, 'seq', seq, 'redacted', json('true')) WHERE entity_type = 'item' AND entity_id = ? AND ${syncLogGuard.sql}`,
-            ).bind(nextFolderId, itemId, ...syncLogGuard.bindings),
-          ]
+        ? buildVaultScrubStatements(
+            env.DB,
+            { itemId, folderId: nextFolderId },
+            syncLogGuard,
+          )
         : [];
 
       const batchResults = await env.DB.batch([
