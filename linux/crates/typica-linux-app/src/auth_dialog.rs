@@ -8,9 +8,11 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_linux_core::{
     AuthHttpClient, AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
-    CreatedAuthTokenResponse, EndpointValidator, LinuxCoreError, LinuxWorkspaceState,
-    RevealedAuthToken, RevokeAuthTokenResponse, TokenCreateTicket, TokenExpiryPreset,
-    TokenLoadTicket, TokenRevokeTicket, current_token_epoch_ms, parse_folder_scope_csv,
+    CreatedAuthTokenResponse, EndpointValidator, LinuxCoreError, LinuxSyncRunner,
+    LinuxVaultRotationRunner, LinuxWorkspaceState, RevealedAuthToken, RevokeAuthTokenResponse,
+    SyncReport, SyncRunOutcome, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket,
+    TokenRevokeTicket, VaultRotationExecution, VaultRotationOutcome, current_token_epoch_ms,
+    parse_folder_scope_csv,
 };
 
 #[derive(Debug, Clone)]
@@ -49,7 +51,22 @@ pub trait SecurityUiContext {
     fn unlock_vault_keyring(&mut self) -> Result<bool, String>;
     fn store_vault_keyring(&mut self, pass: &str) -> Result<(), String>;
     fn lock_vault(&mut self) -> Result<(), String>;
-    fn recover_vault(&mut self, recovery: &str, new_pass: &str) -> Result<String, String>;
+    fn unlock_vault_recovery(&mut self, recovery: &str) -> Result<bool, String>;
+    fn begin_recover_vault(
+        &mut self,
+        recovery: &str,
+        new_pass: &str,
+    ) -> Result<LinuxVaultRotationRunner, LinuxCoreError>;
+    fn finish_recover_vault(
+        &mut self,
+        execution: VaultRotationExecution,
+    ) -> Result<VaultRotationOutcome, LinuxCoreError>;
+    fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome>;
+    fn begin_sync_now(&mut self) -> Result<LinuxSyncRunner, LinuxCoreError>;
+    fn finish_sync_now(
+        &mut self,
+        outcome: Result<SyncRunOutcome, LinuxCoreError>,
+    ) -> Result<SyncReport, LinuxCoreError>;
     fn snapshot_tokens(&self) -> TokenDialogSnapshot;
     fn tokio_handle(&self) -> tokio::runtime::Handle;
     fn update_token_inputs(
@@ -95,6 +112,9 @@ pub struct SecurityStatusSnapshot {
     pub pin_lockout_seconds: u64,
     pub vault_configured: bool,
     pub vault_unlocked: bool,
+    pub vault_rotating: bool,
+    pub app_locked: bool,
+    pub sync_in_flight: bool,
 }
 
 impl SecurityStatusSnapshot {
@@ -108,6 +128,9 @@ impl SecurityStatusSnapshot {
             pin_lockout_seconds: ws.pin_lockout_remaining_seconds(),
             vault_configured: ws.vault_configured(),
             vault_unlocked: ws.is_vault_unlocked(),
+            vault_rotating: ws.is_vault_rotation_in_progress(),
+            app_locked: ws.is_app_locked(),
+            sync_in_flight: false,
         }
     }
 }
@@ -180,12 +203,100 @@ fn format_security_banner(status: &SecurityStatusSnapshot) -> String {
     };
     let vault_status = if !status.vault_configured {
         "Vault not configured"
+    } else if status.vault_rotating {
+        "Vault rotating..."
     } else if status.vault_unlocked {
         "Vault unlocked"
     } else {
         "Vault locked"
     };
     format!("{sync_status} · {pin_status} · {vault_status}")
+}
+
+pub fn format_recovery_unlock_banner(unlocked: bool) -> &'static str {
+    if unlocked {
+        "Privacy Vault unlocked with recovery key."
+    } else {
+        "Incorrect Privacy Vault recovery key."
+    }
+}
+
+pub fn format_rotation_status_banner(outcome: &VaultRotationOutcome) -> String {
+    if outcome.incomplete_remote_rotation {
+        format!(
+            "Vault passphrase rotated; {} rekeyed item(s) pending Sync push. Save your new recovery key and run Sync.",
+            outcome.pending_outbox
+        )
+    } else if outcome.synced_remote {
+        format!(
+            "Vault recovered, rotated & synced ({} item(s), {} revision(s)). Save your new recovery key!",
+            outcome.rekeyed_items, outcome.rekeyed_revisions_count
+        )
+    } else {
+        "Vault recovered & passphrase rotated locally. Save your new recovery key!".to_string()
+    }
+}
+
+pub fn format_incomplete_rotation_guidance(outcome: &VaultRotationOutcome) -> Option<String> {
+    if !outcome.incomplete_remote_rotation {
+        return None;
+    }
+    let detail = outcome
+        .push_error
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+    Some(format!(
+        "Incomplete remote rotation: local and server vault credentials rotated, but {} rekeyed item(s) remain in the outbox{detail}. Save your new recovery key above and click \"Sync Rekeyed Items Now\" to finish pushing rekeyed items.",
+        outcome.pending_outbox
+    ))
+}
+
+pub fn format_rotation_recovery_output(outcome: &VaultRotationOutcome) -> String {
+    let summary = if outcome.incomplete_remote_rotation {
+        format!(
+            "Status: Credentials rotated; {} rekeyed item(s) pending Sync push.",
+            outcome.pending_outbox
+        )
+    } else if outcome.synced_remote {
+        format!(
+            "Status: Rotated and synced {} item(s), {} revision(s).",
+            outcome.rekeyed_items, outcome.rekeyed_revisions_count
+        )
+    } else {
+        format!(
+            "Status: Rotated local vault credentials ({} item(s)).",
+            outcome.rekeyed_items
+        )
+    };
+    format!(
+        "{summary}\n\nNew 24-Word Recovery Key:\n{}\n\nNew Base32 Recovery Key:\n{}",
+        outcome.recovery_words.join(" "),
+        outcome.recovery_base32_grouped
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRotationBannerState {
+    pub recovery_output: String,
+    pub status_banner: String,
+    pub incomplete_guidance: Option<String>,
+}
+
+pub fn consume_pending_rotation_presentation<C: SecurityUiContext>(
+    ctx: &mut C,
+) -> Option<PendingRotationBannerState> {
+    if ctx.snapshot_status().app_locked {
+        return None;
+    }
+    let outcome = ctx.take_pending_vault_rotation_outcome()?;
+    Some(PendingRotationBannerState {
+        recovery_output: format_rotation_recovery_output(&outcome),
+        status_banner: format_rotation_status_banner(&outcome),
+        incomplete_guidance: format_incomplete_rotation_guidance(&outcome),
+    })
 }
 
 fn clear_list_box(list: &gtk4::ListBox) {
@@ -400,12 +511,36 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
     let keyring_unlock_btn = gtk4::Button::with_label("Unlock via Keyring");
     let save_keyring_btn = gtk4::Button::with_label("Save to Keyring");
     let lock_vault_btn = gtk4::Button::with_label("Lock Vault");
+    let vault_recovery_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let unlock_recovery_btn = gtk4::Button::with_label("Unlock with Recovery Key");
     let recover_vault_btn = gtk4::Button::with_label("Recover & Rotate Passphrase");
     vault_btn_row.append(&setup_vault_btn);
     vault_btn_row.append(&unlock_vault_btn);
     vault_btn_row.append(&keyring_unlock_btn);
     vault_btn_row.append(&save_keyring_btn);
     vault_btn_row.append(&lock_vault_btn);
+    vault_recovery_btn_row.append(&unlock_recovery_btn);
+    vault_recovery_btn_row.append(&recover_vault_btn);
+
+    let incomplete_rotation_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    incomplete_rotation_box.add_css_class("typica-viewer-card");
+    incomplete_rotation_box.set_visible(false);
+    let incomplete_rotation_heading = gtk4::Label::new(Some("Incomplete Remote Rotation"));
+    incomplete_rotation_heading.set_halign(gtk4::Align::Start);
+    incomplete_rotation_heading.add_css_class("heading");
+    let incomplete_rotation_label = gtk4::Label::new(None);
+    incomplete_rotation_label.set_halign(gtk4::Align::Start);
+    incomplete_rotation_label.set_wrap(true);
+    incomplete_rotation_label.add_css_class("typica-status-error");
+    let incomplete_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let retry_sync_btn = gtk4::Button::with_label("Sync Rekeyed Items Now");
+    retry_sync_btn.add_css_class("suggested-action");
+    let dismiss_incomplete_btn = gtk4::Button::with_label("Dismiss");
+    incomplete_btn_row.append(&retry_sync_btn);
+    incomplete_btn_row.append(&dismiss_incomplete_btn);
+    incomplete_rotation_box.append(&incomplete_rotation_heading);
+    incomplete_rotation_box.append(&incomplete_rotation_label);
+    incomplete_rotation_box.append(&incomplete_btn_row);
 
     let recovery_output_view = gtk4::TextView::new();
     recovery_output_view.set_editable(false);
@@ -419,7 +554,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
 
     body.append(&vault_group);
     body.append(&vault_btn_row);
-    body.append(&recover_vault_btn);
+    body.append(&vault_recovery_btn_row);
+    body.append(&incomplete_rotation_box);
     body.append(&recovery_output_view);
 
     let scroller = gtk4::ScrolledWindow::builder()
@@ -431,6 +567,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
     dialog.set_child(Some(&toolbar_view));
 
     let sync_flag = Rc::new(Cell::new(false));
+    let incomplete_rotation_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
 
     let trigger_revoke_token: Rc<dyn Fn(String)> = {
@@ -514,10 +651,77 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let reveal_value_label = reveal_value_label.clone();
         let tokens_list = tokens_list.clone();
         let trigger_revoke = trigger_revoke_token.clone();
+        let login_btn_ref = login_btn.clone();
+        let pat_btn_ref = pat_btn.clone();
+        let logout_btn_ref = logout_btn.clone();
+        let setup_vault_btn_ref = setup_vault_btn.clone();
+        let unlock_vault_btn_ref = unlock_vault_btn.clone();
+        let keyring_unlock_btn_ref = keyring_unlock_btn.clone();
+        let save_keyring_btn_ref = save_keyring_btn.clone();
+        let unlock_recovery_btn_ref = unlock_recovery_btn.clone();
+        let recover_vault_btn_ref = recover_vault_btn.clone();
+        let incomplete_msg_ref = incomplete_rotation_msg.clone();
+        let incomplete_box_ref = incomplete_rotation_box.clone();
+        let incomplete_label_ref = incomplete_rotation_label.clone();
+        let retry_sync_btn_ref = retry_sync_btn.clone();
+        let banner_ref = banner.clone();
+        let rec_buf_ref = recovery_output_buf.clone();
 
         Rc::new(move || {
+            let status = ctx_ref.borrow().snapshot_status();
             let snap = ctx_ref.borrow().snapshot_tokens();
             sync_flag.set(true);
+
+            if status.app_locked {
+                rec_buf_ref.set_text("");
+                *incomplete_msg_ref.borrow_mut() = None;
+            } else if let Some(presented) = {
+                let mut guard = ctx_ref.borrow_mut();
+                consume_pending_rotation_presentation(&mut *guard)
+            } {
+                rec_buf_ref.set_text(&presented.recovery_output);
+                *incomplete_msg_ref.borrow_mut() = presented.incomplete_guidance;
+                banner_ref.set_text(&presented.status_banner);
+            }
+
+            let rotating = status.vault_rotating;
+            login_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            pat_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            logout_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            setup_vault_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            unlock_vault_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            keyring_unlock_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            save_keyring_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            unlock_recovery_btn_ref.set_sensitive(
+                status.vault_configured
+                    && !status.vault_unlocked
+                    && !rotating
+                    && !status.app_locked,
+            );
+            recover_vault_btn_ref.set_sensitive(!rotating && !status.app_locked);
+            recover_vault_btn_ref.set_label(if rotating {
+                "Rotating..."
+            } else {
+                "Recover & Rotate Passphrase"
+            });
+
+            if let Some(ref msg) = *incomplete_msg_ref.borrow()
+                && !status.app_locked
+            {
+                incomplete_label_ref.set_text(msg);
+                incomplete_box_ref.set_visible(true);
+            } else {
+                incomplete_label_ref.set_text("");
+                incomplete_box_ref.set_visible(false);
+            }
+            retry_sync_btn_ref.set_sensitive(
+                status.is_signed_in && !status.sync_in_flight && !rotating && !status.app_locked,
+            );
+            retry_sync_btn_ref.set_label(if status.sync_in_flight {
+                "Syncing..."
+            } else {
+                "Sync Rekeyed Items Now"
+            });
 
             let can_manage = snap.is_signed_in;
             tokens_group.set_sensitive(can_manage && !snap.is_creating);
@@ -934,12 +1138,14 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let p1 = vault_pass_row.clone();
         let p2 = vault_confirm_row.clone();
         let rec_buf = recovery_output_buf.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         setup_vault_btn.connect_clicked(move |_| {
             let res = ctx_ref.borrow_mut().setup_vault(&p1.text(), &p2.text());
             match res {
                 Ok(recovery_info) => {
                     rec_buf.set_text(&recovery_info);
                     banner_ref.set_text("Privacy Vault created. Save your recovery key!");
+                    invoke_refresh_ui(&refresh_weak);
                     cb();
                 }
                 Err(err) => banner_ref.set_text(&format!("Vault setup failed: {err}")),
@@ -952,11 +1158,13 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
         let pass_ref = vault_pass_row.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         unlock_vault_btn.connect_clicked(move |_| {
             let res = ctx_ref.borrow_mut().unlock_vault(&pass_ref.text());
             match res {
                 Ok(true) => {
                     banner_ref.set_text("Privacy Vault unlocked.");
+                    invoke_refresh_ui(&refresh_weak);
                     cb();
                 }
                 Ok(false) => banner_ref.set_text("Incorrect Privacy Vault passphrase."),
@@ -969,11 +1177,13 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         keyring_unlock_btn.connect_clicked(move |_| {
             let res = ctx_ref.borrow_mut().unlock_vault_keyring();
             match res {
                 Ok(true) => {
                     banner_ref.set_text("Privacy Vault unlocked via Secret Service keyring.");
+                    invoke_refresh_ui(&refresh_weak);
                     cb();
                 }
                 Ok(false) => banner_ref.set_text("No cached vault passphrase in keyring."),
@@ -999,11 +1209,13 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         lock_vault_btn.connect_clicked(move |_| {
             let res = ctx_ref.borrow_mut().lock_vault();
             match res {
                 Ok(()) => {
                     banner_ref.set_text("Privacy Vault locked & memory redacted.");
+                    invoke_refresh_ui(&refresh_weak);
                     cb();
                 }
                 Err(err) => banner_ref.set_text(&format!("Lock vault failed: {err}")),
@@ -1016,20 +1228,178 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
         let rec_in = vault_recovery_row.clone();
-        let pass_ref = vault_pass_row.clone();
-        let rec_buf = recovery_output_buf;
-        recover_vault_btn.connect_clicked(move |_| {
-            let res = ctx_ref
-                .borrow_mut()
-                .recover_vault(&rec_in.text(), &pass_ref.text());
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        unlock_recovery_btn.connect_clicked(move |_| {
+            let res = ctx_ref.borrow_mut().unlock_vault_recovery(&rec_in.text());
             match res {
-                Ok(new_recovery) => {
-                    rec_buf.set_text(&new_recovery);
-                    banner_ref.set_text("Vault recovered & passphrase rotated!");
-                    cb();
+                Ok(unlocked) => {
+                    if unlocked {
+                        rec_in.set_text("");
+                    }
+                    banner_ref.set_text(format_recovery_unlock_banner(unlocked));
+                    invoke_refresh_ui(&refresh_weak);
+                    if unlocked {
+                        cb();
+                    }
                 }
-                Err(err) => banner_ref.set_text(&format!("Recovery failed: {err}")),
+                Err(err) => banner_ref.set_text(&format!("Recovery key unlock failed: {err}")),
             }
+        });
+    }
+
+    {
+        let ctx_ref = ctx.clone();
+        let cb = on_state_changed.clone();
+        let banner_ref = banner.clone();
+        let rec_in = vault_recovery_row.clone();
+        let pass_ref = vault_pass_row.clone();
+        let rec_buf = recovery_output_buf.clone();
+        let incomplete_ref = incomplete_rotation_msg.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        recover_vault_btn.connect_clicked(move |_| {
+            let runner_res = ctx_ref
+                .borrow_mut()
+                .begin_recover_vault(&rec_in.text(), &pass_ref.text());
+            invoke_refresh_ui(&refresh_weak);
+            let runner = match runner_res {
+                Ok(r) => {
+                    banner_ref.set_text("Rotating Privacy Vault passphrase...");
+                    r
+                }
+                Err(err) => {
+                    banner_ref.set_text(&format!("Recovery failed: {err}"));
+                    return;
+                }
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let exec = runner.run().await;
+                let _ = tx.send(exec);
+            });
+            let ctx_done = ctx_ref.clone();
+            let cb_done = cb.clone();
+            let banner_done = banner_ref.clone();
+            let rec_in_done = rec_in.clone();
+            let pass_done = pass_ref.clone();
+            let rec_buf_done = rec_buf.clone();
+            let incomplete_done = incomplete_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok(exec) = rx.await {
+                    let res = ctx_done.borrow_mut().finish_recover_vault(exec);
+                    let status_after = ctx_done.borrow().snapshot_status();
+                    let dialog_open = refresh_done
+                        .upgrade()
+                        .is_some_and(|cell| cell.borrow().is_some());
+                    if status_after.app_locked {
+                        rec_in_done.set_text("");
+                        pass_done.set_text("");
+                        rec_buf_done.set_text("");
+                        *incomplete_done.borrow_mut() = None;
+                        invoke_refresh_ui(&refresh_done);
+                        cb_done();
+                        return;
+                    }
+                    if !dialog_open {
+                        cb_done();
+                        return;
+                    }
+                    match res {
+                        Ok(_outcome) => {
+                            rec_in_done.set_text("");
+                            pass_done.set_text("");
+                        }
+                        Err(err) => {
+                            banner_done.set_text(&format!("Recovery failed: {err}"));
+                        }
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    cb_done();
+                }
+            });
+        });
+    }
+
+    {
+        let ctx_ref = ctx.clone();
+        let cb = on_state_changed.clone();
+        let banner_ref = banner.clone();
+        let incomplete_ref = incomplete_rotation_msg.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        retry_sync_btn.connect_clicked(move |_| {
+            let runner_res = ctx_ref.borrow_mut().begin_sync_now();
+            invoke_refresh_ui(&refresh_weak);
+            let runner = match runner_res {
+                Ok(r) => {
+                    banner_ref.set_text("Syncing pending rekeyed vault items...");
+                    r
+                }
+                Err(err) => {
+                    *incomplete_ref.borrow_mut() = Some(format!(
+                        "Sync retry failed: {err}. Verify connectivity and retry Sync."
+                    ));
+                    banner_ref.set_text(&format!("Sync retry failed: {err}"));
+                    invoke_refresh_ui(&refresh_weak);
+                    return;
+                }
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let outcome = runner.run().await;
+                let _ = tx.send(outcome);
+            });
+            let ctx_done = ctx_ref.clone();
+            let cb_done = cb.clone();
+            let banner_done = banner_ref.clone();
+            let incomplete_done = incomplete_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok(sync_outcome) = rx.await {
+                    let res = ctx_done.borrow_mut().finish_sync_now(sync_outcome);
+                    let status_after = ctx_done.borrow().snapshot_status();
+                    if status_after.app_locked {
+                        *incomplete_done.borrow_mut() = None;
+                        invoke_refresh_ui(&refresh_done);
+                        cb_done();
+                        return;
+                    }
+                    match res {
+                        Ok(report) => {
+                            if report.outbox_pending == 0 && report.pushed_rejected == 0 {
+                                *incomplete_done.borrow_mut() = None;
+                                banner_done.set_text("Synced pending rekeyed vault items.");
+                            } else {
+                                *incomplete_done.borrow_mut() = Some(format!(
+                                    "Sync completed with {} pending outbox item(s) and {} rejected push(es). Retry Sync to finish remote vault rotation.",
+                                    report.outbox_pending, report.pushed_rejected
+                                ));
+                                banner_done.set_text(
+                                    "Sync finished with remaining outbox items; retry Sync to complete rotation.",
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            *incomplete_done.borrow_mut() = Some(format!(
+                                "Sync retry failed: {err}. Verify connectivity and retry Sync."
+                            ));
+                            banner_done.set_text(&format!("Sync retry failed: {err}"));
+                        }
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    cb_done();
+                }
+            });
+        });
+    }
+
+    {
+        let incomplete_ref = incomplete_rotation_msg.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        dismiss_incomplete_btn.connect_clicked(move |_| {
+            *incomplete_ref.borrow_mut() = None;
+            invoke_refresh_ui(&refresh_weak);
         });
     }
 
@@ -1051,6 +1421,8 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let refresh_cell = refresh_ui_cell.clone();
         let tokens_list_weak = glib::object::ObjectExt::downgrade(&tokens_list);
         let reveal_val_weak = glib::object::ObjectExt::downgrade(&reveal_value_label);
+        let rec_buf_weak = glib::object::ObjectExt::downgrade(&recovery_output_buf);
+        let incomplete_ref = incomplete_rotation_msg;
         dialog.connect_closed(move |_| {
             if let Ok(mut guard) = ctx_ref.try_borrow_mut() {
                 guard.clear_revealed_token();
@@ -1058,9 +1430,13 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             if let Some(lbl) = reveal_val_weak.upgrade() {
                 lbl.set_text("");
             }
+            if let Some(buf) = rec_buf_weak.upgrade() {
+                buf.set_text("");
+            }
             if let Some(list) = tokens_list_weak.upgrade() {
                 clear_list_box(&list);
             }
+            *incomplete_ref.borrow_mut() = None;
             *refresh_cell.borrow_mut() = None;
         });
     }
@@ -1129,5 +1505,302 @@ mod tests {
         assert!(!rows[1].is_active);
         assert_eq!(rows[2].status_label, "Expired");
         assert!(!rows[2].is_active);
+    }
+
+    #[test]
+    fn vault_recovery_and_incomplete_rotation_formatters_work_cleanly() {
+        let status = SecurityStatusSnapshot {
+            endpoint_url: "https://notes.example.com".to_string(),
+            signed_in_user: Some("owner".to_string()),
+            is_signed_in: true,
+            pin_configured: true,
+            pin_failed_attempts: 0,
+            pin_lockout_seconds: 0,
+            vault_configured: true,
+            vault_unlocked: false,
+            vault_rotating: true,
+            app_locked: false,
+            sync_in_flight: false,
+        };
+        assert!(format_security_banner(&status).contains("Vault rotating..."));
+        assert_eq!(
+            format_recovery_unlock_banner(true),
+            "Privacy Vault unlocked with recovery key."
+        );
+        assert_eq!(
+            format_recovery_unlock_banner(false),
+            "Incorrect Privacy Vault recovery key."
+        );
+
+        let complete_remote = VaultRotationOutcome {
+            vault_kdf_salt: "salt".to_string(),
+            vault_key_check: "check".to_string(),
+            wrapped_vmk_by_recovery: "wrapped".to_string(),
+            recovery_words: vec!["word1".to_string(), "word2".to_string()],
+            recovery_base32_grouped: "ABCD-EFGH".to_string(),
+            rekeyed_items: 3,
+            rekeyed_revisions_count: 5,
+            synced_remote: true,
+            pushed_acked: 3,
+            pending_outbox: 0,
+            incomplete_remote_rotation: false,
+            push_error: None,
+        };
+        assert!(format_incomplete_rotation_guidance(&complete_remote).is_none());
+        let ok_banner = format_rotation_status_banner(&complete_remote);
+        assert!(ok_banner.contains("3 item(s)"));
+        assert!(ok_banner.contains("5 revision(s)"));
+        let ok_out = format_rotation_recovery_output(&complete_remote);
+        assert!(ok_out.contains("word1 word2"));
+        assert!(ok_out.contains("ABCD-EFGH"));
+
+        let incomplete_remote = VaultRotationOutcome {
+            synced_remote: false,
+            pushed_acked: 1,
+            pending_outbox: 2,
+            incomplete_remote_rotation: true,
+            push_error: Some("503 unavailable".to_string()),
+            ..complete_remote.clone()
+        };
+        let guidance =
+            format_incomplete_rotation_guidance(&incomplete_remote).expect("incomplete guidance");
+        assert!(guidance.contains("2 rekeyed item(s)"));
+        assert!(guidance.contains("503 unavailable"));
+        assert!(guidance.contains("Sync Rekeyed Items Now"));
+        let partial_banner = format_rotation_status_banner(&incomplete_remote);
+        assert!(partial_banner.contains("2 rekeyed item(s) pending Sync push"));
+        let partial_out = format_rotation_recovery_output(&incomplete_remote);
+        assert!(partial_out.contains("word1 word2"));
+        assert!(partial_out.contains("ABCD-EFGH"));
+
+        let local_only = VaultRotationOutcome {
+            synced_remote: false,
+            pushed_acked: 0,
+            pending_outbox: 1,
+            incomplete_remote_rotation: false,
+            push_error: None,
+            ..complete_remote
+        };
+        assert!(format_incomplete_rotation_guidance(&local_only).is_none());
+        assert!(format_rotation_status_banner(&local_only).contains("rotated locally"));
+    }
+
+    struct MockSecurityUiContext {
+        app_locked: bool,
+        pending_outcome: Option<VaultRotationOutcome>,
+    }
+
+    impl SecurityUiContext for MockSecurityUiContext {
+        fn snapshot_status(&self) -> SecurityStatusSnapshot {
+            SecurityStatusSnapshot {
+                endpoint_url: "https://notes.example.com".to_string(),
+                signed_in_user: Some("owner".to_string()),
+                is_signed_in: true,
+                pin_configured: true,
+                pin_failed_attempts: 0,
+                pin_lockout_seconds: 0,
+                vault_configured: true,
+                vault_unlocked: false,
+                vault_rotating: false,
+                app_locked: self.app_locked,
+                sync_in_flight: false,
+            }
+        }
+
+        fn configure_pat(&mut self, _endpoint: &str, _token: &str) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn login_password(
+            &mut self,
+            _endpoint: &str,
+            _user: &str,
+            _pass: &str,
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn logout(&mut self) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn set_pin(&mut self, _pin: &str, _confirm: &str) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn lock_app(&mut self) -> Result<(), String> {
+            self.app_locked = true;
+            Ok(())
+        }
+
+        fn setup_vault(&mut self, _pass: &str, _confirm: &str) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn unlock_vault(&mut self, _pass: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+
+        fn unlock_vault_keyring(&mut self) -> Result<bool, String> {
+            unreachable!()
+        }
+
+        fn store_vault_keyring(&mut self, _pass: &str) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn lock_vault(&mut self) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn unlock_vault_recovery(&mut self, _recovery: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+
+        fn begin_recover_vault(
+            &mut self,
+            _recovery: &str,
+            _new_pass: &str,
+        ) -> Result<LinuxVaultRotationRunner, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_recover_vault(
+            &mut self,
+            _execution: VaultRotationExecution,
+        ) -> Result<VaultRotationOutcome, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome> {
+            if self.app_locked {
+                None
+            } else {
+                self.pending_outcome.take()
+            }
+        }
+
+        fn begin_sync_now(&mut self) -> Result<LinuxSyncRunner, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_sync_now(
+            &mut self,
+            _outcome: Result<SyncRunOutcome, LinuxCoreError>,
+        ) -> Result<SyncReport, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn snapshot_tokens(&self) -> TokenDialogSnapshot {
+            unreachable!()
+        }
+
+        fn tokio_handle(&self) -> tokio::runtime::Handle {
+            unreachable!()
+        }
+
+        fn update_token_inputs(
+            &mut self,
+            _name: String,
+            _token_type: AuthTokenType,
+            _scopes: BTreeSet<AuthTokenScope>,
+            _folder_scope_text: String,
+            _expiry_preset: TokenExpiryPreset,
+        ) {
+            unreachable!()
+        }
+
+        fn begin_load_tokens(&mut self) -> Result<TokenLoadTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_load_tokens(
+            &mut self,
+            _ticket: TokenLoadTicket,
+            _result: Result<Vec<AuthTokenRecord>, LinuxCoreError>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn begin_create_token(
+            &mut self,
+            _request: CreateAuthTokenRequest,
+        ) -> Result<TokenCreateTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_create_token(
+            &mut self,
+            _ticket: TokenCreateTicket,
+            _result: Result<CreatedAuthTokenResponse, LinuxCoreError>,
+        ) -> Option<CreatedAuthTokenResponse> {
+            unreachable!()
+        }
+
+        fn begin_revoke_token(
+            &mut self,
+            _token_id: &str,
+        ) -> Result<TokenRevokeTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_revoke_token(
+            &mut self,
+            _ticket: TokenRevokeTicket,
+            _result: Result<RevokeAuthTokenResponse, LinuxCoreError>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn copy_revealed_token(&mut self) -> Option<String> {
+            unreachable!()
+        }
+
+        fn clear_revealed_token(&mut self) {}
+    }
+
+    #[test]
+    fn pending_rotation_outcome_is_hidden_while_locked_and_surfaced_after_unlock() {
+        let outcome = VaultRotationOutcome {
+            vault_kdf_salt: "salt".to_string(),
+            vault_key_check: "check".to_string(),
+            wrapped_vmk_by_recovery: "wrapped".to_string(),
+            recovery_words: vec!["alpha".to_string(), "omega".to_string()],
+            recovery_base32_grouped: "WXYZ-1234".to_string(),
+            rekeyed_items: 4,
+            rekeyed_revisions_count: 6,
+            synced_remote: false,
+            pushed_acked: 2,
+            pending_outbox: 2,
+            incomplete_remote_rotation: true,
+            push_error: Some("503 unavailable".to_string()),
+        };
+
+        let mut ctx = MockSecurityUiContext {
+            app_locked: true,
+            pending_outcome: Some(outcome),
+        };
+
+        assert!(consume_pending_rotation_presentation(&mut ctx).is_none());
+        assert!(ctx.pending_outcome.is_some());
+
+        ctx.app_locked = false;
+        let presented = consume_pending_rotation_presentation(&mut ctx)
+            .expect("pending rotation surfaced after unlock");
+        assert!(presented.recovery_output.contains("alpha omega"));
+        assert!(presented.recovery_output.contains("WXYZ-1234"));
+        assert!(
+            presented
+                .status_banner
+                .contains("2 rekeyed item(s) pending Sync push")
+        );
+        let guidance = presented
+            .incomplete_guidance
+            .expect("incomplete guidance preserved");
+        assert!(guidance.contains("2 rekeyed item(s)"));
+        assert!(guidance.contains("503 unavailable"));
+
+        assert!(ctx.pending_outcome.is_none());
+        assert!(consume_pending_rotation_presentation(&mut ctx).is_none());
     }
 }

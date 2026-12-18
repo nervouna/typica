@@ -1,7 +1,8 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,10 +26,12 @@ use typica_storage::{
 };
 use typica_sync::{
     AiIndexStatusResponse, AiReindexResponse, DeltaPullReport, RemoteSearchRequest,
-    RemoteSearchResponse, SyncClientConfig, SyncEngine, SyncEngineConfig, SyncError,
-    SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
+    RemoteSearchResponse, SYNC_STATE_VAULT_WRAPPED_RECOVERY, SyncClientConfig, SyncEngine,
+    SyncEngineConfig, SyncError, SyncHttpClient, SyncNotification, WatchOptions, WatchStopReason,
+    rotate_vault_local, rotate_vault_with_remote_sync,
 };
 use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets, resolve_custom_theme_json};
+use zeroize::Zeroize;
 
 use crate::auth::{
     AuthHttpClient, AuthSessionResponse, EndpointValidator, PinRateLimitState, VaultSetupOutput,
@@ -67,7 +70,7 @@ use crate::tokens::{
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
 const SYNC_STATE_VAULT_SALT: &str = "vault_kdf_salt";
 const SYNC_STATE_VAULT_CHECK: &str = "vault_key_check";
-const SYNC_STATE_VAULT_WRAPPED_RECOVERY: &str = "vault_wrapped_vmk_recovery";
+const LEGACY_SYNC_STATE_VAULT_WRAPPED_RECOVERY: &str = "vault_wrapped_vmk_recovery";
 const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
 const SYNC_STATE_PIN_RATE_LIMIT: &str = "local_pin_rate_limit";
 const SYNC_STATE_AUTH_ENDPOINT: &str = "auth_endpoint_url";
@@ -231,6 +234,195 @@ pub struct SyncRunOutcome {
     pub pulled_changes: u64,
     pub pushed_acked: u64,
     pub pushed_rejected: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultRotationOutcome {
+    pub vault_kdf_salt: String,
+    pub vault_key_check: String,
+    pub wrapped_vmk_by_recovery: String,
+    pub recovery_words: Vec<String>,
+    pub recovery_base32_grouped: String,
+    pub rekeyed_items: u64,
+    pub rekeyed_revisions_count: u64,
+    pub synced_remote: bool,
+    pub pushed_acked: u64,
+    pub pending_outbox: u64,
+    pub incomplete_remote_rotation: bool,
+    pub push_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VaultRotationTicket {
+    rotation_generation: u64,
+    start_vault_lock_gen: u64,
+    start_app_lock_gen: u64,
+}
+
+pub struct VaultRotationExecution {
+    ticket: VaultRotationTicket,
+    old_vmk: VaultMasterKey,
+    new_vmk: Option<VaultMasterKey>,
+    result: Result<VaultRotationOutcome, LinuxCoreError>,
+    vault_rotation_in_progress: Arc<AtomicBool>,
+    active_rotation_generation: Arc<AtomicU64>,
+    armed: bool,
+}
+
+impl Drop for VaultRotationExecution {
+    fn drop(&mut self) {
+        if self.armed
+            && self.active_rotation_generation.load(Ordering::SeqCst)
+                == self.ticket.rotation_generation
+        {
+            self.vault_rotation_in_progress
+                .store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+pub struct LinuxVaultRotationRunner {
+    ticket: VaultRotationTicket,
+    engine: Option<SyncEngine>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    storage: Arc<Storage>,
+    vault_rotation_in_progress: Arc<AtomicBool>,
+    active_rotation_generation: Arc<AtomicU64>,
+    old_vmk: VaultMasterKey,
+    new_passphrase: String,
+    actor: String,
+    armed: bool,
+}
+
+impl Drop for LinuxVaultRotationRunner {
+    fn drop(&mut self) {
+        self.new_passphrase.zeroize();
+        if self.armed
+            && self.active_rotation_generation.load(Ordering::SeqCst)
+                == self.ticket.rotation_generation
+        {
+            self.vault_rotation_in_progress
+                .store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+impl LinuxVaultRotationRunner {
+    pub fn ticket(&self) -> &VaultRotationTicket {
+        &self.ticket
+    }
+
+    pub async fn run(mut self) -> VaultRotationExecution {
+        let _sync_guard = self.sync_lock.lock().await;
+        let ticket = self.ticket.clone();
+        let old_vmk = self.old_vmk.clone();
+        let vault_rotation_in_progress = Arc::clone(&self.vault_rotation_in_progress);
+        let active_rotation_generation = Arc::clone(&self.active_rotation_generation);
+        let (new_vmk, result) = if let Some(engine) = self.engine.take() {
+            match rotate_vault_with_remote_sync(
+                &engine,
+                &self.old_vmk,
+                &self.new_passphrase,
+                KdfParams::interactive(),
+                &self.actor,
+            )
+            .await
+            {
+                Ok(report) => {
+                    let recovery_words = report
+                        .recovery_key_mnemonic
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    let new_vmk = report.new_vmk;
+                    let outcome = VaultRotationOutcome {
+                        vault_kdf_salt: report.vault_kdf_salt,
+                        vault_key_check: report.vault_key_check,
+                        wrapped_vmk_by_recovery: report.wrapped_vmk_by_recovery,
+                        recovery_words,
+                        recovery_base32_grouped: report.recovery_key_base32,
+                        rekeyed_items: report.rekeyed_items as u64,
+                        rekeyed_revisions_count: report.rekeyed_revisions_count as u64,
+                        synced_remote: report.synced_remote,
+                        pushed_acked: report.pushed_acked as u64,
+                        pending_outbox: 0,
+                        incomplete_remote_rotation: false,
+                        push_error: None,
+                    };
+                    (Some(new_vmk), Ok(outcome))
+                }
+                Err(SyncError::IncompleteVaultRotation(info)) => {
+                    let push_error = Some(info.to_string());
+                    let recovery_words = info
+                        .recovery_key_mnemonic
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    let new_vmk = info.new_vmk;
+                    let outcome = VaultRotationOutcome {
+                        vault_kdf_salt: info.vault_kdf_salt,
+                        vault_key_check: info.vault_key_check,
+                        wrapped_vmk_by_recovery: info.wrapped_vmk_by_recovery,
+                        recovery_words,
+                        recovery_base32_grouped: info.recovery_key_base32,
+                        rekeyed_items: info.rekeyed_items as u64,
+                        rekeyed_revisions_count: info.rekeyed_revisions_count as u64,
+                        synced_remote: false,
+                        pushed_acked: info.applied_count as u64,
+                        pending_outbox: info.pending_outbox as u64,
+                        incomplete_remote_rotation: true,
+                        push_error,
+                    };
+                    (Some(new_vmk), Ok(outcome))
+                }
+                Err(err) => (None, Err(err.into())),
+            }
+        } else {
+            match rotate_vault_local(
+                &self.storage,
+                &self.old_vmk,
+                &self.new_passphrase,
+                KdfParams::interactive(),
+                &self.actor,
+            ) {
+                Ok(report) => {
+                    let recovery_words = report
+                        .recovery_key_mnemonic
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    let pending_outbox = self.storage.count_outbox_pending().unwrap_or(0) as u64;
+                    let new_vmk = report.new_vmk;
+                    let outcome = VaultRotationOutcome {
+                        vault_kdf_salt: report.vault_kdf_salt,
+                        vault_key_check: report.vault_key_check,
+                        wrapped_vmk_by_recovery: report.wrapped_vmk_by_recovery,
+                        recovery_words,
+                        recovery_base32_grouped: report.recovery_key_base32,
+                        rekeyed_items: report.rekeyed_items as u64,
+                        rekeyed_revisions_count: report.rekeyed_revisions_count as u64,
+                        synced_remote: false,
+                        pushed_acked: 0,
+                        pending_outbox,
+                        incomplete_remote_rotation: false,
+                        push_error: None,
+                    };
+                    (Some(new_vmk), Ok(outcome))
+                }
+                Err(err) => (None, Err(err.into())),
+            }
+        };
+        self.armed = false;
+        VaultRotationExecution {
+            ticket,
+            old_vmk,
+            new_vmk,
+            result,
+            vault_rotation_in_progress,
+            active_rotation_generation,
+            armed: true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -623,12 +815,68 @@ struct SealedPendingDraft {
     encrypted: EncryptedItemData,
 }
 
+struct ProtectedVaultRotationOutcome {
+    outcome: VaultRotationOutcome,
+}
+
+impl ProtectedVaultRotationOutcome {
+    fn from_outcome(outcome: &VaultRotationOutcome) -> Self {
+        Self {
+            outcome: outcome.clone(),
+        }
+    }
+
+    fn outcome(&self) -> &VaultRotationOutcome {
+        &self.outcome
+    }
+}
+
+impl fmt::Debug for ProtectedVaultRotationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtectedVaultRotationOutcome")
+            .field("rekeyed_items", &self.outcome.rekeyed_items)
+            .field(
+                "rekeyed_revisions_count",
+                &self.outcome.rekeyed_revisions_count,
+            )
+            .field("synced_remote", &self.outcome.synced_remote)
+            .field("pending_outbox", &self.outcome.pending_outbox)
+            .field(
+                "incomplete_remote_rotation",
+                &self.outcome.incomplete_remote_rotation,
+            )
+            .field("recovery_words", &"[REDACTED]")
+            .field("recovery_base32_grouped", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ProtectedVaultRotationOutcome {
+    fn drop(&mut self) {
+        self.outcome.vault_kdf_salt.zeroize();
+        self.outcome.vault_key_check.zeroize();
+        self.outcome.wrapped_vmk_by_recovery.zeroize();
+        for word in &mut self.outcome.recovery_words {
+            word.zeroize();
+        }
+        self.outcome.recovery_words.clear();
+        self.outcome.recovery_base32_grouped.zeroize();
+        if let Some(err) = &mut self.outcome.push_error {
+            err.zeroize();
+        }
+    }
+}
+
 pub struct LinuxWorkspaceState {
     storage: Arc<Storage>,
     blob_cache: Arc<Mutex<BlobCache>>,
     vault_vmk: Arc<Mutex<Option<VaultMasterKey>>>,
     vault_index: Arc<Mutex<Option<VaultSearchIndex>>>,
     vault_index_generation: Arc<AtomicU64>,
+    vault_rotation_in_progress: Arc<AtomicBool>,
+    vault_rotation_generation: Arc<AtomicU64>,
+    vault_lock_generation: AtomicU64,
+    app_lock_generation: AtomicU64,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
     sync_config: Mutex<Option<SyncConfiguration>>,
     sync_config_generation: AtomicU64,
@@ -648,6 +896,7 @@ pub struct LinuxWorkspaceState {
     ai_state: AiIndexState,
     config_state: WorkspaceConfigState,
     sealed_pending_draft: Option<SealedPendingDraft>,
+    pending_vault_rotation_outcome: Option<ProtectedVaultRotationOutcome>,
     selected_revisions: Vec<ItemRevision>,
     selected_revisions_vault_locked: bool,
     vault_configured: bool,
@@ -718,6 +967,10 @@ impl LinuxWorkspaceState {
             vault_vmk: Arc::new(Mutex::new(None)),
             vault_index: Arc::new(Mutex::new(None)),
             vault_index_generation: Arc::new(AtomicU64::new(0)),
+            vault_rotation_in_progress: Arc::new(AtomicBool::new(false)),
+            vault_rotation_generation: Arc::new(AtomicU64::new(0)),
+            vault_lock_generation: AtomicU64::new(0),
+            app_lock_generation: AtomicU64::new(0),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             sync_config: Mutex::new(None),
             sync_config_generation: AtomicU64::new(0),
@@ -737,6 +990,7 @@ impl LinuxWorkspaceState {
             ai_state: AiIndexState::default(),
             config_state: WorkspaceConfigState::default(),
             sealed_pending_draft: None,
+            pending_vault_rotation_outcome: None,
             selected_revisions: Vec::new(),
             selected_revisions_vault_locked: false,
             vault_configured: false,
@@ -829,6 +1083,34 @@ impl LinuxWorkspaceState {
         &mut self.ai_state
     }
 
+    pub fn has_pending_vault_rotation_outcome(&self) -> bool {
+        !self.app_locked && self.pending_vault_rotation_outcome.is_some()
+    }
+
+    pub fn pending_vault_rotation_outcome(&self) -> Option<&VaultRotationOutcome> {
+        if self.app_locked {
+            None
+        } else {
+            self.pending_vault_rotation_outcome
+                .as_ref()
+                .map(ProtectedVaultRotationOutcome::outcome)
+        }
+    }
+
+    pub fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome> {
+        if self.app_locked {
+            None
+        } else {
+            self.pending_vault_rotation_outcome
+                .take()
+                .map(|p| p.outcome().clone())
+        }
+    }
+
+    pub fn clear_pending_vault_rotation_outcome(&mut self) {
+        self.pending_vault_rotation_outcome = None;
+    }
+
     pub fn config_state(&self) -> &WorkspaceConfigState {
         &self.config_state
     }
@@ -851,6 +1133,19 @@ impl LinuxWorkspaceState {
 
     pub fn is_vault_unlocked(&self) -> bool {
         self.vault_vmk.lock().expect("vmk lock").is_some()
+    }
+
+    pub fn is_vault_rotation_in_progress(&self) -> bool {
+        self.vault_rotation_in_progress.load(Ordering::SeqCst)
+    }
+
+    fn ensure_not_vault_rotating(&self) -> Result<(), LinuxCoreError> {
+        if self.is_vault_rotation_in_progress() {
+            return Err(LinuxCoreError::Conflict(
+                "privacy vault passphrase rotation is in progress".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn pin_configured(&self) -> bool {
@@ -1184,6 +1479,7 @@ impl LinuxWorkspaceState {
         parent_id: Option<String>,
         is_vault: bool,
     ) -> Result<Folder, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let ts = now_ms();
         let id = new_uuid()?;
         let created = self.storage.create_folder(
@@ -1215,6 +1511,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn delete_folder(&mut self, id: &str, permanent: bool) -> Result<(), LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let existing = self.storage.get_folder(id)?;
         let ts = now_ms();
         self.storage.delete_folder(id, permanent, ts)?;
@@ -1235,6 +1532,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn create_tag(&mut self, name: &str, color: Option<&str>) -> Result<Tag, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let ts = now_ms();
         let created = self.storage.create_tag(None, name, color, ts)?;
         let mutation = PushMutation {
@@ -1284,6 +1582,7 @@ impl LinuxWorkspaceState {
         mime_type: Option<String>,
         actor: &str,
     ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let ts = now_ms();
         let item_id = new_uuid()?;
         if let Some(ref sha) = blob_sha256 {
@@ -1388,6 +1687,7 @@ impl LinuxWorkspaceState {
         patch: LinuxItemPatch,
         actor: &str,
     ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         if patch.clear_folder && patch.folder_id.is_some() {
             return Err(LinuxCoreError::InvalidInput(
                 "clear_folder and folder_id cannot both be set".to_string(),
@@ -1533,6 +1833,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn save_dirty_draft(&mut self, actor: &str) -> Result<SaveDraftOutcome, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         if !self.layout.draft.is_dirty() {
             return Ok(SaveDraftOutcome::NoChanges);
         }
@@ -1586,6 +1887,7 @@ impl LinuxWorkspaceState {
         &mut self,
         actor: &str,
     ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let item_id =
             self.layout.draft.selected_item_id.clone().ok_or_else(|| {
                 LinuxCoreError::InvalidInput("no active item selected".to_string())
@@ -1621,6 +1923,7 @@ impl LinuxWorkspaceState {
         permanent: bool,
         actor: &str,
     ) -> Result<(), LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let existing = self
             .storage
             .get_item(id)?
@@ -1667,6 +1970,7 @@ impl LinuxWorkspaceState {
         revision: u64,
         actor: &str,
     ) -> Result<ItemViewDetail, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let existing = self
             .storage
             .get_item(item_id)?
@@ -1817,6 +2121,7 @@ impl LinuxWorkspaceState {
         actor: &str,
     ) -> Result<ItemViewDetail, LinuxCoreError> {
         self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
         let item_id =
             self.layout.draft.selected_item_id.clone().ok_or_else(|| {
                 LinuxCoreError::InvalidInput("no active item selected".to_string())
@@ -1967,6 +2272,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn set_active_theme(&mut self, theme_id: &str) -> Result<ResolvedTheme, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let resolved = self.resolve_theme_by_id(theme_id)?;
         let ts = now_ms();
         let existing_rev = self
@@ -1997,6 +2303,7 @@ impl LinuxWorkspaceState {
         draft: &ThemeStudioDraft,
         activate: bool,
     ) -> Result<ResolvedTheme, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let json = draft.to_json()?;
         let resolved = resolve_custom_theme_json(&json)?;
         let key = format!("{CONFIG_THEME_CUSTOM_PREFIX}{}", resolved.id);
@@ -2058,6 +2365,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn set_keymap_mode(&mut self, mode: KeymapMode) -> Result<(), LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let mode_str = match mode {
             KeymapMode::Default => "default",
             KeymapMode::Vim => "vim",
@@ -2092,6 +2400,7 @@ impl LinuxWorkspaceState {
         &mut self,
         passphrase: &str,
     ) -> Result<VaultSetupOutput, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         if passphrase.chars().count() < 8 {
             return Err(LinuxCoreError::InvalidInput(
                 "vault passphrase must be at least 8 characters".to_string(),
@@ -2128,9 +2437,15 @@ impl LinuxWorkspaceState {
             &bundle.wrapped_vmk_by_recovery,
             ts,
         )?;
+        self.storage.set_sync_state(
+            LEGACY_SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+            &bundle.wrapped_vmk_by_recovery,
+            ts,
+        )?;
         self.install_vault_index(Some(bundle.vmk))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.pending_vault_rotation_outcome = None;
         self.search_state.invalidate_results();
         Ok(VaultSetupOutput {
             vault_kdf_salt: bundle.vault_kdf_salt,
@@ -2141,27 +2456,55 @@ impl LinuxWorkspaceState {
         })
     }
 
-    pub fn has_recovery_bundle(&self) -> Result<bool, LinuxCoreError> {
-        Ok(self
+    fn read_wrapped_vmk_recovery(&self) -> Result<Option<String>, LinuxCoreError> {
+        if let Some(wrapped) = self
             .storage
             .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
-            .is_some())
+        {
+            return Ok(Some(wrapped));
+        }
+        Ok(self
+            .storage
+            .get_sync_state(LEGACY_SYNC_STATE_VAULT_WRAPPED_RECOVERY)?)
+    }
+
+    fn unwrap_vmk_from_recovery_input(
+        &self,
+        recovery_input: &str,
+    ) -> Result<VaultMasterKey, LinuxCoreError> {
+        let check = self
+            .storage
+            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
+            .ok_or_else(|| LinuxCoreError::VaultLocked("vault is not configured".to_string()))?;
+        let wrapped = self.read_wrapped_vmk_recovery()?.ok_or_else(|| {
+            LinuxCoreError::VaultLocked("vault recovery payload is missing".to_string())
+        })?;
+        let rk = Self::parse_recovery_key(recovery_input)?;
+        let old_vmk = unwrap_vmk_with_recovery_key(&rk, &wrapped)?;
+        if !verify_vault_key_check(&old_vmk, &check)? {
+            return Err(LinuxCoreError::Auth(
+                "recovery key does not match configured vault".to_string(),
+            ));
+        }
+        Ok(old_vmk)
+    }
+
+    pub fn has_recovery_bundle(&self) -> Result<bool, LinuxCoreError> {
+        Ok(self.read_wrapped_vmk_recovery()?.is_some())
     }
 
     pub fn unlock_vault_with_recovery_key(
         &mut self,
         recovery_input: &str,
     ) -> Result<bool, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let check = self
             .storage
             .get_sync_state(SYNC_STATE_VAULT_CHECK)?
             .ok_or_else(|| LinuxCoreError::VaultLocked("vault is not configured".to_string()))?;
-        let wrapped = self
-            .storage
-            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
-            .ok_or_else(|| {
-                LinuxCoreError::VaultLocked("vault recovery payload is missing".to_string())
-            })?;
+        let wrapped = self.read_wrapped_vmk_recovery()?.ok_or_else(|| {
+            LinuxCoreError::VaultLocked("vault recovery payload is missing".to_string())
+        })?;
         let rk = Self::parse_recovery_key(recovery_input)?;
         let vmk = match unwrap_vmk_with_recovery_key(&rk, &wrapped) {
             Ok(k) => k,
@@ -2189,28 +2532,13 @@ impl LinuxWorkspaceState {
         recovery_input: &str,
         new_passphrase: &str,
     ) -> Result<VaultSetupOutput, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         if new_passphrase.chars().count() < 8 {
             return Err(LinuxCoreError::InvalidInput(
                 "new vault passphrase must be at least 8 characters".to_string(),
             ));
         }
-        let check = self
-            .storage
-            .get_sync_state(SYNC_STATE_VAULT_CHECK)?
-            .ok_or_else(|| LinuxCoreError::VaultLocked("vault is not configured".to_string()))?;
-        let wrapped = self
-            .storage
-            .get_sync_state(SYNC_STATE_VAULT_WRAPPED_RECOVERY)?
-            .ok_or_else(|| {
-                LinuxCoreError::VaultLocked("vault recovery payload is missing".to_string())
-            })?;
-        let rk = Self::parse_recovery_key(recovery_input)?;
-        let old_vmk = unwrap_vmk_with_recovery_key(&rk, &wrapped)?;
-        if !verify_vault_key_check(&old_vmk, &check)? {
-            return Err(LinuxCoreError::Auth(
-                "recovery key does not match configured vault".to_string(),
-            ));
-        }
+        let old_vmk = self.unwrap_vmk_from_recovery_input(recovery_input)?;
 
         let new_bundle = setup_vault_credentials(new_passphrase, KdfParams::interactive())?;
         let recovery_words: Vec<String> = new_bundle
@@ -2255,14 +2583,20 @@ impl LinuxWorkspaceState {
                     SYNC_STATE_VAULT_WRAPPED_RECOVERY,
                     &new_bundle.wrapped_vmk_by_recovery,
                 ),
+                (
+                    LEGACY_SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                    &new_bundle.wrapped_vmk_by_recovery,
+                ),
             ],
             "owner",
             ts,
         )?;
+        let _ = self.delete_vault_passphrase_from_keyring();
         self.sealed_pending_draft = next_sealed_draft;
         self.install_vault_index(Some(new_bundle.vmk.clone()))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.pending_vault_rotation_outcome = None;
         self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&new_bundle.vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
@@ -2281,6 +2615,203 @@ impl LinuxWorkspaceState {
         })
     }
 
+    pub fn begin_recover_vault_with_remote_sync(
+        &mut self,
+        recovery_input: &str,
+        new_passphrase: &str,
+    ) -> Result<LinuxVaultRotationRunner, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
+        if new_passphrase.chars().count() < 8 {
+            return Err(LinuxCoreError::InvalidInput(
+                "new vault passphrase must be at least 8 characters".to_string(),
+            ));
+        }
+        let old_vmk = self.unwrap_vmk_from_recovery_input(recovery_input)?;
+        if self.layout.draft.is_dirty() {
+            match self.save_dirty_draft("owner")? {
+                SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
+                SaveDraftOutcome::ConflictDetected { conflict } => {
+                    return Err(LinuxCoreError::Conflict(format!(
+                        "unsaved draft has a revision conflict on item {} (base {:?}, incoming {})",
+                        conflict.item_id, conflict.base_revision, conflict.incoming_revision
+                    )));
+                }
+            }
+        }
+        let engine = if self.is_sync_configured() || self.is_signed_in {
+            Some(self.build_sync_engine()?)
+        } else {
+            None
+        };
+        let rotation_generation = self
+            .vault_rotation_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.vault_rotation_in_progress
+            .store(true, Ordering::SeqCst);
+        self.pending_vault_rotation_outcome = None;
+        let ticket = VaultRotationTicket {
+            rotation_generation,
+            start_vault_lock_gen: self.vault_lock_generation.load(Ordering::SeqCst),
+            start_app_lock_gen: self.app_lock_generation.load(Ordering::SeqCst),
+        };
+        Ok(LinuxVaultRotationRunner {
+            ticket,
+            engine,
+            sync_lock: Arc::clone(&self.sync_lock),
+            storage: Arc::clone(&self.storage),
+            vault_rotation_in_progress: Arc::clone(&self.vault_rotation_in_progress),
+            active_rotation_generation: Arc::clone(&self.vault_rotation_generation),
+            old_vmk,
+            new_passphrase: new_passphrase.to_string(),
+            actor: "linux".to_string(),
+            armed: true,
+        })
+    }
+
+    pub fn finish_recover_vault_with_remote_sync(
+        &mut self,
+        mut execution: VaultRotationExecution,
+    ) -> Result<VaultRotationOutcome, LinuxCoreError> {
+        execution.armed = false;
+        if self.vault_rotation_generation.load(Ordering::SeqCst)
+            == execution.ticket.rotation_generation
+        {
+            self.vault_rotation_in_progress
+                .store(false, Ordering::SeqCst);
+        }
+
+        let locked_during_rotation = self.app_locked
+            || self.app_lock_generation.load(Ordering::SeqCst)
+                != execution.ticket.start_app_lock_gen
+            || self.vault_lock_generation.load(Ordering::SeqCst)
+                != execution.ticket.start_vault_lock_gen;
+
+        let result = std::mem::replace(
+            &mut execution.result,
+            Err(LinuxCoreError::Conflict(
+                "stale vault rotation execution".to_string(),
+            )),
+        );
+        let new_vmk_opt = execution.new_vmk.take();
+        let old_vmk = execution.old_vmk.clone();
+
+        match (result, new_vmk_opt) {
+            (Ok(outcome), Some(new_vmk)) => {
+                let _ = self.storage.set_sync_state(
+                    LEGACY_SYNC_STATE_VAULT_WRAPPED_RECOVERY,
+                    &outcome.wrapped_vmk_by_recovery,
+                    now_ms(),
+                );
+                let _ = self.delete_vault_passphrase_from_keyring();
+                if let Some(sealed) = self.sealed_pending_draft.take()
+                    && let Ok(decrypted) = decrypt_inline_item(
+                        &old_vmk,
+                        &sealed.item_id,
+                        sealed.encrypted.content_inline.as_deref(),
+                        &sealed.encrypted.encryption_meta,
+                    )
+                    && let Ok(reencrypted) = encrypt_inline_item(
+                        &new_vmk,
+                        &sealed.encrypted.encryption_meta.key_id,
+                        &sealed.item_id,
+                        &decrypted.title,
+                        decrypted.content_inline.as_deref(),
+                    )
+                {
+                    self.sealed_pending_draft = Some(SealedPendingDraft {
+                        item_id: sealed.item_id,
+                        base_revision: sealed.base_revision,
+                        encrypted: reencrypted,
+                    });
+                }
+                self.vault_configured = true;
+                self.pending_vault_rotation_outcome =
+                    Some(ProtectedVaultRotationOutcome::from_outcome(&outcome));
+                self.outbox_pending = self.storage.count_outbox_pending()? as u64;
+                self.last_synced_seq = self.storage.last_synced_seq()?;
+
+                if locked_during_rotation {
+                    {
+                        let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
+                        *vmk_guard = None;
+                    }
+                    {
+                        let mut idx_guard = self.vault_index.lock().expect("vault idx lock");
+                        self.vault_index_generation.fetch_add(1, Ordering::SeqCst);
+                        if let Some(idx) = idx_guard.take() {
+                            idx.lock();
+                        }
+                    }
+                    self.vault_unlocked = false;
+                    self.search_state.strip_vault_hits_on_lock();
+                    self.graph_state.strip_vault_on_lock(&self.storage);
+                    if let Some(active_id) = self.ai_state.active_item_id.clone()
+                        && self.is_item_id_vault_isolated(&active_id).unwrap_or(false)
+                    {
+                        self.ai_state
+                            .prepare_active_item_context(Some(&active_id), true);
+                    }
+                    if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+                        let detail = self.get_item_snapshot(&selected_id)?;
+                        self.layout.draft.reconcile(detail.as_ref());
+                    }
+                    self.reload_filtered_items()?;
+                    self.refresh_selected_revisions()?;
+                } else {
+                    self.install_vault_index(Some(new_vmk.clone()))?;
+                    self.vault_unlocked = true;
+                    self.search_state.invalidate_results();
+                    if !self.restore_sealed_pending_draft(&new_vmk)?
+                        && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
+                    {
+                        let detail = self.get_item_snapshot(&selected_id)?;
+                        if let Some(ref d) = detail
+                            && self.layout.draft.is_dirty()
+                            && !self.layout.draft.locked
+                            && d.item.encryption_mode == EncryptionMode::E2eeV1
+                            && !d.decryption_locked
+                            && self.layout.draft.clean_title == d.item.title
+                            && self.layout.draft.clean_content
+                                == d.item.content_inline.clone().unwrap_or_default()
+                        {
+                            self.layout.draft.base_revision = Some(d.item.revision);
+                            self.layout.draft.conflict = None;
+                        }
+                        self.layout.draft.reconcile(detail.as_ref());
+                    }
+                    self.reload_filtered_items()?;
+                    self.refresh_selected_revisions()?;
+                    self.config_state.bump_all_mutation_epochs();
+                    self.reload_cached_config_state()?;
+                }
+                Ok(outcome)
+            }
+            (Err(err), _) => {
+                self.outbox_pending = self.storage.count_outbox_pending().unwrap_or(0) as u64;
+                self.last_synced_seq = self.storage.last_synced_seq().unwrap_or(0);
+                if !locked_during_rotation && !self.app_locked {
+                    let _ = self.refresh_vault_index_if_unlocked();
+                    let _ = self.reload_filtered_items();
+                    let _ = self.refresh_selected_revisions();
+                }
+                Err(err)
+            }
+            (Ok(outcome), None) => Ok(outcome),
+        }
+    }
+
+    pub fn recover_vault_with_remote_sync(
+        &mut self,
+        recovery_input: &str,
+        new_passphrase: &str,
+    ) -> Result<VaultRotationOutcome, LinuxCoreError> {
+        let runner = self.begin_recover_vault_with_remote_sync(recovery_input, new_passphrase)?;
+        let execution = self.runtime.block_on(runner.run());
+        self.finish_recover_vault_with_remote_sync(execution)
+    }
+
     fn parse_recovery_key(raw: &str) -> Result<RecoveryKey, LinuxCoreError> {
         let trimmed = raw.trim();
         if trimmed.split_whitespace().count() == 24 {
@@ -2291,6 +2822,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn unlock_vault(&mut self, passphrase: &str) -> Result<bool, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let salt = self
             .storage
             .get_sync_state(SYNC_STATE_VAULT_SALT)?
@@ -2318,6 +2850,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn lock_vault(&mut self) -> Result<(), LinuxCoreError> {
+        self.vault_lock_generation.fetch_add(1, Ordering::SeqCst);
         let sealed_draft = self.seal_dirty_draft_if_needed()?;
         {
             let mut vmk_guard = self.vault_vmk.lock().expect("vmk lock");
@@ -2373,6 +2906,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn unlock_vault_from_keyring(&mut self) -> Result<bool, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let Some(passphrase) = self.keyring.load_secret(KEYRING_ACCOUNT_VAULT_PASSPHRASE)? else {
             return Ok(false);
         };
@@ -2409,7 +2943,16 @@ impl LinuxWorkspaceState {
                 "configure a local PIN before locking the workspace".to_string(),
             ));
         }
-        let _ = self.save_dirty_draft("owner");
+        self.app_lock_generation.fetch_add(1, Ordering::SeqCst);
+        if self.is_vault_rotation_in_progress() {
+            if self.seal_dirty_draft_if_needed().unwrap_or(false) {
+                self.layout
+                    .draft
+                    .redact_locked(self.layout.draft.base_revision);
+            }
+        } else {
+            let _ = self.save_dirty_draft("owner");
+        }
         self.layout.close_share_sheet();
         self.layout.close_graph_dialog();
         self.share_state.reset_for_item_change();
@@ -2451,6 +2994,15 @@ impl LinuxWorkspaceState {
             self.current_sync_config_generation(),
         );
         self.reload_cached_config_state()?;
+        if !self.vault_unlocked {
+            self.search_state.strip_vault_hits_on_lock();
+            self.graph_state.strip_vault_on_lock(&self.storage);
+            if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+                let detail = self.get_item_snapshot(&selected_id)?;
+                self.layout.draft.reconcile(detail.as_ref());
+            }
+            self.reload_filtered_items()?;
+        }
         self.refresh_selected_revisions()?;
         Ok(true)
     }
@@ -2485,6 +3037,7 @@ impl LinuxWorkspaceState {
         base_url: &str,
         bearer_token: Option<String>,
     ) -> Result<(), LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let normalized = EndpointValidator::normalize(base_url)?;
         let mut guard = self.sync_config.lock().expect("sync config lock");
         let changed = guard
@@ -2501,6 +3054,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn configure_pat(&mut self, endpoint: &str, token: &str) -> Result<(), LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let normalized = EndpointValidator::normalize(endpoint)?;
         let trimmed_tok = token.trim();
         if trimmed_tok.is_empty() {
@@ -2517,6 +3071,7 @@ impl LinuxWorkspaceState {
         username: &str,
         password: &str,
     ) -> Result<AuthSessionResponse, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let normalized = EndpointValidator::normalize(endpoint)?;
         let client = AuthHttpClient::new();
         let session = self.runtime.block_on(client.login_with_password(
@@ -2536,6 +3091,7 @@ impl LinuxWorkspaceState {
         password: &str,
         bootstrap_secret: Option<&str>,
     ) -> Result<AuthSessionResponse, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let normalized = EndpointValidator::normalize(endpoint)?;
         let client = AuthHttpClient::new();
         let session = self.runtime.block_on(client.setup_owner(
@@ -2550,6 +3106,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn logout_sync(&mut self) -> Result<(), LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         if let Some(endpoint) = self.auth_endpoint_url.clone()
             && let Ok(Some(token)) = self.load_sync_token_from_keyring()
         {
@@ -2761,6 +3318,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn pull_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let prev_seq = self.storage.last_synced_seq()?;
         let engine = self.build_sync_engine()?;
         let sync_lock = Arc::clone(&self.sync_lock);
@@ -2812,6 +3370,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn push_now(&mut self) -> Result<SyncReport, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let prev_seq = self.storage.last_synced_seq()?;
         let engine = self.build_sync_engine()?;
         let sync_lock = Arc::clone(&self.sync_lock);
@@ -2857,6 +3416,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn begin_watch_sync(&self) -> Result<LinuxWatchRunner, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let engine = Arc::new(self.build_sync_engine()?);
         Ok(LinuxWatchRunner {
             engine,
@@ -2917,6 +3477,7 @@ impl LinuxWorkspaceState {
     }
 
     pub fn begin_sync_now(&self) -> Result<LinuxSyncRunner, LinuxCoreError> {
+        self.ensure_not_vault_rotating()?;
         let engine = self.build_sync_engine()?;
         Ok(LinuxSyncRunner {
             engine,
@@ -3416,9 +3977,13 @@ impl LinuxWorkspaceState {
             return Ok(false);
         };
 
-        let should_seal = match self.save_dirty_draft("owner") {
-            Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => false,
-            Ok(SaveDraftOutcome::ConflictDetected { .. }) | Err(_) => true,
+        let should_seal = if self.is_vault_rotation_in_progress() {
+            true
+        } else {
+            match self.save_dirty_draft("owner") {
+                Ok(SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_)) => false,
+                Ok(SaveDraftOutcome::ConflictDetected { .. }) | Err(_) => true,
+            }
         };
         if !should_seal {
             return Ok(false);
@@ -4727,6 +5292,7 @@ impl LinuxWorkspaceState {
         base_revision: Option<u64>,
     ) -> Result<AiGlobalPolicy, LinuxCoreError> {
         self.ensure_workspace_unlocked()?;
+        self.ensure_not_vault_rotating()?;
         self.config_state
             .bump_config_mutation_epoch(AI_GLOBAL_ENABLED_KEY);
         let entry = self.save_local_config_with_outbox(
