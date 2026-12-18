@@ -4182,7 +4182,8 @@ impl LinuxWorkspaceState {
             "encryption_meta": item.encryption_meta,
             "ai_index_status": item.ai_index_status,
             "pinned": item.pinned,
-            "tags": tag_names
+            "tags": tag_names,
+            "deleted_at": item.deleted_at
         });
         let mutation = PushMutation {
             client_mutation_id: new_uuid()?,

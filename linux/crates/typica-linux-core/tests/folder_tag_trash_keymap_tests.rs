@@ -1005,19 +1005,73 @@ fn synced_trash_item_restores_without_local_revision_and_enqueues_upsert() {
     let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
     let remote_id = "remote-trashed-item-1";
 
+    let server_item = Arc::new(Mutex::new(json!({
+        "id": remote_id,
+        "folder_id": null,
+        "kind": "markdown",
+        "mime_type": "text/markdown",
+        "title": "Remotely Trashed Note",
+        "content_inline": "Restorable body",
+        "blob_sha256": null,
+        "encryption_mode": "none",
+        "encryption_meta": null,
+        "ai_index_status": "pending",
+        "byte_size": 15,
+        "metadata": {},
+        "pinned": false,
+        "revision": 4,
+        "created_at": 1000,
+        "updated_at": 3000,
+        "deleted_at": 3000,
+        "tags": [],
+        "backlinks": [],
+        "outgoing_links": []
+    })));
+    let server_seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let server_item_handler = Arc::clone(&server_item);
+    let server_seq_handler = Arc::clone(&server_seq);
+
     let server = MockServer::start(move |req: RecordedRequest| {
         let path = req.path.split('?').next().unwrap_or(&req.path).to_string();
+        let query = req.path.split('?').nth(1).unwrap_or("").to_string();
+        let item_state = Arc::clone(&server_item_handler);
+        let seq_state = Arc::clone(&server_seq_handler);
         async move {
             if req.method == "GET" && path == "/v1/sync/delta" {
+                let since_seq: u64 = query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("since_seq="))
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let latest_seq = seq_state.load(std::sync::atomic::Ordering::SeqCst);
+                let snapshot = item_state.lock().expect("item lock").clone();
+                if since_seq >= latest_seq {
+                    return MockHttpResponse::json(
+                        200,
+                        json!({
+                            "since_seq": since_seq,
+                            "latest_seq": latest_seq,
+                            "has_more": false,
+                            "entries": [],
+                            "entities": {
+                                "items": [],
+                                "folders": [],
+                                "tags": [],
+                                "config": []
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
                 return MockHttpResponse::json(
                     200,
                     json!({
-                        "since_seq": 0,
-                        "latest_seq": 1,
+                        "since_seq": since_seq,
+                        "latest_seq": latest_seq,
                         "has_more": false,
                         "entries": [
                             {
-                                "seq": 1,
+                                "seq": latest_seq,
                                 "entity_type": "item",
                                 "entity_id": remote_id,
                                 "op": "upsert",
@@ -1026,34 +1080,58 @@ fn synced_trash_item_restores_without_local_revision_and_enqueues_upsert() {
                             }
                         ],
                         "entities": {
-                            "items": [
-                                {
-                                    "id": remote_id,
-                                    "folder_id": null,
-                                    "kind": "markdown",
-                                    "mime_type": "text/markdown",
-                                    "title": "Remotely Trashed Note",
-                                    "content_inline": "Restorable body",
-                                    "blob_sha256": null,
-                                    "encryption_mode": "none",
-                                    "encryption_meta": null,
-                                    "ai_index_status": "pending",
-                                    "byte_size": 15,
-                                    "metadata": {},
-                                    "pinned": false,
-                                    "revision": 4,
-                                    "created_at": 1000,
-                                    "updated_at": 3000,
-                                    "deleted_at": 3000,
-                                    "tags": [],
-                                    "backlinks": [],
-                                    "outgoing_links": []
-                                }
-                            ],
+                            "items": [snapshot],
                             "folders": [],
                             "tags": [],
                             "config": []
                         }
+                    })
+                    .to_string(),
+                );
+            }
+            if req.method == "POST" && path == "/v1/sync/push" {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&req.body).expect("sync push json");
+                let mutations = parsed["mutations"].as_array().expect("mutations array");
+                let mut results = Vec::with_capacity(mutations.len());
+                let mut latest_seq = seq_state.load(std::sync::atomic::Ordering::SeqCst);
+                for m in mutations {
+                    let seq = seq_state.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    latest_seq = latest_seq.max(seq);
+                    if m["entity_id"].as_str() == Some(remote_id)
+                        && m["op"].as_str() == Some("upsert")
+                    {
+                        let mut item_guard = item_state.lock().expect("item lock");
+                        let cleared = m["data"]
+                            .as_object()
+                            .and_then(|d| d.get("deleted_at"))
+                            .is_some_and(serde_json::Value::is_null);
+                        if cleared {
+                            item_guard["deleted_at"] = serde_json::Value::Null;
+                        }
+                        let next_rev = item_guard["revision"].as_u64().unwrap_or(0) + 1;
+                        item_guard["revision"] = serde_json::Value::from(next_rev);
+                    }
+                    let rev = item_state.lock().expect("item lock")["revision"]
+                        .as_u64()
+                        .unwrap_or(1);
+                    results.push(json!({
+                        "client_mutation_id": m["client_mutation_id"],
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": m["entity_type"],
+                        "entity_id": m["entity_id"].as_str().unwrap_or(""),
+                        "op": m["op"],
+                        "seq": seq,
+                        "revision": rev
+                    }));
+                }
+                return MockHttpResponse::json(
+                    200,
+                    json!({
+                        "results": results,
+                        "conflicts": [],
+                        "latest_seq": latest_seq
                     })
                     .to_string(),
                 );
@@ -1096,12 +1174,44 @@ fn synced_trash_item_restores_without_local_revision_and_enqueues_upsert() {
             .is_empty()
     );
 
-    let storage = Storage::open(&db_path).expect("reopen storage");
-    let outbox = storage.peek_outbox(50, i64::MAX).expect("peek outbox");
-    assert!(outbox.iter().any(|m| {
-        m.entity_type == SyncEntityType::Item
-            && m.entity_id.as_deref() == Some(remote_id)
-            && m.op == SyncOp::Upsert
-            && m.base_revision == Some(4)
-    }));
+    {
+        let storage = Storage::open(&db_path).expect("reopen storage");
+        let outbox = storage.peek_outbox(50, i64::MAX).expect("peek outbox");
+        let restore_mut = outbox
+            .iter()
+            .find(|m| {
+                m.entity_type == SyncEntityType::Item
+                    && m.entity_id.as_deref() == Some(remote_id)
+                    && m.op == SyncOp::Upsert
+                    && m.base_revision == Some(4)
+            })
+            .expect("restore outbox mutation");
+        let data_obj = restore_mut
+            .data
+            .as_ref()
+            .and_then(|d| d.as_object())
+            .expect("outbox data object");
+        assert_eq!(data_obj.get("deleted_at"), Some(&serde_json::Value::Null));
+    }
+
+    let push_report = ws.push_now().expect("push restore mutation");
+    assert_eq!(push_report.pushed_acked, 1);
+    assert!(
+        server_item.lock().expect("item lock")["deleted_at"].is_null(),
+        "server tombstone must be cleared"
+    );
+
+    let reconcile_report = ws.pull_now().expect("pull after restore push");
+    assert_eq!(reconcile_report.pulled_changes, 1);
+    assert!(
+        ws.list_trash_items()
+            .expect("trash stays empty after reconcile")
+            .is_empty()
+    );
+    let post_pull = ws
+        .get_item(remote_id)
+        .expect("get restored item after pull")
+        .expect("item still exists");
+    assert!(post_pull.item.deleted_at.is_none());
+    assert_eq!(post_pull.item.revision, 5);
 }

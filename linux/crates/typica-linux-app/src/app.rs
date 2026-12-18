@@ -112,6 +112,8 @@ impl Drop for ProgrammaticEditGuard {
     }
 }
 
+type InspectorItemKey = (String, u64, String);
+
 struct AppContext {
     workspace: LinuxWorkspaceState,
     key_controller: LinuxKeymapController,
@@ -152,7 +154,7 @@ struct AppContext {
     trash_item_actions_box: gtk4::Box,
     trash_restore_btn: gtk4::Button,
     trash_purge_btn: gtk4::Button,
-    last_inspector_item: RefCell<Option<(String, u64)>>,
+    last_inspector_item: RefCell<Option<InspectorItemKey>>,
     revisions_section_box: gtk4::Box,
     revisions_notice_label: gtk4::Label,
     revisions_scroller: gtk4::ScrolledWindow,
@@ -1454,14 +1456,14 @@ impl AppContext {
             self.item_folder_dropdown.set_sensitive(editable);
             self.item_move_folder_btn.set_sensitive(editable);
 
-            let key = (d.item.id.clone(), d.item.revision);
+            let tags_csv = d
+                .tags
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let key = (d.item.id.clone(), d.item.revision, tags_csv.clone());
             if self.last_inspector_item.borrow().as_ref() != Some(&key) {
-                let tags_csv = d
-                    .tags
-                    .iter()
-                    .map(|t| t.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
                 self.item_tags_entry.set_text(&tags_csv);
                 *self.last_inspector_item.borrow_mut() = Some(key);
             }
@@ -1494,6 +1496,7 @@ impl AppContext {
         } else {
             self.item_org_section_box.set_visible(false);
             self.trash_item_actions_box.set_visible(false);
+            *self.last_inspector_item.borrow_mut() = None;
         }
 
         self.ai_section_box.set_visible(true);
