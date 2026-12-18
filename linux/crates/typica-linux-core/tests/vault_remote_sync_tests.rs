@@ -1208,3 +1208,172 @@ fn recover_vault_with_remote_sync_falls_back_to_local_when_offline_and_unlocks_b
             .expect("unlock with rotated mnemonic")
     );
 }
+
+#[test]
+fn recover_vault_locking_app_redacts_clean_draft_and_items_and_preserves_pending_outcome() {
+    let server = MockVaultServer::start("vault-clean-lock-token");
+    let (dir, mut ws, keyring) = make_workspace();
+
+    let setup = ws
+        .setup_vault_with_recovery("initial-pass-111")
+        .expect("setup vault");
+    ws.set_local_pin("4321").expect("set local pin");
+    {
+        let mut s = server.state.lock().expect("lock");
+        s.vault_params = Some(json!({
+            "configured": true,
+            "vault_kdf_salt": setup.vault_kdf_salt,
+            "vault_key_check": setup.vault_key_check,
+            "updated_at": 100
+        }));
+    }
+
+    let item = ws
+        .create_item(LinuxItemCreate {
+            title: "Clean Vault Secret".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Clean secret body token_p1".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create item");
+    ws.select_item(Some(&item.item.id)).expect("select item");
+    assert!(!ws.layout().draft.is_dirty());
+    assert_eq!(ws.layout().draft.title_draft, "Clean Vault Secret");
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "Clean secret body token_p1"
+    );
+    assert!(
+        ws.items().iter().any(|v| v.id == item.item.id
+            && v.title == "Clean Vault Secret"
+            && !v.decryption_locked)
+    );
+
+    ws.configure_pat(&server.base_url, "vault-clean-lock-token")
+        .expect("configure pat");
+    ws.sync_now().expect("initial sync");
+
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    {
+        let mut s = server.state.lock().expect("lock");
+        s.setup_pause_gate = Some(SetupPauseGate {
+            entered_tx,
+            release: Arc::clone(&release),
+        });
+        s.queued_push_failures.push_back(MockResponse::json(
+            503,
+            &json!({ "error": "temporary outage" }),
+        ));
+    }
+
+    let old_mnemonic = setup.recovery_words.join(" ");
+    let runner = ws
+        .begin_recover_vault_with_remote_sync(&old_mnemonic, "rotated-pass-222")
+        .expect("begin rotation");
+    let handle = ws.tokio_handle().spawn(async move { runner.run().await });
+    ws.tokio_handle()
+        .block_on(async { entered_rx.recv().await })
+        .expect("server reached PUT /v1/auth/vault/setup");
+
+    ws.lock_app().expect("lock_app during rotation");
+    assert!(ws.is_app_locked());
+
+    release.notify_waiters();
+    let exec = ws
+        .tokio_handle()
+        .block_on(handle)
+        .expect("join rotation task");
+    let outcome = ws
+        .finish_recover_vault_with_remote_sync(exec)
+        .expect("finish rotation while locked");
+    assert!(outcome.incomplete_remote_rotation);
+    assert!(outcome.pending_outbox > 0);
+    assert!(ws.is_app_locked());
+    assert!(!ws.is_vault_unlocked());
+
+    assert!(!ws.has_pending_vault_rotation_outcome());
+    assert!(ws.pending_vault_rotation_outcome().is_none());
+    assert!(ws.take_pending_vault_rotation_outcome().is_none());
+
+    assert!(ws.layout().draft.locked);
+    assert!(ws.layout().draft.title_draft.is_empty());
+    assert!(ws.layout().draft.content_draft.is_empty());
+    assert!(ws.layout().draft.clean_title.is_empty());
+    assert!(ws.layout().draft.clean_content.is_empty());
+    assert!(ws.items().iter().all(|v| {
+        v.decryption_locked && v.title == ENCRYPTED_TITLE_PLACEHOLDER && v.content_inline.is_none()
+    }));
+
+    assert!(ws.unlock_app_with_pin("4321").expect("unlock app"));
+    assert!(!ws.is_app_locked());
+    assert!(!ws.is_vault_unlocked());
+    assert!(ws.layout().draft.locked);
+    assert!(ws.layout().draft.title_draft.is_empty());
+    assert!(ws.layout().draft.content_draft.is_empty());
+    assert!(ws.layout().draft.clean_title.is_empty());
+    assert!(ws.layout().draft.clean_content.is_empty());
+    assert!(ws.items().iter().all(|v| {
+        v.decryption_locked && v.title == ENCRYPTED_TITLE_PLACEHOLDER && v.content_inline.is_none()
+    }));
+    assert!(
+        ws.search("token_p1", None, None, 10, 0)
+            .expect("search while vault locked")
+            .is_empty()
+    );
+
+    assert!(ws.has_pending_vault_rotation_outcome());
+    assert_eq!(ws.pending_vault_rotation_outcome(), Some(&outcome));
+
+    ws.lock_app()
+        .expect("re-lock before taking pending outcome");
+    assert!(!ws.has_pending_vault_rotation_outcome());
+    assert!(ws.pending_vault_rotation_outcome().is_none());
+    assert!(ws.take_pending_vault_rotation_outcome().is_none());
+
+    assert!(ws.unlock_app_with_pin("4321").expect("unlock app again"));
+    assert!(ws.has_pending_vault_rotation_outcome());
+    let taken = ws
+        .take_pending_vault_rotation_outcome()
+        .expect("pending rotation outcome surfaced after unlock");
+    assert_eq!(taken, outcome);
+    assert!(!ws.has_pending_vault_rotation_outcome());
+    assert!(ws.take_pending_vault_rotation_outcome().is_none());
+
+    drop(ws);
+    let kr: Arc<dyn SecretKeyring> = keyring;
+    let mut reopened = LinuxWorkspaceState::open(
+        dir.path().join("typica.db"),
+        dir.path().join("blobs"),
+        64 * 1024 * 1024,
+        kr,
+    )
+    .expect("reopen workspace");
+    assert!(!reopened.has_pending_vault_rotation_outcome());
+    assert!(reopened.pending_vault_rotation_outcome().is_none());
+    assert!(
+        reopened
+            .unlock_app_with_pin("4321")
+            .expect("unlock reopened app")
+    );
+    assert!(!reopened.has_pending_vault_rotation_outcome());
+    assert!(
+        reopened
+            .unlock_vault_with_recovery_key(&taken.recovery_base32_grouped)
+            .expect("unlock vault with preserved recovery key")
+    );
+    let restored = reopened
+        .get_item(&item.item.id)
+        .expect("get restored")
+        .expect("exists");
+    assert_eq!(restored.item.title, "Clean Vault Secret");
+    assert_eq!(
+        restored.item.content_inline.as_deref(),
+        Some("Clean secret body token_p1")
+    );
+
+    server.shutdown();
+}

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -814,6 +815,58 @@ struct SealedPendingDraft {
     encrypted: EncryptedItemData,
 }
 
+struct ProtectedVaultRotationOutcome {
+    outcome: VaultRotationOutcome,
+}
+
+impl ProtectedVaultRotationOutcome {
+    fn from_outcome(outcome: &VaultRotationOutcome) -> Self {
+        Self {
+            outcome: outcome.clone(),
+        }
+    }
+
+    fn outcome(&self) -> &VaultRotationOutcome {
+        &self.outcome
+    }
+}
+
+impl fmt::Debug for ProtectedVaultRotationOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtectedVaultRotationOutcome")
+            .field("rekeyed_items", &self.outcome.rekeyed_items)
+            .field(
+                "rekeyed_revisions_count",
+                &self.outcome.rekeyed_revisions_count,
+            )
+            .field("synced_remote", &self.outcome.synced_remote)
+            .field("pending_outbox", &self.outcome.pending_outbox)
+            .field(
+                "incomplete_remote_rotation",
+                &self.outcome.incomplete_remote_rotation,
+            )
+            .field("recovery_words", &"[REDACTED]")
+            .field("recovery_base32_grouped", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ProtectedVaultRotationOutcome {
+    fn drop(&mut self) {
+        self.outcome.vault_kdf_salt.zeroize();
+        self.outcome.vault_key_check.zeroize();
+        self.outcome.wrapped_vmk_by_recovery.zeroize();
+        for word in &mut self.outcome.recovery_words {
+            word.zeroize();
+        }
+        self.outcome.recovery_words.clear();
+        self.outcome.recovery_base32_grouped.zeroize();
+        if let Some(err) = &mut self.outcome.push_error {
+            err.zeroize();
+        }
+    }
+}
+
 pub struct LinuxWorkspaceState {
     storage: Arc<Storage>,
     blob_cache: Arc<Mutex<BlobCache>>,
@@ -843,6 +896,7 @@ pub struct LinuxWorkspaceState {
     ai_state: AiIndexState,
     config_state: WorkspaceConfigState,
     sealed_pending_draft: Option<SealedPendingDraft>,
+    pending_vault_rotation_outcome: Option<ProtectedVaultRotationOutcome>,
     selected_revisions: Vec<ItemRevision>,
     selected_revisions_vault_locked: bool,
     vault_configured: bool,
@@ -936,6 +990,7 @@ impl LinuxWorkspaceState {
             ai_state: AiIndexState::default(),
             config_state: WorkspaceConfigState::default(),
             sealed_pending_draft: None,
+            pending_vault_rotation_outcome: None,
             selected_revisions: Vec::new(),
             selected_revisions_vault_locked: false,
             vault_configured: false,
@@ -1026,6 +1081,34 @@ impl LinuxWorkspaceState {
 
     pub fn ai_state_mut(&mut self) -> &mut AiIndexState {
         &mut self.ai_state
+    }
+
+    pub fn has_pending_vault_rotation_outcome(&self) -> bool {
+        !self.app_locked && self.pending_vault_rotation_outcome.is_some()
+    }
+
+    pub fn pending_vault_rotation_outcome(&self) -> Option<&VaultRotationOutcome> {
+        if self.app_locked {
+            None
+        } else {
+            self.pending_vault_rotation_outcome
+                .as_ref()
+                .map(ProtectedVaultRotationOutcome::outcome)
+        }
+    }
+
+    pub fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome> {
+        if self.app_locked {
+            None
+        } else {
+            self.pending_vault_rotation_outcome
+                .take()
+                .map(|p| p.outcome().clone())
+        }
+    }
+
+    pub fn clear_pending_vault_rotation_outcome(&mut self) {
+        self.pending_vault_rotation_outcome = None;
     }
 
     pub fn config_state(&self) -> &WorkspaceConfigState {
@@ -2362,6 +2445,7 @@ impl LinuxWorkspaceState {
         self.install_vault_index(Some(bundle.vmk))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.pending_vault_rotation_outcome = None;
         self.search_state.invalidate_results();
         Ok(VaultSetupOutput {
             vault_kdf_salt: bundle.vault_kdf_salt,
@@ -2512,6 +2596,7 @@ impl LinuxWorkspaceState {
         self.install_vault_index(Some(new_bundle.vmk.clone()))?;
         self.vault_configured = true;
         self.vault_unlocked = true;
+        self.pending_vault_rotation_outcome = None;
         self.search_state.invalidate_results();
         if !self.restore_sealed_pending_draft(&new_bundle.vmk)?
             && let Some(selected_id) = self.layout.draft.selected_item_id.clone()
@@ -2565,6 +2650,7 @@ impl LinuxWorkspaceState {
             + 1;
         self.vault_rotation_in_progress
             .store(true, Ordering::SeqCst);
+        self.pending_vault_rotation_outcome = None;
         let ticket = VaultRotationTicket {
             rotation_generation,
             start_vault_lock_gen: self.vault_lock_generation.load(Ordering::SeqCst),
@@ -2641,6 +2727,8 @@ impl LinuxWorkspaceState {
                     });
                 }
                 self.vault_configured = true;
+                self.pending_vault_rotation_outcome =
+                    Some(ProtectedVaultRotationOutcome::from_outcome(&outcome));
                 self.outbox_pending = self.storage.count_outbox_pending()? as u64;
                 self.last_synced_seq = self.storage.last_synced_seq()?;
 
@@ -2659,14 +2747,18 @@ impl LinuxWorkspaceState {
                     self.vault_unlocked = false;
                     self.search_state.strip_vault_hits_on_lock();
                     self.graph_state.strip_vault_on_lock(&self.storage);
-                    if !self.app_locked {
-                        if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
-                            let detail = self.get_item_snapshot(&selected_id)?;
-                            self.layout.draft.reconcile(detail.as_ref());
-                        }
-                        self.reload_filtered_items()?;
-                        self.refresh_selected_revisions()?;
+                    if let Some(active_id) = self.ai_state.active_item_id.clone()
+                        && self.is_item_id_vault_isolated(&active_id).unwrap_or(false)
+                    {
+                        self.ai_state
+                            .prepare_active_item_context(Some(&active_id), true);
                     }
+                    if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+                        let detail = self.get_item_snapshot(&selected_id)?;
+                        self.layout.draft.reconcile(detail.as_ref());
+                    }
+                    self.reload_filtered_items()?;
+                    self.refresh_selected_revisions()?;
                 } else {
                     self.install_vault_index(Some(new_vmk.clone()))?;
                     self.vault_unlocked = true;
@@ -2902,6 +2994,15 @@ impl LinuxWorkspaceState {
             self.current_sync_config_generation(),
         );
         self.reload_cached_config_state()?;
+        if !self.vault_unlocked {
+            self.search_state.strip_vault_hits_on_lock();
+            self.graph_state.strip_vault_on_lock(&self.storage);
+            if let Some(selected_id) = self.layout.draft.selected_item_id.clone() {
+                let detail = self.get_item_snapshot(&selected_id)?;
+                self.layout.draft.reconcile(detail.as_ref());
+            }
+            self.reload_filtered_items()?;
+        }
         self.refresh_selected_revisions()?;
         Ok(true)
     }

@@ -61,6 +61,7 @@ pub trait SecurityUiContext {
         &mut self,
         execution: VaultRotationExecution,
     ) -> Result<VaultRotationOutcome, LinuxCoreError>;
+    fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome>;
     fn begin_sync_now(&mut self) -> Result<LinuxSyncRunner, LinuxCoreError>;
     fn finish_sync_now(
         &mut self,
@@ -275,6 +276,27 @@ pub fn format_rotation_recovery_output(outcome: &VaultRotationOutcome) -> String
         outcome.recovery_words.join(" "),
         outcome.recovery_base32_grouped
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRotationBannerState {
+    pub recovery_output: String,
+    pub status_banner: String,
+    pub incomplete_guidance: Option<String>,
+}
+
+pub fn consume_pending_rotation_presentation<C: SecurityUiContext>(
+    ctx: &mut C,
+) -> Option<PendingRotationBannerState> {
+    if ctx.snapshot_status().app_locked {
+        return None;
+    }
+    let outcome = ctx.take_pending_vault_rotation_outcome()?;
+    Some(PendingRotationBannerState {
+        recovery_output: format_rotation_recovery_output(&outcome),
+        status_banner: format_rotation_status_banner(&outcome),
+        incomplete_guidance: format_incomplete_rotation_guidance(&outcome),
+    })
 }
 
 fn clear_list_box(list: &gtk4::ListBox) {
@@ -642,11 +664,25 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let incomplete_box_ref = incomplete_rotation_box.clone();
         let incomplete_label_ref = incomplete_rotation_label.clone();
         let retry_sync_btn_ref = retry_sync_btn.clone();
+        let banner_ref = banner.clone();
+        let rec_buf_ref = recovery_output_buf.clone();
 
         Rc::new(move || {
             let status = ctx_ref.borrow().snapshot_status();
             let snap = ctx_ref.borrow().snapshot_tokens();
             sync_flag.set(true);
+
+            if status.app_locked {
+                rec_buf_ref.set_text("");
+                *incomplete_msg_ref.borrow_mut() = None;
+            } else if let Some(presented) = {
+                let mut guard = ctx_ref.borrow_mut();
+                consume_pending_rotation_presentation(&mut *guard)
+            } {
+                rec_buf_ref.set_text(&presented.recovery_output);
+                *incomplete_msg_ref.borrow_mut() = presented.incomplete_guidance;
+                banner_ref.set_text(&presented.status_banner);
+            }
 
             let rotating = status.vault_rotating;
             login_btn_ref.set_sensitive(!rotating && !status.app_locked);
@@ -1253,6 +1289,9 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
                 if let Ok(exec) = rx.await {
                     let res = ctx_done.borrow_mut().finish_recover_vault(exec);
                     let status_after = ctx_done.borrow().snapshot_status();
+                    let dialog_open = refresh_done
+                        .upgrade()
+                        .is_some_and(|cell| cell.borrow().is_some());
                     if status_after.app_locked {
                         rec_in_done.set_text("");
                         pass_done.set_text("");
@@ -1262,14 +1301,14 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
                         cb_done();
                         return;
                     }
+                    if !dialog_open {
+                        cb_done();
+                        return;
+                    }
                     match res {
-                        Ok(outcome) => {
+                        Ok(_outcome) => {
                             rec_in_done.set_text("");
                             pass_done.set_text("");
-                            rec_buf_done.set_text(&format_rotation_recovery_output(&outcome));
-                            *incomplete_done.borrow_mut() =
-                                format_incomplete_rotation_guidance(&outcome);
-                            banner_done.set_text(&format_rotation_status_banner(&outcome));
                         }
                         Err(err) => {
                             banner_done.set_text(&format!("Recovery failed: {err}"));
@@ -1544,5 +1583,224 @@ mod tests {
         };
         assert!(format_incomplete_rotation_guidance(&local_only).is_none());
         assert!(format_rotation_status_banner(&local_only).contains("rotated locally"));
+    }
+
+    struct MockSecurityUiContext {
+        app_locked: bool,
+        pending_outcome: Option<VaultRotationOutcome>,
+    }
+
+    impl SecurityUiContext for MockSecurityUiContext {
+        fn snapshot_status(&self) -> SecurityStatusSnapshot {
+            SecurityStatusSnapshot {
+                endpoint_url: "https://notes.example.com".to_string(),
+                signed_in_user: Some("owner".to_string()),
+                is_signed_in: true,
+                pin_configured: true,
+                pin_failed_attempts: 0,
+                pin_lockout_seconds: 0,
+                vault_configured: true,
+                vault_unlocked: false,
+                vault_rotating: false,
+                app_locked: self.app_locked,
+                sync_in_flight: false,
+            }
+        }
+
+        fn configure_pat(&mut self, _endpoint: &str, _token: &str) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn login_password(
+            &mut self,
+            _endpoint: &str,
+            _user: &str,
+            _pass: &str,
+        ) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn logout(&mut self) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn set_pin(&mut self, _pin: &str, _confirm: &str) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn lock_app(&mut self) -> Result<(), String> {
+            self.app_locked = true;
+            Ok(())
+        }
+
+        fn setup_vault(&mut self, _pass: &str, _confirm: &str) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn unlock_vault(&mut self, _pass: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+
+        fn unlock_vault_keyring(&mut self) -> Result<bool, String> {
+            unreachable!()
+        }
+
+        fn store_vault_keyring(&mut self, _pass: &str) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn lock_vault(&mut self) -> Result<(), String> {
+            unreachable!()
+        }
+
+        fn unlock_vault_recovery(&mut self, _recovery: &str) -> Result<bool, String> {
+            unreachable!()
+        }
+
+        fn begin_recover_vault(
+            &mut self,
+            _recovery: &str,
+            _new_pass: &str,
+        ) -> Result<LinuxVaultRotationRunner, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_recover_vault(
+            &mut self,
+            _execution: VaultRotationExecution,
+        ) -> Result<VaultRotationOutcome, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome> {
+            if self.app_locked {
+                None
+            } else {
+                self.pending_outcome.take()
+            }
+        }
+
+        fn begin_sync_now(&mut self) -> Result<LinuxSyncRunner, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_sync_now(
+            &mut self,
+            _outcome: Result<SyncRunOutcome, LinuxCoreError>,
+        ) -> Result<SyncReport, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn snapshot_tokens(&self) -> TokenDialogSnapshot {
+            unreachable!()
+        }
+
+        fn tokio_handle(&self) -> tokio::runtime::Handle {
+            unreachable!()
+        }
+
+        fn update_token_inputs(
+            &mut self,
+            _name: String,
+            _token_type: AuthTokenType,
+            _scopes: BTreeSet<AuthTokenScope>,
+            _folder_scope_text: String,
+            _expiry_preset: TokenExpiryPreset,
+        ) {
+            unreachable!()
+        }
+
+        fn begin_load_tokens(&mut self) -> Result<TokenLoadTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_load_tokens(
+            &mut self,
+            _ticket: TokenLoadTicket,
+            _result: Result<Vec<AuthTokenRecord>, LinuxCoreError>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn begin_create_token(
+            &mut self,
+            _request: CreateAuthTokenRequest,
+        ) -> Result<TokenCreateTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_create_token(
+            &mut self,
+            _ticket: TokenCreateTicket,
+            _result: Result<CreatedAuthTokenResponse, LinuxCoreError>,
+        ) -> Option<CreatedAuthTokenResponse> {
+            unreachable!()
+        }
+
+        fn begin_revoke_token(
+            &mut self,
+            _token_id: &str,
+        ) -> Result<TokenRevokeTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_revoke_token(
+            &mut self,
+            _ticket: TokenRevokeTicket,
+            _result: Result<RevokeAuthTokenResponse, LinuxCoreError>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn copy_revealed_token(&mut self) -> Option<String> {
+            unreachable!()
+        }
+
+        fn clear_revealed_token(&mut self) {}
+    }
+
+    #[test]
+    fn pending_rotation_outcome_is_hidden_while_locked_and_surfaced_after_unlock() {
+        let outcome = VaultRotationOutcome {
+            vault_kdf_salt: "salt".to_string(),
+            vault_key_check: "check".to_string(),
+            wrapped_vmk_by_recovery: "wrapped".to_string(),
+            recovery_words: vec!["alpha".to_string(), "omega".to_string()],
+            recovery_base32_grouped: "WXYZ-1234".to_string(),
+            rekeyed_items: 4,
+            rekeyed_revisions_count: 6,
+            synced_remote: false,
+            pushed_acked: 2,
+            pending_outbox: 2,
+            incomplete_remote_rotation: true,
+            push_error: Some("503 unavailable".to_string()),
+        };
+
+        let mut ctx = MockSecurityUiContext {
+            app_locked: true,
+            pending_outcome: Some(outcome),
+        };
+
+        assert!(consume_pending_rotation_presentation(&mut ctx).is_none());
+        assert!(ctx.pending_outcome.is_some());
+
+        ctx.app_locked = false;
+        let presented = consume_pending_rotation_presentation(&mut ctx)
+            .expect("pending rotation surfaced after unlock");
+        assert!(presented.recovery_output.contains("alpha omega"));
+        assert!(presented.recovery_output.contains("WXYZ-1234"));
+        assert!(
+            presented
+                .status_banner
+                .contains("2 rekeyed item(s) pending Sync push")
+        );
+        let guidance = presented
+            .incomplete_guidance
+            .expect("incomplete guidance preserved");
+        assert!(guidance.contains("2 rekeyed item(s)"));
+        assert!(guidance.contains("503 unavailable"));
+
+        assert!(ctx.pending_outcome.is_none());
+        assert!(consume_pending_rotation_presentation(&mut ctx).is_none());
     }
 }

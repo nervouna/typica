@@ -734,6 +734,10 @@ impl SecurityUiContext for AppContext {
             .finish_recover_vault_with_remote_sync(execution)
     }
 
+    fn take_pending_vault_rotation_outcome(&mut self) -> Option<VaultRotationOutcome> {
+        self.workspace.take_pending_vault_rotation_outcome()
+    }
+
     fn begin_sync_now(&mut self) -> Result<LinuxSyncRunner, LinuxCoreError> {
         if self.workspace.is_app_locked() {
             return Err(LinuxCoreError::Auth(
@@ -1580,7 +1584,13 @@ impl AppContext {
     }
 
     fn open_security_dialog(ctx: &Rc<RefCell<Self>>) {
-        let parent = ctx.borrow().window.clone();
+        let parent = {
+            let guard = ctx.borrow();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            guard.window.clone()
+        };
         let ctx_refresh = ctx.clone();
         present_auth_security_dialog(
             &parent,
@@ -3103,7 +3113,7 @@ pub fn build_application() -> adw::Application {
             let status_ref = lock_status_label.clone();
             let try_unlock = Rc::new(move || {
                 let pin = pin_ref.text().to_string();
-                let unlocked = {
+                let (unlocked, has_pending_rotation) = {
                     let mut guard = ctx_ref.borrow_mut();
                     match guard.workspace.unlock_app_with_pin(&pin) {
                         Ok(true) => {
@@ -3112,20 +3122,29 @@ pub fn build_application() -> adw::Application {
                             guard.refresh_item_list(None);
                             guard.update_security_badge();
                             guard.sync_lock_gate_view();
-                            true
+                            let pending = guard.workspace.has_pending_vault_rotation_outcome();
+                            if pending {
+                                guard.set_info_status(
+                                    "Privacy Vault passphrase rotated while locked. Save your new recovery key in Auth & Security.",
+                                );
+                            }
+                            (true, pending)
                         }
                         Ok(false) => {
                             guard.sync_lock_gate_view();
-                            false
+                            (false, false)
                         }
                         Err(err) => {
                             status_ref.set_text(&err.to_string());
-                            false
+                            (false, false)
                         }
                     }
                 };
                 if unlocked {
                     AppContext::sync_editor_from_draft(&ctx_ref);
+                    if has_pending_rotation {
+                        AppContext::open_security_dialog(&ctx_ref);
+                    }
                 }
             });
             let f1 = try_unlock.clone();
