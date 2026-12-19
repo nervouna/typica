@@ -301,7 +301,8 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         lock.withLock { state.aiRequests }
     }
 
-    func setConfig(key: String, value: Any, revision: UInt64 = 1, updatedAt: Int64 = 1_000) {
+    @discardableResult
+    func setConfig(key: String, value: Any, revision: UInt64 = 1, updatedAt: Int64 = 1_000) -> UInt64 {
         lock.withLock {
             state.seq += 1
             let nextSeq = state.seq
@@ -319,6 +320,7 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
                 "payload": ["revision": revision],
                 "created_at": updatedAt,
             ])
+            return nextSeq
         }
     }
 
@@ -577,16 +579,15 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         let accept = Data(acceptDigest).base64EncodedString()
         let handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
 
-        let pendingToSend: [String] = lock.withLock {
-            state.wsConnections.append(conn)
-            let queued = state.pendingWsMessages
-            state.pendingWsMessages.removeAll()
-            return queued
-        }
-
         conn.send(content: Data(handshake.utf8), completion: .contentProcessed { [weak self] error in
             guard error == nil, let self else {
                 return
+            }
+            let pendingToSend: [String] = self.lock.withLock {
+                self.state.wsConnections.append(conn)
+                let queued = self.state.pendingWsMessages
+                self.state.pendingWsMessages.removeAll()
+                return queued
             }
             for msg in pendingToSend {
                 self.sendWebSocketTextFrame(msg, on: conn)

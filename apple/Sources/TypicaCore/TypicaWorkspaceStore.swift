@@ -652,6 +652,54 @@ public final class TypicaWorkspaceStore {
         }
     }
 
+    public func exportItem(
+        id: String,
+        format: WorkspaceExportFormat
+    ) throws -> WorkspaceExportedItem {
+        if isAppLocked {
+            let error = WorkspaceError.auth("Workspace is locked")
+            lastError = error.localizedDescription
+            throw error
+        }
+        let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else {
+            let error = WorkspaceError.invalidInput("Item id must not be empty")
+            lastError = error.localizedDescription
+            throw error
+        }
+        let knownDetail = (selectedItemDetail?.item.id == trimmedId ? selectedItemDetail : nil)
+            ?? (try? bridge.getItem(id: trimmedId))
+        if let knownDetail,
+           knownDetail.item.decryptionLocked
+            || (isItemVaultIsolated(knownDetail.item) && !(vaultUnlocked && bridge.isVaultUnlocked())) {
+            let error = WorkspaceError.vaultLocked("Unlock Privacy Vault before exporting this item.")
+            lastError = error.localizedDescription
+            throw error
+        }
+        do {
+            let exported = try bridge.exportItem(id: trimmedId, format: format)
+            lastError = nil
+            return exported
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func exportSelectedItem(format: WorkspaceExportFormat) throws -> WorkspaceExportedItem {
+        if isAppLocked {
+            let error = WorkspaceError.auth("Workspace is locked")
+            lastError = error.localizedDescription
+            throw error
+        }
+        guard let itemId = selectedItemDetail?.item.id ?? selectedItemId else {
+            let error = WorkspaceError.notFound("No item selected")
+            lastError = error.localizedDescription
+            throw error
+        }
+        return try exportItem(id: itemId, format: format)
+    }
+
     @discardableResult
     public func restoreTrashedItem(id: String) throws -> WorkspaceItemDetail? {
         if isAppLocked {
@@ -2914,6 +2962,7 @@ public final class TypicaWorkspaceStore {
         defer { syncStatus.isSyncing = false }
 
         do {
+            let previousSeq = syncStatus.lastSyncedSeq
             let report = try await watchExecutor(maxEvents, timeoutSecs, pullOnly)
             lastWatchReport = report
             syncStatus.lastSyncedSeq = report.lastSyncedSeq
@@ -2921,7 +2970,7 @@ public final class TypicaWorkspaceStore {
                 syncStatus.outboxPending = pending
             }
             syncStatus.lastSyncedAt = Date()
-            if report.pullsRun > 0 || report.pushesRun > 0 {
+            if report.pullsRun > 0 || report.pushesRun > 0 || report.lastSyncedSeq != previousSeq {
                 await refreshFromStorage()
             }
             return report

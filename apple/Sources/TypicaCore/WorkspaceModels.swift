@@ -1639,3 +1639,61 @@ public struct PendingRemoteKeymapOverrides: Equatable, Hashable, Sendable, Codab
         self.sensitiveCommands = sensitiveCommands
     }
 }
+
+public enum WorkspaceExportFormat: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case markdown
+    case raw
+    case json
+
+    public var id: String { rawValue }
+
+    init(ffi: FfiExportFormat) {
+        switch ffi {
+        case .markdown: self = .markdown
+        case .raw: self = .raw
+        case .json: self = .json
+        }
+    }
+
+    var ffiValue: FfiExportFormat {
+        switch self {
+        case .markdown: return .markdown
+        case .raw: return .raw
+        case .json: return .json
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .markdown: return "Markdown"
+        case .raw: return "Original File"
+        case .json: return "JSON"
+        }
+    }
+}
+
+public struct WorkspaceExportedItem: Equatable, Hashable, Sendable {
+    public let filename: String
+    public let mimeType: String
+    public let bytes: Data
+    public let textPreview: String?
+
+    public init(
+        filename: String,
+        mimeType: String,
+        bytes: Data,
+        textPreview: String? = nil
+    ) {
+        self.filename = filename
+        self.mimeType = mimeType
+        self.bytes = bytes
+        self.textPreview = textPreview
+    }
+
+    init(ffi: FfiExportedItem) {
+        self.filename = ffi.filename
+        self.mimeType = ffi.mimeType
+        self.bytes = ffi.bytes
+        self.textPreview = ffi.textPreview
+    }
+}

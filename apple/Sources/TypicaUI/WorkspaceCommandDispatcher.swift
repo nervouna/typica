@@ -241,6 +241,17 @@ public struct WorkspaceCommandDispatcher {
             if store.selectedItemDetail != nil, commitPendingDraftIfNeeded() {
                 layout.isShareSheetPresented = true
             }
+        case "item.export":
+            if let pending = store.pendingRemoteKeymapOverrides {
+                let commandsText = pending.sensitiveCommands.isEmpty
+                    ? "sensitive commands"
+                    : pending.sensitiveCommands.joined(separator: ", ")
+                store.lastError = "Remote keymap overrides pending approval (\(commandsText)) block item.export."
+                break
+            }
+            if store.selectedItemDetail != nil, commitPendingDraftIfNeeded() {
+                layout.isExportSheetPresented = true
+            }
         case "sync.trigger":
             let storeRef = store
             let authRef = authStore
