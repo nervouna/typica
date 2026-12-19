@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -192,6 +192,10 @@ struct MockServerState {
     ai_statuses: HashMap<String, Value>,
     configs: HashMap<String, Value>,
     folder_scoped_token: Option<String>,
+    passkeys: Vec<Value>,
+    non_session_tokens: HashSet<String>,
+    non_owner_tokens: HashSet<String>,
+    owner_password: Option<String>,
 }
 
 fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
@@ -327,7 +331,13 @@ fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHand
                         ) {
                             config_resp
                         } else {
-                            let (code, json) = handle_mock_request(&st, &method, &path, &body_str);
+                            let (code, json) = handle_mock_request(
+                                &st,
+                                &method,
+                                &path,
+                                auth_header.as_deref(),
+                                &body_str,
+                            );
                             (code, json, None)
                         };
                     let resp_body = serde_json::to_string(&resp_json).expect("resp json");
@@ -454,16 +464,45 @@ fn try_handle_config_mock_request(
     None
 }
 
+fn percent_decode_segment(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn handle_mock_request(
     state: &Arc<Mutex<MockServerState>>,
     method: &str,
     path: &str,
+    auth_header: Option<&str>,
     body: &str,
 ) -> (u16, Value) {
     let mut guard = state.lock().expect("lock");
     guard
         .requests
         .push((method.to_string(), path.to_string(), body.to_string()));
+    let bearer_tok = auth_header
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or("");
+    let is_non_session = guard.non_session_tokens.contains(bearer_tok);
+    let is_non_owner = guard.non_owner_tokens.contains(bearer_tok);
     let route = path.split('?').next().unwrap_or(path);
     match (method, route) {
         ("POST", "/v1/auth/login/password") => (
@@ -486,9 +525,95 @@ fn handle_mock_request(
                 "revoked_at": 1700000100000_i64
             }),
         ),
+        ("GET", "/v1/auth/passkeys") => {
+            if is_non_owner {
+                (
+                    403,
+                    json!({
+                        "error": "Forbidden",
+                        "message": "Missing required scope: owner"
+                    }),
+                )
+            } else {
+                (200, json!({ "passkeys": guard.passkeys }))
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/auth/passkeys/") => {
+            if is_non_owner || is_non_session {
+                (
+                    403,
+                    json!({
+                        "error": "Forbidden",
+                        "message": "Passkey revocation requires an owner session"
+                    }),
+                )
+            } else {
+                let raw_id = p.trim_start_matches("/v1/auth/passkeys/");
+                let id = percent_decode_segment(raw_id);
+                let before = guard.passkeys.len();
+                guard
+                    .passkeys
+                    .retain(|pk| pk["credential_id"].as_str() != Some(id.as_str()));
+                if guard.passkeys.len() == before {
+                    (404, json!({ "error": "Passkey not found" }))
+                } else {
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "credential_id": id,
+                            "deleted": true
+                        }),
+                    )
+                }
+            }
+        }
+        ("PUT", "/v1/auth/password") => {
+            if is_non_owner || is_non_session {
+                (
+                    403,
+                    json!({
+                        "error": "Forbidden",
+                        "message": "Password change requires an owner session"
+                    }),
+                )
+            } else {
+                let v: Value = serde_json::from_str(body).unwrap_or_default();
+                let current = v["current_password"].as_str().unwrap_or("");
+                let new_pw = v["new_password"].as_str().unwrap_or("");
+                let revoke_other = v["revoke_other_sessions"].as_bool().unwrap_or(true);
+                if let Some(expected) = guard.owner_password.as_deref()
+                    && current != expected
+                {
+                    return (401, json!({ "error": "Invalid current password" }));
+                }
+                if new_pw.chars().count() < 8 {
+                    return (400, json!({ "error": "Validation failed" }));
+                }
+                guard.owner_password = Some(new_pw.to_string());
+                let revoked_sessions = if revoke_other { 2 } else { 0 };
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "updated_at": 1700000300000_i64,
+                        "revoked_sessions": revoked_sessions
+                    }),
+                )
+            }
+        }
         ("GET", "/v1/auth/tokens") => (200, json!({ "tokens": guard.tokens })),
         ("POST", "/v1/auth/tokens") => {
             let v: Value = serde_json::from_str(body).unwrap_or_default();
+            if v["token_type"].as_str() == Some("session") && (is_non_owner || is_non_session) {
+                return (
+                    403,
+                    json!({
+                        "error": "Forbidden",
+                        "message": "Issuing session tokens requires an owner session"
+                    }),
+                );
+            }
             let id = format!("tok_{}", guard.tokens.len() + 1);
             let created = json!({
                 "id": id,
@@ -5133,4 +5258,273 @@ fn cli_folder_and_tag_organization_subcommands() {
                 && m.op == SyncOp::Delete
                 && m.permanent)
     );
+}
+
+#[test]
+fn cli_auth_passkeys_change_password_and_session_token_guard_with_mock_server() {
+    let env = TestEnv::new();
+    let (url, state, _handle) = spawn_mock_server();
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.owner_password = Some("CurrentPass!123".to_string());
+        guard.non_session_tokens.insert("pat_only_tok".to_string());
+        guard.non_owner_tokens.insert("read_only_tok".to_string());
+        guard.passkeys = vec![
+            json!({
+                "credential_id": "cred_simple_1",
+                "device_name": "MacBook Touch ID",
+                "transports": ["internal"],
+                "created_at": 1700000000000_i64,
+                "last_used_at": 1700000050000_i64
+            }),
+            json!({
+                "credential_id": "pk/1+2=3?a=b#c d",
+                "device_name": "YubiKey 5",
+                "transports": ["usb", "nfc"],
+                "created_at": 1700000010000_i64,
+                "last_used_at": null
+            }),
+        ];
+    }
+
+    let (ok_empty_id, _, err_empty_id) =
+        env.run_cli(&["auth", "passkeys", "revoke", "--id", "   "]);
+    assert!(!ok_empty_id, "empty passkey id must fail");
+    assert!(
+        err_empty_id.to_lowercase().contains("id") || err_empty_id.to_lowercase().contains("empty"),
+        "unexpected empty id error: {err_empty_id}"
+    );
+
+    let (ok_empty_pw, _, err_empty_pw) = env.run_cli(&[
+        "auth",
+        "change-password",
+        "--current-password",
+        "",
+        "--new-password",
+        "NewPass!1234",
+    ]);
+    assert!(!ok_empty_pw, "empty current-password must fail");
+    assert!(
+        err_empty_pw.contains("current-password") || err_empty_pw.to_lowercase().contains("empty"),
+        "unexpected empty current-password error: {err_empty_pw}"
+    );
+
+    let (ok_short_pw, _, err_short_pw) = env.run_cli(&[
+        "auth",
+        "change-password",
+        "--current-password",
+        "CurrentPass!123",
+        "--new-password",
+        "short7",
+    ]);
+    assert!(!ok_short_pw, "short new-password must fail");
+    assert!(
+        err_short_pw.contains("8"),
+        "unexpected short new-password error: {err_short_pw}"
+    );
+
+    assert!(
+        state.lock().expect("lock").requests.is_empty(),
+        "client-side validation failures must not send HTTP requests"
+    );
+
+    let (ok_login, _, err_login) = env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--token",
+        "session_owner_tok",
+    ]);
+    assert!(ok_login, "auth login failed: {err_login}");
+
+    let (ok_list, list_res, err_list) = env.run_cli(&["auth", "passkeys", "list"]);
+    assert!(ok_list, "passkeys list failed: {err_list}");
+    assert_eq!(list_res["passkeys"].as_array().map(Vec::len), Some(2));
+    assert_eq!(list_res["passkeys"][0]["credential_id"], "cred_simple_1");
+
+    let (ok_list_403, _, err_list_403) =
+        env.run_cli(&["--token", "read_only_tok", "auth", "passkeys", "list"]);
+    assert!(!ok_list_403, "non-owner token passkeys list must fail");
+    assert!(
+        err_list_403.contains("403"),
+        "expected 403 error, got: {err_list_403}"
+    );
+
+    let (ok_revoke_403, _, err_revoke_403) = env.run_cli(&[
+        "--token",
+        "pat_only_tok",
+        "auth",
+        "passkeys",
+        "revoke",
+        "--id",
+        "cred_simple_1",
+    ]);
+    assert!(!ok_revoke_403, "PAT passkey revoke must fail with 403");
+    assert!(
+        err_revoke_403.contains("403") && err_revoke_403.to_lowercase().contains("owner session"),
+        "expected 403 owner session error, got: {err_revoke_403}"
+    );
+
+    let (ok_revoke_enc, revoke_enc_res, err_revoke_enc) =
+        env.run_cli(&["auth", "passkeys", "revoke", "--id", "pk/1+2=3?a=b#c d"]);
+    assert!(
+        ok_revoke_enc,
+        "encoded passkey revoke failed: {err_revoke_enc}"
+    );
+    assert_eq!(revoke_enc_res["ok"], true);
+    assert_eq!(revoke_enc_res["deleted"], true);
+    assert_eq!(revoke_enc_res["credential_id"], "pk/1+2=3?a=b#c d");
+
+    let (ok_revoke_404, _, err_revoke_404) =
+        env.run_cli(&["auth", "passkeys", "revoke", "--id", "missing_pk"]);
+    assert!(!ok_revoke_404, "missing passkey revoke must fail with 404");
+    assert!(
+        err_revoke_404.contains("404"),
+        "expected 404 error, got: {err_revoke_404}"
+    );
+
+    let (ok_revoke_dots, _, err_revoke_dots) =
+        env.run_cli(&["auth", "passkeys", "revoke", "--id", ".."]);
+    assert!(!ok_revoke_dots, "dot-segment passkey id must be rejected");
+    assert!(
+        err_revoke_dots.contains("..") || err_revoke_dots.to_lowercase().contains("id"),
+        "expected invalid id error for dot-segment id, got: {err_revoke_dots}"
+    );
+
+    let (ok_tok_403, _, err_tok_403) = env.run_cli(&[
+        "--token",
+        "pat_only_tok",
+        "auth",
+        "tokens",
+        "create",
+        "--name",
+        "bad-session",
+        "--token-type",
+        "session",
+    ]);
+    assert!(!ok_tok_403, "session token create with PAT must fail");
+    assert!(
+        err_tok_403.contains("403") && err_tok_403.to_lowercase().contains("owner session"),
+        "expected clear owner-session error, got: {err_tok_403}"
+    );
+
+    let (ok_tok_201, tok_201_res, err_tok_201) = env.run_cli(&[
+        "auth",
+        "tokens",
+        "create",
+        "--name",
+        "owner-sess",
+        "--token-type",
+        "session",
+        "--scope",
+        "owner",
+    ]);
+    assert!(
+        ok_tok_201,
+        "session token create with session failed: {err_tok_201}"
+    );
+    assert_eq!(tok_201_res["token_type"], "session");
+
+    let (ok_pw_403, _, err_pw_403) = env.run_cli(&[
+        "--token",
+        "pat_only_tok",
+        "auth",
+        "change-password",
+        "--current-password",
+        "CurrentPass!123",
+        "--new-password",
+        "NewPass!1234",
+    ]);
+    assert!(!ok_pw_403, "PAT change-password must fail with 403");
+    assert!(
+        err_pw_403.contains("403") && err_pw_403.to_lowercase().contains("owner session"),
+        "expected 403 owner session error, got: {err_pw_403}"
+    );
+
+    let (ok_pw_401, _, err_pw_401) = env.run_cli(&[
+        "auth",
+        "change-password",
+        "--current-password",
+        "WrongPass!999",
+        "--new-password",
+        "NewPass!1234",
+    ]);
+    assert!(!ok_pw_401, "wrong current password must fail with 401");
+    assert!(
+        err_pw_401.contains("401"),
+        "expected 401 error, got: {err_pw_401}"
+    );
+
+    let (ok_pw_default, pw_default_res, err_pw_default) = env.run_cli(&[
+        "auth",
+        "change-password",
+        "--current-password",
+        "CurrentPass!123",
+        "--new-password",
+        "RotatedPass!456",
+    ]);
+    assert!(
+        ok_pw_default,
+        "change-password default revoke failed: {err_pw_default}"
+    );
+    assert_eq!(pw_default_res["ok"], true);
+    assert_eq!(pw_default_res["revoked_sessions"], 2);
+
+    let (ok_pw_false, pw_false_res, err_pw_false) = env.run_cli(&[
+        "auth",
+        "change-password",
+        "--current-password",
+        "RotatedPass!456",
+        "--new-password",
+        "RotatedAgain!789",
+        "--revoke-other-sessions",
+        "false",
+    ]);
+    assert!(
+        ok_pw_false,
+        "change-password revoke=false failed: {err_pw_false}"
+    );
+    assert_eq!(pw_false_res["ok"], true);
+    assert_eq!(pw_false_res["revoked_sessions"], 0);
+
+    let (ok_pw_true, pw_true_res, err_pw_true) = env.run_cli(&[
+        "auth",
+        "change-password",
+        "--current-password",
+        "RotatedAgain!789",
+        "--new-password",
+        "RotatedFinal!000",
+        "--revoke-other-sessions",
+        "true",
+    ]);
+    assert!(
+        ok_pw_true,
+        "change-password revoke=true failed: {err_pw_true}"
+    );
+    assert_eq!(pw_true_res["ok"], true);
+    assert_eq!(pw_true_res["revoked_sessions"], 2);
+
+    let reqs = state.lock().expect("lock").requests.clone();
+    assert!(
+        reqs.iter().any(|(m, p, _)| {
+            m == "DELETE" && p == "/v1/auth/passkeys/pk%2F1%2B2%3D3%3Fa%3Db%23c%20d"
+        }),
+        "expected percent-encoded DELETE path in requests: {reqs:?}"
+    );
+    assert!(
+        !reqs
+            .iter()
+            .any(|(m, p, _)| m == "DELETE" && p == "/v1/auth/"),
+        "dot-segment passkey id must never traverse to /v1/auth/: {reqs:?}"
+    );
+    let pw_bodies: Vec<Value> = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "PUT" && p == "/v1/auth/password")
+        .filter_map(|(_, _, b)| serde_json::from_str::<Value>(b).ok())
+        .collect();
+    assert_eq!(pw_bodies.len(), 5);
+    assert_eq!(pw_bodies[2]["revoke_other_sessions"], true);
+    assert_eq!(pw_bodies[3]["revoke_other_sessions"], false);
+    assert_eq!(pw_bodies[4]["revoke_other_sessions"], true);
 }
