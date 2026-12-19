@@ -756,8 +756,8 @@ final class TypicaEditorTests: XCTestCase {
         let editorView = TypicaTextKit2View(
             itemId: "note-initial",
             text: .init(get: { text }, set: { text = $0 }),
-            selectionStart: .init(get: { selectionStart }, set: { selectionStart = $0 }),
-            selectionLength: .init(get: { selectionLength }, set: { selectionLength = $0 }),
+            selectionStart: Binding(get: { selectionStart }, set: { selectionStart = $0 }),
+            selectionLength: Binding(get: { selectionLength }, set: { selectionLength = $0 }),
             scrollOffset: .init(get: { scrollOffset }, set: { scrollOffset = $0 }),
             isFocused: .init(get: { isFocused }, set: { isFocused = $0 }),
             theme: .fallbackLight,
@@ -1666,5 +1666,141 @@ final class TypicaEditorTests: XCTestCase {
         )
         XCTAssertEqual(approvedDelete.commands, ["item.delete"])
         XCTAssertTrue(workspaceCommands.contains("item.delete"))
+    }
+
+    func testDefaultSelectionBindingsPreserveCaretOnEditAndThemeUpdate() throws {
+        #if canImport(AppKit)
+        var text = "First line\nSecond line with more words"
+        var theme = WorkspaceTheme.fallbackLight
+
+        let initialView = TypicaTextKit2View(
+            itemId: "theme-studio-preview",
+            text: Binding(get: { text }, set: { text = $0 }),
+            theme: theme,
+            keymapMode: .default
+        )
+        let hosting = NSHostingView(rootView: initialView)
+        hosting.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        func findTextView(in view: NSView) -> TypicaMacTextView? {
+            if let tv = view as? TypicaMacTextView {
+                return tv
+            }
+            for sub in view.subviews {
+                if let found = findTextView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let textView = try XCTUnwrap(findTextView(in: hosting))
+        textView.setSelectedRange(NSRange(location: 18, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        textView.replaceUTF16Range(NSRange(location: 18, length: 0), with: "inserted ")
+        XCTAssertEqual(textView.selectedRange(), NSRange(location: 27, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(text, "First line\nSecond inserted line with more words")
+
+        theme = WorkspaceTheme(
+            version: theme.version,
+            id: "\(theme.id)-updated",
+            name: "\(theme.name) Updated",
+            appearance: theme.appearance,
+            tokens: theme.tokens,
+            typography: theme.typography,
+            syntax: theme.syntax
+        )
+        hosting.rootView = TypicaTextKit2View(
+            itemId: "theme-studio-preview",
+            text: Binding(get: { text }, set: { text = $0 }),
+            theme: theme,
+            keymapMode: .default
+        )
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertEqual(textView.selectedRange(), NSRange(location: 27, length: 0))
+        #endif
+    }
+
+    func testCoordinatorWithoutExternalSelectionSyncPreservesCaretAndResetsOnItemSwitch() throws {
+        #if canImport(AppKit)
+        let initialText = "Alpha line\nBeta line\nGamma line"
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: initialText,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        container.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        var selectionCallbacks = 0
+        let coordinator = MacTextViewRepresentable.Coordinator(
+            itemId: "item-a",
+            initialText: initialText,
+            theme: .fallbackLight,
+            syncExternalSelection: false,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in
+                selectionCallbacks += 1
+            },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        coordinator.attach(container: container)
+        coordinator.update(
+            itemId: "item-a",
+            text: initialText,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+
+        container.textView.setSelectedRange(NSRange(location: 16, length: 4))
+        coordinator.update(
+            itemId: "item-a",
+            text: initialText,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertEqual(container.textView.selectedRange(), NSRange(location: 16, length: 4))
+
+        coordinator.update(
+            itemId: "item-a",
+            text: "Short",
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertEqual(container.textView.selectedRange(), NSRange(location: 5, length: 0))
+
+        coordinator.update(
+            itemId: "item-b",
+            text: "Another document body",
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        XCTAssertEqual(container.textView.selectedRange(), NSRange(location: 0, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(selectionCallbacks, 0)
+        #endif
     }
 }
