@@ -19,6 +19,20 @@ public enum CompactNavigationRoute: Hashable, Sendable {
     case item(String)
 }
 
+public enum EditorPresentationMode: String, CaseIterable, Equatable, Sendable {
+    case livePreview
+    case source
+    case split
+
+    public var displayTitle: String {
+        switch self {
+        case .livePreview: return "Live"
+        case .source: return "Source"
+        case .split: return "Split"
+        }
+    }
+}
+
 @MainActor
 @Observable
 public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
@@ -27,7 +41,13 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var selectedFolderId: String?
     public var selectedItemId: String?
     public var editorTitleDraft: String = ""
-    public var editorContentDraft: String = ""
+    public var editorContentDraft: String = "" {
+        didSet {
+            if isEditorFindPresented || !editorFindQuery.isEmpty {
+                refreshEditorFindMatches(syncSelection: false)
+            }
+        }
+    }
     public private(set) var editorDraftBaseRevision: UInt64?
     public private(set) var editorCleanTitle: String = ""
     public private(set) var editorCleanContent: String = ""
@@ -36,6 +56,21 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var editorSelectionLength: Int = 0
     public var editorScrollOffset: Double = 0
     public var isEditorFocused: Bool = false
+    public var editorPresentationMode: EditorPresentationMode = .livePreview {
+        didSet {
+            if editorPresentationMode != .split {
+                lastNonSplitEditorMode = editorPresentationMode
+            }
+        }
+    }
+    public var isEditorFindPresented: Bool = false
+    public var isEditorReplacePresented: Bool = false
+    public var editorFindQuery: String = ""
+    public var editorReplaceQuery: String = ""
+    public var isEditorFindCaseSensitive: Bool = false
+    public private(set) var editorFindMatchRanges: [NSRange] = []
+    public private(set) var editorFindActiveMatchIndex: Int?
+    public private(set) var editorFindActiveMatchRange: NSRange?
     public var isInspectorPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
@@ -50,6 +85,11 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var compactPath: [CompactNavigationRoute] = []
 
     private var userHidSidebar: Bool = false
+    private var lastNonSplitEditorMode: EditorPresentationMode = .livePreview
+
+    public var editorFindMatchCount: Int {
+        editorFindMatchRanges.count
+    }
 
     public var isEditorDraftDirty: Bool {
         guard selectedItemId != nil, !editorDraftLocked else {
@@ -135,6 +175,11 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             editorSelectionLength = 0
             editorScrollOffset = 0
         }
+        if itemId == nil || isLocked {
+            clearEditorFindState(closeBar: true, clearQueries: false)
+        } else if changed || isEditorFindPresented || !editorFindQuery.isEmpty {
+            refreshEditorFindMatches(syncSelection: false)
+        }
         if let itemId {
             ensureCompactItemRouteIfNeeded(itemId)
         }
@@ -173,6 +218,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         if let baseRevision {
             editorDraftBaseRevision = baseRevision
         }
+        clearEditorFindState(closeBar: true, clearQueries: false)
     }
 
     public func reconcile(with detail: WorkspaceItemDetail?) {
@@ -306,6 +352,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         isExportSheetPresented = false
         isGraphPresented = false
         isConfigPresented = false
+        clearEditorFindState(closeBar: true, clearQueries: true)
     }
 
     public func toggleSidebar() {
@@ -329,6 +376,311 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
 
     public func closeCommandPalette() {
         isCommandPalettePresented = false
+    }
+
+    public func toggleEditorPreview() {
+        switch editorPresentationMode {
+        case .livePreview:
+            editorPresentationMode = .source
+            lastNonSplitEditorMode = .source
+        case .source, .split:
+            editorPresentationMode = .livePreview
+            lastNonSplitEditorMode = .livePreview
+        }
+    }
+
+    public func toggleEditorSplit() {
+        if editorPresentationMode == .split {
+            editorPresentationMode = lastNonSplitEditorMode
+        } else {
+            lastNonSplitEditorMode = editorPresentationMode
+            editorPresentationMode = .split
+        }
+    }
+
+    public func openEditorFind(includeReplace: Bool = false) {
+        guard selectedItemId != nil, !editorDraftLocked else {
+            return
+        }
+        isSearchFocused = false
+        isEditorFindPresented = true
+        if includeReplace {
+            isEditorReplacePresented = true
+        }
+        refreshEditorFindMatches(syncSelection: !editorFindQuery.isEmpty)
+    }
+
+    public func closeEditorFind() {
+        isEditorFindPresented = false
+        isEditorReplacePresented = false
+    }
+
+    public func updateEditorFindQuery(_ query: String) {
+        editorFindQuery = query
+        refreshEditorFindMatches(syncSelection: true)
+    }
+
+    public func setEditorFindCaseSensitive(_ caseSensitive: Bool) {
+        isEditorFindCaseSensitive = caseSensitive
+        refreshEditorFindMatches(syncSelection: true)
+    }
+
+    public func refreshEditorFindMatches(syncSelection: Bool = false) {
+        guard selectedItemId != nil, !editorDraftLocked, !editorFindQuery.isEmpty else {
+            editorFindMatchRanges = []
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            return
+        }
+        let matches = computeEditorFindMatches(
+            in: editorContentDraft,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = matches
+        guard !matches.isEmpty else {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            return
+        }
+        let chosenIndex = resolveActiveMatchIndex(
+            in: matches,
+            preferredSelection: NSRange(location: editorSelectionStart, length: editorSelectionLength)
+        )
+        editorFindActiveMatchIndex = chosenIndex
+        editorFindActiveMatchRange = matches[chosenIndex]
+        if syncSelection {
+            editorSelectionStart = matches[chosenIndex].location
+            editorSelectionLength = matches[chosenIndex].length
+        }
+    }
+
+    @discardableResult
+    public func findNextEditorMatch() -> Bool {
+        guard selectedItemId != nil, !editorDraftLocked, !editorFindQuery.isEmpty else {
+            refreshEditorFindMatches(syncSelection: false)
+            return false
+        }
+        let matches = computeEditorFindMatches(
+            in: editorContentDraft,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = matches
+        guard !matches.isEmpty else {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            return false
+        }
+        let currentSel = NSRange(location: editorSelectionStart, length: editorSelectionLength)
+        let nextIndex: Int
+        if let activeIdx = editorFindActiveMatchIndex,
+           activeIdx < matches.count,
+           matches[activeIdx] == currentSel {
+            nextIndex = (activeIdx + 1) % matches.count
+        } else if let idx = matches.firstIndex(where: { $0.location >= editorSelectionStart }) {
+            nextIndex = idx
+        } else {
+            nextIndex = 0
+        }
+        let range = matches[nextIndex]
+        editorFindActiveMatchIndex = nextIndex
+        editorFindActiveMatchRange = range
+        editorSelectionStart = range.location
+        editorSelectionLength = range.length
+        return true
+    }
+
+    @discardableResult
+    public func findPreviousEditorMatch() -> Bool {
+        guard selectedItemId != nil, !editorDraftLocked, !editorFindQuery.isEmpty else {
+            refreshEditorFindMatches(syncSelection: false)
+            return false
+        }
+        let matches = computeEditorFindMatches(
+            in: editorContentDraft,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = matches
+        guard !matches.isEmpty else {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            return false
+        }
+        let currentSel = NSRange(location: editorSelectionStart, length: editorSelectionLength)
+        let prevIndex: Int
+        if let activeIdx = editorFindActiveMatchIndex,
+           activeIdx < matches.count,
+           matches[activeIdx] == currentSel {
+            prevIndex = (activeIdx - 1 + matches.count) % matches.count
+        } else if let idx = matches.lastIndex(where: { $0.location < editorSelectionStart }) {
+            prevIndex = idx
+        } else {
+            prevIndex = matches.count - 1
+        }
+        let range = matches[prevIndex]
+        editorFindActiveMatchIndex = prevIndex
+        editorFindActiveMatchRange = range
+        editorSelectionStart = range.location
+        editorSelectionLength = range.length
+        return true
+    }
+
+    @discardableResult
+    public func replaceCurrentEditorMatch() -> Bool {
+        guard selectedItemId != nil, !editorDraftLocked, !editorFindQuery.isEmpty else {
+            refreshEditorFindMatches(syncSelection: false)
+            return false
+        }
+        let matches = computeEditorFindMatches(
+            in: editorContentDraft,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = matches
+        guard !matches.isEmpty else {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            return false
+        }
+        let currentSel = NSRange(location: editorSelectionStart, length: editorSelectionLength)
+        let targetIndex: Int
+        if let activeIdx = editorFindActiveMatchIndex,
+           activeIdx < matches.count,
+           matches[activeIdx] == currentSel {
+            targetIndex = activeIdx
+        } else {
+            targetIndex = resolveActiveMatchIndex(in: matches, preferredSelection: currentSel)
+        }
+        let targetRange = matches[targetIndex]
+        let ns = editorContentDraft as NSString
+        let updated = ns.replacingCharacters(in: targetRange, with: editorReplaceQuery)
+        let replacementLength = (editorReplaceQuery as NSString).length
+        let postCursor = targetRange.location + replacementLength
+
+        if updated != editorContentDraft {
+            editorContentDraft = updated
+        }
+        let nextMatches = computeEditorFindMatches(
+            in: updated,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = nextMatches
+        if nextMatches.isEmpty {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            editorSelectionStart = min(postCursor, (updated as NSString).length)
+            editorSelectionLength = 0
+        } else {
+            let nextIdx = nextMatches.firstIndex(where: { $0.location >= postCursor }) ?? 0
+            let nextRange = nextMatches[nextIdx]
+            editorFindActiveMatchIndex = nextIdx
+            editorFindActiveMatchRange = nextRange
+            editorSelectionStart = nextRange.location
+            editorSelectionLength = nextRange.length
+        }
+        return true
+    }
+
+    @discardableResult
+    public func replaceAllEditorMatches() -> Int {
+        guard selectedItemId != nil, !editorDraftLocked, !editorFindQuery.isEmpty else {
+            refreshEditorFindMatches(syncSelection: false)
+            return 0
+        }
+        let matches = computeEditorFindMatches(
+            in: editorContentDraft,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = matches
+        guard !matches.isEmpty else {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            return 0
+        }
+        let ns = editorContentDraft as NSString
+        let mutable = NSMutableString()
+        var cursor = 0
+        for range in matches {
+            if range.location > cursor {
+                mutable.append(ns.substring(with: NSRange(location: cursor, length: range.location - cursor)))
+            }
+            mutable.append(editorReplaceQuery)
+            cursor = NSMaxRange(range)
+        }
+        if cursor < ns.length {
+            mutable.append(ns.substring(from: cursor))
+        }
+        let updated = mutable as String
+        if updated != editorContentDraft {
+            editorContentDraft = updated
+        }
+        let remaining = computeEditorFindMatches(
+            in: updated,
+            query: editorFindQuery,
+            caseSensitive: isEditorFindCaseSensitive
+        )
+        editorFindMatchRanges = remaining
+        if remaining.isEmpty {
+            editorFindActiveMatchIndex = nil
+            editorFindActiveMatchRange = nil
+            editorSelectionStart = min(editorSelectionStart, (updated as NSString).length)
+            editorSelectionLength = 0
+        } else {
+            editorFindActiveMatchIndex = 0
+            editorFindActiveMatchRange = remaining[0]
+            editorSelectionStart = remaining[0].location
+            editorSelectionLength = remaining[0].length
+        }
+        return matches.count
+    }
+
+    private func clearEditorFindState(closeBar: Bool, clearQueries: Bool) {
+        if closeBar {
+            isEditorFindPresented = false
+            isEditorReplacePresented = false
+        }
+        if clearQueries {
+            editorFindQuery = ""
+            editorReplaceQuery = ""
+        }
+        editorFindMatchRanges = []
+        editorFindActiveMatchIndex = nil
+        editorFindActiveMatchRange = nil
+    }
+
+    private func computeEditorFindMatches(in text: String, query: String, caseSensitive: Bool) -> [NSRange] {
+        guard !query.isEmpty, !text.isEmpty else {
+            return []
+        }
+        let ns = text as NSString
+        let length = ns.length
+        let options: NSString.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+        var ranges: [NSRange] = []
+        var searchStart = 0
+        while searchStart < length {
+            let searchRange = NSRange(location: searchStart, length: length - searchStart)
+            let found = ns.range(of: query, options: options, range: searchRange)
+            if found.location == NSNotFound || found.length == 0 {
+                break
+            }
+            ranges.append(found)
+            searchStart = NSMaxRange(found)
+        }
+        return ranges
+    }
+
+    private func resolveActiveMatchIndex(in matches: [NSRange], preferredSelection: NSRange) -> Int {
+        if let exact = matches.firstIndex(of: preferredSelection) {
+            return exact
+        }
+        if let forward = matches.firstIndex(where: { $0.location >= preferredSelection.location }) {
+            return forward
+        }
+        return 0
     }
 
     private static func resolveMode(width: Double, isCompactSizeClass: Bool) -> WorkspaceLayoutMode {

@@ -169,6 +169,30 @@ public struct WorkspaceCommandDispatcher {
         }
     }
 
+    public static func supportsInEditorFind(_ item: WorkspaceItem) -> Bool {
+        guard !item.decryptionLocked else {
+            return false
+        }
+        switch item.kind {
+        case .markdown, .plaintext, .html, .json, .xml:
+            return true
+        case .jsonl:
+            return item.blobSha256 == nil || item.contentInline != nil
+        case .link, .image, .audio, .video, .file:
+            return false
+        }
+    }
+
+    private var activeFindableItem: WorkspaceItem? {
+        guard let detail = store.selectedItemDetail,
+              layout.selectedItemId == detail.item.id,
+              !layout.editorDraftLocked,
+              Self.supportsInEditorFind(detail.item) else {
+            return nil
+        }
+        return detail.item
+    }
+
     public func execute(commandId: String) {
         guard !store.isAppLocked else {
             return
@@ -190,8 +214,46 @@ public struct WorkspaceCommandDispatcher {
             layout.toggleSidebar()
         case "nav.toggle_inspector":
             layout.toggleInspector()
-        case "nav.quick_open", "nav.search", "editor.find":
+        case "nav.quick_open", "nav.search":
             layout.isSearchFocused = true
+        case "editor.find":
+            if activeFindableItem != nil {
+                layout.openEditorFind(includeReplace: false)
+            } else {
+                layout.closeEditorFind()
+                layout.isSearchFocused = true
+            }
+        case "editor.find_next":
+            if activeFindableItem != nil {
+                if layout.editorFindQuery.isEmpty {
+                    layout.openEditorFind(includeReplace: false)
+                } else {
+                    _ = layout.findNextEditorMatch()
+                }
+            }
+        case "editor.find_prev":
+            if activeFindableItem != nil {
+                if layout.editorFindQuery.isEmpty {
+                    layout.openEditorFind(includeReplace: false)
+                } else {
+                    _ = layout.findPreviousEditorMatch()
+                }
+            }
+        case "editor.replace":
+            if activeFindableItem != nil {
+                if !layout.isEditorFindPresented {
+                    layout.openEditorFind(includeReplace: true)
+                } else {
+                    layout.isEditorReplacePresented = true
+                    if !layout.editorFindQuery.isEmpty {
+                        _ = layout.replaceCurrentEditorMatch()
+                    }
+                }
+            }
+        case "editor.toggle_preview", "emacs.toggle_preview":
+            layout.toggleEditorPreview()
+        case "editor.toggle_split":
+            layout.toggleEditorSplit()
         case "item.new":
             if commitPendingDraftIfNeeded() {
                 do {
@@ -235,6 +297,14 @@ public struct WorkspaceCommandDispatcher {
                     layout.selectItem(nil)
                 } catch {
                     store.lastError = error.localizedDescription
+                }
+            }
+        case "item.revisions":
+            layout.isInspectorPresented = true
+            if let targetId = store.selectedItemDetail?.item.id ?? store.selectedItemId {
+                let storeRef = store
+                Task { @MainActor in
+                    await storeRef.refreshSelectedItemRevisions(for: targetId)
                 }
             }
         case "item.share":

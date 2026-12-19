@@ -99,13 +99,17 @@ public final class MarkdownAttributeMapper {
         for source: String,
         document: FfiMarkdownDocument? = nil,
         theme: WorkspaceTheme,
-        activeSelection: NSRange
+        activeSelection: NSRange,
+        isLivePreviewEnabled: Bool = true,
+        revealActiveLineSyntax: Bool = true
     ) -> NSAttributedString {
         attributedStringWithWindow(
             for: source,
             document: document,
             theme: theme,
-            activeSelection: activeSelection
+            activeSelection: activeSelection,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            revealActiveLineSyntax: revealActiveLineSyntax
         ).attributed
     }
 
@@ -113,17 +117,30 @@ public final class MarkdownAttributeMapper {
         for source: String,
         document: FfiMarkdownDocument? = nil,
         theme: WorkspaceTheme,
-        activeSelection: NSRange
+        activeSelection: NSRange,
+        isLivePreviewEnabled: Bool = true,
+        revealActiveLineSyntax: Bool = true
     ) -> (attributed: NSAttributedString, window: MarkdownStyledSpanWindow?) {
         let result = NSMutableAttributedString(string: source)
         let totalLen = (source as NSString).length
         var spanWindow: MarkdownStyledSpanWindow?
         result.beginEditing()
-        applyBaseAttributes(to: result, source: source, theme: theme)
-        if totalLen > 0, totalLen <= Self.maxLivePreviewUTF16Length {
-            let doc = document ?? FfiMarkdownDocument.parse(source: source)
-            spanWindow = applyMarkdownSpans(to: result, source: source, document: doc, theme: theme, activeSelection: activeSelection)
-            applyCjkLatinKerningIfNeeded(to: result, source: source, typography: theme.typography)
+        if isLivePreviewEnabled {
+            applyBaseAttributes(to: result, source: source, theme: theme)
+            if totalLen > 0, totalLen <= Self.maxLivePreviewUTF16Length {
+                let doc = document ?? FfiMarkdownDocument.parse(source: source)
+                spanWindow = applyMarkdownSpans(
+                    to: result,
+                    source: source,
+                    document: doc,
+                    theme: theme,
+                    activeSelection: activeSelection,
+                    revealActiveLineSyntax: revealActiveLineSyntax
+                )
+                applyCjkLatinKerningIfNeeded(to: result, source: source, typography: theme.typography)
+            }
+        } else {
+            applySourceAttributes(to: result, source: source, theme: theme)
         }
         result.endEditing()
         return (result, spanWindow)
@@ -134,14 +151,18 @@ public final class MarkdownAttributeMapper {
         document: FfiMarkdownDocument?,
         theme: WorkspaceTheme,
         activeSelection: NSRange,
-        preservingMarkedRange markedRange: NSRange? = nil
+        preservingMarkedRange markedRange: NSRange? = nil,
+        isLivePreviewEnabled: Bool = true,
+        revealActiveLineSyntax: Bool = true
     ) {
         _ = applyAttributesWithWindow(
             to: textStorage,
             document: document,
             theme: theme,
             activeSelection: activeSelection,
-            preservingMarkedRange: markedRange
+            preservingMarkedRange: markedRange,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            revealActiveLineSyntax: revealActiveLineSyntax
         )
     }
 
@@ -150,7 +171,9 @@ public final class MarkdownAttributeMapper {
         document: FfiMarkdownDocument?,
         theme: WorkspaceTheme,
         activeSelection: NSRange,
-        preservingMarkedRange markedRange: NSRange? = nil
+        preservingMarkedRange markedRange: NSRange? = nil,
+        isLivePreviewEnabled: Bool = true,
+        revealActiveLineSyntax: Bool = true
     ) -> MarkdownStyledSpanWindow? {
         let source = textStorage.string
         let length = (source as NSString).length
@@ -160,12 +183,21 @@ public final class MarkdownAttributeMapper {
 
         let targetAttr: NSAttributedString
         let spanWindow: MarkdownStyledSpanWindow?
-        if length <= Self.maxLivePreviewUTF16Length {
+        if !isLivePreviewEnabled {
+            let sourceOnly = NSMutableAttributedString(string: source)
+            sourceOnly.beginEditing()
+            applySourceAttributes(to: sourceOnly, source: source, theme: theme)
+            sourceOnly.endEditing()
+            targetAttr = sourceOnly
+            spanWindow = nil
+        } else if length <= Self.maxLivePreviewUTF16Length {
             let mapped = attributedStringWithWindow(
                 for: source,
                 document: document,
                 theme: theme,
-                activeSelection: activeSelection
+                activeSelection: activeSelection,
+                isLivePreviewEnabled: true,
+                revealActiveLineSyntax: revealActiveLineSyntax
             )
             targetAttr = mapped.attributed
             spanWindow = mapped.window
@@ -273,6 +305,33 @@ public final class MarkdownAttributeMapper {
         return nil
     }
 
+    private func applySourceAttributes(
+        to attr: NSMutableAttributedString,
+        source: String,
+        theme: WorkspaceTheme
+    ) {
+        let length = (source as NSString).length
+        guard length > 0 else {
+            return
+        }
+        let fullRange = NSRange(location: 0, length: length)
+        let monoFont = resolveMonoFont(typography: theme.typography)
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineHeightMultiple = CGFloat(max(1.0, theme.typography.lineHeightMultiple))
+        paragraphStyle.paragraphSpacing = CGFloat(max(0.0, theme.typography.paragraphSpacing))
+        paragraphStyle.lineBreakMode = .byWordWrapping
+
+        var attrs: [NSAttributedString.Key: Any] = [
+            .font: monoFont,
+            .foregroundColor: TypicaColorParser.color(hex: theme.tokens.fgPrimary),
+            .paragraphStyle: paragraphStyle,
+        ]
+        if abs(theme.typography.letterSpacing) > 0.0001 {
+            attrs[.kern] = CGFloat(theme.typography.letterSpacing)
+        }
+        attr.addAttributes(attrs, range: fullRange)
+    }
+
     private func applyBaseAttributes(
         to attr: NSMutableAttributedString,
         source: String,
@@ -333,7 +392,8 @@ public final class MarkdownAttributeMapper {
         source: String,
         document: FfiMarkdownDocument,
         theme: WorkspaceTheme,
-        activeSelection: NSRange
+        activeSelection: NSRange,
+        revealActiveLineSyntax: Bool = true
     ) -> MarkdownStyledSpanWindow? {
         let ns = source as NSString
         let totalLen = ns.length
@@ -418,7 +478,7 @@ public final class MarkdownAttributeMapper {
             attr.addAttribute(TypicaAttributedKeys.markdownRole, value: role.rawIdentifier, range: spanRange)
 
             let spanLines = lineRange(for: spanRange, lineStarts: lineStarts)
-            let blockIsActive = spanLines.overlaps(activeLines)
+            let blockIsActive = revealActiveLineSyntax && spanLines.overlaps(activeLines)
 
             switch role {
             case .heading(let level):

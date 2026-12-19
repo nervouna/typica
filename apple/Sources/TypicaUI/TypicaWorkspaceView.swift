@@ -29,6 +29,8 @@ public struct TypicaWorkspaceView: View {
     @State private var configBaseRevisionInput: String = ""
     private let shareFlushCoordinator: ShareBlobFlushCoordinator
     @FocusState private var isDetailEditorFocused: Bool
+    @FocusState private var isEditorFindFieldFocused: Bool
+    @FocusState private var isWorkspaceSearchFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
 
@@ -200,10 +202,16 @@ public struct TypicaWorkspaceView: View {
                     folderEditorSheet(folder)
                 }
                 .background(
-                    Button("") {
-                        layout.openCommandPalette()
+                    Group {
+                        Button("") {
+                            layout.openCommandPalette()
+                        }
+                        .keyboardShortcut("k", modifiers: .command)
+                        Button("") {
+                            dispatcher.execute(commandId: "editor.find")
+                        }
+                        .keyboardShortcut("f", modifiers: .command)
                     }
-                    .keyboardShortcut("k", modifiers: .command)
                     .opacity(0)
                     .frame(width: 0, height: 0)
                 )
@@ -700,6 +708,17 @@ public struct TypicaWorkspaceView: View {
                         )
                     )
                     .textFieldStyle(.plain)
+                    .focused($isWorkspaceSearchFocused)
+                    .onChange(of: layout.isSearchFocused) { _, focused in
+                        if focused {
+                            isWorkspaceSearchFocused = true
+                        }
+                    }
+                    .onChange(of: isWorkspaceSearchFocused) { _, focused in
+                        if layout.isSearchFocused != focused {
+                            layout.isSearchFocused = focused
+                        }
+                    }
                     if store.isSearching {
                         ProgressView()
                             .controlSize(.small)
@@ -971,29 +990,31 @@ public struct TypicaWorkspaceView: View {
                         .navigationTitle(detail.item.title)
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
-                            TextField("Title", text: $layout.editorTitleDraft)
-                                .font(.title2.weight(.semibold))
-                                .textFieldStyle(.plain)
+                            HStack(spacing: 12) {
+                                TextField("Title", text: $layout.editorTitleDraft)
+                                    .font(.title2.weight(.semibold))
+                                    .textFieldStyle(.plain)
+
+                                if detail.item.kind == .markdown {
+                                    Picker("Editor Mode", selection: $layout.editorPresentationMode) {
+                                        ForEach(EditorPresentationMode.allCases, id: \.self) { mode in
+                                            Text(mode.displayTitle).tag(mode)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .pickerStyle(.segmented)
+                                    .frame(maxWidth: 210)
+                                }
+                            }
 
                             Divider()
 
+                            if layout.isEditorFindPresented && WorkspaceCommandDispatcher.supportsInEditorFind(detail.item) {
+                                editorFindAndReplaceBar
+                            }
+
                             if detail.item.kind == .markdown {
-                                TypicaTextKit2View(
-                                    itemId: detail.item.id,
-                                    text: $layout.editorContentDraft,
-                                    selectionStart: $layout.editorSelectionStart,
-                                    selectionLength: $layout.editorSelectionLength,
-                                    scrollOffset: $layout.editorScrollOffset,
-                                    isFocused: $layout.isEditorFocused,
-                                    theme: store.activeTheme,
-                                    keymapMode: store.keymapMode,
-                                    keymapOverridesJson: store.keymapOverridesJson,
-                                    onCommand: { commandId in
-                                        dispatcher.execute(commandId: commandId)
-                                    }
-                                )
-                                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                markdownDetailEditorView(detail: detail)
                             } else if detail.item.kind == .plaintext {
                                 TextEditor(text: $layout.editorContentDraft)
                                     .font(.body)
@@ -1085,6 +1106,178 @@ public struct TypicaWorkspaceView: View {
                 } label: {
                     Label("Commands", systemImage: "command")
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func markdownDetailEditorView(detail: WorkspaceItemDetail) -> some View {
+        switch layout.editorPresentationMode {
+        case .livePreview:
+            markdownEditorPane(detail: detail, isLivePreviewEnabled: true)
+        case .source:
+            markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+        case .split:
+            if layout.mode == .compact {
+                VStack(spacing: 0) {
+                    markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+                    Divider()
+                    markdownPreviewPane(detail: detail)
+                }
+            } else {
+                HStack(spacing: 0) {
+                    markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+                    Divider()
+                    markdownPreviewPane(detail: detail)
+                }
+            }
+        }
+    }
+
+    private func markdownEditorPane(detail: WorkspaceItemDetail, isLivePreviewEnabled: Bool) -> some View {
+        TypicaTextKit2View(
+            itemId: detail.item.id,
+            text: $layout.editorContentDraft,
+            selectionStart: $layout.editorSelectionStart,
+            selectionLength: $layout.editorSelectionLength,
+            scrollOffset: $layout.editorScrollOffset,
+            isFocused: $layout.isEditorFocused,
+            theme: store.activeTheme,
+            keymapMode: store.keymapMode,
+            keymapOverridesJson: store.keymapOverridesJson,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            isEditable: true,
+            revealActiveLineSyntax: true,
+            onCommand: { commandId in
+                dispatcher.execute(commandId: commandId)
+            }
+        )
+        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func markdownPreviewPane(detail: WorkspaceItemDetail) -> some View {
+        TypicaTextKit2View(
+            itemId: "\(detail.item.id)-preview",
+            text: .constant(layout.editorContentDraft),
+            theme: store.activeTheme,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false
+        )
+        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var editorFindMatchBadgeText: String {
+        if layout.editorFindQuery.isEmpty {
+            return "0"
+        }
+        if let active = layout.editorFindActiveMatchIndex {
+            return "\(active + 1)/\(layout.editorFindMatchCount)"
+        }
+        return "0/\(layout.editorFindMatchCount)"
+    }
+
+    private var editorFindAndReplaceBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                TextField(
+                    "Find in item...",
+                    text: Binding(
+                        get: { layout.editorFindQuery },
+                        set: { layout.updateEditorFindQuery($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .focused($isEditorFindFieldFocused)
+                .onSubmit {
+                    dispatcher.execute(commandId: "editor.find_next")
+                }
+
+                Text(editorFindMatchBadgeText)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+
+                Toggle(
+                    "Aa",
+                    isOn: Binding(
+                        get: { layout.isEditorFindCaseSensitive },
+                        set: { layout.setEditorFindCaseSensitive($0) }
+                    )
+                )
+                .toggleStyle(.button)
+                .font(.caption.monospaced().weight(.semibold))
+
+                Button {
+                    dispatcher.execute(commandId: "editor.find_prev")
+                } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .buttonStyle(.bordered)
+                .disabled(layout.editorFindMatchCount == 0)
+
+                Button {
+                    dispatcher.execute(commandId: "editor.find_next")
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .buttonStyle(.bordered)
+                .disabled(layout.editorFindMatchCount == 0)
+
+                Button {
+                    layout.isEditorReplacePresented.toggle()
+                } label: {
+                    Image(systemName: layout.isEditorReplacePresented ? "arrow.2.squarepath.circle.fill" : "arrow.2.squarepath")
+                }
+                .buttonStyle(.borderless)
+
+                Button {
+                    layout.closeEditorFind()
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .keyboardShortcut(.escape, modifiers: [])
+            }
+
+            if layout.isEditorReplacePresented {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    TextField("Replace with...", text: $layout.editorReplaceQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            _ = layout.replaceCurrentEditorMatch()
+                        }
+
+                    Button("Replace") {
+                        _ = layout.replaceCurrentEditorMatch()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(layout.editorFindMatchCount == 0 || layout.editorDraftLocked)
+
+                    Button("All") {
+                        _ = layout.replaceAllEditorMatches()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(layout.editorFindMatchCount == 0 || layout.editorDraftLocked)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .onAppear {
+            isEditorFindFieldFocused = true
+        }
+        .onChange(of: layout.isEditorFindPresented) { _, presented in
+            if presented {
+                isEditorFindFieldFocused = true
             }
         }
     }
