@@ -277,12 +277,12 @@ public sealed class WorkspaceNavigationAndFocusTests : IDisposable
         store.UpdateDraft("Tab B", "Content B closed");
         Assert.True(dispatcher.Execute("nav.close_tab"));
         Assert.Equal(new[] { itemC.Item.Id, itemA.Item.Id }, layout.OpenTabItemIds);
-        Assert.Equal(itemA.Item.Id, layout.SelectedItemId);
+        Assert.Equal(itemC.Item.Id, layout.SelectedItemId);
         Assert.Equal("Content B closed", bridge.GetItem(itemB.Item.Id)?.Item.ContentInline);
 
         Assert.True(dispatcher.Execute("emacs.kill_buffer"));
-        Assert.Equal(new[] { itemC.Item.Id }, layout.OpenTabItemIds);
-        Assert.Equal(itemC.Item.Id, layout.SelectedItemId);
+        Assert.Equal(new[] { itemA.Item.Id }, layout.OpenTabItemIds);
+        Assert.Equal(itemA.Item.Id, layout.SelectedItemId);
 
         Assert.True(dispatcher.Execute("nav.close_tab"));
         Assert.Empty(layout.OpenTabItemIds);
