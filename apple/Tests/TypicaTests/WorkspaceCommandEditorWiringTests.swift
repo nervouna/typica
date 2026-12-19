@@ -662,9 +662,13 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
-        window.contentView = hosting
-        hosting.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        func waitUntil(timeout: TimeInterval = 2.0, _ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            return condition()
+        }
 
         func findEditableTextView(in view: NSView) -> TypicaMacTextView? {
             if let tv = view as? TypicaMacTextView, tv.isEditable {
@@ -678,7 +682,12 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
             return nil
         }
 
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        XCTAssertTrue(waitUntil { findEditableTextView(in: hosting) != nil })
+
         let textView = try XCTUnwrap(findEditableTextView(in: hosting))
+        XCTAssertTrue(waitUntil { textView.string == initialContent && textView.undoManager != nil })
         let undoManager = try XCTUnwrap(textView.undoManager)
         undoManager.removeAllActions()
         undoManager.groupsByEvent = false
@@ -686,7 +695,13 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         ctx.dispatcher.execute(commandId: "editor.find")
         ctx.layout.updateEditorFindQuery("alpha")
         ctx.layout.editorReplaceQuery = "BETA_LONG"
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == initialContent &&
+                textView.selectedRange() == NSRange(
+                    location: ctx.layout.editorSelectionStart,
+                    length: ctx.layout.editorSelectionLength
+                )
+        })
 
         XCTAssertTrue(ctx.layout.replaceCurrentEditorMatch())
         let afterFirstReplace = "你好😀 BETA_LONG mid alpha tail alpha"
@@ -701,21 +716,31 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertEqual(textView.string, afterSecondReplace)
 
         undoManager.undo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == afterFirstReplace && ctx.layout.editorContentDraft == afterFirstReplace
+        })
         XCTAssertEqual(textView.string, afterFirstReplace)
         XCTAssertEqual(ctx.layout.editorContentDraft, afterFirstReplace)
 
         undoManager.undo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == initialContent && ctx.layout.editorContentDraft == initialContent
+        })
         XCTAssertEqual(textView.string, initialContent)
         XCTAssertEqual(ctx.layout.editorContentDraft, initialContent)
 
         undoManager.redo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == afterFirstReplace && ctx.layout.editorContentDraft == afterFirstReplace
+        })
         XCTAssertEqual(textView.string, afterFirstReplace)
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterFirstReplace)
         undoManager.redo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == afterSecondReplace && ctx.layout.editorContentDraft == afterSecondReplace
+        })
         XCTAssertEqual(textView.string, afterSecondReplace)
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterSecondReplace)
 
         undoManager.removeAllActions()
         ctx.layout.editorReplaceQuery = "omega"
@@ -723,7 +748,9 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         ctx.layout.editorContentDraft = initialContent
         ctx.layout.updateEditorFindQuery("alpha")
         ctx.layout.editorReplaceQuery = "omegaX"
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == initialContent && ctx.layout.editorContentDraft == initialContent
+        })
 
         let replacedCount = ctx.layout.replaceAllEditorMatches()
         XCTAssertEqual(replacedCount, 3)
@@ -733,13 +760,17 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertTrue(undoManager.canUndo)
 
         undoManager.undo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == initialContent && ctx.layout.editorContentDraft == initialContent
+        })
         XCTAssertEqual(textView.string, initialContent)
         XCTAssertEqual(ctx.layout.editorContentDraft, initialContent)
         XCTAssertFalse(undoManager.canUndo)
 
         undoManager.redo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == afterReplaceAll && ctx.layout.editorContentDraft == afterReplaceAll
+        })
         XCTAssertEqual(textView.string, afterReplaceAll)
         XCTAssertEqual(ctx.layout.editorContentDraft, afterReplaceAll)
 
@@ -748,18 +779,24 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         ctx.layout.editorContentDraft = initialContent
         ctx.layout.updateEditorFindQuery("alpha")
         ctx.layout.editorReplaceQuery = "alpha"
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == initialContent && ctx.layout.editorContentDraft == initialContent
+        })
         XCTAssertEqual(ctx.layout.replaceAllEditorMatches(), 3)
         XCTAssertFalse(undoManager.canUndo)
 
         ctx.layout.editorReplaceQuery = "delta"
         XCTAssertEqual(ctx.layout.replaceAllEditorMatches(), 3)
-        XCTAssertEqual(textView.string, "你好😀 delta mid delta tail delta")
+        let afterDeltaReplaceAll = "你好😀 delta mid delta tail delta"
+        XCTAssertEqual(textView.string, afterDeltaReplaceAll)
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterDeltaReplaceAll)
         XCTAssertTrue(undoManager.canUndo)
         XCTAssertEqual(undoManager.undoActionName, "Replace All")
 
         undoManager.undo()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(waitUntil {
+            textView.string == initialContent && ctx.layout.editorContentDraft == initialContent
+        })
         XCTAssertEqual(textView.string, initialContent)
         XCTAssertEqual(ctx.layout.editorContentDraft, initialContent)
         XCTAssertFalse(undoManager.canUndo)

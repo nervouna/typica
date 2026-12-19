@@ -425,7 +425,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         private var selectionRestyleState = TypicaSelectionRestyleState()
         private(set) var restyleCount = 0
         private var lastContainerWidth: CGFloat = 0
-        private var isSyncingFromView = false
+        private var pendingViewTextSyncCount = 0
+        private var isSyncingFromView: Bool { pendingViewTextSyncCount > 0 }
         private var isSyncingFromSwiftUI = false
         private var isApplyingUndoableReplacements = false
         private var hasPendingUndoTextSync = false
@@ -776,11 +777,11 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         }
 
         private func scheduleUndoRedoSync() {
-            isSyncingFromView = true
             guard !hasPendingUndoTextSync else {
                 return
             }
             hasPendingUndoTextSync = true
+            pendingViewTextSyncCount += 1
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.hasPendingUndoTextSync = false
@@ -788,7 +789,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                     self.restyleDocument()
                     self.onTextChange(textView.string)
                 }
-                self.isSyncingFromView = false
+                self.pendingViewTextSyncCount = max(0, self.pendingViewTextSyncCount - 1)
             }
         }
 
@@ -798,11 +799,11 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             }
             restyleDocument()
             let currentText = textView.string
-            isSyncingFromView = true
+            pendingViewTextSyncCount += 1
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.onTextChange(currentText)
-                self.isSyncingFromView = false
+                self.pendingViewTextSyncCount = max(0, self.pendingViewTextSyncCount - 1)
             }
         }
 
@@ -1209,7 +1210,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         private var selectionRestyleState = TypicaSelectionRestyleState()
         private(set) var restyleCount = 0
         private var lastContainerWidth: CGFloat = 0
-        private var isSyncingFromView = false
+        private var pendingViewTextSyncCount = 0
+        private var isSyncingFromView: Bool { pendingViewTextSyncCount > 0 }
         private var isSyncingFromSwiftUI = false
         private var isApplyingUndoableReplacements = false
         private var isApplyingAttributes = false
@@ -1539,11 +1541,11 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             }
             restyleDocument()
             let currentText = textView.text ?? ""
-            isSyncingFromView = true
+            pendingViewTextSyncCount += 1
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.onTextChange(currentText)
-                self.isSyncingFromView = false
+                self.pendingViewTextSyncCount = max(0, self.pendingViewTextSyncCount - 1)
             }
         }
 
