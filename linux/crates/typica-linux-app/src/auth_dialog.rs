@@ -272,6 +272,55 @@ pub fn validate_password_rotation_inputs(
     Ok(req)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSessionKey {
+    pub is_signed_in: bool,
+    pub endpoint_url: String,
+    pub signed_in_user: Option<String>,
+}
+
+impl AuthSessionKey {
+    pub fn from_status(status: &SecurityStatusSnapshot) -> Self {
+        if !status.is_signed_in || status.app_locked {
+            return Self {
+                is_signed_in: false,
+                endpoint_url: String::new(),
+                signed_in_user: None,
+            };
+        }
+        let normalized_endpoint = EndpointValidator::normalize(status.endpoint_url.trim())
+            .unwrap_or_else(|_| status.endpoint_url.trim().to_string());
+        Self {
+            is_signed_in: true,
+            endpoint_url: normalized_endpoint,
+            signed_in_user: status.signed_in_user.clone(),
+        }
+    }
+}
+
+pub fn should_clear_password_rotation_inputs(
+    previous: Option<&AuthSessionKey>,
+    status: &SecurityStatusSnapshot,
+    pw_snap: &PasswordRotationSnapshot,
+) -> (bool, AuthSessionKey) {
+    let current = AuthSessionKey::from_status(status);
+    let clear = status.app_locked
+        || !status.is_signed_in
+        || !pw_snap.is_signed_in
+        || previous.is_some_and(|prev| prev != &current);
+    (clear, current)
+}
+
+fn clear_password_rotation_entries(
+    current_password_row: &adw::PasswordEntryRow,
+    new_password_row: &adw::PasswordEntryRow,
+    confirm_password_row: &adw::PasswordEntryRow,
+) {
+    current_password_row.set_text("");
+    new_password_row.set_text("");
+    confirm_password_row.set_text("");
+}
+
 fn format_security_banner(status: &SecurityStatusSnapshot) -> String {
     let sync_status = if status.is_signed_in {
         format!(
@@ -713,6 +762,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
 
     let sync_flag = Rc::new(Cell::new(false));
     let incomplete_rotation_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let last_auth_session: Rc<RefCell<Option<AuthSessionKey>>> = Rc::new(RefCell::new(None));
     let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
 
     let trigger_revoke_token: Rc<dyn Fn(String)> = {
@@ -886,6 +936,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let retry_sync_btn_ref = retry_sync_btn.clone();
         let banner_ref = banner.clone();
         let rec_buf_ref = recovery_output_buf.clone();
+        let last_auth_session_ref = last_auth_session;
 
         Rc::new(move || {
             let status = ctx_ref.borrow().snapshot_status();
@@ -894,12 +945,15 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             let pw_snap = ctx_ref.borrow().snapshot_password_rotation();
             sync_flag.set(true);
 
+            let (clear_pw_inputs, next_auth_session) = {
+                let prev = last_auth_session_ref.borrow();
+                should_clear_password_rotation_inputs(prev.as_ref(), &status, &pw_snap)
+            };
+            *last_auth_session_ref.borrow_mut() = Some(next_auth_session);
+
             if status.app_locked {
                 rec_buf_ref.set_text("");
                 *incomplete_msg_ref.borrow_mut() = None;
-                current_password_row.set_text("");
-                new_password_row.set_text("");
-                confirm_password_row.set_text("");
             } else if let Some(presented) = {
                 let mut guard = ctx_ref.borrow_mut();
                 consume_pending_rotation_presentation(&mut *guard)
@@ -907,6 +961,13 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
                 rec_buf_ref.set_text(&presented.recovery_output);
                 *incomplete_msg_ref.borrow_mut() = presented.incomplete_guidance;
                 banner_ref.set_text(&presented.status_banner);
+            }
+            if clear_pw_inputs {
+                clear_password_rotation_entries(
+                    &current_password_row,
+                    &new_password_row,
+                    &confirm_password_row,
+                );
             }
 
             let rotating = status.vault_rotating;
@@ -1367,9 +1428,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
                     };
                     let app_locked = ctx_done.borrow().snapshot_status().app_locked;
                     if rotated || app_locked {
-                        cur_done.set_text("");
-                        new_done.set_text("");
-                        confirm_done.set_text("");
+                        clear_password_rotation_entries(&cur_done, &new_done, &confirm_done);
                     }
                     invoke_refresh_ui(&refresh_done);
                     on_changed_done();
@@ -1466,6 +1525,9 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ep_ref = endpoint_row.clone();
         let u_ref = username_row.clone();
         let p_ref = password_row.clone();
+        let cur_pw_ref = current_password_row.clone();
+        let new_pw_ref = new_password_row.clone();
+        let confirm_pw_ref = confirm_password_row.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         let load_tokens = trigger_load_tokens.clone();
         let load_passkeys = trigger_load_passkeys.clone();
@@ -1477,6 +1539,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             match res {
                 Ok(user) => {
                     p_ref.set_text("");
+                    clear_password_rotation_entries(&cur_pw_ref, &new_pw_ref, &confirm_pw_ref);
                     banner_ref.set_text(&format!("Signed in as {user}"));
                     invoke_refresh_ui(&refresh_weak);
                     load_tokens();
@@ -1494,6 +1557,9 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let banner_ref = banner.clone();
         let ep_ref = endpoint_row.clone();
         let pat_ref = pat_row.clone();
+        let cur_pw_ref = current_password_row.clone();
+        let new_pw_ref = new_password_row.clone();
+        let confirm_pw_ref = confirm_password_row.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         let load_tokens = trigger_load_tokens.clone();
         let load_passkeys = trigger_load_passkeys.clone();
@@ -1504,6 +1570,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             match res {
                 Ok(()) => {
                     pat_ref.set_text("");
+                    clear_password_rotation_entries(&cur_pw_ref, &new_pw_ref, &confirm_pw_ref);
                     banner_ref.set_text("PAT stored in Secret Service keyring & sync configured.");
                     invoke_refresh_ui(&refresh_weak);
                     load_tokens();
@@ -1519,11 +1586,15 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
+        let cur_pw_ref = current_password_row.clone();
+        let new_pw_ref = new_password_row.clone();
+        let confirm_pw_ref = confirm_password_row.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         logout_btn.connect_clicked(move |_| {
             let res = ctx_ref.borrow_mut().logout();
             match res {
                 Ok(()) => {
+                    clear_password_rotation_entries(&cur_pw_ref, &new_pw_ref, &confirm_pw_ref);
                     banner_ref.set_text("Signed out and cleared bearer token from keyring.");
                     invoke_refresh_ui(&refresh_weak);
                     cb();
@@ -2357,5 +2428,72 @@ mod tests {
 
         assert!(ctx.pending_outcome.is_none());
         assert!(consume_pending_rotation_presentation(&mut ctx).is_none());
+    }
+
+    #[test]
+    fn password_rotation_inputs_clear_on_endpoint_change_logout_and_lock() {
+        let make_status = |endpoint_url: &str,
+                           signed_in_user: Option<&str>,
+                           is_signed_in: bool,
+                           app_locked: bool| SecurityStatusSnapshot {
+            endpoint_url: endpoint_url.to_string(),
+            signed_in_user: signed_in_user.map(str::to_string),
+            is_signed_in,
+            pin_configured: false,
+            pin_failed_attempts: 0,
+            pin_lockout_seconds: 0,
+            vault_configured: false,
+            vault_unlocked: false,
+            vault_rotating: false,
+            app_locked,
+            sync_in_flight: false,
+        };
+        let make_pw_snap = |is_signed_in: bool| PasswordRotationSnapshot {
+            is_signed_in,
+            is_rotating: false,
+            revoke_other_sessions: true,
+            status_message: None,
+            error_message: None,
+        };
+
+        let status_a = make_status("https://a.example.com", Some("owner"), true, false);
+        let pw_signed_in = make_pw_snap(true);
+        let (clear_init, key_a) =
+            should_clear_password_rotation_inputs(None, &status_a, &pw_signed_in);
+        assert!(!clear_init);
+        assert_eq!(key_a.endpoint_url, "https://a.example.com");
+
+        let status_a_slash = make_status("https://a.example.com/", Some("owner"), true, false);
+        let (clear_same, key_a_same) =
+            should_clear_password_rotation_inputs(Some(&key_a), &status_a_slash, &pw_signed_in);
+        assert!(!clear_same);
+        assert_eq!(key_a_same, key_a);
+
+        let status_b = make_status("https://b.example.com", Some("owner"), true, false);
+        let (clear_b, key_b) =
+            should_clear_password_rotation_inputs(Some(&key_a), &status_b, &pw_signed_in);
+        assert!(clear_b);
+        assert_eq!(key_b.endpoint_url, "https://b.example.com");
+
+        let status_b_pat = make_status("https://b.example.com", Some("PAT Owner"), true, false);
+        let (clear_pat_same_host, key_b_pat) =
+            should_clear_password_rotation_inputs(Some(&key_b), &status_b_pat, &pw_signed_in);
+        assert!(clear_pat_same_host);
+
+        let status_logged_out = make_status("https://b.example.com", None, false, false);
+        let (clear_logout, key_logged_out) = should_clear_password_rotation_inputs(
+            Some(&key_b_pat),
+            &status_logged_out,
+            &make_pw_snap(false),
+        );
+        assert!(clear_logout);
+        assert!(!key_logged_out.is_signed_in);
+        assert!(key_logged_out.endpoint_url.is_empty());
+
+        let status_locked = make_status("https://b.example.com", Some("owner"), true, true);
+        let (clear_locked, key_locked) =
+            should_clear_password_rotation_inputs(Some(&key_b), &status_locked, &pw_signed_in);
+        assert!(clear_locked);
+        assert!(!key_locked.is_signed_in);
     }
 }
