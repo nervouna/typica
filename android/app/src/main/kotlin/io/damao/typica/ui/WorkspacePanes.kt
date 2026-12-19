@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -88,6 +90,7 @@ import io.damao.typica.data.BlobThumbnailLoadResult
 import io.damao.typica.data.ExportFormat
 import io.damao.typica.data.ExportedItem
 import io.damao.typica.data.SearchMode
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.ui.theme.parseHexColor
@@ -1423,6 +1426,17 @@ fun EditorPane(
     onRemoveTag: (String) -> Unit = {},
     onRestoreTrashedItem: (String) -> Unit = {},
     onDeleteItemPermanently: (String) -> Unit = {},
+    onPresentationModeChange: (EditorPresentationMode) -> Unit = {},
+    onOpenEditorFind: () -> Unit = {},
+    onCloseEditorFind: () -> Unit = {},
+    onEditorFindQueryChange: (String) -> Unit = {},
+    onEditorReplaceQueryChange: (String) -> Unit = {},
+    onToggleEditorFindCaseSensitive: (Boolean) -> Unit = {},
+    onFindNextMatch: () -> Unit = {},
+    onFindPreviousMatch: () -> Unit = {},
+    onToggleEditorReplaceVisible: () -> Unit = {},
+    onReplaceCurrentMatch: () -> Unit = {},
+    onReplaceAllMatches: () -> Unit = {},
 ) {
     val colors = LocalTypicaColors.current
     val draft = state.editorDraft
@@ -1514,6 +1528,15 @@ fun EditorPane(
                                 onDismissRequest = { actionsMenuExpanded = false },
                             ) {
                                 DropdownMenuItem(
+                                    text = { Text("Find") },
+                                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                                    enabled = !draft.isLocked,
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onOpenEditorFind()
+                                    },
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Export") },
                                     leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
                                     enabled = canMutateActiveItem,
@@ -1548,6 +1571,9 @@ fun EditorPane(
                             }
                         }
                     } else {
+                        IconButton(onClick = onOpenEditorFind, enabled = !draft.isLocked) {
+                            Icon(Icons.Default.Search, contentDescription = "Find in Editor")
+                        }
                         IconButton(onClick = onExport, enabled = canMutateActiveItem) {
                             Icon(Icons.Default.Download, contentDescription = "Export")
                         }
@@ -1703,6 +1729,22 @@ fun EditorPane(
             }
         }
 
+        if (state.isEditorFindVisible) {
+            EditorFindReplaceBar(
+                state = state,
+                canReplace = detail?.item?.deletedAt == null && !draft.isReadOnly && !draft.isLocked,
+                onQueryChange = onEditorFindQueryChange,
+                onReplaceQueryChange = onEditorReplaceQueryChange,
+                onToggleCaseSensitive = { onToggleEditorFindCaseSensitive(!state.isEditorFindCaseSensitive) },
+                onFindPrevious = onFindPreviousMatch,
+                onFindNext = onFindNextMatch,
+                onToggleReplaceVisible = onToggleEditorReplaceVisible,
+                onReplaceCurrent = onReplaceCurrentMatch,
+                onReplaceAll = onReplaceAllMatches,
+                onClose = onCloseEditorFind,
+            )
+        }
+
         TypicaViewerRouter(
             state = state,
             cachedBlobLoader = cachedBlobLoader,
@@ -1719,6 +1761,7 @@ fun EditorPane(
                 .weight(1f),
             thumbnailLoader = thumbnailLoader,
             remoteBlobFetcher = remoteBlobFetcher,
+            onPresentationModeChange = onPresentationModeChange,
         )
     }
 
@@ -1812,6 +1855,129 @@ fun EditorPane(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun EditorFindReplaceBar(
+    state: WorkspaceUiState,
+    canReplace: Boolean,
+    onQueryChange: (String) -> Unit,
+    onReplaceQueryChange: (String) -> Unit,
+    onToggleCaseSensitive: () -> Unit,
+    onFindPrevious: () -> Unit,
+    onFindNext: () -> Unit,
+    onToggleReplaceVisible: () -> Unit,
+    onReplaceCurrent: () -> Unit,
+    onReplaceAll: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = LocalTypicaColors.current
+    val matchSummary = when {
+        state.editorFindQuery.isEmpty() -> ""
+        state.editorFindMatchCount == 0 -> "0/0"
+        else -> "${(state.editorFindActiveMatchIndex ?: 0) + 1}/${state.editorFindMatchCount}"
+    }
+    Surface(
+        color = colors.bgSecondary,
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = state.editorFindQuery,
+                    onValueChange = onQueryChange,
+                    label = { Text("Find") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                if (matchSummary.isNotEmpty()) {
+                    Text(
+                        text = matchSummary,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = if (state.editorFindMatchCount > 0) colors.fgSecondary else colors.error,
+                    )
+                }
+                FilterChip(
+                    selected = state.isEditorFindCaseSensitive,
+                    onClick = onToggleCaseSensitive,
+                    label = { Text("Aa") },
+                )
+                IconButton(
+                    onClick = onFindPrevious,
+                    enabled = state.editorFindMatchCount > 0,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowUp,
+                        contentDescription = "Find Previous",
+                    )
+                }
+                IconButton(
+                    onClick = onFindNext,
+                    enabled = state.editorFindMatchCount > 0,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Find Next",
+                    )
+                }
+                if (canReplace) {
+                    FilterChip(
+                        selected = state.isEditorReplaceVisible,
+                        onClick = onToggleReplaceVisible,
+                        label = { Text("Replace") },
+                    )
+                }
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close Find",
+                    )
+                }
+            }
+            if (state.isEditorReplaceVisible && canReplace) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = state.editorReplaceQuery,
+                        onValueChange = onReplaceQueryChange,
+                        label = { Text("Replace") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = onReplaceCurrent,
+                        enabled = state.editorFindMatchCount > 0 && state.editorFindQuery.isNotEmpty(),
+                    ) {
+                        Text("Replace")
+                    }
+                    OutlinedButton(
+                        onClick = onReplaceAll,
+                        enabled = state.editorFindMatchCount > 0 && state.editorFindQuery.isNotEmpty(),
+                    ) {
+                        Text("All")
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2503,6 +2669,7 @@ fun ExportItemDialog(
                         ExportFormat.entries.forEach { format ->
                             FilterChip(
                                 selected = state.exportFormat == format,
+                                enabled = !state.isWritingExport,
                                 onClick = { onSelectFormat(format) },
                                 label = { Text(format.displayTitle) },
                             )

@@ -19,6 +19,7 @@ import io.damao.typica.editor.AndroidKeymapBridge
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -111,6 +112,30 @@ data class PendingExportRequest(
     val destinationLabel: String? = null,
 )
 
+enum class EditorPresentationMode(val label: String) {
+    LIVE_PREVIEW("Live Preview"),
+    SOURCE("Source"),
+    SPLIT("Split"),
+}
+
+data class EditorFindMatch(
+    val start: Int,
+    val end: Int,
+)
+
+private data class ExportWriteKey(
+    val itemId: String,
+    val format: ExportFormat,
+    val destinationUri: String?,
+)
+
+private class ActiveExportWrite(
+    val key: ExportWriteKey,
+    val lockEpoch: Long,
+    val writeGeneration: Long,
+    val deferred: Deferred<Boolean>,
+)
+
 data class WorkspaceUiState(
     val folders: List<FfiFolder> = emptyList(),
     val tags: List<FfiTag> = emptyList(),
@@ -196,6 +221,18 @@ data class WorkspaceUiState(
     val commands: List<FfiCommandDescriptor> = emptyList(),
     val isSidebarVisible: Boolean = true,
     val isInspectorVisible: Boolean = false,
+    val editorPresentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    val lastNonSplitEditorMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    val editorPresentationToken: Long = 0L,
+    val isEditorFindVisible: Boolean = false,
+    val isEditorReplaceVisible: Boolean = false,
+    val editorFindQuery: String = "",
+    val editorReplaceQuery: String = "",
+    val isEditorFindCaseSensitive: Boolean = false,
+    val editorFindMatchRanges: List<EditorFindMatch> = emptyList(),
+    val editorFindActiveMatchIndex: Int? = null,
+    val editorFindMatchCount: Int = 0,
+    val editorFindRevealToken: Long = 0L,
     val isCommandPaletteVisible: Boolean = false,
     val isThemeStudioVisible: Boolean = false,
     val isAuthVisible: Boolean = false,
@@ -272,6 +309,7 @@ class TypicaWorkspaceState(
     private val itemSelectionGeneration = AtomicLong(0L)
     private val revisionsGeneration = AtomicLong(0L)
     private val exportGeneration = AtomicLong(0L)
+    private val exportWriteGeneration = AtomicLong(0L)
     private val aiStatusGeneration = AtomicLong(0L)
     private val aiReindexGeneration = AtomicLong(0L)
     private val aiGlobalPolicyReadGeneration = AtomicLong(0L)
@@ -299,6 +337,8 @@ class TypicaWorkspaceState(
     private var pendingUnsavedDraftBeforeLock: EditorDraftState? = null
     private var pendingLockSaveError: String? = null
     private var retainedPendingExportRequest: PendingExportRequest? = null
+    private val activeExportWrites = linkedMapOf<ExportWriteKey, ActiveExportWrite>()
+    private var completedSafExportRequest: PendingExportRequest? = null
 
     private fun rejectIfVaultRotating(): Boolean {
         if (!vaultRotationInProgress.get()) {
@@ -352,6 +392,8 @@ class TypicaWorkspaceState(
                 cancelRemoteItemResolution()
                 cancelRevisionsLoad()
                 cancelExportPreparation()
+                exportWriteGeneration.incrementAndGet()
+                completedSafExportRequest = null
                 cancelAiOperations()
                 cancelConfigAndAiPolicyOperations(resetPolicyToDefault = true)
                 lockedSnapshot = snap
@@ -446,6 +488,11 @@ class TypicaWorkspaceState(
                         exportVaultLockedError = false,
                         pendingExportRequest = null,
                         isInspectorVisible = false,
+                        isEditorFindVisible = false,
+                        isEditorReplaceVisible = false,
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
                         coldStartLatencyMs = loaded.elapsedMs,
                         outboxPending = snap.outboxPending,
                         lastSyncedSeq = snap.lastSyncedSeq,
@@ -893,6 +940,11 @@ class TypicaWorkspaceState(
                     exportError = null,
                     exportVaultLockedError = false,
                     pendingExportRequest = if (shouldClearPendingExport) null else current.pendingExportRequest,
+                    isEditorFindVisible = if (detail == null || switchingItem) false else current.isEditorFindVisible,
+                    isEditorReplaceVisible = if (detail == null || switchingItem) false else current.isEditorReplaceVisible,
+                    editorFindMatchRanges = if (detail == null || switchingItem) emptyList() else current.editorFindMatchRanges,
+                    editorFindActiveMatchIndex = if (detail == null || switchingItem) null else current.editorFindActiveMatchIndex,
+                    editorFindMatchCount = if (detail == null || switchingItem) 0 else current.editorFindMatchCount,
                     isOpeningRemoteItem = false,
                     aiIndexStatus = null,
                     lastAiReindexResult = null,
@@ -1443,15 +1495,21 @@ class TypicaWorkspaceState(
                 } else {
                     null
                 }
-                current.copy(
-                    editorDraft = current.editorDraft.copy(
-                        content = content,
-                        selectionStart = selectionStart.coerceIn(0, maxLen),
-                        selectionEnd = selectionEnd.coerceIn(0, maxLen),
-                        compositionStart = nextCompStart,
-                        compositionEnd = nextCompEnd,
-                    )
+                val nextSelectionStart = selectionStart.coerceIn(0, maxLen)
+                val nextSelectionEnd = selectionEnd.coerceIn(0, maxLen)
+                val updatedDraft = current.editorDraft.copy(
+                    content = content,
+                    selectionStart = nextSelectionStart,
+                    selectionEnd = nextSelectionEnd,
+                    compositionStart = nextCompStart,
+                    compositionEnd = nextCompEnd,
                 )
+                val withDraft = current.copy(editorDraft = updatedDraft)
+                if (withDraft.isEditorFindVisible || withDraft.editorFindQuery.isNotEmpty()) {
+                    refreshEditorFindMatchesInState(withDraft, syncSelection = false)
+                } else {
+                    withDraft
+                }
             }
         }
     }
@@ -3213,32 +3271,574 @@ class TypicaWorkspaceState(
     }
 
     fun toggleInspector() {
-        if (_uiState.value.isAppLocked) {
+        setInspectorVisible(!_uiState.value.isInspectorVisible, forceRefreshRevisions = false)
+    }
+
+    fun openInspectorForRevisions() {
+        setInspectorVisible(visible = true, forceRefreshRevisions = true)
+    }
+
+    private fun setInspectorVisible(visible: Boolean, forceRefreshRevisions: Boolean) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
             return
         }
-        val opening = !_uiState.value.isInspectorVisible
         val detail = _uiState.value.selectedItemDetail
         val isVaultExcluded = detail != null && isDetailVaultExcluded(detail)
         val syncConfigured = _uiState.value.syncConfigured
+        val wasVisible = _uiState.value.isInspectorVisible
         _uiState.update {
             it.copy(
-                isInspectorVisible = opening,
+                isInspectorVisible = visible,
                 aiExcludedByVault = isVaultExcluded,
-                aiStatusOfflineFallback = opening && detail != null && !isVaultExcluded && !syncConfigured,
+                aiStatusOfflineFallback = visible && detail != null && !isVaultExcluded && !syncConfigured,
                 aiStatusMessage = when {
-                    !opening || detail == null -> it.aiStatusMessage
+                    !visible || detail == null -> it.aiStatusMessage
                     isVaultExcluded -> "Privacy Vault (e2ee_v1) items are strictly excluded from AI indexing."
                     !syncConfigured -> "Offline: connect sync to load AI index status."
                     else -> null
                 },
             )
         }
-        if (opening && detail != null) {
+        if (visible && detail != null && (!wasVisible || forceRefreshRevisions)) {
             launchRevisionsLoad(detail.item.id)
         }
-        if (opening && detail != null && !isVaultExcluded && syncConfigured) {
+        if (visible && detail != null && !isVaultExcluded && syncConfigured && !wasVisible) {
             launchAiStatusFetch(detail.item.id)
         }
+    }
+
+    fun setEditorPresentationMode(mode: EditorPresentationMode) {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return
+        }
+        _uiState.update { current ->
+            current.copy(
+                editorPresentationMode = mode,
+                lastNonSplitEditorMode = if (mode == EditorPresentationMode.SPLIT) {
+                    current.lastNonSplitEditorMode
+                } else {
+                    mode
+                },
+                editorPresentationToken = current.editorPresentationToken + 1L,
+            )
+        }
+    }
+
+    fun toggleEditorPreview() {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return
+        }
+        _uiState.update { current ->
+            val nextMode = when (current.editorPresentationMode) {
+                EditorPresentationMode.LIVE_PREVIEW -> EditorPresentationMode.SOURCE
+                EditorPresentationMode.SOURCE, EditorPresentationMode.SPLIT -> EditorPresentationMode.LIVE_PREVIEW
+            }
+            current.copy(
+                editorPresentationMode = nextMode,
+                lastNonSplitEditorMode = nextMode,
+                editorPresentationToken = current.editorPresentationToken + 1L,
+            )
+        }
+    }
+
+    fun toggleEditorSplit() {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return
+        }
+        _uiState.update { current ->
+            if (current.editorPresentationMode == EditorPresentationMode.SPLIT) {
+                current.copy(
+                    editorPresentationMode = current.lastNonSplitEditorMode,
+                    editorPresentationToken = current.editorPresentationToken + 1L,
+                )
+            } else {
+                current.copy(
+                    lastNonSplitEditorMode = current.editorPresentationMode,
+                    editorPresentationMode = EditorPresentationMode.SPLIT,
+                    editorPresentationToken = current.editorPresentationToken + 1L,
+                )
+            }
+        }
+    }
+
+    fun openEditorFind(includeReplace: Boolean = false) {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return
+            }
+            val detail = current.selectedItemDetail
+            if (detail == null || current.editorDraft.isLocked) {
+                closeEditorFind()
+                return
+            }
+            val canReplace = !current.editorDraft.isReadOnly && detail.item.deletedAt == null
+            _uiState.update { state ->
+                val opened = state.copy(
+                    isSearchFocused = false,
+                    isEditorFindVisible = true,
+                    isEditorReplaceVisible = (includeReplace || state.isEditorReplaceVisible) && canReplace,
+                    editorFindRevealToken = state.editorFindRevealToken + 1L,
+                )
+                refreshEditorFindMatchesInState(
+                    state = opened,
+                    syncSelection = opened.editorFindQuery.isNotEmpty(),
+                )
+            }
+        }
+    }
+
+    fun closeEditorFind() {
+        synchronized(editorDraftLock) {
+            _uiState.update {
+                it.copy(
+                    isEditorFindVisible = false,
+                    isEditorReplaceVisible = false,
+                    editorFindMatchRanges = emptyList(),
+                    editorFindActiveMatchIndex = null,
+                    editorFindMatchCount = 0,
+                )
+            }
+        }
+    }
+
+    fun toggleEditorReplaceVisible() {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            val detail = current.selectedItemDetail
+            if (isClosed.get() ||
+                current.isAppLocked ||
+                detail == null ||
+                current.editorDraft.isLocked ||
+                current.editorDraft.isReadOnly ||
+                detail.item.deletedAt != null
+            ) {
+                return
+            }
+            if (!current.isEditorFindVisible) {
+                openEditorFind(includeReplace = true)
+            } else {
+                _uiState.update { it.copy(isEditorReplaceVisible = !it.isEditorReplaceVisible) }
+            }
+        }
+    }
+
+    fun updateEditorFindQuery(query: String) {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { current ->
+                val updated = current.copy(
+                    editorFindQuery = query,
+                    editorFindRevealToken = current.editorFindRevealToken + 1L,
+                )
+                refreshEditorFindMatchesInState(updated, syncSelection = true)
+            }
+        }
+    }
+
+    fun updateEditorReplaceQuery(replacement: String) {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { it.copy(editorReplaceQuery = replacement) }
+        }
+    }
+
+    fun setEditorFindCaseSensitive(caseSensitive: Boolean) {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            _uiState.update { current ->
+                val updated = current.copy(
+                    isEditorFindCaseSensitive = caseSensitive,
+                    editorFindRevealToken = current.editorFindRevealToken + 1L,
+                )
+                refreshEditorFindMatchesInState(updated, syncSelection = true)
+            }
+        }
+    }
+
+    fun findNextEditorMatch(): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked || current.selectedItemDetail == null || current.editorDraft.isLocked) {
+                return false
+            }
+            if (current.editorFindQuery.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return false
+            }
+            val matches = computeEditorFindMatches(
+                text = current.editorDraft.content,
+                query = current.editorFindQuery,
+                caseSensitive = current.isEditorFindCaseSensitive,
+            )
+            if (matches.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return false
+            }
+            val selStart = current.editorDraft.selectionStart
+            val selEnd = current.editorDraft.selectionEnd
+            val activeIdx = current.editorFindActiveMatchIndex
+            val nextIndex = if (activeIdx != null &&
+                activeIdx in matches.indices &&
+                matches[activeIdx].start == selStart &&
+                matches[activeIdx].end == selEnd
+            ) {
+                (activeIdx + 1) % matches.size
+            } else {
+                matches.indexOfFirst { it.start >= selStart }.let { if (it >= 0) it else 0 }
+            }
+            val match = matches[nextIndex]
+            _uiState.update { state ->
+                state.copy(
+                    editorFindMatchRanges = matches,
+                    editorFindActiveMatchIndex = nextIndex,
+                    editorFindMatchCount = matches.size,
+                    editorFindRevealToken = state.editorFindRevealToken + 1L,
+                    editorDraft = state.editorDraft.copy(
+                        selectionStart = match.start,
+                        selectionEnd = match.end,
+                    ),
+                )
+            }
+            return true
+        }
+    }
+
+    fun findPreviousEditorMatch(): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked || current.selectedItemDetail == null || current.editorDraft.isLocked) {
+                return false
+            }
+            if (current.editorFindQuery.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return false
+            }
+            val matches = computeEditorFindMatches(
+                text = current.editorDraft.content,
+                query = current.editorFindQuery,
+                caseSensitive = current.isEditorFindCaseSensitive,
+            )
+            if (matches.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return false
+            }
+            val selStart = current.editorDraft.selectionStart
+            val selEnd = current.editorDraft.selectionEnd
+            val activeIdx = current.editorFindActiveMatchIndex
+            val prevIndex = if (activeIdx != null &&
+                activeIdx in matches.indices &&
+                matches[activeIdx].start == selStart &&
+                matches[activeIdx].end == selEnd
+            ) {
+                (activeIdx - 1 + matches.size) % matches.size
+            } else {
+                matches.indexOfLast { it.start < selStart }.let { if (it >= 0) it else matches.lastIndex }
+            }
+            val match = matches[prevIndex]
+            _uiState.update { state ->
+                state.copy(
+                    editorFindMatchRanges = matches,
+                    editorFindActiveMatchIndex = prevIndex,
+                    editorFindMatchCount = matches.size,
+                    editorFindRevealToken = state.editorFindRevealToken + 1L,
+                    editorDraft = state.editorDraft.copy(
+                        selectionStart = match.start,
+                        selectionEnd = match.end,
+                    ),
+                )
+            }
+            return true
+        }
+    }
+
+    fun replaceCurrentEditorMatch(): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            val detail = current.selectedItemDetail
+            if (isClosed.get() ||
+                current.isAppLocked ||
+                detail == null ||
+                current.editorDraft.isLocked ||
+                current.editorDraft.isReadOnly ||
+                detail.item.deletedAt != null
+            ) {
+                return false
+            }
+            val query = current.editorFindQuery
+            if (query.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return false
+            }
+            val content = current.editorDraft.content
+            val matches = computeEditorFindMatches(
+                text = content,
+                query = query,
+                caseSensitive = current.isEditorFindCaseSensitive,
+            )
+            if (matches.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return false
+            }
+            val selStart = current.editorDraft.selectionStart
+            val selEnd = current.editorDraft.selectionEnd
+            val activeIdx = current.editorFindActiveMatchIndex
+            val targetIndex = if (activeIdx != null &&
+                activeIdx in matches.indices &&
+                matches[activeIdx].start == selStart &&
+                matches[activeIdx].end == selEnd
+            ) {
+                activeIdx
+            } else {
+                resolveActiveMatchIndex(matches, selStart, selEnd)
+            }
+            val target = matches[targetIndex]
+            val replacement = current.editorReplaceQuery
+            val updatedContent = buildString(content.length - (target.end - target.start) + replacement.length) {
+                append(content, 0, target.start)
+                append(replacement)
+                append(content, target.end, content.length)
+            }
+            val postCursor = (target.start + replacement.length).coerceIn(0, updatedContent.length)
+            val nextMatches = computeEditorFindMatches(
+                text = updatedContent,
+                query = query,
+                caseSensitive = current.isEditorFindCaseSensitive,
+            )
+            val nextActiveIndex: Int?
+            val nextSelStart: Int
+            val nextSelEnd: Int
+            if (nextMatches.isEmpty()) {
+                nextActiveIndex = null
+                nextSelStart = postCursor
+                nextSelEnd = postCursor
+            } else {
+                val nextIdx = nextMatches.indexOfFirst { it.start >= postCursor }.let { if (it >= 0) it else 0 }
+                nextActiveIndex = nextIdx
+                nextSelStart = nextMatches[nextIdx].start
+                nextSelEnd = nextMatches[nextIdx].end
+            }
+            val syncToken = nextDetailSyncToken()
+            _uiState.update { state ->
+                state.copy(
+                    editorFindMatchRanges = nextMatches,
+                    editorFindActiveMatchIndex = nextActiveIndex,
+                    editorFindMatchCount = nextMatches.size,
+                    editorFindRevealToken = state.editorFindRevealToken + 1L,
+                    editorDraft = state.editorDraft.copy(
+                        content = updatedContent,
+                        selectionStart = nextSelStart,
+                        selectionEnd = nextSelEnd,
+                        compositionStart = null,
+                        compositionEnd = null,
+                        detailSyncToken = syncToken,
+                    ),
+                )
+            }
+            return true
+        }
+    }
+
+    fun replaceAllEditorMatches(): Int {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            val detail = current.selectedItemDetail
+            if (isClosed.get() ||
+                current.isAppLocked ||
+                detail == null ||
+                current.editorDraft.isLocked ||
+                current.editorDraft.isReadOnly ||
+                detail.item.deletedAt != null
+            ) {
+                return 0
+            }
+            val query = current.editorFindQuery
+            if (query.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return 0
+            }
+            val content = current.editorDraft.content
+            val matches = computeEditorFindMatches(
+                text = content,
+                query = query,
+                caseSensitive = current.isEditorFindCaseSensitive,
+            )
+            if (matches.isEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        editorFindMatchRanges = emptyList(),
+                        editorFindActiveMatchIndex = null,
+                        editorFindMatchCount = 0,
+                    )
+                }
+                return 0
+            }
+            val replacement = current.editorReplaceQuery
+            val updatedContent = buildString(content.length) {
+                var cursor = 0
+                for (match in matches) {
+                    append(content, cursor, match.start)
+                    append(replacement)
+                    cursor = match.end
+                }
+                append(content, cursor, content.length)
+            }
+            val nextMatches = computeEditorFindMatches(
+                text = updatedContent,
+                query = query,
+                caseSensitive = current.isEditorFindCaseSensitive,
+            )
+            val nextActiveIndex = if (nextMatches.isEmpty()) null else 0
+            val nextSelStart = nextMatches.firstOrNull()?.start ?: 0
+            val nextSelEnd = nextMatches.firstOrNull()?.end ?: 0
+            val syncToken = nextDetailSyncToken()
+            _uiState.update { state ->
+                state.copy(
+                    editorFindMatchRanges = nextMatches,
+                    editorFindActiveMatchIndex = nextActiveIndex,
+                    editorFindMatchCount = nextMatches.size,
+                    editorFindRevealToken = state.editorFindRevealToken + 1L,
+                    editorDraft = state.editorDraft.copy(
+                        content = updatedContent,
+                        selectionStart = nextSelStart,
+                        selectionEnd = nextSelEnd,
+                        compositionStart = null,
+                        compositionEnd = null,
+                        detailSyncToken = syncToken,
+                    ),
+                )
+            }
+            return matches.size
+        }
+    }
+
+    private fun refreshEditorFindMatchesInState(
+        state: WorkspaceUiState,
+        syncSelection: Boolean,
+    ): WorkspaceUiState {
+        val detail = state.selectedItemDetail
+        if (detail == null || state.editorDraft.isLocked || state.editorFindQuery.isEmpty()) {
+            return state.copy(
+                editorFindMatchRanges = emptyList(),
+                editorFindActiveMatchIndex = null,
+                editorFindMatchCount = 0,
+            )
+        }
+        val matches = computeEditorFindMatches(
+            text = state.editorDraft.content,
+            query = state.editorFindQuery,
+            caseSensitive = state.isEditorFindCaseSensitive,
+        )
+        if (matches.isEmpty()) {
+            return state.copy(
+                editorFindMatchRanges = emptyList(),
+                editorFindActiveMatchIndex = null,
+                editorFindMatchCount = 0,
+            )
+        }
+        val chosenIndex = resolveActiveMatchIndex(
+            matches = matches,
+            selectionStart = state.editorDraft.selectionStart,
+            selectionEnd = state.editorDraft.selectionEnd,
+        )
+        val chosen = matches[chosenIndex]
+        val nextDraft = if (syncSelection) {
+            state.editorDraft.copy(
+                selectionStart = chosen.start,
+                selectionEnd = chosen.end,
+            )
+        } else {
+            state.editorDraft
+        }
+        return state.copy(
+            editorFindMatchRanges = matches,
+            editorFindActiveMatchIndex = chosenIndex,
+            editorFindMatchCount = matches.size,
+            editorDraft = nextDraft,
+        )
+    }
+
+    private fun computeEditorFindMatches(
+        text: String,
+        query: String,
+        caseSensitive: Boolean,
+    ): List<EditorFindMatch> {
+        if (query.isEmpty() || text.isEmpty() || query.length > text.length) {
+            return emptyList()
+        }
+        val matches = mutableListOf<EditorFindMatch>()
+        var searchFrom = 0
+        while (searchFrom <= text.length - query.length) {
+            val idx = text.indexOf(query, startIndex = searchFrom, ignoreCase = !caseSensitive)
+            if (idx < 0) {
+                break
+            }
+            val end = idx + query.length
+            matches.add(EditorFindMatch(start = idx, end = end))
+            searchFrom = end.coerceAtLeast(idx + 1)
+        }
+        return matches
+    }
+
+    private fun resolveActiveMatchIndex(
+        matches: List<EditorFindMatch>,
+        selectionStart: Int,
+        selectionEnd: Int,
+    ): Int {
+        val exact = matches.indexOfFirst { it.start == selectionStart && it.end == selectionEnd }
+        if (exact >= 0) {
+            return exact
+        }
+        val atOrAfter = matches.indexOfFirst { it.start >= selectionStart }
+        return if (atOrAfter >= 0) atOrAfter else 0
     }
 
     fun openCommandPalette() {
@@ -3359,6 +3959,9 @@ class TypicaWorkspaceState(
             targetFormat = _uiState.value.exportFormat
         }
         val gen = cancelExportPreparation()
+        synchronized(editorDraftLock) {
+            completedSafExportRequest = null
+        }
         _uiState.update {
             it.copy(
                 isExportSheetVisible = true,
@@ -3384,6 +3987,7 @@ class TypicaWorkspaceState(
         cancelExportPreparation()
         synchronized(editorDraftLock) {
             retainedPendingExportRequest = null
+            completedSafExportRequest = null
             _uiState.update {
                 it.copy(
                     isExportSheetVisible = false,
@@ -3412,6 +4016,7 @@ class TypicaWorkspaceState(
         )
         synchronized(editorDraftLock) {
             retainedPendingExportRequest = normalizedRequest
+            completedSafExportRequest = null
             _uiState.update { current ->
                 if (current.isAppLocked) {
                     current.copy(pendingExportRequest = null)
@@ -3455,7 +4060,19 @@ class TypicaWorkspaceState(
     fun clearPendingExportRequest() {
         synchronized(editorDraftLock) {
             retainedPendingExportRequest = null
+            completedSafExportRequest = null
             _uiState.update { it.copy(pendingExportRequest = null) }
+        }
+    }
+
+    fun consumeCompletedExportRequestIfMatches(request: PendingExportRequest): Boolean {
+        synchronized(editorDraftLock) {
+            val completed = completedSafExportRequest ?: return false
+            if (completed == request) {
+                completedSafExportRequest = null
+                return true
+            }
+            return false
         }
     }
 
@@ -3471,6 +4088,9 @@ class TypicaWorkspaceState(
             return null
         }
         val gen = cancelExportPreparation()
+        synchronized(editorDraftLock) {
+            completedSafExportRequest = null
+        }
         _uiState.update {
             it.copy(
                 exportFormat = format,
@@ -3498,6 +4118,9 @@ class TypicaWorkspaceState(
         val current = _uiState.value
         val itemId = current.selectedItemDetail?.item?.id ?: current.selectedItemId ?: return null
         val gen = cancelExportPreparation()
+        synchronized(editorDraftLock) {
+            completedSafExportRequest = null
+        }
         _uiState.update {
             it.copy(
                 isPreparingExport = true,
@@ -3637,171 +4260,255 @@ class TypicaWorkspaceState(
         request: PendingExportRequest,
         writeBytes: suspend (ByteArray) -> Unit,
     ): Boolean {
-        synchronized(editorDraftLock) {
-            if (isClosed.get()) {
-                return false
-            }
-            retainedPendingExportRequest = request
-            if (_uiState.value.isAppLocked) {
-                _uiState.update { it.copy(pendingExportRequest = null) }
-                return false
-            }
-        }
-        return stateScope.async {
-            var lockEpoch = 0L
-            var writeGeneration = 0L
-            var reusablePrepared: ExportedItem? = null
+        val key = ExportWriteKey(
+            itemId = request.itemId,
+            format = request.format,
+            destinationUri = request.destinationUri,
+        )
+        while (true) {
+            var joinExisting: Deferred<Boolean>? = null
+            var waitConflictingUri: Deferred<Boolean>? = null
+            var startedEntry: ActiveExportWrite? = null
             synchronized(editorDraftLock) {
-                if (isClosed.get() || _uiState.value.isAppLocked) {
-                    return@async false
+                if (isClosed.get()) {
+                    return false
                 }
-                lockEpoch = appLockEpoch.get()
-                val current = _uiState.value
-                if (current.selectedItemId != request.itemId || current.selectedItemDetail?.item?.id != request.itemId) {
-                    val canSwitch = !current.editorDraft.isDirty ||
-                        current.editorDraft.itemId == null ||
-                        current.editorDraft.itemId == request.itemId ||
-                        saveCurrentDraft()
-                    if (canSwitch) {
-                        val targetDetail = runCatching { repository.getItem(request.itemId) }.getOrNull()
-                        if (targetDetail != null) {
-                            applyOpenedItemDetail(targetDetail, clearPendingExport = false)
+                retainedPendingExportRequest = request
+                completedSafExportRequest = null
+                if (_uiState.value.isAppLocked) {
+                    _uiState.update { it.copy(pendingExportRequest = null) }
+                    return false
+                }
+                val currentLockEpoch = appLockEpoch.get()
+                val existing = activeExportWrites[key]
+                if (existing != null && existing.lockEpoch == currentLockEpoch && !existing.deferred.isCompleted) {
+                    joinExisting = existing.deferred
+                } else {
+                    val conflictingUriEntry = if (request.destinationUri != null) {
+                        activeExportWrites.values.firstOrNull { entry ->
+                            entry.key.destinationUri == request.destinationUri && !entry.deferred.isCompleted
                         }
+                    } else {
+                        null
+                    }
+                    if (conflictingUriEntry != null) {
+                        waitConflictingUri = conflictingUriEntry.deferred
+                    } else {
+                        val writeGeneration = exportWriteGeneration.incrementAndGet()
+                        val deferred = stateScope.async {
+                            performExportWrite(
+                                request = request,
+                                writeGeneration = writeGeneration,
+                                lockEpoch = currentLockEpoch,
+                                writeBytes = writeBytes,
+                            )
+                        }
+                        val entry = ActiveExportWrite(
+                            key = key,
+                            lockEpoch = currentLockEpoch,
+                            writeGeneration = writeGeneration,
+                            deferred = deferred,
+                        )
+                        activeExportWrites[key] = entry
+                        deferred.invokeOnCompletion {
+                            synchronized(editorDraftLock) {
+                                if (activeExportWrites[key] === entry) {
+                                    activeExportWrites.remove(key)
+                                }
+                            }
+                        }
+                        startedEntry = entry
                     }
                 }
-                writeGeneration = cancelExportPreparation()
-                val afterSelect = _uiState.value
-                val isTargetSelected = afterSelect.selectedItemId == request.itemId &&
-                    afterSelect.selectedItemDetail?.item?.id == request.itemId
-                reusablePrepared = afterSelect.preparedExport.takeIf {
-                    it != null &&
-                        isTargetSelected &&
-                        afterSelect.exportFormat == request.format &&
-                        !afterSelect.editorDraft.isDirty &&
-                        !afterSelect.exportVaultLockedError
+            }
+            if (joinExisting != null) {
+                return joinExisting!!.await()
+            }
+            if (waitConflictingUri != null) {
+                runCatching { waitConflictingUri!!.await() }
+                continue
+            }
+            return startedEntry!!.deferred.await()
+        }
+    }
+
+    private suspend fun performExportWrite(
+        request: PendingExportRequest,
+        writeGeneration: Long,
+        lockEpoch: Long,
+        writeBytes: suspend (ByteArray) -> Unit,
+    ): Boolean {
+        var reusablePrepared: ExportedItem? = null
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
+                return false
+            }
+            val current = _uiState.value
+            if (current.selectedItemId != request.itemId || current.selectedItemDetail?.item?.id != request.itemId) {
+                val canSwitch = !current.editorDraft.isDirty ||
+                    current.editorDraft.itemId == null ||
+                    current.editorDraft.itemId == request.itemId ||
+                    saveCurrentDraft()
+                if (canSwitch) {
+                    val targetDetail = runCatching { repository.getItem(request.itemId) }.getOrNull()
+                    if (targetDetail != null) {
+                        applyOpenedItemDetail(targetDetail, clearPendingExport = false)
+                    }
                 }
-                if (isTargetSelected) {
+            }
+            cancelExportPreparation()
+            val afterSelect = _uiState.value
+            val isTargetSelected = afterSelect.selectedItemId == request.itemId &&
+                afterSelect.selectedItemDetail?.item?.id == request.itemId
+            reusablePrepared = afterSelect.preparedExport.takeIf {
+                it != null &&
+                    isTargetSelected &&
+                    afterSelect.exportFormat == request.format &&
+                    !afterSelect.editorDraft.isDirty &&
+                    !afterSelect.exportVaultLockedError
+            }
+            if (isTargetSelected) {
+                _uiState.update {
+                    it.copy(
+                        isExportSheetVisible = true,
+                        exportFormat = request.format,
+                        preparedExport = reusablePrepared,
+                        isPreparingExport = false,
+                        isWritingExport = true,
+                        exportStatusMessage = null,
+                        exportError = null,
+                        exportVaultLockedError = false,
+                    )
+                }
+            }
+        }
+        try {
+            val exported = reusablePrepared ?: exportItemNow(request.itemId, request.format)
+            val (_, vaultIsolated) = validateExportRequest(request.itemId)
+            withContext(ioDispatcher) {
+                writeBytes(exported.bytes)
+            }
+            if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
+                return false
+            }
+            if (vaultIsolated && !(_uiState.value.vaultUnlocked && repository.isVaultUnlocked())) {
+                throw FfiException.VaultLocked("Unlock Privacy Vault before exporting this item.")
+            }
+            val label = request.destinationLabel?.trim()?.takeIf { it.isNotEmpty() }
+            val message = if (label != null && label != exported.filename) {
+                "Exported ${exported.filename} to $label."
+            } else {
+                "Exported ${exported.filename}."
+            }
+            synchronized(editorDraftLock) {
+                if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
+                    return false
+                }
+                if (retainedPendingExportRequest == request) {
+                    retainedPendingExportRequest = null
+                }
+                if (request.destinationUri != null) {
+                    completedSafExportRequest = request
+                }
+                val current = _uiState.value
+                val isLatestWrite = exportWriteGeneration.get() == writeGeneration
+                val matchesActiveSheet = current.selectedItemId == request.itemId &&
+                    current.selectedItemDetail?.item?.id == request.itemId &&
+                    current.isExportSheetVisible &&
+                    current.exportFormat == request.format
+                if (matchesActiveSheet && isLatestWrite) {
                     _uiState.update {
                         it.copy(
                             isExportSheetVisible = true,
                             exportFormat = request.format,
-                            preparedExport = reusablePrepared,
+                            preparedExport = exported,
                             isPreparingExport = false,
-                            isWritingExport = true,
-                            exportStatusMessage = null,
+                            isWritingExport = false,
+                            exportStatusMessage = message,
                             exportError = null,
                             exportVaultLockedError = false,
+                            pendingExportRequest = null,
+                            lastError = null,
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isWritingExport = if (isLatestWrite) false else it.isWritingExport,
+                            pendingExportRequest = if (it.pendingExportRequest == request) null else it.pendingExportRequest,
                         )
                     }
                 }
             }
-            try {
-                val exported = reusablePrepared ?: exportItemNow(request.itemId, request.format)
-                val (_, vaultIsolated) = validateExportRequest(request.itemId)
-                withContext(ioDispatcher) {
-                    writeBytes(exported.bytes)
-                }
-                if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
-                    return@async false
-                }
-                if (vaultIsolated && !(_uiState.value.vaultUnlocked && repository.isVaultUnlocked())) {
-                    throw FfiException.VaultLocked("Unlock Privacy Vault before exporting this item.")
-                }
-                val label = request.destinationLabel?.trim()?.takeIf { it.isNotEmpty() }
-                val message = if (label != null && label != exported.filename) {
-                    "Exported ${exported.filename} to $label."
-                } else {
-                    "Exported ${exported.filename}."
-                }
-                synchronized(editorDraftLock) {
-                    if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
-                        return@async false
+            return true
+        } catch (err: CancellationException) {
+            synchronized(editorDraftLock) {
+                if (!isClosed.get() &&
+                    !_uiState.value.isAppLocked &&
+                    appLockEpoch.get() == lockEpoch &&
+                    exportWriteGeneration.get() == writeGeneration
+                ) {
+                    if (retainedPendingExportRequest == request) {
+                        retainedPendingExportRequest = null
                     }
+                    _uiState.update {
+                        it.copy(
+                            isWritingExport = false,
+                            pendingExportRequest = if (it.pendingExportRequest == request) null else it.pendingExportRequest,
+                        )
+                    }
+                }
+            }
+            throw err
+        } catch (err: Throwable) {
+            val isVaultLocked = err is FfiException.VaultLocked
+            val msg = unwrapFfiErrorMessage(err)
+            synchronized(editorDraftLock) {
+                if (!isClosed.get() && !_uiState.value.isAppLocked && appLockEpoch.get() == lockEpoch) {
                     if (retainedPendingExportRequest == request) {
                         retainedPendingExportRequest = null
                     }
                     val current = _uiState.value
-                    val matchesActiveSession = exportGeneration.get() == writeGeneration &&
-                        current.selectedItemId == request.itemId &&
-                        current.selectedItemDetail?.item?.id == request.itemId
-                    if (matchesActiveSession) {
+                    val isLatestWrite = exportWriteGeneration.get() == writeGeneration
+                    val matchesActiveSheet = current.selectedItemId == request.itemId &&
+                        current.selectedItemDetail?.item?.id == request.itemId &&
+                        current.isExportSheetVisible &&
+                        current.exportFormat == request.format
+                    if (matchesActiveSheet && isLatestWrite) {
                         _uiState.update {
                             it.copy(
+                                isWritingExport = false,
                                 isExportSheetVisible = true,
                                 exportFormat = request.format,
-                                preparedExport = exported,
-                                isPreparingExport = false,
-                                isWritingExport = false,
-                                exportStatusMessage = message,
-                                exportError = null,
-                                exportVaultLockedError = false,
+                                exportStatusMessage = null,
+                                exportError = msg,
+                                exportVaultLockedError = isVaultLocked,
                                 pendingExportRequest = null,
-                                lastError = null,
                             )
                         }
-                    } else if (current.pendingExportRequest == request) {
-                        _uiState.update { it.copy(pendingExportRequest = null) }
-                    }
-                }
-                true
-            } catch (err: CancellationException) {
-                synchronized(editorDraftLock) {
-                    if (!isClosed.get() &&
-                        !_uiState.value.isAppLocked &&
-                        appLockEpoch.get() == lockEpoch &&
-                        exportGeneration.get() == writeGeneration
-                    ) {
-                        _uiState.update { it.copy(isWritingExport = false) }
-                    }
-                }
-                throw err
-            } catch (err: Throwable) {
-                val isVaultLocked = err is FfiException.VaultLocked
-                val msg = unwrapFfiErrorMessage(err)
-                synchronized(editorDraftLock) {
-                    if (!isClosed.get() && !_uiState.value.isAppLocked && appLockEpoch.get() == lockEpoch) {
-                        if (retainedPendingExportRequest == request) {
-                            retainedPendingExportRequest = null
-                        }
-                        val current = _uiState.value
-                        val matchesActiveSession = exportGeneration.get() == writeGeneration &&
-                            current.selectedItemId == request.itemId &&
-                            current.selectedItemDetail?.item?.id == request.itemId
-                        if (matchesActiveSession) {
-                            _uiState.update {
-                                it.copy(
-                                    isWritingExport = false,
-                                    isExportSheetVisible = true,
-                                    exportFormat = request.format,
-                                    exportStatusMessage = null,
-                                    exportError = msg,
-                                    exportVaultLockedError = isVaultLocked,
-                                    pendingExportRequest = null,
-                                )
+                    } else {
+                        _uiState.update {
+                            val clearPending = if (it.pendingExportRequest == request) {
+                                null
+                            } else {
+                                it.pendingExportRequest
                             }
-                        } else {
-                            _uiState.update {
-                                val clearPending = if (it.pendingExportRequest == request) {
-                                    null
-                                } else {
-                                    it.pendingExportRequest
-                                }
-                                val nextLastError = if (it.selectedItemDetail == null && exportGeneration.get() == writeGeneration) {
-                                    msg
-                                } else {
-                                    it.lastError
-                                }
-                                it.copy(
-                                    pendingExportRequest = clearPending,
-                                    lastError = nextLastError,
-                                )
+                            val nextLastError = if (it.selectedItemDetail == null && isLatestWrite) {
+                                msg
+                            } else {
+                                it.lastError
                             }
+                            it.copy(
+                                isWritingExport = if (isLatestWrite) false else it.isWritingExport,
+                                pendingExportRequest = clearPending,
+                                lastError = nextLastError,
+                            )
                         }
                     }
                 }
-                false
             }
-        }.await()
+            return false
+        }
     }
 
     private fun launchExportPreparation(
@@ -4331,12 +5038,62 @@ class TypicaWorkspaceState(
             "app.lock_vault" -> lockVault()
             "nav.toggle_sidebar" -> toggleSidebar()
             "nav.toggle_inspector" -> toggleInspector()
-            "nav.quick_open", "nav.search", "editor.find" -> {
+            "nav.quick_open", "nav.search" -> {
                 _uiState.update { it.copy(isSearchFocused = true) }
             }
+            "editor.find" -> {
+                val current = _uiState.value
+                if (current.selectedItemDetail != null && !current.editorDraft.isLocked) {
+                    openEditorFind(includeReplace = false)
+                } else {
+                    closeEditorFind()
+                    _uiState.update { it.copy(isSearchFocused = true) }
+                }
+            }
+            "editor.find_next" -> {
+                val current = _uiState.value
+                if (current.selectedItemDetail != null && !current.editorDraft.isLocked) {
+                    if (current.editorFindQuery.isEmpty()) {
+                        openEditorFind(includeReplace = false)
+                    } else {
+                        findNextEditorMatch()
+                    }
+                }
+            }
+            "editor.find_prev" -> {
+                val current = _uiState.value
+                if (current.selectedItemDetail != null && !current.editorDraft.isLocked) {
+                    if (current.editorFindQuery.isEmpty()) {
+                        openEditorFind(includeReplace = false)
+                    } else {
+                        findPreviousEditorMatch()
+                    }
+                }
+            }
+            "editor.replace" -> {
+                val current = _uiState.value
+                val detail = current.selectedItemDetail
+                if (detail != null &&
+                    !current.editorDraft.isLocked &&
+                    !current.editorDraft.isReadOnly &&
+                    detail.item.deletedAt == null
+                ) {
+                    if (!current.isEditorFindVisible) {
+                        openEditorFind(includeReplace = true)
+                    } else {
+                        _uiState.update { it.copy(isEditorReplaceVisible = true) }
+                        if (current.editorFindQuery.isNotEmpty()) {
+                            replaceCurrentEditorMatch()
+                        }
+                    }
+                }
+            }
+            "editor.toggle_preview", "emacs.toggle_preview" -> toggleEditorPreview()
+            "editor.toggle_split" -> toggleEditorSplit()
             "item.new" -> createNote()
             "item.save", "emacs.save_buffer" -> saveCurrentDraft()
             "item.pin_toggle" -> togglePinSelectedItem()
+            "item.revisions" -> openInspectorForRevisions()
             "item.share" -> {
                 openShareSheet()
                 return
@@ -4881,6 +5638,8 @@ class TypicaWorkspaceState(
             cancelRemoteItemResolution()
             cancelRevisionsLoad()
             cancelExportPreparation()
+            exportWriteGeneration.incrementAndGet()
+            completedSafExportRequest = null
             cancelAiOperations()
             cancelConfigAndAiPolicyOperations(resetPolicyToDefault = true)
             hasAuthenticatedPinGateThisSession = false
@@ -4960,6 +5719,11 @@ class TypicaWorkspaceState(
                     exportVaultLockedError = false,
                     pendingExportRequest = null,
                     isInspectorVisible = false,
+                    isEditorFindVisible = false,
+                    isEditorReplaceVisible = false,
+                    editorFindMatchRanges = emptyList(),
+                    editorFindActiveMatchIndex = null,
+                    editorFindMatchCount = 0,
                     isAppLocked = true,
                     pinFailedAttempts = repository.pinFailedAttempts(),
                     pinLockoutRemainingSeconds = repository.pinLockoutRemainingSeconds(),
@@ -6490,6 +7254,11 @@ class TypicaWorkspaceState(
         activeKeymapWriteJob.getAndSet(null)?.cancel()
         activeRevisionsJob.getAndSet(null)?.cancel()
         activeExportJob.getAndSet(null)?.cancel()
+        synchronized(editorDraftLock) {
+            activeExportWrites.values.forEach { it.deferred.cancel() }
+            activeExportWrites.clear()
+            completedSafExportRequest = null
+        }
         synchronized(keymapBridgesLock) {
             boundKeymapBridges.clear()
         }

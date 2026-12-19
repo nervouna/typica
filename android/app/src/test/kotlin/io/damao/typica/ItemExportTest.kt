@@ -10,6 +10,7 @@ import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.TypicaWorkspaceState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -888,6 +889,162 @@ class ItemExportTest {
                 assertTrue(state.uiState.value.exportStatusMessage?.contains("midflight-export.md") == true)
                 assertNull(state.currentPendingExportRequest())
                 assertNull(state.uiState.value.pendingExportRequest)
+            }
+        }
+    }
+
+    @Test
+    fun exportFormatSwitchAndCancellationDuringSlowSafWriteClearIsWritingExport() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-export-format-switch-write").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val note = state.createNote(
+                    title = "Format Switch Write",
+                    content = "Body for format switch during write",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                state.dispatchCommand("item.export")
+                state.selectExportFormat(ExportFormat.JSON)
+                awaitCondition {
+                    !state.uiState.value.isPreparingExport && state.uiState.value.preparedExport != null
+                }
+
+                val writeStarted = CompletableDeferred<Unit>()
+                val writeGate = CompletableDeferred<Unit>()
+                val jsonRequest = PendingExportRequest(
+                    itemId = note.item.id,
+                    format = ExportFormat.JSON,
+                    destinationUri = "content://saf/export/switch-1",
+                    destinationLabel = "Format-Switch.json",
+                )
+                val writeDeferred = async {
+                    state.writePendingExport(jsonRequest) {
+                        writeStarted.complete(Unit)
+                        writeGate.await()
+                    }
+                }
+                writeStarted.await()
+                assertTrue(state.uiState.value.isWritingExport)
+
+                state.selectExportFormat(ExportFormat.RAW)
+                assertEquals(ExportFormat.RAW, state.uiState.value.exportFormat)
+                awaitCondition {
+                    !state.uiState.value.isPreparingExport && state.uiState.value.preparedExport != null
+                }
+
+                writeGate.complete(Unit)
+                assertTrue(writeDeferred.await())
+                assertFalse(state.uiState.value.isWritingExport)
+                assertEquals(ExportFormat.RAW, state.uiState.value.exportFormat)
+                assertEquals("Format-Switch-Write.md", state.uiState.value.preparedExport?.filename)
+
+                val cancelStarted = CompletableDeferred<Unit>()
+                val cancelGate = CompletableDeferred<Unit>()
+                val rawRequest = PendingExportRequest(
+                    itemId = note.item.id,
+                    format = ExportFormat.RAW,
+                    destinationUri = "content://saf/export/cancel-1",
+                    destinationLabel = "Format-Switch.md",
+                )
+                val cancelledWrite = async {
+                    try {
+                        state.writePendingExport(rawRequest) {
+                            cancelStarted.complete(Unit)
+                            cancelGate.await()
+                            throw CancellationException("SAF write cancelled")
+                        }
+                        false
+                    } catch (_: CancellationException) {
+                        true
+                    }
+                }
+                cancelStarted.await()
+                assertTrue(state.uiState.value.isWritingExport)
+
+                state.selectExportFormat(ExportFormat.MARKDOWN)
+                cancelGate.complete(Unit)
+                assertTrue(cancelledWrite.await())
+                assertFalse(state.uiState.value.isWritingExport)
+                assertEquals(ExportFormat.MARKDOWN, state.uiState.value.exportFormat)
+            }
+        }
+    }
+
+    @Test
+    fun duplicateOrResumedSafExportWriteDeduplicatesToSingleStream() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-export-dedup").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val note = state.createNote(
+                    title = "Rotation Dedup",
+                    content = "Dedup body content",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                val request = PendingExportRequest(
+                    itemId = note.item.id,
+                    format = ExportFormat.JSON,
+                    destinationUri = "content://saf/export/dedup-uri",
+                    destinationLabel = "Dedup.json",
+                )
+                state.setPendingExportRequest(request)
+
+                val streamCount = AtomicInteger(0)
+                val writeStarted = CompletableDeferred<Unit>()
+                val writeGate = CompletableDeferred<Unit>()
+                val output = ByteArrayOutputStream()
+
+                val firstCaller = async {
+                    state.resumePendingExport { bytes ->
+                        streamCount.incrementAndGet()
+                        writeStarted.complete(Unit)
+                        writeGate.await()
+                        output.write(bytes)
+                    }
+                }
+                writeStarted.await()
+                assertTrue(state.uiState.value.isWritingExport)
+
+                firstCaller.cancel()
+
+                val resumedCaller = async {
+                    state.resumePendingExport { bytes ->
+                        streamCount.incrementAndGet()
+                        output.write(bytes)
+                    }
+                }
+                val duplicateWriteCaller = async {
+                    state.writePendingExport(request) { bytes ->
+                        streamCount.incrementAndGet()
+                        output.write(bytes)
+                    }
+                }
+
+                delay(50L)
+                assertEquals(1, streamCount.get())
+
+                writeGate.complete(Unit)
+                assertTrue(resumedCaller.await())
+                assertTrue(duplicateWriteCaller.await())
+                assertEquals(1, streamCount.get())
+                assertFalse(state.uiState.value.isWritingExport)
+                assertNull(state.currentPendingExportRequest())
+                assertNull(state.uiState.value.pendingExportRequest)
+                assertTrue(state.uiState.value.exportStatusMessage?.contains("Dedup.json") == true)
+                assertTrue(state.consumeCompletedExportRequestIfMatches(request))
+                assertFalse(state.consumeCompletedExportRequestIfMatches(request))
+
+                val parsed = TypicaJsonCodec.parse(output.toByteArray().toString(Charsets.UTF_8)) as JsonValue.Object
+                assertEquals(note.item.id, TypicaJsonCodec.asString(parsed.entries["id"]))
             }
         }
     }

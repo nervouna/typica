@@ -274,10 +274,23 @@ fun TypicaWorkspaceScreen(
         if (activeSafExportWrite?.first == effectiveRequest) {
             return@LaunchedEffect
         }
+        val shouldResumeExisting = workspaceState.currentPendingExportRequest() == effectiveRequest
+        if (!shouldResumeExisting && workspaceState.consumeCompletedExportRequestIfMatches(effectiveRequest)) {
+            if (pendingSafExportItemId == effectiveRequest.itemId &&
+                (pendingSafExportFormatName == null || pendingSafExportFormatName == effectiveRequest.format.name) &&
+                pendingSafExportUri == effectiveRequest.destinationUri &&
+                pendingSafExportLabel == effectiveRequest.destinationLabel
+            ) {
+                pendingSafExportItemId = null
+                pendingSafExportFormatName = null
+                pendingSafExportUri = null
+                pendingSafExportLabel = null
+            }
+            return@LaunchedEffect
+        }
         val writeToken = Any()
         activeSafExportWrite = effectiveRequest to writeToken
         val destinationUri = Uri.parse(destinationUriString)
-        val shouldResumeExisting = workspaceState.currentPendingExportRequest() == effectiveRequest
         scope.launch {
             try {
                 val wrote = if (shouldResumeExisting) {
@@ -361,6 +374,17 @@ fun TypicaWorkspaceScreen(
                     onRemoveTag = workspaceState::removeTagFromSelectedItem,
                     onRestoreTrashedItem = workspaceState::restoreTrashedItem,
                     onDeleteItemPermanently = { itemId -> workspaceState.deleteItem(itemId, permanent = true) },
+                    onPresentationModeChange = workspaceState::setEditorPresentationMode,
+                    onOpenEditorFind = { workspaceState.openEditorFind(includeReplace = false) },
+                    onCloseEditorFind = workspaceState::closeEditorFind,
+                    onEditorFindQueryChange = workspaceState::updateEditorFindQuery,
+                    onEditorReplaceQueryChange = workspaceState::updateEditorReplaceQuery,
+                    onToggleEditorFindCaseSensitive = workspaceState::setEditorFindCaseSensitive,
+                    onFindNextMatch = { workspaceState.findNextEditorMatch() },
+                    onFindPreviousMatch = { workspaceState.findPreviousEditorMatch() },
+                    onToggleEditorReplaceVisible = workspaceState::toggleEditorReplaceVisible,
+                    onReplaceCurrentMatch = { workspaceState.replaceCurrentEditorMatch() },
+                    onReplaceAllMatches = { workspaceState.replaceAllEditorMatches() },
                 )
             }
         }
@@ -393,11 +417,23 @@ fun TypicaWorkspaceScreen(
                 .background(colors.bgPrimary)
                 .onPreviewKeyEvent { keyEvent ->
                     if (keyEvent.type == KeyEventType.KeyDown &&
-                        (keyEvent.isCtrlPressed || keyEvent.isMetaPressed) &&
-                        keyEvent.key == Key.K
+                        (keyEvent.isCtrlPressed || keyEvent.isMetaPressed)
                     ) {
-                        workspaceState.openCommandPalette()
-                        true
+                        when (keyEvent.key) {
+                            Key.K -> {
+                                workspaceState.openCommandPalette()
+                                true
+                            }
+                            Key.F -> {
+                                workspaceState.dispatchCommand("editor.find")
+                                true
+                            }
+                            Key.H -> {
+                                workspaceState.dispatchCommand("editor.replace")
+                                true
+                            }
+                            else -> false
+                        }
                     } else {
                         false
                     }

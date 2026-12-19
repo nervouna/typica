@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.HtmlSandboxPolicy
 import io.damao.typica.viewers.LinkViewerMode
@@ -49,17 +50,33 @@ fun LinkViewerPane(
     onOpenLinkedItem: (String) -> Unit,
     readOnly: Boolean = false,
     modifier: Modifier = Modifier,
+    presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    presentationSyncToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val context = LocalContext.current
     val model = remember(itemId) { LinkViewerModel() }
     var mode by remember(itemId) { mutableStateOf(LinkViewerMode.CARD) }
+    var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
     var urlText by remember(itemId) { mutableStateOf("") }
     var siteName by remember(itemId) { mutableStateOf("") }
     var description by remember(itemId) { mutableStateOf("") }
     var notes by remember(itemId) { mutableStateOf("") }
     var newTagInput by remember(itemId) { mutableStateOf("") }
     var version by remember(itemId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(itemId, presentationSyncToken) {
+        if (presentationSyncToken != lastAppliedPresentationToken) {
+            lastAppliedPresentationToken = presentationSyncToken
+            val next = when (presentationMode) {
+                EditorPresentationMode.LIVE_PREVIEW -> LinkViewerMode.CARD
+                EditorPresentationMode.SOURCE -> LinkViewerMode.RAW
+                EditorPresentationMode.SPLIT -> LinkViewerMode.READER_SNAPSHOT
+            }
+            mode = next
+            model.mode = next
+        }
+    }
 
     LaunchedEffect(itemId, sourceText, itemTags) {
         model.load(sourceText, itemTags)

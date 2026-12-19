@@ -27,17 +27,24 @@ import android.widget.EditText
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -47,7 +54,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
@@ -61,7 +70,10 @@ import io.damao.typica.editor.MarkdownSpanRole
 import io.damao.typica.editor.TextBufferCommandApplier
 import io.damao.typica.editor.TextBufferState
 import io.damao.typica.state.EditorDraftState
+import io.damao.typica.state.EditorFindMatch
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
+import io.damao.typica.ui.theme.LocalTypicaTypography
 import io.damao.typica.ui.theme.TypicaColors
 import io.damao.typica.ui.theme.parseHexColor
 import uniffi.typica_ffi.FfiCommandInvocation
@@ -620,6 +632,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     var isMarkdownEnabled = true
     var activeTheme: FfiResolvedTheme? = null
     var activeColors: TypicaColors? = null
+    var findMatches: List<EditorFindMatch> = emptyList()
+    var activeFindMatchIndex: Int? = null
+    private var appliedFindRevealToken: Long = 0L
 
     private val editableKeyListener = keyListener
 
@@ -743,13 +758,21 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
         markdownEnabled: Boolean,
         theme: FfiResolvedTheme?,
         colors: TypicaColors,
+        incomingFindMatches: List<EditorFindMatch> = emptyList(),
+        incomingActiveFindMatchIndex: Int? = null,
+        incomingFindRevealToken: Long = 0L,
     ) {
+        val findChanged = findMatches != incomingFindMatches ||
+            activeFindMatchIndex != incomingActiveFindMatchIndex
         val styleChanged = isMarkdownEnabled != markdownEnabled ||
             activeTheme?.id != theme?.id ||
-            activeColors != colors
+            activeColors != colors ||
+            findChanged
         isMarkdownEnabled = markdownEnabled
         activeTheme = theme
         activeColors = colors
+        findMatches = incomingFindMatches
+        activeFindMatchIndex = incomingActiveFindMatchIndex
         isReadOnlyMode = draft.isReadOnly
         if (draft.isReadOnly) {
             keyListener = null
@@ -788,11 +811,26 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                 }
             }
             ExternalSyncDecision.NO_OP -> {
+                if (incomingFindRevealToken != appliedFindRevealToken) {
+                    appliedFindRevealToken = incomingFindRevealToken
+                    if (!imeGuard.hasActiveComposition && editable != null) {
+                        val len = editable.length
+                        val selStart = draft.selectionStart.coerceIn(0, len)
+                        val selEnd = draft.selectionEnd.coerceIn(selStart, len)
+                        isApplyingExternalState = true
+                        try {
+                            Selection.setSelection(editable, selStart, selEnd)
+                        } finally {
+                            isApplyingExternalState = false
+                        }
+                    }
+                }
                 if (styleChanged && editable != null) {
                     applyMarkdownDecorations(editable, readComposingRange(editable))
                 }
             }
             ExternalSyncDecision.APPLY_TEXT_UPDATE, ExternalSyncDecision.APPLY_FULL_RESET -> {
+                appliedFindRevealToken = incomingFindRevealToken
                 isApplyingExternalState = true
                 try {
                     if (decision == ExternalSyncDecision.APPLY_FULL_RESET) {
@@ -853,78 +891,112 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
         }
         appliedMarkdownSpans.clear()
 
-        if (!isMarkdownEnabled || editable.isEmpty()) {
+        if (editable.isEmpty()) {
             return
         }
         val colors = activeColors ?: return
-        val theme = activeTheme
-        val source = editable.toString()
-        val selStart = selectionStart.coerceIn(0, source.length)
-        val selEnd = selectionEnd.coerceIn(selStart, source.length)
-        val plan = decorationMapper.buildPlan(source, theme, selStart, selEnd)
-        val mutedSyntaxArgb = colors.fgMuted.copy(alpha = 0.35f).toArgb()
-        val revealedSyntaxArgb = colors.fgSecondary.toArgb()
+        if (isMarkdownEnabled) {
+            val theme = activeTheme
+            val source = editable.toString()
+            val selStart = selectionStart.coerceIn(0, source.length)
+            val selEnd = selectionEnd.coerceIn(selStart, source.length)
+            val plan = decorationMapper.buildPlan(source, theme, selStart, selEnd)
+            val mutedSyntaxArgb = colors.fgMuted.copy(alpha = 0.35f).toArgb()
+            val revealedSyntaxArgb = colors.fgSecondary.toArgb()
 
-        for (run in plan.runs) {
-            val contentTarget = run.contentRange ?: (run.start until run.end)
-            val contentRanges = ImeComposingGuard.nonComposingRanges(
-                spanStart = contentTarget.first,
-                spanEnd = if (contentTarget.isEmpty()) contentTarget.first else contentTarget.last + 1,
-                composingStart = composing?.first,
-                composingEnd = composing?.second,
-            )
-            for (range in contentRanges) {
-                if (range.isEmpty()) continue
-                val start = range.first
-                val end = range.last + 1
-                run.foregroundHex?.let { hex ->
-                    val argb = parseHexColor(hex, colors.fgPrimary).toArgb()
-                    attachSpan(editable, ForegroundColorSpan(argb), start, end)
-                }
-                run.backgroundHex?.let { hex ->
-                    val argb = parseHexColor(hex, colors.bgSecondary).toArgb()
-                    if (AndroidColor.alpha(argb) > 0) {
-                        attachSpan(editable, BackgroundColorSpan(argb), start, end)
-                    }
-                }
-                if (run.isBold && run.isItalic) {
-                    attachSpan(editable, StyleSpan(Typeface.BOLD_ITALIC), start, end)
-                } else if (run.isBold) {
-                    attachSpan(editable, StyleSpan(Typeface.BOLD), start, end)
-                } else if (run.isItalic) {
-                    attachSpan(editable, StyleSpan(Typeface.ITALIC), start, end)
-                }
-                if (run.isStrikethrough) {
-                    attachSpan(editable, StrikethroughSpan(), start, end)
-                }
-                if (run.isUnderline) {
-                    attachSpan(editable, UnderlineSpan(), start, end)
-                }
-                if (run.isMonospace) {
-                    attachSpan(editable, TypefaceSpan("monospace"), start, end)
-                }
-                if (run.headingScale > 1.01f) {
-                    attachSpan(editable, RelativeSizeSpan(run.headingScale), start, end)
-                }
-            }
-
-            for (syntax in run.syntaxRanges) {
-                if (syntax.isEmpty()) continue
-                val safeRanges = ImeComposingGuard.nonComposingRanges(
-                    spanStart = syntax.first,
-                    spanEnd = syntax.last + 1,
+            for (run in plan.runs) {
+                val contentTarget = run.contentRange ?: (run.start until run.end)
+                val contentRanges = ImeComposingGuard.nonComposingRanges(
+                    spanStart = contentTarget.first,
+                    spanEnd = if (contentTarget.isEmpty()) contentTarget.first else contentTarget.last + 1,
                     composingStart = composing?.first,
                     composingEnd = composing?.second,
                 )
-                for (safe in safeRanges) {
-                    if (safe.isEmpty()) continue
-                    val start = safe.first
-                    val end = safe.last + 1
-                    val color = if (run.isOnActiveLine) revealedSyntaxArgb else mutedSyntaxArgb
-                    attachSpan(editable, ForegroundColorSpan(color), start, end)
-                    if (!run.isOnActiveLine && run.role is MarkdownSpanRole.Heading) {
-                        attachSpan(editable, RelativeSizeSpan(0.75f), start, end)
+                for (range in contentRanges) {
+                    if (range.isEmpty()) continue
+                    val start = range.first
+                    val end = range.last + 1
+                    run.foregroundHex?.let { hex ->
+                        val argb = parseHexColor(hex, colors.fgPrimary).toArgb()
+                        attachSpan(editable, ForegroundColorSpan(argb), start, end)
                     }
+                    run.backgroundHex?.let { hex ->
+                        val argb = parseHexColor(hex, colors.bgSecondary).toArgb()
+                        if (AndroidColor.alpha(argb) > 0) {
+                            attachSpan(editable, BackgroundColorSpan(argb), start, end)
+                        }
+                    }
+                    if (run.isBold && run.isItalic) {
+                        attachSpan(editable, StyleSpan(Typeface.BOLD_ITALIC), start, end)
+                    } else if (run.isBold) {
+                        attachSpan(editable, StyleSpan(Typeface.BOLD), start, end)
+                    } else if (run.isItalic) {
+                        attachSpan(editable, StyleSpan(Typeface.ITALIC), start, end)
+                    }
+                    if (run.isStrikethrough) {
+                        attachSpan(editable, StrikethroughSpan(), start, end)
+                    }
+                    if (run.isUnderline) {
+                        attachSpan(editable, UnderlineSpan(), start, end)
+                    }
+                    if (run.isMonospace) {
+                        attachSpan(editable, TypefaceSpan("monospace"), start, end)
+                    }
+                    if (run.headingScale > 1.01f) {
+                        attachSpan(editable, RelativeSizeSpan(run.headingScale), start, end)
+                    }
+                }
+
+                for (syntax in run.syntaxRanges) {
+                    if (syntax.isEmpty()) continue
+                    val safeRanges = ImeComposingGuard.nonComposingRanges(
+                        spanStart = syntax.first,
+                        spanEnd = syntax.last + 1,
+                        composingStart = composing?.first,
+                        composingEnd = composing?.second,
+                    )
+                    for (safe in safeRanges) {
+                        if (safe.isEmpty()) continue
+                        val start = safe.first
+                        val end = safe.last + 1
+                        val color = if (run.isOnActiveLine) revealedSyntaxArgb else mutedSyntaxArgb
+                        attachSpan(editable, ForegroundColorSpan(color), start, end)
+                        if (!run.isOnActiveLine && run.role is MarkdownSpanRole.Heading) {
+                            attachSpan(editable, RelativeSizeSpan(0.75f), start, end)
+                        }
+                    }
+                }
+            }
+        }
+        applyFindMatchSpans(editable, composing, colors)
+    }
+
+    private fun applyFindMatchSpans(
+        editable: Editable,
+        composing: Pair<Int, Int>?,
+        colors: TypicaColors,
+    ) {
+        if (findMatches.isEmpty()) {
+            return
+        }
+        val inactiveHighlight = colors.accent.copy(alpha = 0.18f).toArgb()
+        val activeHighlight = colors.accent.copy(alpha = 0.38f).toArgb()
+        findMatches.forEachIndexed { index, match ->
+            val clampedStart = match.start.coerceIn(0, editable.length)
+            val clampedEnd = match.end.coerceIn(clampedStart, editable.length)
+            if (clampedEnd <= clampedStart) {
+                return@forEachIndexed
+            }
+            val safeRanges = ImeComposingGuard.nonComposingRanges(
+                spanStart = clampedStart,
+                spanEnd = clampedEnd,
+                composingStart = composing?.first,
+                composingEnd = composing?.second,
+            )
+            val color = if (index == activeFindMatchIndex) activeHighlight else inactiveHighlight
+            for (range in safeRanges) {
+                if (!range.isEmpty()) {
+                    attachSpan(editable, BackgroundColorSpan(color), range.first, range.last + 1)
                 }
             }
         }
@@ -953,8 +1025,15 @@ fun TypicaMarkdownImeEditor(
     modifier: Modifier = Modifier,
     keymapOverridesJson: String? = null,
     keymapOverridesLocallyApproved: Boolean = false,
+    presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    onPresentationModeChange: (EditorPresentationMode) -> Unit = {},
+    findMatches: List<EditorFindMatch> = emptyList(),
+    activeFindMatchIndex: Int? = null,
+    findRevealToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
+    val typography = LocalTypicaTypography.current
+    val previewMapper = remember { MarkdownDecorationMapper() }
     val keymapBridge = remember {
         AndroidKeymapBridge(initialMode = keymapMode).apply {
             runCatching {
@@ -1052,6 +1131,16 @@ fun TypicaMarkdownImeEditor(
                 }
             }
 
+            if (isMarkdown) {
+                EditorPresentationMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = presentationMode == mode,
+                        onClick = { onPresentationModeChange(mode) },
+                        label = { Text(mode.label) },
+                    )
+                }
+            }
+
             if (draft.compositionStart != null && draft.compositionEnd != null) {
                 Surface(
                     color = colors.bgSecondary,
@@ -1067,56 +1156,155 @@ fun TypicaMarkdownImeEditor(
             }
         }
 
-        AndroidView(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(colors.bgSecondary, RoundedCornerShape(10.dp))
-                .padding(8.dp),
-            factory = { ctx ->
-                TypicaImeEditText(ctx).apply {
-                    hint = if (isMarkdown) "Write Markdown..." else "Write text..."
-                    setOnFocusChangeListener { _, hasFocus ->
-                        onFocusChanged(hasFocus)
+        val effectiveMarkdownLivePreview = isMarkdown && presentationMode == EditorPresentationMode.LIVE_PREVIEW
+        val showSplitPreview = presentationMode == EditorPresentationMode.SPLIT
+        val editorViewContent: @Composable (Modifier) -> Unit = { editorModifier ->
+            AndroidView(
+                modifier = editorModifier
+                    .background(colors.bgSecondary, RoundedCornerShape(10.dp))
+                    .padding(8.dp),
+                factory = { ctx ->
+                    TypicaImeEditText(ctx).apply {
+                        hint = if (isMarkdown) "Write Markdown..." else "Write text..."
+                        setOnFocusChangeListener { _, hasFocus ->
+                            onFocusChanged(hasFocus)
+                        }
+                        editTextRef = this
                     }
-                    editTextRef = this
-                }
-            },
-            update = { view ->
-                editTextRef = view
-                view.hint = if (isMarkdown) "Write Markdown..." else "Write text..."
-                view.onDraftChange = if (draft.isReadOnly) null else onContentChange
-                view.onSelectionUpdate = onSelectionChange
-                view.onScrollUpdate = onScrollChanged
-                view.onHardwareKey = if (draft.isReadOnly) {
-                    null
+                },
+                update = { view ->
+                    editTextRef = view
+                    view.hint = if (isMarkdown) "Write Markdown..." else "Write text..."
+                    view.onDraftChange = if (draft.isReadOnly) null else onContentChange
+                    view.onSelectionUpdate = onSelectionChange
+                    view.onScrollUpdate = onScrollChanged
+                    view.onHardwareKey = if (draft.isReadOnly) {
+                        null
+                    } else {
+                        { keyInput, hasActiveComp ->
+                            val result = keymapBridge.processKey(keyInput, hasActiveComp)
+                            vimModeBadge = result.vimMode
+                            pendingHint = result.pendingHint
+                            commandBuffer = result.commandBuffer
+                            KeymapInvocationDispatcher.dispatchResult(
+                                readState = {
+                                    TextBufferState(
+                                        text = view.text?.toString().orEmpty(),
+                                        cursor = view.selectionStart.coerceAtLeast(0),
+                                    )
+                                },
+                                result = result,
+                                applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
+                                onExecuteCommand = onExecuteCommand,
+                            )
+                            result.consumed
+                        }
+                    }
+                    view.applyExternalDraft(
+                        draft = draft,
+                        markdownEnabled = effectiveMarkdownLivePreview,
+                        theme = theme,
+                        colors = colors,
+                        incomingFindMatches = findMatches,
+                        incomingActiveFindMatchIndex = activeFindMatchIndex,
+                        incomingFindRevealToken = findRevealToken,
+                    )
+                },
+            )
+        }
+
+        if (showSplitPreview) {
+            val previewAnnotated = remember(
+                draft.content,
+                draft.selectionStart,
+                draft.selectionEnd,
+                isMarkdown,
+                theme,
+                colors,
+            ) {
+                if (isMarkdown) {
+                    previewMapper.toAnnotatedString(
+                        source = draft.content,
+                        colors = colors,
+                        theme = theme,
+                        selectionStart = draft.selectionStart,
+                        selectionEnd = draft.selectionEnd,
+                    )
                 } else {
-                    { keyInput, hasActiveComp ->
-                        val result = keymapBridge.processKey(keyInput, hasActiveComp)
-                        vimModeBadge = result.vimMode
-                        pendingHint = result.pendingHint
-                        commandBuffer = result.commandBuffer
-                        KeymapInvocationDispatcher.dispatchResult(
-                            readState = {
-                                TextBufferState(
-                                    text = view.text?.toString().orEmpty(),
-                                    cursor = view.selectionStart.coerceAtLeast(0),
-                                )
-                            },
-                            result = result,
-                            applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
-                            onExecuteCommand = onExecuteCommand,
-                        )
-                        result.consumed
+                    null
+                }
+            }
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            ) {
+                val sideBySide = maxWidth >= 560.dp
+                val previewBox: @Composable (Modifier) -> Unit = { previewModifier ->
+                    Box(
+                        modifier = previewModifier
+                            .background(colors.bgSecondary, RoundedCornerShape(10.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                    ) {
+                        SelectionContainer {
+                            val textStyle = TextStyle(
+                                fontFamily = if (isMarkdown) typography.proseFontFamily else typography.monoFontFamily,
+                                fontSize = typography.fontSizeSp.sp,
+                                lineHeight = (typography.fontSizeSp * typography.lineHeightMultiple).sp,
+                                letterSpacing = typography.letterSpacingSp.sp,
+                                color = colors.fgPrimary,
+                            )
+                            if (previewAnnotated != null) {
+                                Text(text = previewAnnotated, style = textStyle)
+                            } else {
+                                Text(text = draft.content, style = textStyle)
+                            }
+                        }
                     }
                 }
-                view.applyExternalDraft(
-                    draft = draft,
-                    markdownEnabled = isMarkdown,
-                    theme = theme,
-                    colors = colors,
-                )
-            },
-        )
+                if (sideBySide) {
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        editorViewContent(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                        VerticalDivider(color = colors.border)
+                        previewBox(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        editorViewContent(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                        HorizontalDivider(color = colors.border)
+                        previewBox(
+                            Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        } else {
+            editorViewContent(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        }
     }
 }

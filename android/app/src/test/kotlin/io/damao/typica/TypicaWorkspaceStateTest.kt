@@ -2,13 +2,17 @@ package io.damao.typica
 
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.state.AdaptiveLayoutMode
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.state.WindowGeometry
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -356,6 +360,190 @@ class TypicaWorkspaceStateTest {
                 listOf(workMarkdown.item.id),
                 state.uiState.value.searchHits.map { it.itemId },
             )
+        }
+    }
+
+    @Test
+    fun itemRevisionsCommandOpensInspectorAndRefreshesRevisions() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-revisions-cmd").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val created = state.createNote(title = "Rev Spec", content = "Version 1")
+                requireNotNull(created)
+                repo.patchItem(
+                    id = created.item.id,
+                    baseRevision = created.item.revision,
+                    contentInline = "Version 2",
+                )
+                state.selectItem(created.item.id)
+                assertFalse(state.uiState.value.isInspectorVisible)
+
+                state.dispatchCommand("item.revisions")
+                assertTrue(state.uiState.value.isInspectorVisible)
+                assertEquals("item.revisions", state.uiState.value.lastDispatchedCommandId)
+
+                val deadline1 = System.currentTimeMillis() + 5_000L
+                while (state.uiState.value.isLoadingRevisions) {
+                    if (System.currentTimeMillis() >= deadline1) {
+                        fail("Timed out waiting for revisions load")
+                    }
+                    delay(15L)
+                }
+                assertTrue(state.uiState.value.selectedRevisions.size >= 2)
+                val initialRevCount = state.uiState.value.selectedRevisions.size
+
+                val latest = requireNotNull(repo.getItem(created.item.id))
+                repo.patchItem(
+                    id = created.item.id,
+                    baseRevision = latest.item.revision,
+                    contentInline = "Version 3",
+                )
+
+                state.dispatchCommand("item.revisions")
+                assertTrue(state.uiState.value.isInspectorVisible)
+                val deadline2 = System.currentTimeMillis() + 5_000L
+                while (state.uiState.value.isLoadingRevisions || state.uiState.value.selectedRevisions.size <= initialRevCount) {
+                    if (System.currentTimeMillis() >= deadline2) {
+                        fail("Timed out waiting for refreshed revisions")
+                    }
+                    delay(15L)
+                }
+                assertTrue(state.uiState.value.selectedRevisions.size > initialRevCount)
+            }
+        }
+    }
+
+    @Test
+    fun editorTogglePreviewAndToggleSplitUpdatePresentationMode() {
+        val blobsDir = tempFolder.newFolder("blobs-presentation-mode").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val note = state.createNote(title = "Preview Spec", content = "# Heading")
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
+                assertTrue(state.uiState.value.commands.any { it.id == "item.revisions" })
+                assertTrue(state.uiState.value.commands.any { it.id == "editor.toggle_preview" })
+                assertTrue(state.uiState.value.commands.any { it.id == "editor.toggle_split" })
+                assertTrue(state.uiState.value.commands.any { it.id == "emacs.toggle_preview" })
+
+                state.dispatchCommand("editor.toggle_preview")
+                assertEquals(EditorPresentationMode.SOURCE, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("emacs.toggle_preview")
+                assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_split")
+                assertEquals(EditorPresentationMode.SPLIT, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_split")
+                assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_preview")
+                assertEquals(EditorPresentationMode.SOURCE, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_split")
+                assertEquals(EditorPresentationMode.SPLIT, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_split")
+                assertEquals(EditorPresentationMode.SOURCE, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_split")
+                assertEquals(EditorPresentationMode.SPLIT, state.uiState.value.editorPresentationMode)
+
+                state.dispatchCommand("editor.toggle_preview")
+                assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
+            }
+        }
+    }
+
+    @Test
+    fun editorFindAndReplaceCommandsTrackMatchesNavigationCaseSensitivityAndMutations() {
+        val blobsDir = tempFolder.newFolder("blobs-find-replace").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                state.dispatchCommand("editor.find")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+
+                val note = state.createNote(
+                    title = "Find Spec",
+                    content = "Alpha beta alpha BETA\nalpha end",
+                )
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+
+                state.dispatchCommand("editor.find")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                assertFalse(state.uiState.value.isSearchFocused)
+
+                state.updateEditorFindQuery("alpha")
+                assertEquals(3, state.uiState.value.editorFindMatchCount)
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(0, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("editor.find_next")
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(11, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("editor.find_next")
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(22, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(27, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("editor.find_next")
+                assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(0, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
+
+                state.dispatchCommand("editor.find_prev")
+                assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
+                assertEquals(22, state.uiState.value.editorDraft.selectionStart)
+                assertEquals(27, state.uiState.value.editorDraft.selectionEnd)
+
+                state.setEditorFindCaseSensitive(true)
+                assertEquals(2, state.uiState.value.editorFindMatchCount)
+                assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
+
+                state.setEditorFindCaseSensitive(false)
+                assertEquals(3, state.uiState.value.editorFindMatchCount)
+
+                state.updateEditorReplaceQuery("gamma")
+                state.dispatchCommand("editor.replace")
+                assertTrue(state.uiState.value.isEditorReplaceVisible)
+                assertEquals("Alpha beta alpha BETA\ngamma end", state.uiState.value.editorDraft.content)
+                assertTrue(state.uiState.value.editorDraft.isDirty)
+                assertEquals(2, state.uiState.value.editorFindMatchCount)
+
+                val replacedAllCount = state.replaceAllEditorMatches()
+                assertEquals(2, replacedAllCount)
+                assertEquals("gamma beta gamma BETA\ngamma end", state.uiState.value.editorDraft.content)
+                assertEquals(0, state.uiState.value.editorFindMatchCount)
+                assertNull(state.uiState.value.editorFindActiveMatchIndex)
+
+                state.closeEditorFind()
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+
+                state.setLocalPin("4321")
+                state.lockApp()
+                state.dispatchCommand("item.revisions")
+                assertFalse(state.uiState.value.isInspectorVisible)
+                state.dispatchCommand("editor.find")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                state.dispatchCommand("editor.toggle_preview")
+                assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
+            }
         }
     }
 }

@@ -3,6 +3,7 @@ package io.damao.typica.ui.viewers
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import io.damao.typica.data.BlobThumbnailLoadResult
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.editor.TypicaMarkdownImeEditor
 import uniffi.typica_ffi.FfiItemKind
@@ -23,6 +24,7 @@ fun TypicaViewerRouter(
     modifier: Modifier = Modifier,
     thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
     remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
+    onPresentationModeChange: (EditorPresentationMode) -> Unit = {},
 ) {
     val detail = state.selectedItemDetail ?: return
     val item = detail.item
@@ -55,6 +57,11 @@ fun TypicaViewerRouter(
                 modifier = modifier,
                 keymapOverridesJson = state.keymapOverridesJson,
                 keymapOverridesLocallyApproved = state.isActiveKeymapOverridesLocallyApproved,
+                presentationMode = state.editorPresentationMode,
+                onPresentationModeChange = onPresentationModeChange,
+                findMatches = state.editorFindMatchRanges,
+                activeFindMatchIndex = state.editorFindActiveMatchIndex,
+                findRevealToken = state.editorFindRevealToken,
             )
         }
         FfiItemKind.JSON -> {
@@ -64,6 +71,8 @@ fun TypicaViewerRouter(
                 onSourceChange = replaceContent,
                 readOnly = isReadOnly,
                 modifier = modifier,
+                presentationMode = state.editorPresentationMode,
+                presentationSyncToken = state.editorPresentationToken,
             )
         }
         FfiItemKind.JSONL -> {
@@ -73,6 +82,8 @@ fun TypicaViewerRouter(
                 onSourceChange = replaceContent,
                 readOnly = isReadOnly,
                 modifier = modifier,
+                presentationMode = state.editorPresentationMode,
+                presentationSyncToken = state.editorPresentationToken,
             )
         }
         FfiItemKind.XML -> {
@@ -83,6 +94,8 @@ fun TypicaViewerRouter(
                 onSourceChange = replaceContent,
                 readOnly = isReadOnly,
                 modifier = modifier,
+                presentationMode = state.editorPresentationMode,
+                presentationSyncToken = state.editorPresentationToken,
             )
         }
         FfiItemKind.HTML -> {
@@ -92,6 +105,8 @@ fun TypicaViewerRouter(
                 onSourceChange = replaceContent,
                 readOnly = isReadOnly,
                 modifier = modifier,
+                presentationMode = state.editorPresentationMode,
+                presentationSyncToken = state.editorPresentationToken,
             )
         }
         FfiItemKind.LINK -> {
@@ -104,6 +119,8 @@ fun TypicaViewerRouter(
                 onOpenLinkedItem = onOpenLinkedItem,
                 readOnly = isReadOnly,
                 modifier = modifier,
+                presentationMode = state.editorPresentationMode,
+                presentationSyncToken = state.editorPresentationToken,
             )
         }
         FfiItemKind.IMAGE -> {
