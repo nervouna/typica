@@ -14,6 +14,7 @@ import java.net.URL
 data class HttpTransportResponse(
     val statusCode: Int,
     val body: ByteArray,
+    val headers: Map<String, String> = emptyMap(),
 )
 
 interface ShareBlobUploadTransport {

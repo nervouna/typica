@@ -26,8 +26,11 @@ data class AuthUiState(
     val authenticatedEndpointUrl: String? = null,
     val signedInUsername: String? = null,
     val isSignedIn: Boolean = false,
+    val passkeys: List<PasskeyRecord> = emptyList(),
     val tokens: List<AuthTokenRecord> = emptyList(),
     val lastCreatedRawToken: String? = null,
+    val lastPasswordRotation: ChangePasswordResponse? = null,
+    val formResetNonce: Int = 0,
     val biometricAppUnlockEnabled: Boolean = true,
     val biometricVaultUnlockEnabled: Boolean = false,
     val canUseBiometrics: Boolean = false,
@@ -56,6 +59,7 @@ class TypicaAuthStore(
     private val storeScope = CoroutineScope(storeSupervisor + ioDispatcher)
     private val rotationMutex = Mutex()
     private val activeBusyCount = AtomicInteger(0)
+    private val authStateGeneration = AtomicInteger(0)
     private val deferredRecoveryLock = Any()
     private var deferredRecoverySetupWhileLocked: FfiVaultSetupResult? = null
     private var deferredRotationResultWhileLocked: FfiVaultRotationResult? = null
@@ -90,6 +94,7 @@ class TypicaAuthStore(
                 } else if (!wasLocked && isLocked) {
                     synchronized(deferredRecoveryLock) {
                         if (workspaceState.uiState.value.isAppLocked) {
+                            authStateGeneration.incrementAndGet()
                             clearSensitiveTransientState()
                         }
                     }
@@ -119,11 +124,27 @@ class TypicaAuthStore(
         val endpoint = persistedAuthenticatedEndpoint()
         val token = secretStore.readSecret(TypicaSecretAccounts.BEARER_TOKEN)?.takeIf { it.isNotBlank() }
         if (endpoint == null || token == null) {
-            _uiState.update { it.copy(isSignedIn = false, authenticatedEndpointUrl = null) }
+            authStateGeneration.incrementAndGet()
+            _uiState.update {
+                it.copy(
+                    isSignedIn = false,
+                    authenticatedEndpointUrl = null,
+                    passkeys = emptyList(),
+                    tokens = emptyList(),
+                    lastCreatedRawToken = null,
+                    lastPasswordRotation = null,
+                    formResetNonce = it.formResetNonce + 1,
+                )
+            }
             onSessionChanged?.invoke(null, null)
             return
         }
         val endpointStr = endpoint.toString()
+        val previousEndpoint = _uiState.value.authenticatedEndpointUrl
+        val sessionEndpointChanged = previousEndpoint != null && previousEndpoint != endpointStr
+        if (sessionEndpointChanged) {
+            authStateGeneration.incrementAndGet()
+        }
         workspaceState.configureSync(
             baseUrl = endpointStr,
             bearerToken = token,
@@ -134,6 +155,11 @@ class TypicaAuthStore(
                 isSignedIn = true,
                 authenticatedEndpointUrl = endpointStr,
                 endpointUrl = it.endpointUrl.ifBlank { endpointStr },
+                passkeys = if (sessionEndpointChanged) emptyList() else it.passkeys,
+                tokens = if (sessionEndpointChanged) emptyList() else it.tokens,
+                lastCreatedRawToken = if (sessionEndpointChanged) null else it.lastCreatedRawToken,
+                lastPasswordRotation = if (sessionEndpointChanged) null else it.lastPasswordRotation,
+                formResetNonce = if (sessionEndpointChanged) it.formResetNonce + 1 else it.formResetNonce,
             )
         }
         onSessionChanged?.invoke(endpointStr, token)
@@ -282,6 +308,7 @@ class TypicaAuthStore(
     }
 
     suspend fun logout() {
+        authStateGeneration.incrementAndGet()
         setBusy(true)
         try {
             val endpoint = persistedAuthenticatedEndpoint()
@@ -302,8 +329,11 @@ class TypicaAuthStore(
                         authenticatedEndpointUrl = null,
                         signedInUsername = null,
                         isSignedIn = false,
+                        passkeys = emptyList(),
                         tokens = emptyList(),
                         lastCreatedRawToken = null,
+                        lastPasswordRotation = null,
+                        formResetNonce = it.formResetNonce + 1,
                         pendingRecoverySetup = null,
                         lastVaultRotationResult = null,
                         statusMessage = "Signed out.",
@@ -311,6 +341,136 @@ class TypicaAuthStore(
                     )
                 }
             }
+        } finally {
+            setBusy(false)
+        }
+    }
+
+    suspend fun refreshPasskeys() {
+        val endpoint = requireAuthenticatedEndpoint()
+        val token = requireBearerToken()
+        val generation = authStateGeneration.get()
+        setBusy(true)
+        try {
+            val list = apiClient.listPasskeys(endpoint, token)
+            if (authStateGeneration.get() != generation) {
+                return
+            }
+            _uiState.update { it.copy(passkeys = list, errorMessage = null) }
+        } catch (err: Throwable) {
+            if (authStateGeneration.get() == generation && err !is CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = formatPasskeyOrPasswordError(err, AuthManagementAction.LIST_PASSKEYS),
+                        statusMessage = null,
+                    )
+                }
+            }
+            throw err
+        } finally {
+            setBusy(false)
+        }
+    }
+
+    suspend fun revokePasskey(id: String): RevokePasskeyResponse {
+        val trimmedId = id.trim()
+        if (trimmedId.isEmpty()) {
+            val err = AuthFlowException.InvalidInput("Passkey credential ID must not be empty.")
+            _uiState.update { it.copy(errorMessage = err.message, statusMessage = null) }
+            throw err
+        }
+        val endpoint = requireAuthenticatedEndpoint()
+        val token = requireBearerToken()
+        val generation = authStateGeneration.get()
+        val existingName = _uiState.value.passkeys.firstOrNull { it.credentialId == trimmedId }?.deviceName
+        setBusy(true)
+        return try {
+            val response = apiClient.revokePasskey(endpoint, token, trimmedId)
+            if (authStateGeneration.get() == generation) {
+                val label = existingName?.takeIf { it.isNotBlank() } ?: trimmedId
+                _uiState.update { current ->
+                    current.copy(
+                        passkeys = current.passkeys.filterNot { it.credentialId == trimmedId },
+                        statusMessage = "Revoked passkey $label.",
+                        errorMessage = null,
+                    )
+                }
+            }
+            response
+        } catch (err: Throwable) {
+            if (authStateGeneration.get() == generation && err !is CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = formatPasskeyOrPasswordError(err, AuthManagementAction.REVOKE_PASSKEY),
+                        statusMessage = null,
+                    )
+                }
+            }
+            throw err
+        } finally {
+            setBusy(false)
+        }
+    }
+
+    suspend fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+        confirmation: String? = null,
+        revokeOtherSessions: Boolean = true,
+    ): ChangePasswordResponse {
+        if (currentPassword.isEmpty()) {
+            val err = AuthFlowException.InvalidInput("Current password must not be empty.")
+            _uiState.update { it.copy(errorMessage = err.message, statusMessage = null) }
+            throw err
+        }
+        if (newPassword.length < 8) {
+            val err = AuthFlowException.InvalidInput("New password must be at least 8 characters.")
+            _uiState.update { it.copy(errorMessage = err.message, statusMessage = null) }
+            throw err
+        }
+        if (newPassword.length > 1024) {
+            val err = AuthFlowException.InvalidInput("New password must be at most 1024 characters.")
+            _uiState.update { it.copy(errorMessage = err.message, statusMessage = null) }
+            throw err
+        }
+        if (confirmation != null && newPassword != confirmation) {
+            val err = AuthFlowException.InvalidInput("New password and confirmation do not match.")
+            _uiState.update { it.copy(errorMessage = err.message, statusMessage = null) }
+            throw err
+        }
+        val endpoint = requireAuthenticatedEndpoint()
+        val token = requireBearerToken()
+        val generation = authStateGeneration.get()
+        setBusy(true)
+        return try {
+            val response = apiClient.changePassword(
+                endpoint = endpoint,
+                token = token,
+                currentPassword = currentPassword,
+                newPassword = newPassword,
+                revokeOtherSessions = revokeOtherSessions,
+            )
+            if (authStateGeneration.get() == generation) {
+                val sessionWord = if (response.revokedSessions == 1) "session" else "sessions"
+                _uiState.update { current ->
+                    current.copy(
+                        lastPasswordRotation = response,
+                        statusMessage = "Owner password updated (${response.revokedSessions} other $sessionWord revoked).",
+                        errorMessage = null,
+                    )
+                }
+            }
+            response
+        } catch (err: Throwable) {
+            if (authStateGeneration.get() == generation && err !is CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        errorMessage = formatPasskeyOrPasswordError(err, AuthManagementAction.CHANGE_PASSWORD),
+                        statusMessage = null,
+                    )
+                }
+            }
+            throw err
         } finally {
             setBusy(false)
         }
@@ -448,6 +608,7 @@ class TypicaAuthStore(
     fun lockApp() {
         synchronized(deferredRecoveryLock) {
             val wasLocked = workspaceState.uiState.value.isAppLocked
+            authStateGeneration.incrementAndGet()
             workspaceState.lockApp()
             if (!wasLocked) {
                 deferredRecoverySetupWhileLocked = null
@@ -885,7 +1046,10 @@ class TypicaAuthStore(
     fun clearSensitiveTransientState() {
         _uiState.update {
             it.copy(
+                passkeys = emptyList(),
                 lastCreatedRawToken = null,
+                lastPasswordRotation = null,
+                formResetNonce = it.formResetNonce + 1,
                 pendingRecoverySetup = null,
                 lastVaultRotationResult = null,
             )
@@ -919,6 +1083,8 @@ class TypicaAuthStore(
         username: String,
     ) {
         val endpointStr = endpoint.toString()
+        val previousEndpoint = persistedAuthenticatedEndpoint()?.toString()
+        authStateGeneration.incrementAndGet()
         secretStore.saveSecret(TypicaSecretAccounts.BEARER_TOKEN, token)
         metadataStore.putString(KEY_ENDPOINT_URL, endpointStr)
         metadataStore.putString(KEY_USERNAME, username)
@@ -934,7 +1100,46 @@ class TypicaAuthStore(
                 authenticatedEndpointUrl = endpointStr,
                 signedInUsername = username,
                 isSignedIn = true,
+                passkeys = emptyList(),
+                tokens = if (previousEndpoint != endpointStr) emptyList() else it.tokens,
+                lastCreatedRawToken = null,
+                lastPasswordRotation = null,
+                formResetNonce = it.formResetNonce + 1,
             )
+        }
+    }
+
+    private enum class AuthManagementAction {
+        LIST_PASSKEYS,
+        REVOKE_PASSKEY,
+        CHANGE_PASSWORD,
+    }
+
+    private fun formatPasskeyOrPasswordError(err: Throwable, action: AuthManagementAction): String {
+        if (err !is AuthFlowException.HttpError) {
+            return err.message ?: "Request failed."
+        }
+        val detail = err.detailMessage
+        return when (err.status) {
+            401 -> when (action) {
+                AuthManagementAction.CHANGE_PASSWORD -> "Authentication failed: $detail"
+                AuthManagementAction.LIST_PASSKEYS, AuthManagementAction.REVOKE_PASSKEY ->
+                    "Session unauthorized or expired: $detail"
+            }
+            403 -> if (detail == "Forbidden") {
+                when (action) {
+                    AuthManagementAction.LIST_PASSKEYS ->
+                        "Listing passkeys requires an owner token or session."
+                    AuthManagementAction.REVOKE_PASSKEY ->
+                        "Revoking passkeys requires an owner session."
+                    AuthManagementAction.CHANGE_PASSWORD ->
+                        "Changing the owner password requires an owner session."
+                }
+            } else {
+                detail
+            }
+            429 -> "Rate limited: $detail"
+            else -> err.message ?: detail
         }
     }
 

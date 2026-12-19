@@ -59,6 +59,7 @@ import io.damao.typica.auth.AuthFlowException
 import io.damao.typica.auth.AuthTokenScope
 import io.damao.typica.auth.AuthTokenType
 import io.damao.typica.auth.AuthUiState
+import io.damao.typica.auth.PasskeyRecord
 import io.damao.typica.auth.TypicaAuthStore
 import io.damao.typica.state.AuthSectionTab
 import io.damao.typica.state.TypicaWorkspaceState
@@ -68,6 +69,9 @@ import io.damao.typica.ui.theme.TypicaColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,6 +91,10 @@ fun TypicaAuthDialog(
     var password by remember { mutableStateOf("") }
     var passkeyDeviceName by remember { mutableStateOf("Typica Android Device") }
     var patTokenInput by remember { mutableStateOf("") }
+    var currentPassword by remember(authState.formResetNonce) { mutableStateOf("") }
+    var newPassword by remember(authState.formResetNonce) { mutableStateOf("") }
+    var confirmNewPassword by remember(authState.formResetNonce) { mutableStateOf("") }
+    var revokeOtherSessions by remember(authState.formResetNonce) { mutableStateOf(true) }
 
     var newTokenName by remember { mutableStateOf("") }
     var newTokenType by remember { mutableStateOf(AuthTokenType.PAT) }
@@ -109,6 +117,10 @@ fun TypicaAuthDialog(
         onDispose {
             password = ""
             patTokenInput = ""
+            currentPassword = ""
+            newPassword = ""
+            confirmNewPassword = ""
+            revokeOtherSessions = true
             pinEntry = ""
             pinConfirmation = ""
             vaultPassphrase = ""
@@ -208,6 +220,14 @@ fun TypicaAuthDialog(
                             onPasskeyDeviceNameChange = { passkeyDeviceName = it },
                             patTokenInput = patTokenInput,
                             onPatTokenInputChange = { patTokenInput = it },
+                            currentPassword = currentPassword,
+                            onCurrentPasswordChange = { currentPassword = it },
+                            newPassword = newPassword,
+                            onNewPasswordChange = { newPassword = it },
+                            confirmNewPassword = confirmNewPassword,
+                            onConfirmNewPasswordChange = { confirmNewPassword = it },
+                            revokeOtherSessions = revokeOtherSessions,
+                            onRevokeOtherSessionsChange = { revokeOtherSessions = it },
                         )
                         AuthSectionTab.TOKENS -> TokensSection(
                             authState = authState,
@@ -272,6 +292,14 @@ private fun AccountSection(
     onPasskeyDeviceNameChange: (String) -> Unit,
     patTokenInput: String,
     onPatTokenInputChange: (String) -> Unit,
+    currentPassword: String,
+    onCurrentPasswordChange: (String) -> Unit,
+    newPassword: String,
+    onNewPasswordChange: (String) -> Unit,
+    confirmNewPassword: String,
+    onConfirmNewPasswordChange: (String) -> Unit,
+    revokeOtherSessions: Boolean,
+    onRevokeOtherSessionsChange: (Boolean) -> Unit,
 ) {
     AuthGroupCard(title = "Cloudflare Worker Endpoint", colors = colors) {
         OutlinedTextField(
@@ -366,13 +394,158 @@ private fun AccountSection(
             OutlinedButton(
                 onClick = {
                     scope.launch {
-                        runCatching { authStore.registerPasskey(passkeyDeviceName) }
+                        runCatching {
+                            authStore.registerPasskey(passkeyDeviceName)
+                            authStore.refreshPasskeys()
+                        }
                     }
                 },
                 enabled = !authState.isBusy,
             ) {
                 Text("Enroll Passkey via Credential Manager")
             }
+        }
+    }
+
+    AuthGroupCard(title = "Enrolled Passkeys", colors = colors) {
+        OutlinedButton(
+            onClick = { scope.launch { runCatching { authStore.refreshPasskeys() } } },
+            enabled = authState.isSignedIn && !authState.isBusy,
+        ) {
+            Text("Refresh Passkeys")
+        }
+
+        if (authState.passkeys.isEmpty()) {
+            Text(
+                text = "No enrolled passkeys loaded.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+        } else {
+            authState.passkeys.forEach { passkey ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = passkey.deviceName.ifBlank { passkey.credentialId },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = formatPasskeyTimestamps(passkey),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.fgMuted,
+                        )
+                        if (passkey.transports.isNotEmpty()) {
+                            Text(
+                                text = "Transports: ${passkey.transports.joinToString(", ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.fgMuted,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                runCatching { authStore.revokePasskey(passkey.credentialId) }
+                            }
+                        },
+                        enabled = authState.isSignedIn && !authState.isBusy,
+                    ) {
+                        Text("Revoke", color = colors.error)
+                    }
+                }
+            }
+        }
+    }
+
+    AuthGroupCard(title = "Rotate Owner Password", colors = colors) {
+        OutlinedTextField(
+            value = currentPassword,
+            onValueChange = onCurrentPasswordChange,
+            label = { Text("Current Password") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = newPassword,
+            onValueChange = onNewPasswordChange,
+            label = { Text("New Password (8+ characters)") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = confirmNewPassword,
+            onValueChange = onConfirmNewPasswordChange,
+            label = { Text("Confirm New Password") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Revoke other active sessions",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = revokeOtherSessions,
+                onCheckedChange = onRevokeOtherSessionsChange,
+            )
+        }
+        Button(
+            onClick = {
+                val current = currentPassword
+                val next = newPassword
+                val confirm = confirmNewPassword
+                val revokeOthers = revokeOtherSessions
+                scope.launch {
+                    try {
+                        authStore.changePassword(
+                            currentPassword = current,
+                            newPassword = next,
+                            confirmation = confirm,
+                            revokeOtherSessions = revokeOthers,
+                        )
+                        onCurrentPasswordChange("")
+                        onNewPasswordChange("")
+                        onConfirmNewPasswordChange("")
+                    } catch (err: CancellationException) {
+                        throw err
+                    } catch (_: Throwable) {
+                    }
+                }
+            },
+            enabled = currentPassword.isNotEmpty() &&
+                newPassword.isNotEmpty() &&
+                confirmNewPassword.isNotEmpty() &&
+                authState.isSignedIn &&
+                !authState.isBusy,
+        ) {
+            Text("Update Owner Password")
+        }
+        authState.lastPasswordRotation?.let { rotation ->
+            val sessionWord = if (rotation.revokedSessions == 1) "session" else "sessions"
+            Text(
+                text = "Last rotated ${formatEpochMillis(rotation.updatedAt)} — ${rotation.revokedSessions} other $sessionWord revoked.",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.fgSecondary,
+            )
         }
     }
 
@@ -403,6 +576,17 @@ private fun AccountSection(
             Text("Save Endpoint & PAT to Keystore")
         }
     }
+}
+
+private fun formatEpochMillis(epochMs: Long): String {
+    return DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.getDefault())
+        .format(Date(epochMs))
+}
+
+private fun formatPasskeyTimestamps(passkey: PasskeyRecord): String {
+    val createdText = formatEpochMillis(passkey.createdAt)
+    val lastUsedText = passkey.lastUsedAt?.let(::formatEpochMillis) ?: "Never"
+    return "Created: $createdText · Last used: $lastUsedText"
 }
 
 @Composable
