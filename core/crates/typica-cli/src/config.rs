@@ -451,6 +451,16 @@ pub fn enqueue_item_upsert(
     base_revision: Option<u64>,
     ts: i64,
 ) -> Result<(), CliError> {
+    enqueue_item_upsert_clearing_deleted(storage, detail, base_revision, false, ts)
+}
+
+pub fn enqueue_item_upsert_clearing_deleted(
+    storage: &Storage,
+    detail: &ItemDetail,
+    base_revision: Option<u64>,
+    clear_deleted_at: bool,
+    ts: i64,
+) -> Result<(), CliError> {
     let item = &detail.item;
     let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
     let mut data = json!({
@@ -471,7 +481,7 @@ pub fn enqueue_item_upsert(
     if item.encryption_mode == EncryptionMode::E2eeV1 {
         data["extracted_text"] = Value::Null;
     }
-    if item.deleted_at.is_some() {
+    if item.deleted_at.is_some() || clear_deleted_at {
         data["deleted_at"] = json!(item.deleted_at);
     }
     let mutation = PushMutation {

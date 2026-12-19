@@ -18,8 +18,9 @@ use typica_storage::{DateFilterField, ItemFilter, LocalSearchQuery, Storage, Vau
 
 use crate::config::{
     CliError, decrypt_item_fields, encrypt_item_fields, enqueue_item_delete, enqueue_item_upsert,
-    into_decrypted_data, is_vault_folder, list_all_items, new_uuid, now_ms, parse_item_kind,
-    resolve_or_create_tag_ids, sync_links_for_item, unlock_vault_context_with_credentials,
+    enqueue_item_upsert_clearing_deleted, into_decrypted_data, is_vault_folder, list_all_items,
+    new_uuid, now_ms, parse_item_kind, resolve_or_create_tag_ids, sync_links_for_item,
+    unlock_vault_context_with_credentials,
 };
 use crate::query::{DEFAULT_GET_MAX_CHARS, truncate_chars};
 
@@ -1991,7 +1992,13 @@ fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, To
             )?;
         }
         if !transitioned_to_e2ee {
-            enqueue_item_upsert(&state.storage, &restored, Some(existing.revision), ts)?;
+            enqueue_item_upsert_clearing_deleted(
+                &state.storage,
+                &restored,
+                Some(existing.revision),
+                existing.deleted_at.is_some(),
+                ts,
+            )?;
         }
         return Ok(json!({
             "id": restored.item.id,
@@ -2039,7 +2046,13 @@ fn tool_restore_revision(state: &mut McpState, args: &Value) -> Result<Value, To
             &tag_ids,
         )?;
     }
-    enqueue_item_upsert(&state.storage, &restored, Some(existing.revision), ts)?;
+    enqueue_item_upsert_clearing_deleted(
+        &state.storage,
+        &restored,
+        Some(existing.revision),
+        existing.deleted_at.is_some(),
+        ts,
+    )?;
 
     Ok(json!({
         "id": restored.item.id,

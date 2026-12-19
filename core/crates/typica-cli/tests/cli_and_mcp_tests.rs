@@ -199,6 +199,7 @@ struct MockServerState {
     non_session_tokens: HashSet<String>,
     non_owner_tokens: HashSet<String>,
     owner_password: Option<String>,
+    enforce_item_revision_conflict: bool,
 }
 
 fn spawn_mock_server() -> (String, Arc<Mutex<MockServerState>>, thread::JoinHandle<()>) {
@@ -722,6 +723,7 @@ fn handle_mock_request(
             let v: Value = serde_json::from_str(body).unwrap_or_default();
             let mutations = v["mutations"].as_array().cloned().unwrap_or_default();
             let mut results = Vec::new();
+            let mut conflicts = Vec::new();
             for m in mutations {
                 guard.last_seq += 1;
                 let seq = guard.last_seq;
@@ -730,6 +732,200 @@ fn handle_mock_request(
                 let rev = m["base_revision"].as_u64().unwrap_or(0) + 1;
                 let etype = m["entity_type"].as_str().unwrap_or("item");
                 let op = m["op"].as_str().unwrap_or("upsert");
+                if guard.enforce_item_revision_conflict && etype == "item" {
+                    if op == "delete" {
+                        let permanent = m["permanent"].as_bool().unwrap_or(false);
+                        let base_rev = m.get("base_revision").and_then(Value::as_u64);
+                        if permanent {
+                            guard.items.remove(&eid);
+                            results.push(json!({
+                                "client_mutation_id": cid,
+                                "status": "applied",
+                                "replayed": false,
+                                "entity_type": "item",
+                                "entity_id": eid,
+                                "op": "delete",
+                                "permanent": true,
+                                "deleted_at": 1_700_000_000_999_i64,
+                                "seq": seq
+                            }));
+                        } else if let Some(existing) = guard.items.get_mut(&eid) {
+                            let existing_rev = existing["revision"].as_u64().unwrap_or(1);
+                            if base_rev != Some(existing_rev) {
+                                let conflict_res = json!({
+                                    "client_mutation_id": cid,
+                                    "status": "conflict",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": eid,
+                                    "op": "delete",
+                                    "seq": seq,
+                                    "base_revision": base_rev,
+                                    "current_revision": existing_rev,
+                                    "current_item": existing.clone()
+                                });
+                                conflicts.push(conflict_res.clone());
+                                results.push(conflict_res);
+                            } else {
+                                let next_rev = if existing["deleted_at"].is_null() {
+                                    existing_rev + 1
+                                } else {
+                                    existing_rev
+                                };
+                                let deleted_at = existing["deleted_at"]
+                                    .as_i64()
+                                    .unwrap_or(1_700_000_000_999_i64);
+                                existing["revision"] = json!(next_rev);
+                                existing["deleted_at"] = json!(deleted_at);
+                                existing["updated_at"] = json!(deleted_at);
+                                results.push(json!({
+                                    "client_mutation_id": cid,
+                                    "status": "applied",
+                                    "replayed": false,
+                                    "entity_type": "item",
+                                    "entity_id": eid,
+                                    "op": "delete",
+                                    "permanent": false,
+                                    "revision": next_rev,
+                                    "deleted_at": deleted_at,
+                                    "seq": seq
+                                }));
+                            }
+                        }
+                        continue;
+                    }
+                    let data = &m["data"];
+                    let base_rev = m.get("base_revision").and_then(Value::as_u64);
+                    if let Some(existing) = guard.items.get(&eid).cloned() {
+                        let existing_rev = existing["revision"].as_u64().unwrap_or(1);
+                        let existing_deleted = !existing["deleted_at"].is_null();
+                        let input_clears_deleted =
+                            matches!(data.get("deleted_at"), Some(Value::Null));
+                        let is_conflict = base_rev != Some(existing_rev)
+                            || (existing_deleted && !input_clears_deleted);
+                        if is_conflict {
+                            let conflict_id = format!("{eid}-conflict-{seq}");
+                            let conflict_item = json!({
+                                "id": conflict_id,
+                                "kind": data.get("kind").and_then(Value::as_str).unwrap_or(existing["kind"].as_str().unwrap_or("markdown")),
+                                "mime_type": data.get("mime_type").and_then(Value::as_str).unwrap_or("text/markdown"),
+                                "title": data.get("title").and_then(Value::as_str).unwrap_or(""),
+                                "content_inline": data.get("content_inline").cloned().unwrap_or(Value::Null),
+                                "blob_sha256": data.get("blob_sha256").cloned().unwrap_or(Value::Null),
+                                "folder_id": data.get("folder_id").cloned().unwrap_or(Value::Null),
+                                "encryption_mode": data.get("encryption_mode").and_then(Value::as_str).unwrap_or("none"),
+                                "encryption_meta": data.get("encryption_meta").cloned().unwrap_or(Value::Null),
+                                "ai_index_status": data.get("ai_index_status").and_then(Value::as_str).unwrap_or("disabled"),
+                                "byte_size": 0,
+                                "metadata": data.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                                "pinned": data.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                                "revision": 1,
+                                "created_at": 1_700_000_001_000_i64,
+                                "updated_at": 1_700_000_001_000_i64,
+                                "deleted_at": null,
+                                "tags": [],
+                                "backlinks": [],
+                                "outgoing_links": []
+                            });
+                            guard
+                                .items
+                                .insert(conflict_id.clone(), conflict_item.clone());
+                            let conflict_res = json!({
+                                "client_mutation_id": cid,
+                                "status": "conflict",
+                                "replayed": false,
+                                "entity_type": "item",
+                                "entity_id": eid,
+                                "op": "upsert",
+                                "seq": seq,
+                                "base_revision": base_rev.unwrap_or(0),
+                                "current_revision": existing_rev,
+                                "conflict_item_id": conflict_id,
+                                "conflict_item": conflict_item,
+                                "current_item": existing
+                            });
+                            conflicts.push(conflict_res.clone());
+                            results.push(conflict_res);
+                            continue;
+                        }
+                        let next_rev = existing_rev + 1;
+                        let next_deleted = if input_clears_deleted {
+                            Value::Null
+                        } else {
+                            existing["deleted_at"].clone()
+                        };
+                        let updated_item = json!({
+                            "id": eid,
+                            "kind": data.get("kind").and_then(Value::as_str).unwrap_or(existing["kind"].as_str().unwrap_or("markdown")),
+                            "mime_type": data.get("mime_type").and_then(Value::as_str).unwrap_or(existing["mime_type"].as_str().unwrap_or("text/markdown")),
+                            "title": data.get("title").and_then(Value::as_str).unwrap_or(existing["title"].as_str().unwrap_or("")),
+                            "content_inline": data.get("content_inline").cloned().unwrap_or_else(|| existing["content_inline"].clone()),
+                            "blob_sha256": data.get("blob_sha256").cloned().unwrap_or_else(|| existing["blob_sha256"].clone()),
+                            "folder_id": data.get("folder_id").cloned().unwrap_or_else(|| existing["folder_id"].clone()),
+                            "encryption_mode": data.get("encryption_mode").and_then(Value::as_str).unwrap_or(existing["encryption_mode"].as_str().unwrap_or("none")),
+                            "encryption_meta": data.get("encryption_meta").cloned().unwrap_or_else(|| existing["encryption_meta"].clone()),
+                            "ai_index_status": data.get("ai_index_status").and_then(Value::as_str).unwrap_or(existing["ai_index_status"].as_str().unwrap_or("disabled")),
+                            "byte_size": existing["byte_size"].as_u64().unwrap_or(0),
+                            "metadata": data.get("metadata").cloned().unwrap_or_else(|| existing["metadata"].clone()),
+                            "pinned": data.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                            "revision": next_rev,
+                            "created_at": existing["created_at"].as_i64().unwrap_or(1_700_000_000_000_i64),
+                            "updated_at": 1_700_000_001_000_i64,
+                            "deleted_at": next_deleted,
+                            "tags": [],
+                            "backlinks": [],
+                            "outgoing_links": []
+                        });
+                        guard.items.insert(eid.clone(), updated_item.clone());
+                        results.push(json!({
+                            "client_mutation_id": cid,
+                            "status": "applied",
+                            "replayed": false,
+                            "entity_type": "item",
+                            "entity_id": eid,
+                            "op": "upsert",
+                            "revision": next_rev,
+                            "seq": seq,
+                            "item": updated_item
+                        }));
+                        continue;
+                    }
+                    let created_item = json!({
+                        "id": eid,
+                        "kind": data.get("kind").and_then(Value::as_str).unwrap_or("markdown"),
+                        "mime_type": data.get("mime_type").and_then(Value::as_str).unwrap_or("text/markdown"),
+                        "title": data.get("title").and_then(Value::as_str).unwrap_or(""),
+                        "content_inline": data.get("content_inline").cloned().unwrap_or(Value::Null),
+                        "blob_sha256": data.get("blob_sha256").cloned().unwrap_or(Value::Null),
+                        "folder_id": data.get("folder_id").cloned().unwrap_or(Value::Null),
+                        "encryption_mode": data.get("encryption_mode").and_then(Value::as_str).unwrap_or("none"),
+                        "encryption_meta": data.get("encryption_meta").cloned().unwrap_or(Value::Null),
+                        "ai_index_status": data.get("ai_index_status").and_then(Value::as_str).unwrap_or("disabled"),
+                        "byte_size": 0,
+                        "metadata": data.get("metadata").cloned().unwrap_or_else(|| json!({})),
+                        "pinned": data.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                        "revision": 1,
+                        "created_at": 1_700_000_000_000_i64,
+                        "updated_at": 1_700_000_000_000_i64,
+                        "deleted_at": null,
+                        "tags": [],
+                        "backlinks": [],
+                        "outgoing_links": []
+                    });
+                    guard.items.insert(eid.clone(), created_item.clone());
+                    results.push(json!({
+                        "client_mutation_id": cid,
+                        "status": "applied",
+                        "replayed": false,
+                        "entity_type": "item",
+                        "entity_id": eid,
+                        "op": "upsert",
+                        "revision": 1,
+                        "seq": seq,
+                        "item": created_item
+                    }));
+                    continue;
+                }
                 if etype == "item" {
                     guard.items.insert(eid.clone(), m["data"].clone());
                     if op == "upsert" {
@@ -757,7 +953,7 @@ fn handle_mock_request(
                 200,
                 json!({
                     "results": results,
-                    "conflicts": [],
+                    "conflicts": conflicts,
                     "latest_seq": guard.last_seq
                 }),
             )
@@ -5952,4 +6148,714 @@ fn cli_auth_passkeys_change_password_and_session_token_guard_with_mock_server() 
     assert_eq!(pw_bodies[2]["revoke_other_sessions"], true);
     assert_eq!(pw_bodies[3]["revoke_other_sessions"], false);
     assert_eq!(pw_bodies[4]["revoke_other_sessions"], true);
+}
+
+#[test]
+fn cli_delete_soft_and_permanent_and_rm_alias() {
+    let env = TestEnv::new();
+
+    let (ok1, _, err1) = env.run_cli(&[
+        "new",
+        "Item One",
+        "--id",
+        "cli-del-1",
+        "--content",
+        "body one",
+    ]);
+    assert!(ok1, "new 1 failed: {err1}");
+
+    let (ok2, _, err2) = env.run_cli(&[
+        "new",
+        "Item Two",
+        "--id",
+        "cli-del-2",
+        "--content",
+        "body two",
+    ]);
+    assert!(ok2, "new 2 failed: {err2}");
+
+    let (ok_soft, soft_res, err_soft) = env.run_cli(&["delete", "cli-del-1"]);
+    assert!(ok_soft, "delete soft failed: {err_soft}");
+    assert_eq!(
+        soft_res,
+        json!({
+            "deleted": true,
+            "id": "cli-del-1",
+            "permanent": false
+        })
+    );
+
+    let (ok_soft_again, _, _) = env.run_cli(&["delete", "cli-del-1"]);
+    assert!(
+        !ok_soft_again,
+        "soft-deleting an already deleted item must fail"
+    );
+
+    let (ok_ls_active, ls_active, _) = env.run_cli(&["ls"]);
+    assert!(ok_ls_active);
+    assert_eq!(ls_active["total"], 1);
+    assert_eq!(ls_active["items"][0]["id"], "cli-del-2");
+
+    let (ok_ls_inc, ls_inc, _) = env.run_cli(&["ls", "--include-deleted"]);
+    assert!(ok_ls_inc);
+    assert_eq!(ls_inc["total"], 2);
+
+    {
+        let storage = Storage::open(env.db_path()).expect("open db");
+        let item = storage
+            .get_item("cli-del-1")
+            .expect("get item")
+            .expect("soft-deleted item remains in storage");
+        assert!(item.deleted_at.is_some());
+        assert_eq!(item.revision, 2);
+        let revs = storage
+            .list_item_revisions("cli-del-1")
+            .expect("list revisions");
+        assert_eq!(revs.len(), 2);
+        let outbox = storage.peek_outbox(20, i64::MAX).expect("peek outbox");
+        assert!(outbox.iter().any(|m| {
+            m.entity_id.as_deref() == Some("cli-del-1")
+                && m.op == SyncOp::Delete
+                && m.base_revision == Some(1)
+                && !m.permanent
+        }));
+    }
+
+    let (ok_rm_perm, rm_perm_res, err_rm_perm) = env.run_cli(&["rm", "cli-del-1", "--permanent"]);
+    assert!(ok_rm_perm, "rm --permanent failed: {err_rm_perm}");
+    assert_eq!(
+        rm_perm_res,
+        json!({
+            "deleted": true,
+            "id": "cli-del-1",
+            "permanent": true
+        })
+    );
+
+    let (ok_rm_active, rm_active_res, err_rm_active) =
+        env.run_cli(&["rm", "cli-del-2", "--permanent"]);
+    assert!(
+        ok_rm_active,
+        "rm active --permanent failed: {err_rm_active}"
+    );
+    assert_eq!(
+        rm_active_res,
+        json!({
+            "deleted": true,
+            "id": "cli-del-2",
+            "permanent": true
+        })
+    );
+
+    let (ok_missing, _, _) = env.run_cli(&["delete", "missing-item-id"]);
+    assert!(!ok_missing, "deleting missing item must fail");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    assert!(storage.get_item("cli-del-1").expect("get 1").is_none());
+    assert!(storage.get_item("cli-del-2").expect("get 2").is_none());
+    let outbox = storage.peek_outbox(20, i64::MAX).expect("peek outbox");
+    assert!(outbox.iter().any(|m| {
+        m.entity_id.as_deref() == Some("cli-del-1")
+            && m.op == SyncOp::Delete
+            && m.base_revision == Some(2)
+            && m.permanent
+    }));
+    assert!(outbox.iter().any(|m| {
+        m.entity_id.as_deref() == Some("cli-del-2")
+            && m.op == SyncOp::Delete
+            && m.base_revision == Some(1)
+            && m.permanent
+    }));
+}
+
+#[test]
+fn cli_revisions_and_restore_plaintext() {
+    let env = TestEnv::new();
+
+    let (ok_new, _, err_new) = env.run_cli(&[
+        "new",
+        "V1 Title",
+        "--id",
+        "cli-rev-plain",
+        "--content",
+        "V1 Body",
+    ]);
+    assert!(ok_new, "new failed: {err_new}");
+
+    let (ok_e2, _, err_e2) = env.run_cli(&[
+        "edit",
+        "cli-rev-plain",
+        "--title",
+        "V2 Title",
+        "--content",
+        "V2 Body",
+    ]);
+    assert!(ok_e2, "edit 2 failed: {err_e2}");
+
+    let (ok_e3, _, err_e3) = env.run_cli(&[
+        "edit",
+        "cli-rev-plain",
+        "--title",
+        "V3 Title",
+        "--content",
+        "V3 Body",
+    ]);
+    assert!(ok_e3, "edit 3 failed: {err_e3}");
+
+    let (ok_revs, revs_res, err_revs) = env.run_cli(&["revisions", "cli-rev-plain"]);
+    assert!(ok_revs, "revisions failed: {err_revs}");
+    assert_eq!(revs_res["item_id"], "cli-rev-plain");
+    let revs = revs_res["revisions"].as_array().expect("revisions array");
+    assert_eq!(revs.len(), 3);
+    assert_eq!(revs[0]["revision"], 3);
+    assert_eq!(revs[0]["title"], "V3 Title");
+    assert_eq!(revs[0]["content_inline"], "V3 Body");
+    assert_eq!(revs[1]["revision"], 2);
+    assert_eq!(revs[1]["title"], "V2 Title");
+    assert_eq!(revs[2]["revision"], 1);
+    assert_eq!(revs[2]["title"], "V1 Title");
+    assert_eq!(revs[2]["content_inline"], "V1 Body");
+
+    let (ok_rest, rest_res, err_rest) = env.run_cli(&["restore", "cli-rev-plain", "1"]);
+    assert!(ok_rest, "restore 1 failed: {err_rest}");
+    assert_eq!(rest_res["id"], "cli-rev-plain");
+    assert_eq!(rest_res["revision"], 4);
+    assert_eq!(rest_res["title"], "V1 Title");
+    assert_eq!(rest_res["content_inline"], "V1 Body");
+    assert_eq!(rest_res["deleted_at"], Value::Null);
+
+    let (ok_get, get_res, err_get) = env.run_cli(&["get", "cli-rev-plain"]);
+    assert!(ok_get, "get failed: {err_get}");
+    assert_eq!(get_res["title"], "V1 Title");
+    assert_eq!(get_res["content_inline"], "V1 Body");
+
+    let (ok_revs_after, revs_after, _) = env.run_cli(&["revisions", "cli-rev-plain"]);
+    assert!(ok_revs_after);
+    let revs_arr = revs_after["revisions"].as_array().expect("revs");
+    assert_eq!(revs_arr.len(), 4);
+    assert_eq!(revs_arr[0]["revision"], 4);
+    assert_eq!(revs_arr[0]["actor"], "owner");
+    assert_eq!(revs_arr[0]["title"], "V1 Title");
+
+    let (ok_del, _, err_del) = env.run_cli(&["delete", "cli-rev-plain"]);
+    assert!(ok_del, "delete failed: {err_del}");
+
+    let (ok_rest_del, rest_del_res, err_rest_del) = env.run_cli(&["restore", "cli-rev-plain", "2"]);
+    assert!(ok_rest_del, "restore deleted failed: {err_rest_del}");
+    assert_eq!(rest_del_res["revision"], 6);
+    assert_eq!(rest_del_res["title"], "V2 Title");
+    assert_eq!(rest_del_res["content_inline"], "V2 Body");
+    assert_eq!(rest_del_res["deleted_at"], Value::Null);
+
+    let (ok_bad_rev, _, _) = env.run_cli(&["restore", "cli-rev-plain", "999"]);
+    assert!(!ok_bad_rev, "restoring nonexistent revision must fail");
+    let (ok_missing, _, _) = env.run_cli(&["revisions", "nonexistent-id"]);
+    assert!(!ok_missing, "revisions for missing item must fail");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let outbox = storage.peek_outbox(30, i64::MAX).expect("peek outbox");
+    assert!(outbox.iter().any(|m| {
+        m.entity_id.as_deref() == Some("cli-rev-plain")
+            && m.op == SyncOp::Upsert
+            && m.base_revision == Some(3)
+    }));
+    let restore_deleted_mut = outbox
+        .iter()
+        .find(|m| {
+            m.entity_id.as_deref() == Some("cli-rev-plain")
+                && m.op == SyncOp::Upsert
+                && m.base_revision == Some(5)
+        })
+        .expect("restore deleted outbox mutation");
+    assert_eq!(
+        restore_deleted_mut
+            .data
+            .as_ref()
+            .and_then(|d| d.get("deleted_at")),
+        Some(&Value::Null),
+        "restoring soft-deleted item must explicitly clear deleted_at"
+    );
+}
+
+#[test]
+fn cli_revisions_and_restore_e2ee() {
+    let env = TestEnv::new();
+
+    let (ok_setup, setup_json, err_setup) =
+        env.run_cli(&["auth", "vault-setup", "--passphrase", "VaultPass!42"]);
+    assert!(ok_setup, "vault-setup failed: {err_setup}");
+    let recovery_key = setup_json["recovery_key_base32"]
+        .as_str()
+        .expect("recovery key")
+        .to_string();
+
+    let (ok_new, _, err_new) = env.run_cli(&[
+        "new",
+        "Secret V1",
+        "--id",
+        "cli-rev-e2ee",
+        "--encrypt",
+        "--content",
+        "Top secret body v1",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_new, "new encrypted failed: {err_new}");
+
+    let (ok_edit, _, err_edit) = env.run_cli(&[
+        "edit",
+        "cli-rev-e2ee",
+        "--title",
+        "Secret V2",
+        "--content",
+        "Top secret body v2",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_edit, "edit encrypted failed: {err_edit}");
+
+    let (ok_locked_revs, _, err_locked_revs) = env.run_cli(&["revisions", "cli-rev-e2ee"]);
+    assert!(
+        !ok_locked_revs,
+        "revisions on e2ee item without unlock must fail"
+    );
+    assert!(
+        err_locked_revs.to_ascii_lowercase().contains("vault")
+            || err_locked_revs.to_ascii_lowercase().contains("locked"),
+        "expected vault locked error, got: {err_locked_revs}"
+    );
+
+    let (ok_flag_only, _, _) = env.run_cli(&["revisions", "cli-rev-e2ee", "--unlock-vault"]);
+    assert!(
+        !ok_flag_only,
+        "revisions --unlock-vault without credentials must fail"
+    );
+
+    let (ok_wrong_pw, _, _) = env.run_cli(&[
+        "revisions",
+        "cli-rev-e2ee",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "WrongPass!99",
+    ]);
+    assert!(!ok_wrong_pw, "wrong passphrase must fail");
+
+    let (ok_locked_restore, _, _) = env.run_cli(&["restore", "cli-rev-e2ee", "1"]);
+    assert!(
+        !ok_locked_restore,
+        "restore on e2ee item without unlock must fail"
+    );
+
+    let (ok_wrong_restore, _, _) = env.run_cli(&[
+        "restore",
+        "cli-rev-e2ee",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "WrongPass!99",
+    ]);
+    assert!(!ok_wrong_restore, "restore with wrong passphrase must fail");
+
+    let (ok_revs_pw, revs_pw, err_revs_pw) = env.run_cli(&[
+        "revisions",
+        "cli-rev-e2ee",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_revs_pw, "revisions unlocked failed: {err_revs_pw}");
+    let revs = revs_pw["revisions"].as_array().expect("revisions array");
+    assert_eq!(revs.len(), 2);
+    assert_eq!(revs[0]["revision"], 2);
+    assert_eq!(revs[0]["title"], "Secret V2");
+    assert_eq!(revs[0]["content_inline"], "Top secret body v2");
+    assert_eq!(revs[1]["revision"], 1);
+    assert_eq!(revs[1]["title"], "Secret V1");
+    assert_eq!(revs[1]["content_inline"], "Top secret body v1");
+
+    let (ok_revs_rk, revs_rk, err_revs_rk) = env.run_cli(&[
+        "revisions",
+        "cli-rev-e2ee",
+        "--unlock-vault",
+        "--recovery-key",
+        &recovery_key,
+    ]);
+    assert!(ok_revs_rk, "revisions recovery key failed: {err_revs_rk}");
+    assert_eq!(revs_rk["revisions"][1]["title"], "Secret V1");
+
+    let (ok_rest_pw, rest_pw, err_rest_pw) = env.run_cli(&[
+        "restore",
+        "cli-rev-e2ee",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_rest_pw, "restore unlocked failed: {err_rest_pw}");
+    assert_eq!(rest_pw["id"], "cli-rev-e2ee");
+    assert_eq!(rest_pw["revision"], 3);
+    assert_eq!(rest_pw["encryption_mode"], "e2ee_v1");
+    assert_eq!(rest_pw["title"], "Secret V1");
+    assert_eq!(rest_pw["content_inline"], "Top secret body v1");
+
+    let (ok_get_pw, get_pw, err_get_pw) = env.run_cli(&[
+        "get",
+        "cli-rev-e2ee",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_get_pw, "get restored e2ee failed: {err_get_pw}");
+    assert_eq!(get_pw["title"], "Secret V1");
+    assert_eq!(get_pw["content_inline"], "Top secret body v1");
+
+    {
+        let storage = Storage::open(env.db_path()).expect("open db");
+        let raw_item = storage
+            .get_item("cli-rev-e2ee")
+            .expect("get raw")
+            .expect("exists");
+        assert_eq!(raw_item.encryption_mode, EncryptionMode::E2eeV1);
+        assert_eq!(raw_item.title, ENCRYPTED_TITLE_PLACEHOLDER);
+        let raw_revs = storage
+            .list_item_revisions("cli-rev-e2ee")
+            .expect("list raw revs");
+        assert_eq!(raw_revs.len(), 3);
+        assert_eq!(raw_revs[0].revision, 3);
+        assert_eq!(raw_revs[0].actor, "owner");
+        assert_eq!(raw_revs[0].title, ENCRYPTED_TITLE_PLACEHOLDER);
+        for rev in &raw_revs {
+            let serialized = serde_json::to_string(rev).expect("serialize rev");
+            assert!(!serialized.contains("Secret V1"));
+            assert!(!serialized.contains("Top secret body v1"));
+            assert!(!serialized.contains("Secret V2"));
+            assert!(!serialized.contains("Top secret body v2"));
+        }
+        let outbox = storage.peek_outbox(20, i64::MAX).expect("peek outbox");
+        let restore_mut = outbox
+            .iter()
+            .rfind(|m| m.entity_id.as_deref() == Some("cli-rev-e2ee"))
+            .expect("restore outbox entry");
+        assert_eq!(restore_mut.op, SyncOp::Upsert);
+        assert_eq!(restore_mut.base_revision, Some(2));
+        let mut_raw = serde_json::to_string(restore_mut).expect("serialize outbox");
+        assert!(!mut_raw.contains("Secret V1"));
+        assert!(!mut_raw.contains("Top secret body v1"));
+    }
+
+    let (ok_rest_rk, rest_rk, err_rest_rk) = env.run_cli(&[
+        "restore",
+        "cli-rev-e2ee",
+        "2",
+        "--unlock-vault",
+        "--recovery-key",
+        &recovery_key,
+    ]);
+    assert!(
+        ok_rest_rk,
+        "restore with recovery key failed: {err_rest_rk}"
+    );
+    assert_eq!(rest_rk["revision"], 4);
+    assert_eq!(rest_rk["title"], "Secret V2");
+    assert_eq!(rest_rk["content_inline"], "Top secret body v2");
+
+    let (ok_vf, _, err_vf) =
+        env.run_cli(&["folder", "new", "Vault", "--id", "cli-vault-fld", "--vault"]);
+    assert!(ok_vf, "vault folder new failed: {err_vf}");
+    let (ok_plain, _, err_plain) = env.run_cli(&[
+        "new",
+        "Plain Pre-Vault",
+        "--id",
+        "cli-rev-move-e2ee",
+        "--content",
+        "Plain body before vault",
+    ]);
+    assert!(ok_plain, "new plain failed: {err_plain}");
+    let (ok_move, _, err_move) = env.run_cli(&[
+        "edit",
+        "cli-rev-move-e2ee",
+        "--folder",
+        "cli-vault-fld",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_move, "move into vault failed: {err_move}");
+    let (ok_edit_v2, _, err_edit_v2) = env.run_cli(&[
+        "edit",
+        "cli-rev-move-e2ee",
+        "--title",
+        "Vault Title V2",
+        "--content",
+        "Vault body v2",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(ok_edit_v2, "edit in vault failed: {err_edit_v2}");
+    let (ok_rest_plain_to_e2ee, rest_p2e, err_p2e) = env.run_cli(&[
+        "restore",
+        "cli-rev-move-e2ee",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(
+        ok_rest_plain_to_e2ee,
+        "restore plain rev inside vault failed: {err_p2e}"
+    );
+    assert_eq!(rest_p2e["encryption_mode"], "e2ee_v1");
+    assert_eq!(rest_p2e["title"], "Plain Pre-Vault");
+    assert_eq!(rest_p2e["content_inline"], "Plain body before vault");
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let moved_raw = storage
+        .get_item("cli-rev-move-e2ee")
+        .expect("get moved")
+        .expect("exists");
+    assert_eq!(moved_raw.encryption_mode, EncryptionMode::E2eeV1);
+    assert_eq!(moved_raw.title, ENCRYPTED_TITLE_PLACEHOLDER);
+
+    let (ok_del_e2ee, _, err_del_e2ee) = env.run_cli(&["delete", "cli-rev-e2ee"]);
+    assert!(ok_del_e2ee, "delete e2ee failed: {err_del_e2ee}");
+    let (ok_rest_del_e2ee, rest_del_e2ee, err_rest_del_e2ee) = env.run_cli(&[
+        "restore",
+        "cli-rev-e2ee",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(
+        ok_rest_del_e2ee,
+        "restore deleted e2ee failed: {err_rest_del_e2ee}"
+    );
+    assert_eq!(rest_del_e2ee["deleted_at"], Value::Null);
+    let outbox = storage.peek_outbox(30, i64::MAX).expect("peek outbox");
+    let e2ee_del_restore = outbox
+        .iter()
+        .rfind(|m| m.entity_id.as_deref() == Some("cli-rev-e2ee") && m.op == SyncOp::Upsert)
+        .expect("e2ee restore outbox");
+    assert_eq!(
+        e2ee_del_restore
+            .data
+            .as_ref()
+            .and_then(|d| d.get("deleted_at")),
+        Some(&Value::Null)
+    );
+
+    let (ok_del_v, _, err_del_v) = env.run_cli(&["delete", "cli-rev-move-e2ee"]);
+    assert!(ok_del_v, "delete vault moved item failed: {err_del_v}");
+    let (ok_rest_del_v, rest_del_v, err_rest_del_v) = env.run_cli(&[
+        "restore",
+        "cli-rev-move-e2ee",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "VaultPass!42",
+    ]);
+    assert!(
+        ok_rest_del_v,
+        "restore deleted plain rev in vault failed: {err_rest_del_v}"
+    );
+    assert_eq!(rest_del_v["deleted_at"], Value::Null);
+    assert_eq!(rest_del_v["encryption_mode"], "e2ee_v1");
+    let outbox_after_v = storage.peek_outbox(30, i64::MAX).expect("peek outbox");
+    let vault_del_restore = outbox_after_v
+        .iter()
+        .rfind(|m| m.entity_id.as_deref() == Some("cli-rev-move-e2ee") && m.op == SyncOp::Upsert)
+        .expect("vault restore outbox");
+    assert_eq!(
+        vault_del_restore
+            .data
+            .as_ref()
+            .and_then(|d| d.get("deleted_at")),
+        Some(&Value::Null)
+    );
+}
+
+#[test]
+fn cli_delete_sync_restore_sync_round_trip() {
+    let env = TestEnv::new();
+    let (url, state, _handle) = spawn_mock_server();
+    state.lock().expect("lock").enforce_item_revision_conflict = true;
+
+    let (ok_login, _, err_login) = env.run_cli(&[
+        "auth",
+        "login",
+        "--server",
+        &url,
+        "--username",
+        "owner",
+        "--password",
+        "secret123",
+        "--device-name",
+        "cli-roundtrip-test",
+    ]);
+    assert!(ok_login, "auth login failed: {err_login}");
+
+    let (ok_vault, _, err_vault) = env.run_cli(&[
+        "auth",
+        "vault-setup",
+        "--passphrase",
+        "RoundTripPass!42",
+        "--interactive-kdf",
+        "--sync-remote",
+    ]);
+    assert!(ok_vault, "vault setup failed: {err_vault}");
+
+    let (ok_plain, _, err_plain) = env.run_cli(&[
+        "new",
+        "RoundTrip Plain",
+        "--id",
+        "rt-plain-1",
+        "--content",
+        "Plain body v1",
+    ]);
+    assert!(ok_plain, "new plain failed: {err_plain}");
+
+    let (ok_e2ee, _, err_e2ee) = env.run_cli(&[
+        "new",
+        "RoundTrip E2EE",
+        "--id",
+        "rt-e2ee-1",
+        "--encrypt",
+        "--content",
+        "Secret body v1",
+        "--vault-passphrase",
+        "RoundTripPass!42",
+    ]);
+    assert!(ok_e2ee, "new e2ee failed: {err_e2ee}");
+
+    let (ok_vf, _, err_vf) = env.run_cli(&[
+        "folder",
+        "new",
+        "RT Vault",
+        "--id",
+        "rt-vault-fld",
+        "--vault",
+    ]);
+    assert!(ok_vf, "vault folder new failed: {err_vf}");
+
+    let (ok_vitem, _, err_vitem) = env.run_cli(&[
+        "new",
+        "RT Plain Pre-Vault",
+        "--id",
+        "rt-vault-plain-rev",
+        "--content",
+        "Pre-vault body",
+    ]);
+    assert!(ok_vitem, "new pre-vault failed: {err_vitem}");
+    let (ok_vmove, _, err_vmove) = env.run_cli(&[
+        "edit",
+        "rt-vault-plain-rev",
+        "--folder",
+        "rt-vault-fld",
+        "--vault-passphrase",
+        "RoundTripPass!42",
+    ]);
+    assert!(ok_vmove, "move into vault failed: {err_vmove}");
+
+    let (ok_sync1, sync1, err_sync1) = env.run_cli(&["sync"]);
+    assert!(ok_sync1, "sync 1 failed: {err_sync1}");
+    assert_eq!(sync1["pushed_conflicts"], 0);
+
+    for id in ["rt-plain-1", "rt-e2ee-1", "rt-vault-plain-rev"] {
+        let (ok_del, _, err_del) = env.run_cli(&["delete", id]);
+        assert!(ok_del, "delete {id} failed: {err_del}");
+    }
+
+    let (ok_sync2, sync2, err_sync2) = env.run_cli(&["sync"]);
+    assert!(ok_sync2, "sync 2 failed: {err_sync2}");
+    assert_eq!(sync2["pushed_conflicts"], 0);
+    {
+        let guard = state.lock().expect("lock");
+        for id in ["rt-plain-1", "rt-e2ee-1", "rt-vault-plain-rev"] {
+            assert!(
+                !guard.items[id]["deleted_at"].is_null(),
+                "{id} must be soft-deleted on server before restore"
+            );
+        }
+    }
+
+    let (ok_r1, r1, err_r1) = env.run_cli(&["restore", "rt-plain-1", "1"]);
+    assert!(ok_r1, "restore plain failed: {err_r1}");
+    assert_eq!(r1["deleted_at"], Value::Null);
+
+    let (ok_r2, r2, err_r2) = env.run_cli(&[
+        "restore",
+        "rt-e2ee-1",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "RoundTripPass!42",
+    ]);
+    assert!(ok_r2, "restore e2ee failed: {err_r2}");
+    assert_eq!(r2["deleted_at"], Value::Null);
+
+    let (ok_r3, r3, err_r3) = env.run_cli(&[
+        "restore",
+        "rt-vault-plain-rev",
+        "1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "RoundTripPass!42",
+    ]);
+    assert!(ok_r3, "restore vault plain rev failed: {err_r3}");
+    assert_eq!(r3["deleted_at"], Value::Null);
+
+    let (ok_sync3, sync3, err_sync3) = env.run_cli(&["sync"]);
+    assert!(ok_sync3, "sync 3 failed: {err_sync3}");
+    assert_eq!(
+        sync3["pushed_conflicts"], 0,
+        "restore sync must not create conflict copies: {sync3}"
+    );
+    assert!(sync3["pushed_acked"].as_u64().unwrap_or(0) >= 3);
+
+    {
+        let guard = state.lock().expect("lock");
+        for id in ["rt-plain-1", "rt-e2ee-1", "rt-vault-plain-rev"] {
+            assert_eq!(
+                guard.items[id]["deleted_at"],
+                Value::Null,
+                "{id} must be undeleted on server"
+            );
+            assert!(
+                !guard
+                    .items
+                    .keys()
+                    .any(|k| k.starts_with(&format!("{id}-conflict-"))),
+                "server must not contain conflict copy for {id}: {:?}",
+                guard.items.keys().collect::<Vec<_>>()
+            );
+        }
+    }
+
+    let (ok_get1, get1, err_get1) = env.run_cli(&["get", "rt-plain-1"]);
+    assert!(ok_get1, "get plain after restore sync failed: {err_get1}");
+    assert_eq!(get1["title"], "RoundTrip Plain");
+    assert_eq!(get1["deleted_at"], Value::Null);
+
+    let (ok_get2, get2, err_get2) = env.run_cli(&[
+        "get",
+        "rt-e2ee-1",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "RoundTripPass!42",
+    ]);
+    assert!(ok_get2, "get e2ee after restore sync failed: {err_get2}");
+    assert_eq!(get2["title"], "RoundTrip E2EE");
+    assert_eq!(get2["deleted_at"], Value::Null);
+
+    let (ok_get3, get3, err_get3) = env.run_cli(&[
+        "get",
+        "rt-vault-plain-rev",
+        "--unlock-vault",
+        "--vault-passphrase",
+        "RoundTripPass!42",
+    ]);
+    assert!(
+        ok_get3,
+        "get vault plain rev after restore sync failed: {err_get3}"
+    );
+    assert_eq!(get3["title"], "RT Plain Pre-Vault");
+    assert_eq!(get3["deleted_at"], Value::Null);
 }

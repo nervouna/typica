@@ -17,7 +17,7 @@ use typica_formats::{
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
-    EncryptionMode, FolderCreate, FolderPatch, Item, ItemCreate, ItemKind, ItemPatch,
+    EncryptionMode, FolderCreate, FolderPatch, Item, ItemCreate, ItemKind, ItemPatch, ItemRevision,
     MAX_INLINE_CONTENT_BYTES, PushMutation, SyncEntityType, SyncOp,
 };
 use typica_storage::{
@@ -31,9 +31,10 @@ use typica_sync::{
 };
 
 use crate::config::{
-    CliError, SYNC_STATE_DEFAULT_KEY_ID, SYNC_STATE_LOCAL_PIN_HASH, SYNC_STATE_VAULT_CHECK,
-    SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig, decrypt_item_fields,
-    encrypt_item_fields, enqueue_item_upsert, enqueue_outbox_mutation,
+    CliError, DecryptedItemView, SYNC_STATE_DEFAULT_KEY_ID, SYNC_STATE_LOCAL_PIN_HASH,
+    SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig,
+    decrypt_item_fields, encrypt_item_fields, enqueue_item_delete, enqueue_item_upsert,
+    enqueue_item_upsert_clearing_deleted, enqueue_outbox_mutation,
     ensure_folder_move_preserves_vault_isolation, is_vault_folder, list_all_items, load_config,
     new_uuid, now_ms, parse_item_kind, parse_recovery_key, resolve_or_create_tag_ids,
     resolve_paths, save_config, sync_links_for_item, unlock_vault_context_with_credentials,
@@ -71,6 +72,10 @@ pub enum Command {
     New(NewArgs),
     Get(GetArgs),
     Edit(EditArgs),
+    #[command(visible_alias = "rm")]
+    Delete(DeleteArgs),
+    Revisions(RevisionsArgs),
+    Restore(RestoreArgs),
     Ls(LsArgs),
     Folder(FolderArgs),
     Tag(TagArgs),
@@ -195,6 +200,36 @@ pub struct EditArgs {
     pub pin: bool,
     #[arg(long)]
     pub unpin: bool,
+    #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
+    pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteArgs {
+    pub id: String,
+    #[arg(long)]
+    pub permanent: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RevisionsArgs {
+    pub id: String,
+    #[arg(long)]
+    pub unlock_vault: bool,
+    #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
+    pub vault_passphrase: Option<String>,
+    #[arg(long)]
+    pub recovery_key: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RestoreArgs {
+    pub id: String,
+    pub revision: u64,
+    #[arg(long)]
+    pub unlock_vault: bool,
     #[arg(long, env = "TYPICA_VAULT_PASSPHRASE")]
     pub vault_passphrase: Option<String>,
     #[arg(long)]
@@ -714,6 +749,21 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
         Command::Edit(args) => {
             let storage = Storage::open(&paths.db_path)?;
             let out = cmd_edit(&storage, args)?;
+            print_output(cli.json, &out)
+        }
+        Command::Delete(args) => {
+            let storage = Storage::open(&paths.db_path)?;
+            let out = cmd_delete(&storage, args)?;
+            print_output(cli.json, &out)
+        }
+        Command::Revisions(args) => {
+            let storage = Storage::open(&paths.db_path)?;
+            let out = cmd_revisions(&storage, args)?;
+            print_output(cli.json, &out)
+        }
+        Command::Restore(args) => {
+            let storage = Storage::open(&paths.db_path)?;
+            let out = cmd_restore(&storage, args)?;
             print_output(cli.json, &out)
         }
         Command::Ls(args) => {
@@ -1330,6 +1380,249 @@ fn cmd_edit(storage: &Storage, args: EditArgs) -> Result<Value, CliError> {
     out["title"] = Value::String(next_title);
     if vmk.is_some() {
         out["content_inline"] = json!(next_plain_body);
+    }
+    Ok(out)
+}
+
+fn resolve_optional_vault_vmk(
+    storage: &Storage,
+    needs_vault: bool,
+    unlock_vault: bool,
+    vault_passphrase: Option<&str>,
+    recovery_key: Option<&str>,
+    locked_msg: &str,
+) -> Result<Option<VaultMasterKey>, CliError> {
+    if needs_vault {
+        if vault_passphrase.is_none() && recovery_key.is_none() {
+            return Err(CliError::VaultLocked(locked_msg.to_string()));
+        }
+        Ok(Some(unlock_vmk_with_credentials(
+            storage,
+            vault_passphrase,
+            recovery_key,
+        )?))
+    } else if unlock_vault {
+        Ok(Some(unlock_vmk_with_credentials(
+            storage,
+            vault_passphrase,
+            recovery_key,
+        )?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn decrypt_revision_fields(
+    storage: &Storage,
+    vmk: Option<&VaultMasterKey>,
+    item: &Item,
+    rev: &ItemRevision,
+) -> Result<DecryptedItemView, CliError> {
+    let mut candidate = item.clone();
+    candidate.title = rev.title.clone();
+    candidate.content_inline = rev.content_inline.clone();
+    candidate.encryption_mode = rev.encryption_mode;
+    candidate.encryption_meta = rev.encryption_meta.clone();
+    decrypt_item_fields(storage, vmk, &candidate, None)
+}
+
+fn cmd_delete(storage: &Storage, args: DeleteArgs) -> Result<Value, CliError> {
+    let existing = storage
+        .get_item(&args.id)?
+        .ok_or_else(|| CliError::NotFound(format!("item not found: {}", args.id)))?;
+    if !args.permanent && existing.deleted_at.is_some() {
+        return Err(CliError::NotFound(format!("item not found: {}", args.id)));
+    }
+    let ts = now_ms();
+    storage.delete_item(&args.id, args.permanent, "cli", ts)?;
+    enqueue_item_delete(storage, &args.id, existing.revision, args.permanent, ts)?;
+    Ok(json!({
+        "deleted": true,
+        "id": args.id,
+        "permanent": args.permanent
+    }))
+}
+
+fn cmd_revisions(storage: &Storage, args: RevisionsArgs) -> Result<Value, CliError> {
+    let item = storage
+        .get_item(&args.id)?
+        .ok_or_else(|| CliError::NotFound(format!("item not found: {}", args.id)))?;
+    let mut revisions = storage.list_item_revisions(&args.id)?;
+    let in_vault = is_vault_folder(storage, item.folder_id.as_deref())?;
+    let needs_vault = item.encryption_mode == EncryptionMode::E2eeV1
+        || in_vault
+        || revisions
+            .iter()
+            .any(|rev| rev.encryption_mode == EncryptionMode::E2eeV1);
+    let vmk = resolve_optional_vault_vmk(
+        storage,
+        needs_vault,
+        args.unlock_vault,
+        args.vault_passphrase.as_deref(),
+        args.recovery_key.as_deref(),
+        "vault is locked: E2EE item revisions require --vault-passphrase or --recovery-key",
+    )?;
+    if let Some(master_key) = vmk.as_ref() {
+        for rev in &mut revisions {
+            if rev.encryption_mode == EncryptionMode::E2eeV1 {
+                let dec = decrypt_revision_fields(storage, Some(master_key), &item, rev)?;
+                rev.title = dec.title;
+                rev.content_inline = dec.content_inline;
+            }
+        }
+    }
+    Ok(json!({
+        "item_id": args.id,
+        "count": revisions.len(),
+        "revisions": revisions
+    }))
+}
+
+fn cmd_restore(storage: &Storage, args: RestoreArgs) -> Result<Value, CliError> {
+    let existing = storage
+        .get_item(&args.id)?
+        .ok_or_else(|| CliError::NotFound(format!("item not found: {}", args.id)))?;
+    let target_rev = storage
+        .get_item_revision(&args.id, args.revision)?
+        .ok_or_else(|| {
+            CliError::NotFound(format!(
+                "item revision not found: {}@{}",
+                args.id, args.revision
+            ))
+        })?;
+    let in_vault = is_vault_folder(storage, existing.folder_id.as_deref())?;
+    let needs_vault = existing.encryption_mode == EncryptionMode::E2eeV1
+        || target_rev.encryption_mode == EncryptionMode::E2eeV1
+        || in_vault;
+    let vmk = resolve_optional_vault_vmk(
+        storage,
+        needs_vault,
+        args.unlock_vault,
+        args.vault_passphrase.as_deref(),
+        args.recovery_key.as_deref(),
+        "vault is locked: restoring an E2EE item revision requires --vault-passphrase or --recovery-key",
+    )?;
+
+    let ts = now_ms();
+    let should_encrypt_plain_rev = (in_vault || existing.encryption_mode == EncryptionMode::E2eeV1)
+        && target_rev.encryption_mode == EncryptionMode::None;
+    if should_encrypt_plain_rev {
+        if in_vault && target_rev.blob_sha256.is_some() {
+            return Err(CliError::InvalidInput(
+                "cannot restore unencrypted blob-backed revision inside a vault folder".to_string(),
+            ));
+        }
+        let master_key = vmk.as_ref().ok_or_else(|| {
+            CliError::VaultLocked(
+                "vault is locked: restoring an E2EE item revision requires --vault-passphrase or --recovery-key"
+                    .to_string(),
+            )
+        })?;
+        let (ph, enc_content, meta_val) = encrypt_item_fields(
+            master_key,
+            &args.id,
+            &target_rev.title,
+            target_rev.content_inline.as_deref(),
+        )?;
+        let transitioned_to_e2ee = existing.encryption_mode == EncryptionMode::None;
+        let restored = if existing.deleted_at.is_none() {
+            let item_patch = ItemPatch {
+                base_revision: existing.revision,
+                folder_id: None,
+                kind: target_rev.kind,
+                mime_type: target_rev.mime_type,
+                title: Some(ph),
+                content_inline: Some(enc_content),
+                blob_sha256: Some(target_rev.blob_sha256),
+                metadata: Some(target_rev.metadata),
+                extracted_text: Some(None),
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(meta_val)),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            };
+            if transitioned_to_e2ee {
+                let mutation_id = new_uuid()?;
+                storage.patch_item_for_vault_transition(
+                    &args.id,
+                    item_patch,
+                    "owner",
+                    ts,
+                    VaultTransitionOptions {
+                        vmk: master_key,
+                        key_id: SYNC_STATE_DEFAULT_KEY_ID,
+                        client_mutation_id: &mutation_id,
+                        fallback_base_revision: None,
+                    },
+                )?
+            } else {
+                storage.patch_item(&args.id, item_patch, "owner", ts)?
+            }
+        } else {
+            let raw_restored =
+                storage.restore_item_revision(&args.id, args.revision, "owner", ts)?;
+            let item_patch = ItemPatch {
+                base_revision: raw_restored.item.revision,
+                folder_id: None,
+                kind: None,
+                mime_type: None,
+                title: Some(ph),
+                content_inline: Some(enc_content),
+                blob_sha256: None,
+                metadata: None,
+                extracted_text: Some(None),
+                encryption_mode: Some(EncryptionMode::E2eeV1),
+                encryption_meta: Some(Some(meta_val)),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: None,
+                tags: None,
+                tag_ids: None,
+            };
+            let mutation_id = new_uuid()?;
+            storage.patch_item_for_vault_transition(
+                &args.id,
+                item_patch,
+                "owner",
+                ts,
+                VaultTransitionOptions {
+                    vmk: master_key,
+                    key_id: SYNC_STATE_DEFAULT_KEY_ID,
+                    client_mutation_id: &mutation_id,
+                    fallback_base_revision: Some(existing.revision),
+                },
+            )?
+        };
+        sync_links_for_item(storage, &restored.item, None)?;
+        if !transitioned_to_e2ee && existing.deleted_at.is_none() {
+            enqueue_item_upsert(storage, &restored, Some(existing.revision), ts)?;
+        }
+        let mut out = serde_json::to_value(&restored)?;
+        out["title"] = Value::String(target_rev.title);
+        out["content_inline"] = json!(target_rev.content_inline);
+        return Ok(out);
+    }
+
+    if target_rev.encryption_mode == EncryptionMode::E2eeV1 {
+        let _ = decrypt_revision_fields(storage, vmk.as_ref(), &existing, &target_rev)?;
+    }
+
+    let restored = storage.restore_item_revision(&args.id, args.revision, "owner", ts)?;
+    sync_links_for_item(storage, &restored.item, None)?;
+    enqueue_item_upsert_clearing_deleted(
+        storage,
+        &restored,
+        Some(existing.revision),
+        existing.deleted_at.is_some(),
+        ts,
+    )?;
+
+    let mut out = serde_json::to_value(&restored)?;
+    if restored.item.encryption_mode == EncryptionMode::E2eeV1 {
+        let dec = decrypt_item_fields(storage, vmk.as_ref(), &restored.item, None)?;
+        out["title"] = Value::String(dec.title);
+        out["content_inline"] = json!(dec.content_inline);
     }
     Ok(out)
 }
