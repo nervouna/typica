@@ -106,7 +106,9 @@ public struct TypicaWorkspaceView: View {
 
     private var workspaceGeometryShell: some View {
         GeometryReader { proxy in
-            applyGeometryObservers(to: modeShellView, proxy: proxy)
+            let withGeometry = applyGeometryObservers(to: modeShellView, proxy: proxy)
+            let withStore = applyStoreObservers(to: withGeometry)
+            applyFocusObservers(to: withStore)
         }
     }
 
@@ -134,6 +136,22 @@ public struct TypicaWorkspaceView: View {
                     isCompactSizeClass: horizontalSizeClass == .compact
                 )
             }
+            .onChange(of: proxy.size.width) { _, newWidth in
+                layout.updateContainerMetrics(
+                    width: newWidth,
+                    isCompactSizeClass: horizontalSizeClass == .compact
+                )
+            }
+            .onChange(of: horizontalSizeClass) { _, newClass in
+                layout.updateContainerMetrics(
+                    width: proxy.size.width,
+                    isCompactSizeClass: newClass == .compact
+                )
+            }
+    }
+
+    private func applyStoreObservers<Content: View>(to content: Content) -> some View {
+        content
             .onChange(of: store.selectedItemDetail) { _, newDetail in
                 layout.reconcile(with: newDetail)
             }
@@ -148,18 +166,10 @@ public struct TypicaWorkspaceView: View {
                     layout.reconcile(with: store.selectedItemDetail)
                 }
             }
-            .onChange(of: proxy.size.width) { _, newWidth in
-                layout.updateContainerMetrics(
-                    width: newWidth,
-                    isCompactSizeClass: horizontalSizeClass == .compact
-                )
-            }
-            .onChange(of: horizontalSizeClass) { _, newClass in
-                layout.updateContainerMetrics(
-                    width: proxy.size.width,
-                    isCompactSizeClass: newClass == .compact
-                )
-            }
+    }
+
+    private func applyFocusObservers<Content: View>(to content: Content) -> some View {
+        content
             .onChange(of: layout.focusRequestToken) { _, _ in
                 if let pane = layout.focusedPane {
                     focusedPaneTarget = pane
@@ -517,6 +527,8 @@ public struct TypicaWorkspaceView: View {
             .padding(.vertical, 8)
         }
         .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
+        .focusable()
+        .focused($focusedPaneTarget, equals: .sidebar)
     }
 
     private var sidebarView: some View {

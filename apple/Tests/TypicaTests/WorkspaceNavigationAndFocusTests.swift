@@ -503,4 +503,37 @@ final class WorkspaceNavigationAndFocusTests: XCTestCase {
         XCTAssertTrue(try ctx.store.unlockVault(passphrase: "correct horse battery staple"))
         XCTAssertEqual(view.tabTitle(for: secretNote.item.id), "Vault Key")
     }
+
+    func testSelectingItemFromEmptyWorkspaceClearsStaleForwardHistory() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let itemA = try ctx.store.createItem(title: "Alpha", content: "Body A")
+        let itemB = try ctx.store.createItem(title: "Beta", content: "Body B")
+        let itemC = try ctx.store.createItem(title: "Gamma", content: "Body C")
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(itemA.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectItem(itemB.item.id))
+
+        ctx.dispatcher.execute(commandId: "nav.back")
+        XCTAssertEqual(ctx.layout.selectedItemId, itemA.item.id)
+        XCTAssertEqual(ctx.layout.navigationForwardStack, [itemB.item.id])
+        XCTAssertTrue(ctx.layout.canNavigateForward)
+
+        XCTAssertTrue(ctx.dispatcher.closeTab(itemId: itemC.item.id))
+        XCTAssertTrue(ctx.dispatcher.closeTab(itemId: itemB.item.id))
+        XCTAssertEqual(ctx.layout.openTabItemIds, [itemA.item.id])
+
+        ctx.dispatcher.execute(commandId: "nav.close_tab")
+        XCTAssertEqual(ctx.layout.openTabItemIds, [])
+        XCTAssertNil(ctx.layout.selectedItemId)
+        XCTAssertNil(ctx.store.selectedItemId)
+        XCTAssertEqual(ctx.layout.navigationForwardStack, [itemB.item.id])
+        XCTAssertTrue(ctx.layout.canNavigateForward)
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(itemC.item.id))
+        XCTAssertEqual(ctx.layout.selectedItemId, itemC.item.id)
+        XCTAssertEqual(ctx.layout.navigationForwardStack, [])
+        XCTAssertFalse(ctx.layout.canNavigateForward)
+    }
 }

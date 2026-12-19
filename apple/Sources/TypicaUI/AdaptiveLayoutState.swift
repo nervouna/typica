@@ -199,11 +199,11 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     ) {
         let previousItemId = selectedItemId
         let changed = previousItemId != itemId
-        if changed && !isApplyingHistoryOrTabTransition, let previousItemId {
-            if navigationBackStack.last != previousItemId {
+        if changed && !isApplyingHistoryOrTabTransition {
+            navigationForwardStack.removeAll()
+            if let previousItemId, navigationBackStack.last != previousItemId {
                 navigationBackStack.append(previousItemId)
             }
-            navigationForwardStack.removeAll()
         }
         selectedItemId = itemId
         if let itemId {
