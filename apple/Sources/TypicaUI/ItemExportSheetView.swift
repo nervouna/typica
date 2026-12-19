@@ -28,6 +28,8 @@ public struct ExportedItemFileDocument: FileDocument, Sendable {
 public final class ItemExportSheetModel {
     private struct PreparedKey: Equatable {
         let itemId: String
+        let itemRevision: UInt64?
+        let itemUpdatedAt: Int64?
         let format: WorkspaceExportFormat
         let vaultUnlocked: Bool
     }
@@ -59,14 +61,43 @@ public final class ItemExportSheetModel {
         errorMessage = nil
     }
 
+    private static func resolvedItemVersion(
+        itemId: String,
+        store: TypicaWorkspaceStore
+    ) -> (revision: UInt64?, updatedAt: Int64?) {
+        let knownItem: WorkspaceItem? = if store.selectedItemDetail?.item.id == itemId {
+            store.selectedItemDetail?.item
+        } else if let cached = store.items.first(where: { $0.id == itemId }) {
+            cached
+        } else {
+            (try? store.bridge.getItem(id: itemId))?.item
+        }
+        return (knownItem?.revision, knownItem?.updatedAt)
+    }
+
+    private func makePreparedKey(
+        itemId: String,
+        format: WorkspaceExportFormat,
+        store: TypicaWorkspaceStore
+    ) -> PreparedKey {
+        let version = Self.resolvedItemVersion(itemId: itemId, store: store)
+        return PreparedKey(
+            itemId: itemId,
+            itemRevision: version.revision,
+            itemUpdatedAt: version.updatedAt,
+            format: format,
+            vaultUnlocked: store.vaultUnlocked
+        )
+    }
+
     private func canReusePreparedExport(
         itemId: String,
         store: TypicaWorkspaceStore
     ) -> Bool {
-        let targetKey = PreparedKey(
+        let targetKey = makePreparedKey(
             itemId: itemId,
             format: selectedFormat,
-            vaultUnlocked: store.vaultUnlocked
+            store: store
         )
         return preparedKey == targetKey
             && preparedExport != nil
@@ -84,11 +115,10 @@ public final class ItemExportSheetModel {
         prepareGeneration &+= 1
         let generation = prepareGeneration
         let targetFormat = selectedFormat
-        let targetVaultUnlocked = store.vaultUnlocked
-        let targetKey = PreparedKey(
+        let targetKey = makePreparedKey(
             itemId: itemId,
             format: targetFormat,
-            vaultUnlocked: targetVaultUnlocked
+            store: store
         )
 
         isPreparing = true
@@ -102,11 +132,21 @@ public final class ItemExportSheetModel {
 
         do {
             let exported = try await store.exportItemAsync(id: itemId, format: targetFormat)
+            let latestKey = makePreparedKey(
+                itemId: itemId,
+                format: targetFormat,
+                store: store
+            )
             guard !Task.isCancelled,
                   prepareGeneration == generation,
                   selectedFormat == targetFormat,
-                  store.vaultUnlocked == targetVaultUnlocked else {
+                  latestKey == targetKey else {
                 if prepareGeneration == generation {
+                    if latestKey != targetKey {
+                        preparedKey = nil
+                        preparedExport = nil
+                        exportDocument = nil
+                    }
                     isPreparing = false
                 }
                 return nil
@@ -249,11 +289,29 @@ public final class ItemExportSheetModel {
 }
 
 public struct ItemExportSheetView: View {
+    struct PreviewTaskID: Equatable {
+        let itemId: String
+        let itemRevision: UInt64
+        let itemUpdatedAt: Int64
+        let format: WorkspaceExportFormat
+        let vaultUnlocked: Bool
+    }
+
     let item: WorkspaceItem
     @Bindable var store: TypicaWorkspaceStore
     @Bindable var model: ItemExportSheetModel
     let onOpenAuth: () -> Void
     @Environment(\.dismiss) private var dismiss
+
+    var previewTaskID: PreviewTaskID {
+        PreviewTaskID(
+            itemId: item.id,
+            itemRevision: item.revision,
+            itemUpdatedAt: item.updatedAt,
+            format: model.selectedFormat,
+            vaultUnlocked: store.vaultUnlocked
+        )
+    }
 
     public init(
         item: WorkspaceItem,
@@ -375,7 +433,7 @@ public struct ItemExportSheetView: View {
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 540, minHeight: 380, idealHeight: 500)
         #endif
-        .task(id: "\(item.id)-\(model.selectedFormat.rawValue)-\(store.vaultUnlocked)") {
+        .task(id: previewTaskID) {
             _ = await model.preparePreviewAsync(itemId: item.id, store: store)
         }
         .fileExporter(
