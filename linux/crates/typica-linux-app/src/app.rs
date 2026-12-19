@@ -1,7 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtk4::gdk;
 use gtk4::glib;
@@ -15,9 +19,9 @@ use typica_linux_core::{
     AiGlobalPolicyUpdateTicket, AiIndexState, AuthTokenRecord, AuthTokenScope, AuthTokenType,
     ChangePasswordRequest, ChangePasswordResponse, ConfigFetchExecution, ConfigLoadRunner,
     ConfigLoadTicket, ConfigSaveExecution, ConfigSaveRunner, ConfigSaveTicket,
-    CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse, GraphLoadRunner,
-    GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction,
-    ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
+    CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse, ExportFormat,
+    GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket,
+    ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
     LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
     LinuxVaultRotationRunner, LinuxWorkspaceState, PasskeyLoadTicket, PasskeyRecord,
     PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
@@ -178,6 +182,7 @@ struct AppContext {
     config_btn: gtk4::Button,
     graph_btn: gtk4::Button,
     share_btn: gtk4::Button,
+    export_btn: gtk4::Button,
     watch_btn: gtk4::Button,
     active_graph_dialog: Option<KnowledgeGraphHandle>,
     active_config_dialog: Option<WorkspaceConfigDialogHandle>,
@@ -792,6 +797,7 @@ impl SecurityUiContext for AppContext {
             self.config_btn.set_sensitive(false);
             self.graph_btn.set_sensitive(false);
             self.share_btn.set_sensitive(false);
+            self.export_btn.set_sensitive(false);
             self.watch_btn.set_sensitive(false);
         }
         self.refresh_inspector();
@@ -1383,6 +1389,7 @@ impl AppContext {
             config_btn,
             graph_btn,
             share_btn,
+            export_btn,
             watch_btn,
             watch_in_flight,
             should_fetch_ai,
@@ -1449,6 +1456,7 @@ impl AppContext {
                 guard.config_btn.clone(),
                 guard.graph_btn.clone(),
                 guard.share_btn.clone(),
+                guard.export_btn.clone(),
                 guard.watch_btn.clone(),
                 guard.watch_in_flight,
                 should_fetch_ai,
@@ -1465,6 +1473,7 @@ impl AppContext {
         config_btn.set_sensitive(!app_locked);
         graph_btn.set_sensitive(!app_locked);
         share_btn.set_sensitive(has_item && !in_trash);
+        export_btn.set_sensitive(has_item && !in_trash);
         watch_btn.set_sensitive(!app_locked && !watch_in_flight);
         if app_locked {
             viewer_pane.load_item(None, "", None);
@@ -2280,6 +2289,227 @@ impl AppContext {
         );
     }
 
+    fn open_export_dialog(ctx: &Rc<RefCell<Self>>) {
+        let (parent, item_id, item_title) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            if let Err(err) = guard.workspace.open_export_sheet() {
+                guard.set_error_status(&format!("Cannot export item: {err}"));
+                return;
+            }
+            let Some(item_id) = guard.workspace.layout().draft.selected_item_id.clone() else {
+                guard.workspace.close_export_sheet();
+                return;
+            };
+            let item_title = {
+                let draft_title = guard.workspace.layout().draft.title_draft.trim();
+                if draft_title.is_empty() {
+                    "Untitled".to_string()
+                } else {
+                    draft_title.to_string()
+                }
+            };
+            guard.clear_status();
+            (guard.window.clone(), item_id, item_title)
+        };
+        Self::refresh_item_list_and_rerun_search_if_stale(ctx);
+        Self::sync_editor_from_draft(ctx);
+
+        let dialog = adw::Dialog::builder()
+            .title("Export Item")
+            .content_width(480)
+            .content_height(320)
+            .build();
+
+        let toolbar_view = adw::ToolbarView::new();
+        let header = adw::HeaderBar::new();
+        let cancel_btn = gtk4::Button::with_label("Cancel");
+        let export_btn = gtk4::Button::with_label("Export...");
+        export_btn.add_css_class("suggested-action");
+        header.pack_start(&cancel_btn);
+        header.pack_end(&export_btn);
+        toolbar_view.add_top_bar(&header);
+
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        body.set_margin_top(12);
+        body.set_margin_bottom(12);
+        body.set_margin_start(16);
+        body.set_margin_end(16);
+
+        let item_label = gtk4::Label::new(Some(&format!("Item: {item_title}")));
+        item_label.set_halign(gtk4::Align::Start);
+        item_label.add_css_class("title-4");
+        body.append(&item_label);
+
+        let format_group = adw::PreferencesGroup::new();
+        format_group.set_title("Export Format");
+        let formats = ExportFormat::all();
+        let format_labels: Vec<&str> = formats.iter().map(|f| f.display_title()).collect();
+        let format_dropdown = gtk4::DropDown::from_strings(&format_labels);
+        format_dropdown.set_valign(gtk4::Align::Center);
+        let format_row = adw::ActionRow::new();
+        format_row.set_title("Format");
+        format_row.add_suffix(&format_dropdown);
+        format_group.add(&format_row);
+        body.append(&format_group);
+
+        let detail_label = gtk4::Label::new(None);
+        detail_label.set_halign(gtk4::Align::Start);
+        detail_label.set_wrap(true);
+        detail_label.add_css_class("dim-label");
+        body.append(&detail_label);
+
+        let error_label = gtk4::Label::new(None);
+        error_label.set_halign(gtk4::Align::Start);
+        error_label.set_wrap(true);
+        error_label.add_css_class("typica-status-banner");
+        error_label.add_css_class("typica-status-error");
+        error_label.set_visible(false);
+        body.append(&error_label);
+
+        toolbar_view.set_content(Some(&body));
+        dialog.set_child(Some(&toolbar_view));
+
+        let refresh_preview = {
+            let ctx_ref = ctx.clone();
+            let item_id_ref = item_id.clone();
+            let format_dropdown_ref = format_dropdown.clone();
+            let detail_label_ref = detail_label.clone();
+            let error_label_ref = error_label.clone();
+            let export_btn_ref = export_btn.clone();
+            Rc::new(move || {
+                let selected_format = formats
+                    .get(format_dropdown_ref.selected() as usize)
+                    .copied()
+                    .unwrap_or(ExportFormat::Markdown);
+                let result = ctx_ref
+                    .borrow()
+                    .workspace
+                    .export_item(&item_id_ref, selected_format);
+                match result {
+                    Ok(exported) => {
+                        detail_label_ref.set_text(&format!(
+                            "File: {} · {} · {} bytes",
+                            exported.filename,
+                            exported.mime_type,
+                            exported.bytes.len()
+                        ));
+                        error_label_ref.set_text("");
+                        error_label_ref.set_visible(false);
+                        export_btn_ref.set_sensitive(true);
+                    }
+                    Err(err) => {
+                        detail_label_ref.set_text("");
+                        error_label_ref.set_text(&err.to_string());
+                        error_label_ref.set_visible(true);
+                        export_btn_ref.set_sensitive(false);
+                    }
+                }
+            })
+        };
+
+        refresh_preview();
+
+        {
+            let refresh = refresh_preview.clone();
+            format_dropdown.connect_selected_notify(move |_| {
+                refresh();
+            });
+        }
+
+        {
+            let dialog_ref = dialog.clone();
+            cancel_btn.connect_clicked(move |_| {
+                dialog_ref.close();
+            });
+        }
+
+        {
+            let ctx_ref = ctx.clone();
+            dialog.connect_closed(move |_| {
+                ctx_ref.borrow_mut().workspace.close_export_sheet();
+            });
+        }
+
+        {
+            let ctx_ref = ctx.clone();
+            let dialog_ref = dialog.clone();
+            let parent_win = parent.clone();
+            let item_id_ref = item_id;
+            let format_dropdown_ref = format_dropdown;
+            let error_label_ref = error_label;
+            let export_btn_ref = export_btn.clone();
+            export_btn.connect_clicked(move |_| {
+                let selected_format = formats
+                    .get(format_dropdown_ref.selected() as usize)
+                    .copied()
+                    .unwrap_or(ExportFormat::Markdown);
+                let exported = {
+                    let guard = ctx_ref.borrow();
+                    if guard.workspace.is_app_locked() {
+                        dialog_ref.close();
+                        return;
+                    }
+                    guard.workspace.export_item(&item_id_ref, selected_format)
+                };
+                match exported {
+                    Ok(payload) => {
+                        dialog_ref.close();
+                        let file_dialog = gtk4::FileDialog::new();
+                        file_dialog.set_title("Export Item");
+                        file_dialog.set_modal(true);
+                        file_dialog.set_initial_name(Some(&payload.filename));
+                        let ctx_done = ctx_ref.clone();
+                        let filename = payload.filename;
+                        let bytes = payload.bytes;
+                        file_dialog.save(
+                            Some(&parent_win),
+                            gtk4::gio::Cancellable::NONE,
+                            move |result| match result {
+                                Ok(file) => {
+                                    if ctx_done.borrow().workspace.is_app_locked() {
+                                        return;
+                                    }
+                                    match save_exported_item_to_gio_file(&file, &bytes) {
+                                        Ok(()) => {
+                                            ctx_done
+                                                .borrow()
+                                                .set_info_status(&format!("Exported {filename}."));
+                                        }
+                                        Err(err) => {
+                                            ctx_done
+                                                .borrow()
+                                                .set_error_status(&format!("Export failed: {err}"));
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    if !err.matches(gtk4::DialogError::Dismissed) {
+                                        ctx_done
+                                            .borrow()
+                                            .set_error_status(&format!("Export failed: {err}"));
+                                    }
+                                }
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        error_label_ref.set_text(&err.to_string());
+                        error_label_ref.set_visible(true);
+                        export_btn_ref.set_sensitive(false);
+                        ctx_ref
+                            .borrow()
+                            .set_error_status(&format!("Export failed: {err}"));
+                    }
+                }
+            });
+        }
+
+        dialog.present(Some(&parent));
+    }
+
     fn open_knowledge_graph(ctx: &Rc<RefCell<Self>>) {
         let parent = {
             let mut guard = ctx.borrow_mut();
@@ -2663,6 +2893,9 @@ impl AppContext {
     }
 
     fn dispatch_command_invocation(ctx: &Rc<RefCell<Self>>, inv: &CommandInvocation) -> bool {
+        if ctx.borrow().workspace.is_app_locked() {
+            return false;
+        }
         match inv.command {
             CommandId::NavCommandPalette | CommandId::NavQuickOpen => {
                 let parent = ctx.borrow().window.clone();
@@ -2809,6 +3042,10 @@ impl AppContext {
                 Self::open_share_dialog(ctx);
                 true
             }
+            CommandId::ItemExport => {
+                Self::open_export_dialog(ctx);
+                true
+            }
             CommandId::SyncTrigger => {
                 Self::trigger_manual_sync(ctx);
                 true
@@ -2834,6 +3071,7 @@ impl AppContext {
                     Some("lock") => Self::dispatch_command(ctx, CommandId::AppLockVault),
                     Some("graph") => Self::open_knowledge_graph(ctx),
                     Some("share") => Self::open_share_dialog(ctx),
+                    Some("export") => Self::dispatch_command(ctx, CommandId::ItemExport),
                     Some("watch") => Self::trigger_watch_sync(ctx),
                     Some("theme") => Self::open_theme_studio(ctx),
                     Some("auth" | "security") => Self::open_security_dialog(ctx),
@@ -3242,6 +3480,72 @@ impl AppContext {
     }
 }
 
+fn write_export_atomically(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("export");
+    for attempt in 0..16_u32 {
+        let tmp_path = parent.join(format!(".{base_name}.tmp-{pid}-{nonce}-{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let write_res = (|| -> std::io::Result<()> {
+                    file.write_all(bytes)?;
+                    file.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                if let Err(err) = fs::rename(&tmp_path, dest) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate temporary export file",
+    ))
+}
+
+fn save_exported_item_to_gio_file(file: &gtk4::gio::File, bytes: &[u8]) -> Result<(), String> {
+    if let Some(path) = gtk4::gio::prelude::FileExt::path(file) {
+        write_export_atomically(&path, bytes).map_err(|e| e.to_string())
+    } else {
+        gtk4::gio::prelude::FileExt::replace_contents(
+            file,
+            bytes,
+            None,
+            false,
+            gtk4::gio::FileCreateFlags::REPLACE_DESTINATION,
+            gtk4::gio::Cancellable::NONE,
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+}
+
 pub fn build_application() -> adw::Application {
     let app = adw::Application::builder()
         .application_id(KEYRING_APPLICATION_ID)
@@ -3352,6 +3656,7 @@ pub fn build_application() -> adw::Application {
         let graph_btn = gtk4::Button::with_label("Graph");
         let watch_btn = gtk4::Button::with_label("Watch");
         let share_btn = gtk4::Button::with_label("Share");
+        let export_btn = gtk4::Button::with_label("Export");
         let save_btn = gtk4::Button::with_label("Save");
         let inspector_btn = gtk4::Button::with_label("Inspector");
         let mode_badge = gtk4::Label::new(Some("DEFAULT"));
@@ -3365,6 +3670,7 @@ pub fn build_application() -> adw::Application {
         detail_header.pack_start(&security_badge);
         detail_header.pack_end(&inspector_btn);
         detail_header.pack_end(&save_btn);
+        detail_header.pack_end(&export_btn);
         detail_header.pack_end(&share_btn);
         detail_header.pack_end(&graph_btn);
         detail_header.pack_end(&watch_btn);
@@ -3668,6 +3974,7 @@ pub fn build_application() -> adw::Application {
             config_btn: config_btn.clone(),
             graph_btn: graph_btn.clone(),
             share_btn: share_btn.clone(),
+            export_btn: export_btn.clone(),
             watch_btn: watch_btn.clone(),
             active_graph_dialog: None,
             active_config_dialog: None,
@@ -4362,6 +4669,12 @@ pub fn build_application() -> adw::Application {
         }
         {
             let ctx_ref = ctx.clone();
+            export_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::ItemExport);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
             graph_btn.connect_clicked(move |_| {
                 AppContext::open_knowledge_graph(&ctx_ref);
             });
@@ -4716,5 +5029,40 @@ mod tests {
         let text = format_keymap_approval_banner_text(&pending);
         assert!(text.contains("rev 7"));
         assert!(text.contains("item.delete, app.lock_vault"));
+    }
+
+    #[test]
+    fn write_export_atomically_creates_and_replaces_without_leftover_temp_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "typica-linux-app-export-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let dest = dir.join("nested").join("note.md");
+        write_export_atomically(&dest, b"first payload").expect("first write");
+        assert_eq!(fs::read(&dest).expect("read first"), b"first payload");
+
+        write_export_atomically(&dest, b"second payload").expect("overwrite");
+        assert_eq!(fs::read(&dest).expect("read second"), b"second payload");
+
+        let entries: Vec<String> = fs::read_dir(dest.parent().expect("parent"))
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["note.md".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_format_labels_match_spec_order() {
+        let labels: Vec<&str> = ExportFormat::all()
+            .iter()
+            .map(|f| f.display_title())
+            .collect();
+        assert_eq!(labels, vec!["Markdown", "Original File", "JSON"]);
     }
 }
