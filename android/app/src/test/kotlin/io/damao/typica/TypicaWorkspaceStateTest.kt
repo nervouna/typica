@@ -1,6 +1,7 @@
 package io.damao.typica
 
 import io.damao.typica.data.TypicaRepository
+import io.damao.typica.editor.EditorPendingEditApplier
 import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.state.TypicaWorkspaceState
@@ -570,6 +571,152 @@ class TypicaWorkspaceStateTest {
                 assertEquals(refocusFindNonce, state.uiState.value.editorFindFocusNonce)
                 state.dispatchCommand("editor.toggle_preview")
                 assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
+            }
+        }
+    }
+
+    @Test
+    fun editorFindReplacePreservesDetailSyncTokenAndQueuesUndoablePatches() {
+        val blobsDir = tempFolder.newFolder("blobs-find-undo").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val note = state.createNote(
+                    title = "Undo Replace",
+                    content = "Alpha beta alpha BETA\nalpha end",
+                )
+                requireNotNull(note)
+                val other = state.createNote(
+                    title = "Second Note",
+                    content = "Second body",
+                )
+                requireNotNull(other)
+                state.selectItem(note.item.id)
+
+                val tokenBeforeReplace = state.uiState.value.editorDraft.detailSyncToken
+                assertTrue(state.uiState.value.editorDraft.pendingEdits.isEmpty())
+
+                state.openEditorFind(includeReplace = true)
+                state.updateEditorFindQuery("alpha")
+                state.findPreviousEditorMatch()
+                state.updateEditorReplaceQuery("gamma")
+
+                val beforeSingle = state.uiState.value.editorDraft.content
+                assertTrue(state.replaceCurrentEditorMatch())
+                val afterSingleDraft = state.uiState.value.editorDraft
+                assertEquals(tokenBeforeReplace, afterSingleDraft.detailSyncToken)
+                assertEquals("Alpha beta alpha BETA\ngamma end", afterSingleDraft.content)
+                assertEquals(1, afterSingleDraft.pendingEdits.size)
+                val firstEdit = afterSingleDraft.pendingEdits.last()
+                assertEquals(tokenBeforeReplace, firstEdit.detailSyncToken)
+                assertEquals(afterSingleDraft.content, firstEdit.expectedContent)
+                assertEquals(
+                    afterSingleDraft.content,
+                    EditorPendingEditApplier.applyPatchesToText(beforeSingle, firstEdit.patches),
+                )
+
+                val beforeAll = afterSingleDraft.content
+                val replacedAll = state.replaceAllEditorMatches()
+                assertEquals(2, replacedAll)
+                val afterAllDraft = state.uiState.value.editorDraft
+                assertEquals(tokenBeforeReplace, afterAllDraft.detailSyncToken)
+                assertEquals("gamma beta gamma BETA\ngamma end", afterAllDraft.content)
+                assertEquals(2, afterAllDraft.pendingEdits.size)
+                val secondEdit = afterAllDraft.pendingEdits.last()
+                assertEquals(2, secondEdit.patches.size)
+                assertEquals(
+                    afterAllDraft.content,
+                    EditorPendingEditApplier.applyPatchesToText(beforeAll, secondEdit.patches),
+                )
+                assertEquals(
+                    afterAllDraft.content,
+                    EditorPendingEditApplier.applyPendingEditsToText(
+                        initialText = beforeSingle,
+                        pendingEdits = afterAllDraft.pendingEdits,
+                        lastAppliedToken = 0L,
+                        detailSyncToken = tokenBeforeReplace,
+                    ),
+                )
+
+                assertTrue(state.saveCurrentDraft())
+                assertEquals(tokenBeforeReplace, state.uiState.value.editorDraft.detailSyncToken)
+                assertEquals(2, state.uiState.value.editorDraft.pendingEdits.size)
+
+                state.selectItem(other.item.id)
+                assertTrue(state.uiState.value.editorDraft.detailSyncToken != tokenBeforeReplace)
+                assertTrue(state.uiState.value.editorDraft.pendingEdits.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun editorFindSupportsStructuredItemsAndGatesBinaryMediaKinds() {
+        val blobsDir = tempFolder.newFolder("blobs-find-kinds").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val structuredSamples = listOf(
+                    FfiItemKind.JSON to "{\"name\":\"typica\",\"note\":\"typica\"}",
+                    FfiItemKind.JSONL to "{\"k\":\"typica\"}\n{\"k\":\"other\"}",
+                    FfiItemKind.XML to "<root><item>typica</item></root>",
+                    FfiItemKind.HTML to "<p>typica</p>",
+                    FfiItemKind.LINK to "{\"url\":\"https://typica.dev\",\"notes\":\"typica\"}",
+                )
+
+                for ((kind, body) in structuredSamples) {
+                    assertTrue(state.supportsEditorFind(kind))
+                    val created = state.createNote(
+                        title = "Kind ${kind.name}",
+                        content = body,
+                        kind = kind,
+                    )
+                    requireNotNull(created)
+                    state.selectItem(created.item.id)
+                    val syncToken = state.uiState.value.editorDraft.detailSyncToken
+
+                    state.dispatchCommand("editor.find")
+                    assertTrue(state.uiState.value.isEditorFindVisible)
+                    val revealBefore = state.uiState.value.editorFindRevealToken
+                    state.updateEditorFindQuery("typica")
+                    assertTrue(state.uiState.value.editorFindMatchCount >= 1)
+                    assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
+                    assertTrue(state.uiState.value.editorFindRevealToken > revealBefore)
+                    val firstMatch = state.uiState.value.editorFindMatchRanges.first()
+                    assertEquals(firstMatch.start, state.uiState.value.editorDraft.selectionStart)
+                    assertEquals(firstMatch.end, state.uiState.value.editorDraft.selectionEnd)
+
+                    state.updateEditorReplaceQuery("notes")
+                    assertTrue(state.replaceCurrentEditorMatch())
+                    assertEquals(syncToken, state.uiState.value.editorDraft.detailSyncToken)
+                    assertTrue(state.uiState.value.editorDraft.content.contains("notes"))
+                    state.closeEditorFind()
+                }
+
+                val sha = repo.registerLocalBlob("image/png", byteArrayOf(1, 2, 3), pinned = true)
+                val imageDetail = repo.createItemWithBlob(
+                    title = "Diagram",
+                    content = "{\"caption\":\"typica diagram\"}",
+                    kind = FfiItemKind.IMAGE,
+                    blobSha256 = sha,
+                    mimeType = "image/png",
+                )
+                assertFalse(state.supportsEditorFind(FfiItemKind.IMAGE))
+                assertFalse(state.supportsEditorFind(FfiItemKind.AUDIO))
+                assertFalse(state.supportsEditorFind(FfiItemKind.VIDEO))
+                assertFalse(state.supportsEditorFind(FfiItemKind.FILE))
+
+                state.selectItem(imageDetail.item.id)
+                state.dispatchCommand("editor.find")
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                state.openEditorFind(includeReplace = true)
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.findNextEditorMatch())
+                assertFalse(state.findPreviousEditorMatch())
+                assertFalse(state.replaceCurrentEditorMatch())
+                assertEquals(0, state.replaceAllEditorMatches())
             }
         }
     }

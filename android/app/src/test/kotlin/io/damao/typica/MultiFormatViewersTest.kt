@@ -1,9 +1,13 @@
 package io.damao.typica
 
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextRange
 import io.damao.typica.data.TypicaRepository
+import io.damao.typica.state.EditorFindMatch
 import io.damao.typica.viewers.FilePreviewKind
 import io.damao.typica.viewers.FileViewerModel
 import io.damao.typica.viewers.HtmlSandboxPolicy
+import io.damao.typica.viewers.HtmlViewerMode
 import io.damao.typica.viewers.HtmlViewerModel
 import io.damao.typica.viewers.ImageViewerModel
 import io.damao.typica.viewers.JsonTreeBuilder
@@ -11,10 +15,15 @@ import io.damao.typica.viewers.JsonTreeNode
 import io.damao.typica.viewers.JsonValueKind
 import io.damao.typica.viewers.JsonViewerModel
 import io.damao.typica.viewers.JsonlFilterOperator
+import io.damao.typica.viewers.JsonlViewerMode
 import io.damao.typica.viewers.JsonlViewerModel
+import io.damao.typica.viewers.LinkViewerMode
 import io.damao.typica.viewers.LinkViewerModel
 import io.damao.typica.viewers.MediaViewerModel
+import io.damao.typica.viewers.StructuredViewerFindSupport
+import io.damao.typica.viewers.StructuredViewerMode
 import io.damao.typica.viewers.XmlTreeBuilder
+import io.damao.typica.viewers.XmlViewerMode
 import io.damao.typica.viewers.XmlViewerModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -357,5 +366,105 @@ class MultiFormatViewersTest {
             assertEquals(listOf("name", "score"), fileModel.csvData?.headers)
             assertEquals(2, fileModel.csvData?.rows?.size)
         }
+    }
+
+    @Test
+    fun structuredViewerFindSupportHighlightsSelectsAutoSwitchesAndComputesScrollTarget() {
+        val text = "{\"alpha\":1,\"beta\":\"alpha\"}"
+        val matches = listOf(
+            EditorFindMatch(start = 2, end = 7),
+            EditorFindMatch(start = 19, end = 24),
+            EditorFindMatch(start = 24, end = 99),
+        )
+        val inactiveColor = Color(0x330066FF)
+        val activeColor = Color(0x770066FF)
+        val annotated = StructuredViewerFindSupport.buildHighlightedAnnotatedString(
+            text = text,
+            matches = matches,
+            activeMatchIndex = 1,
+            inactiveColor = inactiveColor,
+            activeColor = activeColor,
+        )
+        assertEquals(text, annotated.text)
+        assertEquals(3, annotated.spanStyles.size)
+        assertEquals(2, annotated.spanStyles[0].start)
+        assertEquals(7, annotated.spanStyles[0].end)
+        assertEquals(inactiveColor, annotated.spanStyles[0].item.background)
+        assertEquals(19, annotated.spanStyles[1].start)
+        assertEquals(24, annotated.spanStyles[1].end)
+        assertEquals(activeColor, annotated.spanStyles[1].item.background)
+        assertEquals(24, annotated.spanStyles[2].start)
+        assertEquals(text.length, annotated.spanStyles[2].end)
+
+        assertEquals(TextRange(19, 24), StructuredViewerFindSupport.resolveActiveSelection(text.length, matches, 1))
+        assertNull(StructuredViewerFindSupport.resolveActiveSelection(text.length, matches, null))
+        assertNull(StructuredViewerFindSupport.resolveActiveSelection(text.length, emptyList(), 0))
+
+        assertFalse(StructuredViewerFindSupport.shouldAutoSwitchToSource(emptyList(), null))
+        assertFalse(StructuredViewerFindSupport.shouldAutoSwitchToSource(matches, null))
+        assertTrue(StructuredViewerFindSupport.shouldAutoSwitchToSource(matches, 1))
+
+        assertEquals(
+            StructuredViewerMode.SOURCE,
+            StructuredViewerFindSupport.resolveJsonModeForFind(StructuredViewerMode.TREE, hasActiveMatch = true),
+        )
+        assertEquals(
+            StructuredViewerMode.SPLIT,
+            StructuredViewerFindSupport.resolveJsonModeForFind(StructuredViewerMode.SPLIT, hasActiveMatch = true),
+        )
+        assertEquals(
+            StructuredViewerMode.TREE,
+            StructuredViewerFindSupport.resolveJsonModeForFind(StructuredViewerMode.TREE, hasActiveMatch = false),
+        )
+        assertEquals(
+            JsonlViewerMode.SOURCE,
+            StructuredViewerFindSupport.resolveJsonlModeForFind(JsonlViewerMode.TABLE, hasActiveMatch = true),
+        )
+        assertEquals(
+            XmlViewerMode.SOURCE,
+            StructuredViewerFindSupport.resolveXmlModeForFind(XmlViewerMode.SVG_PREVIEW, hasActiveMatch = true),
+        )
+        assertEquals(
+            HtmlViewerMode.SOURCE,
+            StructuredViewerFindSupport.resolveHtmlModeForFind(HtmlViewerMode.PREVIEW, hasActiveMatch = true),
+        )
+        assertEquals(
+            HtmlViewerMode.SPLIT,
+            StructuredViewerFindSupport.resolveHtmlModeForFind(HtmlViewerMode.SPLIT, hasActiveMatch = true),
+        )
+        assertEquals(
+            LinkViewerMode.RAW,
+            StructuredViewerFindSupport.resolveLinkModeForFind(LinkViewerMode.CARD, hasActiveMatch = true),
+        )
+
+        assertNull(
+            StructuredViewerFindSupport.computeRevealScrollOffset(
+                lineTopPx = 120f,
+                lineBottomPx = 148f,
+                currentScrollPx = 100,
+                viewportHeightPx = 300,
+                maxScrollPx = 1000,
+            )
+        )
+        assertEquals(
+            400,
+            StructuredViewerFindSupport.computeRevealScrollOffset(
+                lineTopPx = 500f,
+                lineBottomPx = 528f,
+                currentScrollPx = 0,
+                viewportHeightPx = 300,
+                maxScrollPx = 1000,
+            )
+        )
+        assertEquals(
+            0,
+            StructuredViewerFindSupport.computeRevealScrollOffset(
+                lineTopPx = 20f,
+                lineBottomPx = 48f,
+                currentScrollPx = 250,
+                viewportHeightPx = 300,
+                maxScrollPx = 1000,
+            )
+        )
     }
 }

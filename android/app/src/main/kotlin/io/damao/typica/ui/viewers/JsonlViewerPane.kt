@@ -13,7 +13,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -25,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,11 +34,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.damao.typica.state.EditorFindMatch
 import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.JsonlFilterOperator
 import io.damao.typica.viewers.JsonlViewerMode
 import io.damao.typica.viewers.JsonlViewerModel
+import io.damao.typica.viewers.StructuredViewerFindSupport
 
 @Composable
 fun JsonlViewerPane(
@@ -49,11 +51,19 @@ fun JsonlViewerPane(
     modifier: Modifier = Modifier,
     presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
     presentationSyncToken: Long = 0L,
+    findMatches: List<EditorFindMatch> = emptyList(),
+    activeFindMatchIndex: Int? = null,
+    findRevealToken: Long = 0L,
+    draftSelectionStart: Int = 0,
+    draftSelectionEnd: Int = 0,
+    onSelectionChange: (Int, Int) -> Unit = { _, _ -> },
+    onSourceChangeWithSelection: ((String, Int, Int) -> Unit)? = null,
 ) {
     val colors = LocalTypicaColors.current
     val model = remember(itemId) { JsonlViewerModel() }
     var mode by remember(itemId) { mutableStateOf(JsonlViewerMode.TABLE) }
     var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
+    var lastAppliedFindRevealToken by remember(itemId) { mutableLongStateOf(0L) }
     var filterField by remember(itemId) { mutableStateOf("") }
     var filterOp by remember(itemId) { mutableStateOf(JsonlFilterOperator.EQ) }
     var filterValue by remember(itemId) { mutableStateOf("") }
@@ -68,6 +78,21 @@ fun JsonlViewerPane(
             }
             mode = next
             model.mode = next
+        }
+    }
+
+    LaunchedEffect(itemId, findRevealToken) {
+        if (findRevealToken != lastAppliedFindRevealToken) {
+            lastAppliedFindRevealToken = findRevealToken
+            val hasActiveMatch = StructuredViewerFindSupport.shouldAutoSwitchToSource(
+                matches = findMatches,
+                activeMatchIndex = activeFindMatchIndex,
+            )
+            val next = StructuredViewerFindSupport.resolveJsonlModeForFind(mode, hasActiveMatch)
+            if (next != mode) {
+                mode = next
+                model.mode = next
+            }
         }
     }
 
@@ -181,14 +206,21 @@ fun JsonlViewerPane(
         }
 
         if (mode == JsonlViewerMode.SOURCE) {
-            OutlinedTextField(
-                value = sourceText,
-                onValueChange = { if (!readOnly) onSourceChange(it) },
+            StructuredSourceFindEditor(
+                itemId = itemId,
+                sourceText = sourceText,
+                onSourceChange = onSourceChange,
                 readOnly = readOnly,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState()),
+                    .weight(1f),
+                findMatches = findMatches,
+                activeFindMatchIndex = activeFindMatchIndex,
+                findRevealToken = findRevealToken,
+                draftSelectionStart = draftSelectionStart,
+                draftSelectionEnd = draftSelectionEnd,
+                onSelectionChange = onSelectionChange,
+                onSourceChangeWithSelection = onSourceChangeWithSelection,
             )
         } else {
             Column(
