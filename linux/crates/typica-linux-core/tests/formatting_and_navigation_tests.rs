@@ -718,3 +718,144 @@ fn closing_background_tab_preserves_active_editor_selection_and_find_state() {
     assert!(ws.layout().open_tabs().is_empty());
     assert_eq!(ws.layout().draft.selected_item_id, None);
 }
+
+#[test]
+fn ctrl_tab_and_ctrl_shift_tab_route_to_nav_next_and_prev_tab() {
+    let ctrl = typica_linux_core::KeyModifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let ctrl_shift = typica_linux_core::KeyModifiers {
+        ctrl: true,
+        shift: true,
+        ..Default::default()
+    };
+
+    let next_cmd = typica_linux_core::resolve_tab_navigation_shortcut(0xff09, ctrl)
+        .expect("Ctrl+Tab should resolve");
+    assert_eq!(next_cmd, CommandId::NavNextTab);
+    assert_eq!(next_cmd.as_str(), "nav.next_tab");
+
+    let prev_shift_tab = typica_linux_core::resolve_tab_navigation_shortcut(0xff09, ctrl_shift)
+        .expect("Ctrl+Shift+Tab should resolve");
+    assert_eq!(prev_shift_tab, CommandId::NavPrevTab);
+    assert_eq!(prev_shift_tab.as_str(), "nav.prev_tab");
+
+    let prev_iso_left_tab = typica_linux_core::resolve_tab_navigation_shortcut(0xfe20, ctrl)
+        .expect("Ctrl+ISO_Left_Tab without shift bit should resolve");
+    assert_eq!(prev_iso_left_tab, CommandId::NavPrevTab);
+
+    let prev_iso_left_tab_shift =
+        typica_linux_core::resolve_tab_navigation_shortcut(0xfe20, ctrl_shift)
+            .expect("Ctrl+Shift+ISO_Left_Tab should resolve");
+    assert_eq!(prev_iso_left_tab_shift, CommandId::NavPrevTab);
+
+    assert_eq!(
+        typica_linux_core::resolve_tab_navigation_shortcut(
+            0xff09,
+            typica_linux_core::KeyModifiers::default()
+        ),
+        None
+    );
+    assert_eq!(
+        typica_linux_core::resolve_tab_navigation_shortcut(
+            0xfe20,
+            typica_linux_core::KeyModifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        typica_linux_core::resolve_tab_navigation_shortcut(
+            0xff09,
+            typica_linux_core::KeyModifiers {
+                ctrl: true,
+                alt: true,
+                ..Default::default()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        typica_linux_core::resolve_tab_navigation_shortcut(
+            0xff09,
+            typica_linux_core::KeyModifiers {
+                ctrl: true,
+                meta: true,
+                ..Default::default()
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        typica_linux_core::resolve_tab_navigation_shortcut(0x006b, ctrl),
+        None
+    );
+
+    let (_dir, mut ws) = make_workspace();
+    let tab_a = ws
+        .create_item(LinuxItemCreate {
+            title: "Tab A".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("alpha".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create tab a");
+    let tab_b = ws
+        .create_item(LinuxItemCreate {
+            title: "Tab B".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("beta".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create tab b");
+    ws.select_item(Some(&tab_a.item.id)).expect("select a");
+    ws.select_item(Some(&tab_b.item.id)).expect("select b");
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(tab_b.item.id.as_str())
+    );
+
+    assert!(ws.dispatch_command(next_cmd).expect("dispatch next_tab"));
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(tab_a.item.id.as_str())
+    );
+
+    assert!(
+        ws.dispatch_command(prev_iso_left_tab_shift)
+            .expect("dispatch prev_tab")
+    );
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(tab_b.item.id.as_str())
+    );
+
+    for mode in [
+        typica_keymap::KeymapMode::Default,
+        typica_keymap::KeymapMode::Vim,
+        typica_keymap::KeymapMode::Emacs,
+    ] {
+        let switcher = Arc::new(typica_linux_core::InMemoryImeSwitcher::ascii_only(
+            "keyboard-us",
+        ));
+        let mut key_controller = typica_linux_core::KeyController::new(
+            mode,
+            typica_linux_core::ImeCoordinator::new(switcher),
+        );
+        let out_next = key_controller.handle_gdk_key(0xff09, ctrl);
+        assert!(!out_next.consumed);
+        assert!(out_next.commands.is_empty());
+        let out_prev = key_controller.handle_gdk_key(0xfe20, ctrl_shift);
+        assert!(!out_prev.consumed);
+        assert!(out_prev.commands.is_empty());
+    }
+}

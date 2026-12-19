@@ -486,6 +486,18 @@ fn should_sync_editor_after_tab_change(
     previous_selected_id != current_selected_id
 }
 
+fn resolve_window_capture_command(
+    app_locked: bool,
+    has_visible_dialog: bool,
+    keyval: u32,
+    mods: KeyModifiers,
+) -> Option<CommandId> {
+    if app_locked || has_visible_dialog {
+        return None;
+    }
+    typica_linux_core::resolve_tab_navigation_shortcut(keyval, mods)
+}
+
 impl WorkspaceConfigUiContext for AppContext {
     fn snapshot_config(&self) -> WorkspaceConfigDialogSnapshot {
         let cfg = self.workspace.config_state();
@@ -5829,6 +5841,31 @@ pub fn build_application() -> adw::Application {
         }
         editor_view.add_controller(key_ctrl);
 
+        let window_capture_key_ctrl = gtk4::EventControllerKey::new();
+        window_capture_key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        {
+            let ctx_ref = ctx.clone();
+            window_capture_key_ctrl.connect_key_pressed(move |_ctrl, key, _keycode, state| {
+                let (app_locked, has_visible_dialog) = {
+                    let guard = ctx_ref.borrow();
+                    (
+                        guard.workspace.is_app_locked(),
+                        guard.window.visible_dialog().is_some(),
+                    )
+                };
+                let mods = modifiers_from_gdk(state);
+                let keyval = key.into_glib();
+                if let Some(command) =
+                    resolve_window_capture_command(app_locked, has_visible_dialog, keyval, mods)
+                {
+                    AppContext::dispatch_command(&ctx_ref, command);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        window.add_controller(window_capture_key_ctrl);
+
         let window_key_ctrl = gtk4::EventControllerKey::new();
         {
             let ctx_ref = ctx.clone();
@@ -5845,14 +5882,6 @@ pub fn build_application() -> adw::Application {
                     let is_default_mode =
                         ctx_ref.borrow().key_controller.mode() == KeymapMode::Default;
                     if ev.modifiers.ctrl && !ev.modifiers.alt && !ev.modifiers.meta {
-                        if ev.code == typica_keymap::KeyCode::Tab {
-                            if keyval == 0xfe20 || ev.modifiers.shift {
-                                AppContext::dispatch_command(&ctx_ref, CommandId::NavPrevTab);
-                            } else {
-                                AppContext::dispatch_command(&ctx_ref, CommandId::NavNextTab);
-                            }
-                            return glib::Propagation::Stop;
-                        }
                         if !ev.modifiers.shift {
                             match ev.code {
                                 typica_keymap::KeyCode::Char('k')
@@ -6888,5 +6917,39 @@ mod tests {
         ));
         assert!(should_sync_editor_after_tab_change(Some("tab-a"), None));
         assert!(should_sync_editor_after_tab_change(None, Some("tab-b")));
+
+        let ctrl = KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = KeyModifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_window_capture_command(false, false, 0xff09, ctrl),
+            Some(CommandId::NavNextTab)
+        );
+        assert_eq!(
+            resolve_window_capture_command(false, false, 0xff09, ctrl_shift),
+            Some(CommandId::NavPrevTab)
+        );
+        assert_eq!(
+            resolve_window_capture_command(false, false, 0xfe20, ctrl),
+            Some(CommandId::NavPrevTab)
+        );
+        assert_eq!(
+            resolve_window_capture_command(true, false, 0xff09, ctrl),
+            None
+        );
+        assert_eq!(
+            resolve_window_capture_command(false, true, 0xff09, ctrl),
+            None
+        );
+        assert_eq!(
+            resolve_window_capture_command(false, false, 0x006b, ctrl),
+            None
+        );
     }
 }
