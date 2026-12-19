@@ -657,3 +657,64 @@ fn vault_lock_draft_conflict_and_app_lock_guard_formatting_history_and_tabs() {
         ));
     }
 }
+
+#[test]
+fn closing_background_tab_preserves_active_editor_selection_and_find_state() {
+    let (_dir, mut ws) = make_workspace();
+    let first = ws
+        .create_item(LinuxItemCreate {
+            title: "Active Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("alpha beta alpha".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create first");
+    let second = ws
+        .create_item(LinuxItemCreate {
+            title: "Background Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("second body".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create second");
+
+    ws.select_item(Some(&second.item.id))
+        .expect("select second");
+    ws.select_item(Some(&first.item.id)).expect("select first");
+    assert_eq!(
+        ws.layout().open_tabs(),
+        &[second.item.id.clone(), first.item.id.clone()]
+    );
+
+    ws.layout_mut().draft.content_draft = "alpha beta alpha unsaved".to_string();
+    ws.layout_mut().open_editor_find(false);
+    ws.layout_mut().update_editor_find_query("alpha");
+    ws.layout_mut().editor_cursor_offset = 6;
+    ws.layout_mut().editor_selection_len = 4;
+
+    assert!(ws.close_tab(&second.item.id).expect("close background tab"));
+    assert_eq!(
+        ws.layout().open_tabs(),
+        std::slice::from_ref(&first.item.id)
+    );
+    assert_eq!(
+        ws.layout().draft.selected_item_id.as_deref(),
+        Some(first.item.id.as_str())
+    );
+    assert_eq!(ws.layout().draft.content_draft, "alpha beta alpha unsaved");
+    assert_eq!(ws.layout().editor_cursor_offset, 6);
+    assert_eq!(ws.layout().editor_selection_len, 4);
+    assert_eq!(ws.layout().find_replace.query, "alpha");
+    assert_eq!(ws.layout().find_replace.matches.len(), 2);
+
+    assert!(!ws.close_tab("missing-tab").expect("close missing tab"));
+    assert!(ws.close_tab(&first.item.id).expect("close active tab"));
+    assert!(ws.layout().open_tabs().is_empty());
+    assert_eq!(ws.layout().draft.selected_item_id, None);
+}

@@ -3,8 +3,7 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use typica_linux_core::{
     EditorFindReplaceState, EditorMatchRange, MarkdownDecoratorPlan, MarkdownTagKind,
-    TextBufferEdit, TextBufferTransform, indent_text_lines, insert_markdown_link,
-    outdent_text_lines, toggle_markdown_bold, toggle_markdown_code, toggle_markdown_italic,
+    TextBufferEdit,
 };
 use typica_theme::ResolvedTheme;
 
@@ -185,44 +184,6 @@ pub fn apply_buffer_transform_undoable(
     apply_buffer_selection_chars(buffer, cursor_char, selection_len);
     let insert_mark = buffer.get_insert();
     view.scroll_mark_onscreen(&insert_mark);
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EditorFormatAction {
-    ToggleBold,
-    ToggleItalic,
-    ToggleCode,
-    InsertLink,
-    Indent,
-    Outdent,
-}
-
-pub fn compute_editor_format_transform(
-    action: EditorFormatAction,
-    text: &str,
-    cursor_char: usize,
-    selection_len: usize,
-    link_text: Option<&str>,
-    link_url: Option<&str>,
-    spaces: usize,
-    count: usize,
-) -> TextBufferTransform {
-    match action {
-        EditorFormatAction::ToggleBold => toggle_markdown_bold(text, cursor_char, selection_len),
-        EditorFormatAction::ToggleItalic => {
-            toggle_markdown_italic(text, cursor_char, selection_len)
-        }
-        EditorFormatAction::ToggleCode => toggle_markdown_code(text, cursor_char, selection_len),
-        EditorFormatAction::InsertLink => {
-            insert_markdown_link(text, cursor_char, selection_len, link_text, link_url)
-        }
-        EditorFormatAction::Indent => {
-            indent_text_lines(text, cursor_char, selection_len, spaces, count)
-        }
-        EditorFormatAction::Outdent => {
-            outdent_text_lines(text, cursor_char, selection_len, spaces, count)
-        }
-    }
 }
 
 pub fn tag_name_for_kind(kind: MarkdownTagKind) -> &'static str {
@@ -591,52 +552,39 @@ mod tests {
 
     #[test]
     fn format_and_indent_transforms_compute_undo_edits_and_selections() {
-        let bold = compute_editor_format_transform(
-            EditorFormatAction::ToggleBold,
-            "hello world",
-            6,
-            5,
-            None,
-            None,
-            2,
-            1,
-        );
+        use typica_linux_core::{
+            indent_text_lines, insert_markdown_link, outdent_text_lines, toggle_markdown_bold,
+            toggle_markdown_code, toggle_markdown_italic,
+        };
+
+        let bold = toggle_markdown_bold("hello world", 6, 5);
         assert!(bold.changed);
         assert_eq!(bold.content, "hello **world**");
         assert_eq!(bold.cursor_offset, 8);
         assert_eq!(bold.selection_len, 5);
 
-        let link = compute_editor_format_transform(
-            EditorFormatAction::InsertLink,
-            "see ",
-            4,
-            0,
-            Some("Typica"),
-            Some("https://typica.dev"),
-            2,
-            1,
-        );
+        let italic = toggle_markdown_italic("hello world", 6, 5);
+        assert!(italic.changed);
+        assert_eq!(italic.content, "hello *world*");
+        assert_eq!(italic.cursor_offset, 7);
+        assert_eq!(italic.selection_len, 5);
+
+        let code = toggle_markdown_code("hello world", 6, 5);
+        assert!(code.changed);
+        assert_eq!(code.content, "hello `world`");
+        assert_eq!(code.cursor_offset, 7);
+        assert_eq!(code.selection_len, 5);
+
+        let link = insert_markdown_link("see ", 4, 0, Some("Typica"), Some("https://typica.dev"));
         assert_eq!(link.content, "see [Typica](https://typica.dev)");
         assert_eq!(link.selection_len, 0);
 
-        let indented = compute_editor_format_transform(
-            EditorFormatAction::Indent,
-            "one\ntwo",
-            0,
-            7,
-            None,
-            None,
-            2,
-            1,
-        );
+        let indented = indent_text_lines("one\ntwo", 0, 7, 2, 1);
         assert_eq!(indented.content, "  one\n  two");
-        let outdented = compute_editor_format_transform(
-            EditorFormatAction::Outdent,
+        let outdented = outdent_text_lines(
             &indented.content,
             indented.cursor_offset,
             indented.selection_len,
-            None,
-            None,
             2,
             1,
         );

@@ -479,6 +479,13 @@ fn pane_focus_split_visibility(pane: FocusPane) -> (bool, bool) {
     }
 }
 
+fn should_sync_editor_after_tab_change(
+    previous_selected_id: Option<&str>,
+    current_selected_id: Option<&str>,
+) -> bool {
+    previous_selected_id != current_selected_id
+}
+
 impl WorkspaceConfigUiContext for AppContext {
     fn snapshot_config(&self) -> WorkspaceConfigDialogSnapshot {
         let cfg = self.workspace.config_state();
@@ -1734,31 +1741,43 @@ impl AppContext {
     }
 
     fn close_tab_by_id(ctx: &Rc<RefCell<Self>>, item_id: &str) {
-        let should_sync = {
+        let (closed, should_sync_editor) = {
             let mut guard = ctx.borrow_mut();
             if guard.workspace.is_app_locked() {
                 return;
             }
+            let prev_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
             match guard.workspace.close_tab(item_id) {
                 Ok(true) => {
                     guard.clear_status();
                     guard.refresh_item_list(None);
-                    true
+                    let next_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let active_changed = should_sync_editor_after_tab_change(
+                        prev_selected_id.as_deref(),
+                        next_selected_id.as_deref(),
+                    );
+                    if !active_changed {
+                        guard.refresh_inspector();
+                        guard.sync_nav_and_tabs_ui();
+                    }
+                    (true, active_changed)
                 }
-                Ok(false) => false,
+                Ok(false) => {
+                    guard.sync_nav_and_tabs_ui();
+                    (false, false)
+                }
                 Err(err) => {
                     guard.set_error_status(&format!("Could not close tab: {err}"));
-                    false
+                    guard.sync_nav_and_tabs_ui();
+                    (false, false)
                 }
             }
         };
-        if should_sync {
+        if closed && should_sync_editor {
             if ctx.borrow().should_rerun_active_search() {
                 Self::trigger_search(ctx);
             }
             Self::sync_editor_from_draft(ctx);
-        } else {
-            ctx.borrow().sync_nav_and_tabs_ui();
         }
     }
 
@@ -3762,21 +3781,33 @@ impl AppContext {
             | CommandId::NavCloseTab
             | CommandId::EmacsSwitchBuffer
             | CommandId::EmacsKillBuffer => {
-                let res = {
+                let (res, should_sync_editor) = {
                     let mut guard = ctx.borrow_mut();
+                    let prev_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
                     let res = guard.workspace.dispatch_command_invocation(inv);
+                    let next_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let active_changed = should_sync_editor_after_tab_change(
+                        prev_selected_id.as_deref(),
+                        next_selected_id.as_deref(),
+                    );
                     if matches!(res, Ok(true)) {
                         guard.clear_status();
                         guard.refresh_item_list(None);
+                        if !active_changed {
+                            guard.refresh_inspector();
+                            guard.sync_nav_and_tabs_ui();
+                        }
                     }
-                    res
+                    (res, active_changed)
                 };
                 match res {
                     Ok(true) => {
-                        if ctx.borrow().should_rerun_active_search() {
-                            Self::trigger_search(ctx);
+                        if should_sync_editor {
+                            if ctx.borrow().should_rerun_active_search() {
+                                Self::trigger_search(ctx);
+                            }
+                            Self::sync_editor_from_draft(ctx);
                         }
-                        Self::sync_editor_from_draft(ctx);
                         true
                     }
                     Ok(false) => {
@@ -5995,54 +6026,6 @@ pub fn build_application() -> adw::Application {
             &sync_programmatic_edit,
             &ctx,
         );
-        {
-            let ctx_ref = ctx.clone();
-            nav_back_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::NavBack);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            nav_forward_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::NavForward);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_bold_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleBold);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_italic_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleItalic);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_code_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleCode);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_link_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorInsertLink);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_outdent_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorOutdent);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_indent_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorIndent);
-            });
-        }
 
         AppContext::attach_mode_toggle_handler(
             &mode_source_btn,
@@ -6050,54 +6033,6 @@ pub fn build_application() -> adw::Application {
             &sync_programmatic_edit,
             &ctx,
         );
-        {
-            let ctx_ref = ctx.clone();
-            nav_back_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::NavBack);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            nav_forward_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::NavForward);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_bold_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleBold);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_italic_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleItalic);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_code_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleCode);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_link_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorInsertLink);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_outdent_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorOutdent);
-            });
-        }
-        {
-            let ctx_ref = ctx.clone();
-            format_indent_btn.connect_clicked(move |_| {
-                AppContext::dispatch_command(&ctx_ref, CommandId::EditorIndent);
-            });
-        }
 
         AppContext::attach_mode_toggle_handler(
             &mode_split_btn,
@@ -6941,5 +6876,17 @@ mod tests {
             pane_focus_split_visibility(FocusPane::Inspector),
             (true, true)
         );
+
+        assert!(!should_sync_editor_after_tab_change(
+            Some("tab-a"),
+            Some("tab-a")
+        ));
+        assert!(!should_sync_editor_after_tab_change(None, None));
+        assert!(should_sync_editor_after_tab_change(
+            Some("tab-a"),
+            Some("tab-b")
+        ));
+        assert!(should_sync_editor_after_tab_change(Some("tab-a"), None));
+        assert!(should_sync_editor_after_tab_change(None, Some("tab-b")));
     }
 }
