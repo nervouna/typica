@@ -14,8 +14,10 @@ pub mod viewers;
 pub mod workspace;
 
 pub use auth::{
-    AuthHttpClient, AuthOwnerInfo, AuthSessionResponse, EndpointValidator, PinRateLimitPolicy,
-    PinRateLimitState, VaultParamsResponse, VaultSetupOutput,
+    AuthClient, AuthHttpClient, AuthOwnerInfo, AuthSessionResponse, ChangePasswordRequest,
+    ChangePasswordResponse, EndpointValidator, PasskeyListResponse, PasskeyRecord,
+    PinRateLimitPolicy, PinRateLimitState, RevokePasskeyResponse, VaultParamsResponse,
+    VaultSetupOutput,
 };
 pub use config::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket,
@@ -73,8 +75,9 @@ pub use theme_css::{
 };
 pub use tokens::{
     AuthTokenListResponse, AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
-    CreatedAuthTokenResponse, RevealedAuthToken, RevokeAuthTokenResponse, TokenCreateTicket,
-    TokenExpiryPreset, TokenLoadTicket, TokenManagementState, TokenRevokeTicket,
+    CreatedAuthTokenResponse, PasskeyLoadTicket, PasskeyManagementState, PasskeyRevokeTicket,
+    PasswordChangeTicket, PasswordRotationState, RevealedAuthToken, RevokeAuthTokenResponse,
+    TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenManagementState, TokenRevokeTicket,
     current_token_epoch_ms, parse_folder_scope_csv,
 };
 pub use viewers::{

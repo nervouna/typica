@@ -7,12 +7,13 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
 use typica_linux_core::{
-    AuthHttpClient, AuthTokenRecord, AuthTokenScope, AuthTokenType, CreateAuthTokenRequest,
-    CreatedAuthTokenResponse, EndpointValidator, LinuxCoreError, LinuxSyncRunner,
-    LinuxVaultRotationRunner, LinuxWorkspaceState, RevealedAuthToken, RevokeAuthTokenResponse,
-    SyncReport, SyncRunOutcome, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket,
-    TokenRevokeTicket, VaultRotationExecution, VaultRotationOutcome, current_token_epoch_ms,
-    parse_folder_scope_csv,
+    AuthHttpClient, AuthTokenRecord, AuthTokenScope, AuthTokenType, ChangePasswordRequest,
+    ChangePasswordResponse, CreateAuthTokenRequest, CreatedAuthTokenResponse, EndpointValidator,
+    LinuxCoreError, LinuxSyncRunner, LinuxVaultRotationRunner, LinuxWorkspaceState,
+    PasskeyLoadTicket, PasskeyRecord, PasskeyRevokeTicket, PasswordChangeTicket, RevealedAuthToken,
+    RevokeAuthTokenResponse, RevokePasskeyResponse, SyncReport, SyncRunOutcome, TokenCreateTicket,
+    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, VaultRotationExecution,
+    VaultRotationOutcome, current_token_epoch_ms, parse_folder_scope_csv,
 };
 
 #[derive(Debug, Clone)]
@@ -37,6 +38,31 @@ pub struct TokenDialogSnapshot {
     pub error_message: Option<String>,
     pub revealed_token: Option<RevealedAuthToken>,
     pub tokens: Vec<TokenRowSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PasskeyRowSnapshot {
+    pub record: PasskeyRecord,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PasskeyDialogSnapshot {
+    pub is_signed_in: bool,
+    pub is_loading: bool,
+    pub revoking_ids: BTreeSet<String>,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+    pub passkeys: Vec<PasskeyRowSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PasswordRotationSnapshot {
+    pub is_signed_in: bool,
+    pub is_rotating: bool,
+    pub revoke_other_sessions: bool,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
 }
 
 pub trait SecurityUiContext {
@@ -100,6 +126,33 @@ pub trait SecurityUiContext {
     ) -> bool;
     fn copy_revealed_token(&mut self) -> Option<String>;
     fn clear_revealed_token(&mut self);
+    fn snapshot_passkeys(&self) -> PasskeyDialogSnapshot;
+    fn begin_load_passkeys(&mut self) -> Result<PasskeyLoadTicket, LinuxCoreError>;
+    fn finish_load_passkeys(
+        &mut self,
+        ticket: PasskeyLoadTicket,
+        result: Result<Vec<PasskeyRecord>, LinuxCoreError>,
+    ) -> bool;
+    fn begin_revoke_passkey(
+        &mut self,
+        credential_id: &str,
+    ) -> Result<PasskeyRevokeTicket, LinuxCoreError>;
+    fn finish_revoke_passkey(
+        &mut self,
+        ticket: PasskeyRevokeTicket,
+        result: Result<RevokePasskeyResponse, LinuxCoreError>,
+    ) -> bool;
+    fn snapshot_password_rotation(&self) -> PasswordRotationSnapshot;
+    fn set_revoke_other_sessions(&mut self, revoke_other_sessions: bool);
+    fn begin_change_password(
+        &mut self,
+        request: ChangePasswordRequest,
+    ) -> Result<PasswordChangeTicket, LinuxCoreError>;
+    fn finish_change_password(
+        &mut self,
+        ticket: PasswordChangeTicket,
+        result: Result<ChangePasswordResponse, LinuxCoreError>,
+    ) -> Option<ChangePasswordResponse>;
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +230,95 @@ pub fn build_token_row_snapshots(records: &[AuthTokenRecord]) -> Vec<TokenRowSna
             record: record.clone(),
         })
         .collect()
+}
+
+pub fn format_passkey_row_subtitle(record: &PasskeyRecord) -> String {
+    let transports = if record.transports.is_empty() {
+        "none".to_string()
+    } else {
+        record.transports.join(", ")
+    };
+    let last_used = match record.last_used_at {
+        Some(ts) => format!("{ts} ms"),
+        None => "Never".to_string(),
+    };
+    format!(
+        "ID: {} · Transports: {transports} · Created: {} ms · Last used: {last_used}",
+        record.credential_id, record.created_at
+    )
+}
+
+pub fn build_passkey_row_snapshots(records: &[PasskeyRecord]) -> Vec<PasskeyRowSnapshot> {
+    records
+        .iter()
+        .map(|record| PasskeyRowSnapshot {
+            subtitle: format_passkey_row_subtitle(record),
+            record: record.clone(),
+        })
+        .collect()
+}
+
+pub fn validate_password_rotation_inputs(
+    current_password: &str,
+    new_password: &str,
+    confirm_password: &str,
+    revoke_other_sessions: bool,
+) -> Result<ChangePasswordRequest, String> {
+    if new_password != confirm_password {
+        return Err("New password and confirmation do not match.".to_string());
+    }
+    let req = ChangePasswordRequest::new(current_password, new_password, revoke_other_sessions);
+    req.validate().map_err(|e| e.to_string())?;
+    Ok(req)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthSessionKey {
+    pub is_signed_in: bool,
+    pub endpoint_url: String,
+    pub signed_in_user: Option<String>,
+}
+
+impl AuthSessionKey {
+    pub fn from_status(status: &SecurityStatusSnapshot) -> Self {
+        if !status.is_signed_in || status.app_locked {
+            return Self {
+                is_signed_in: false,
+                endpoint_url: String::new(),
+                signed_in_user: None,
+            };
+        }
+        let normalized_endpoint = EndpointValidator::normalize(status.endpoint_url.trim())
+            .unwrap_or_else(|_| status.endpoint_url.trim().to_string());
+        Self {
+            is_signed_in: true,
+            endpoint_url: normalized_endpoint,
+            signed_in_user: status.signed_in_user.clone(),
+        }
+    }
+}
+
+pub fn should_clear_password_rotation_inputs(
+    previous: Option<&AuthSessionKey>,
+    status: &SecurityStatusSnapshot,
+    pw_snap: &PasswordRotationSnapshot,
+) -> (bool, AuthSessionKey) {
+    let current = AuthSessionKey::from_status(status);
+    let clear = status.app_locked
+        || !status.is_signed_in
+        || !pw_snap.is_signed_in
+        || previous.is_some_and(|prev| prev != &current);
+    (clear, current)
+}
+
+fn clear_password_rotation_entries(
+    current_password_row: &adw::PasswordEntryRow,
+    new_password_row: &adw::PasswordEntryRow,
+    confirm_password_row: &adw::PasswordEntryRow,
+) {
+    current_password_row.set_text("");
+    new_password_row.set_text("");
+    confirm_password_row.set_text("");
 }
 
 fn format_security_banner(status: &SecurityStatusSnapshot) -> String {
@@ -385,6 +527,58 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
     body.append(&endpoint_hint);
     body.append(&auth_btn_row);
 
+    let passkeys_heading = gtk4::Label::new(Some("Enrolled Passkeys (/v1/auth/passkeys)"));
+    passkeys_heading.set_halign(gtk4::Align::Start);
+    passkeys_heading.add_css_class("heading");
+    body.append(&passkeys_heading);
+
+    let passkey_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let refresh_passkeys_btn = gtk4::Button::with_label("Refresh Passkeys");
+    passkey_btn_row.append(&refresh_passkeys_btn);
+    body.append(&passkey_btn_row);
+
+    let passkey_status_banner = gtk4::Label::new(None);
+    passkey_status_banner.set_halign(gtk4::Align::Start);
+    passkey_status_banner.set_wrap(true);
+    passkey_status_banner.add_css_class("typica-status-banner");
+    passkey_status_banner.set_visible(false);
+    body.append(&passkey_status_banner);
+
+    let passkeys_list = gtk4::ListBox::new();
+    passkeys_list.set_selection_mode(gtk4::SelectionMode::None);
+    passkeys_list.add_css_class("typica-viewer-card");
+    body.append(&passkeys_list);
+
+    let password_group = adw::PreferencesGroup::new();
+    password_group.set_title("Rotate Owner Password (/v1/auth/password)");
+    let current_password_row = adw::PasswordEntryRow::new();
+    current_password_row.set_title("Current Password");
+    let new_password_row = adw::PasswordEntryRow::new();
+    new_password_row.set_title("New Password (8+ chars)");
+    let confirm_password_row = adw::PasswordEntryRow::new();
+    confirm_password_row.set_title("Confirm New Password");
+    let revoke_sessions_row = adw::SwitchRow::new();
+    revoke_sessions_row.set_title("Revoke Other Active Sessions");
+    revoke_sessions_row.set_active(true);
+    password_group.add(&current_password_row);
+    password_group.add(&new_password_row);
+    password_group.add(&confirm_password_row);
+    password_group.add(&revoke_sessions_row);
+    body.append(&password_group);
+
+    let password_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let rotate_password_btn = gtk4::Button::with_label("Rotate Owner Password");
+    rotate_password_btn.add_css_class("suggested-action");
+    password_btn_row.append(&rotate_password_btn);
+    body.append(&password_btn_row);
+
+    let password_status_banner = gtk4::Label::new(None);
+    password_status_banner.set_halign(gtk4::Align::Start);
+    password_status_banner.set_wrap(true);
+    password_status_banner.add_css_class("typica-status-banner");
+    password_status_banner.set_visible(false);
+    body.append(&password_status_banner);
+
     let tokens_group = adw::PreferencesGroup::new();
     tokens_group.set_title("Tokens & Scoped API Keys (/v1/auth/tokens)");
     let token_name_row = adw::EntryRow::new();
@@ -568,6 +762,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
 
     let sync_flag = Rc::new(Cell::new(false));
     let incomplete_rotation_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let last_auth_session: Rc<RefCell<Option<AuthSessionKey>>> = Rc::new(RefCell::new(None));
     let refresh_ui_cell: Rc<RefreshUiSlot> = Rc::new(RefCell::new(None));
 
     let trigger_revoke_token: Rc<dyn Fn(String)> = {
@@ -634,6 +829,70 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         })
     };
 
+    let trigger_revoke_passkey: Rc<dyn Fn(String)> = {
+        let ctx_ref = ctx.clone();
+        let on_changed = on_state_changed.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        Rc::new(move |credential_id: String| {
+            let ticket_res = ctx_ref.borrow_mut().begin_revoke_passkey(&credential_id);
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(ticket) = ticket_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = AuthHttpClient::new().execute_revoke_passkey(&ticket).await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            let on_changed_done = on_changed.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_revoke_passkey(ticket, res);
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    on_changed_done();
+                }
+            });
+        })
+    };
+
+    let trigger_load_passkeys: Rc<dyn Fn()> = {
+        let ctx_ref = ctx.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        Rc::new(move || {
+            let snap = ctx_ref.borrow().snapshot_passkeys();
+            if !snap.is_signed_in {
+                invoke_refresh_ui(&refresh_weak);
+                return;
+            }
+            let ticket_res = ctx_ref.borrow_mut().begin_load_passkeys();
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(ticket) = ticket_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = AuthHttpClient::new().execute_load_passkeys(&ticket).await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_load_passkeys(ticket, res);
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                }
+            });
+        })
+    };
+
     let refresh_ui: RefreshUiCallback = {
         let ctx_ref = ctx.clone();
         let sync_flag = sync_flag.clone();
@@ -651,6 +910,17 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let reveal_value_label = reveal_value_label.clone();
         let tokens_list = tokens_list.clone();
         let trigger_revoke = trigger_revoke_token.clone();
+        let refresh_passkeys_btn = refresh_passkeys_btn.clone();
+        let passkey_status_banner = passkey_status_banner.clone();
+        let passkeys_list = passkeys_list.clone();
+        let trigger_revoke_pk = trigger_revoke_passkey.clone();
+        let password_group = password_group.clone();
+        let current_password_row = current_password_row.clone();
+        let new_password_row = new_password_row.clone();
+        let confirm_password_row = confirm_password_row.clone();
+        let revoke_sessions_row = revoke_sessions_row.clone();
+        let rotate_password_btn = rotate_password_btn.clone();
+        let password_status_banner = password_status_banner.clone();
         let login_btn_ref = login_btn.clone();
         let pat_btn_ref = pat_btn.clone();
         let logout_btn_ref = logout_btn.clone();
@@ -666,11 +936,20 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let retry_sync_btn_ref = retry_sync_btn.clone();
         let banner_ref = banner.clone();
         let rec_buf_ref = recovery_output_buf.clone();
+        let last_auth_session_ref = last_auth_session;
 
         Rc::new(move || {
             let status = ctx_ref.borrow().snapshot_status();
             let snap = ctx_ref.borrow().snapshot_tokens();
+            let passkey_snap = ctx_ref.borrow().snapshot_passkeys();
+            let pw_snap = ctx_ref.borrow().snapshot_password_rotation();
             sync_flag.set(true);
+
+            let (clear_pw_inputs, next_auth_session) = {
+                let prev = last_auth_session_ref.borrow();
+                should_clear_password_rotation_inputs(prev.as_ref(), &status, &pw_snap)
+            };
+            *last_auth_session_ref.borrow_mut() = Some(next_auth_session);
 
             if status.app_locked {
                 rec_buf_ref.set_text("");
@@ -682,6 +961,13 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
                 rec_buf_ref.set_text(&presented.recovery_output);
                 *incomplete_msg_ref.borrow_mut() = presented.incomplete_guidance;
                 banner_ref.set_text(&presented.status_banner);
+            }
+            if clear_pw_inputs {
+                clear_password_rotation_entries(
+                    &current_password_row,
+                    &new_password_row,
+                    &confirm_password_row,
+                );
             }
 
             let rotating = status.vault_rotating;
@@ -764,7 +1050,138 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             {
                 token_expiry_dropdown.set_selected(idx as u32);
             }
+            if revoke_sessions_row.is_active() != pw_snap.revoke_other_sessions {
+                revoke_sessions_row.set_active(pw_snap.revoke_other_sessions);
+            }
             sync_flag.set(false);
+
+            refresh_passkeys_btn.set_sensitive(
+                passkey_snap.is_signed_in && !passkey_snap.is_loading && !status.app_locked,
+            );
+            refresh_passkeys_btn.set_label(if passkey_snap.is_loading {
+                "Loading..."
+            } else {
+                "Refresh Passkeys"
+            });
+
+            if let Some(err) = passkey_snap.error_message.as_deref() {
+                passkey_status_banner.add_css_class("typica-status-error");
+                passkey_status_banner.set_text(err);
+                passkey_status_banner.set_visible(true);
+            } else if let Some(msg) = passkey_snap.status_message.as_deref() {
+                passkey_status_banner.remove_css_class("typica-status-error");
+                passkey_status_banner.set_text(msg);
+                passkey_status_banner.set_visible(true);
+            } else if !passkey_snap.is_signed_in {
+                passkey_status_banner.remove_css_class("typica-status-error");
+                passkey_status_banner
+                    .set_text("Sign in with owner credentials to view or revoke passkeys.");
+                passkey_status_banner.set_visible(true);
+            } else {
+                passkey_status_banner.remove_css_class("typica-status-error");
+                passkey_status_banner.set_text("");
+                passkey_status_banner.set_visible(false);
+            }
+
+            clear_list_box(&passkeys_list);
+            if passkey_snap.passkeys.is_empty() {
+                let msg = if passkey_snap.is_loading {
+                    "Loading passkeys..."
+                } else if !passkey_snap.is_signed_in {
+                    "Sign in to load passkeys from server."
+                } else {
+                    "No passkeys enrolled yet."
+                };
+                let row = gtk4::ListBoxRow::new();
+                let lbl = gtk4::Label::new(Some(msg));
+                lbl.set_halign(gtk4::Align::Start);
+                lbl.add_css_class("dim-label");
+                row.set_child(Some(&lbl));
+                passkeys_list.append(&row);
+            } else {
+                for entry in passkey_snap.passkeys {
+                    let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                    row_box.set_margin_top(6);
+                    row_box.set_margin_bottom(6);
+                    row_box.set_margin_start(8);
+                    row_box.set_margin_end(8);
+
+                    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                    text_col.set_hexpand(true);
+
+                    let title_text = if entry.record.device_name.trim().is_empty() {
+                        "Enrolled Passkey"
+                    } else {
+                        entry.record.device_name.as_str()
+                    };
+                    let title_lbl = gtk4::Label::new(Some(title_text));
+                    title_lbl.set_halign(gtk4::Align::Start);
+
+                    let sub_lbl = gtk4::Label::new(Some(&entry.subtitle));
+                    sub_lbl.set_halign(gtk4::Align::Start);
+                    sub_lbl.set_wrap(true);
+                    sub_lbl.set_selectable(true);
+                    sub_lbl.add_css_class("dim-label");
+
+                    text_col.append(&title_lbl);
+                    text_col.append(&sub_lbl);
+                    row_box.append(&text_col);
+
+                    let is_revoking = passkey_snap
+                        .revoking_ids
+                        .contains(&entry.record.credential_id);
+                    let revoke_btn = gtk4::Button::with_label(if is_revoking {
+                        "Revoking..."
+                    } else {
+                        "Revoke"
+                    });
+                    revoke_btn.add_css_class("destructive-action");
+                    revoke_btn.set_sensitive(!is_revoking && !status.app_locked && !rotating);
+                    {
+                        let cred_id = entry.record.credential_id.clone();
+                        let trig_weak = Rc::downgrade(&trigger_revoke_pk);
+                        revoke_btn.connect_clicked(move |_| {
+                            if let Some(trig) = trig_weak.upgrade() {
+                                trig(cred_id.clone());
+                            }
+                        });
+                    }
+                    row_box.append(&revoke_btn);
+
+                    let list_row = gtk4::ListBoxRow::new();
+                    list_row.set_child(Some(&row_box));
+                    passkeys_list.append(&list_row);
+                }
+            }
+
+            let can_rotate_pw =
+                pw_snap.is_signed_in && !pw_snap.is_rotating && !status.app_locked && !rotating;
+            password_group.set_sensitive(can_rotate_pw);
+            rotate_password_btn.set_sensitive(can_rotate_pw);
+            rotate_password_btn.set_label(if pw_snap.is_rotating {
+                "Rotating..."
+            } else {
+                "Rotate Owner Password"
+            });
+
+            if let Some(err) = pw_snap.error_message.as_deref() {
+                password_status_banner.add_css_class("typica-status-error");
+                password_status_banner.set_text(err);
+                password_status_banner.set_visible(true);
+            } else if let Some(msg) = pw_snap.status_message.as_deref() {
+                password_status_banner.remove_css_class("typica-status-error");
+                password_status_banner.set_text(msg);
+                password_status_banner.set_visible(true);
+            } else if !pw_snap.is_signed_in {
+                password_status_banner.remove_css_class("typica-status-error");
+                password_status_banner
+                    .set_text("Sign in with an owner session to rotate your owner password.");
+                password_status_banner.set_visible(true);
+            } else {
+                password_status_banner.remove_css_class("typica-status-error");
+                password_status_banner.set_text("");
+                password_status_banner.set_visible(false);
+            }
 
             if let Some(err) = snap.error_message.as_deref() {
                 token_status_banner.add_css_class("typica-status-error");
@@ -944,6 +1361,83 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
     }
 
     {
+        let load_pk = trigger_load_passkeys.clone();
+        refresh_passkeys_btn.connect_clicked(move |_| load_pk());
+    }
+
+    {
+        let sync_flag = sync_flag.clone();
+        let ctx_ref = ctx.clone();
+        revoke_sessions_row.connect_active_notify(move |row| {
+            if sync_flag.get() {
+                return;
+            }
+            ctx_ref
+                .borrow_mut()
+                .set_revoke_other_sessions(row.is_active());
+        });
+    }
+
+    {
+        let ctx_ref = ctx.clone();
+        let refresh_weak = Rc::downgrade(&refresh_ui_cell);
+        let on_changed = on_state_changed.clone();
+        let cur_row = current_password_row.clone();
+        let new_row = new_password_row.clone();
+        let confirm_row = confirm_password_row.clone();
+        let revoke_row = revoke_sessions_row.clone();
+        let pw_banner = password_status_banner.clone();
+        rotate_password_btn.connect_clicked(move |_| {
+            let current = cur_row.text().to_string();
+            let next = new_row.text().to_string();
+            let confirm = confirm_row.text().to_string();
+            let revoke_others = revoke_row.is_active();
+            let req =
+                match validate_password_rotation_inputs(&current, &next, &confirm, revoke_others) {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        pw_banner.add_css_class("typica-status-error");
+                        pw_banner.set_text(&msg);
+                        pw_banner.set_visible(true);
+                        return;
+                    }
+                };
+            let ticket_res = ctx_ref.borrow_mut().begin_change_password(req);
+            invoke_refresh_ui(&refresh_weak);
+            let Ok(ticket) = ticket_res else {
+                return;
+            };
+            let handle = ctx_ref.borrow().tokio_handle();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            handle.spawn(async move {
+                let res = AuthHttpClient::new().execute_change_password(&ticket).await;
+                let _ = tx.send((ticket, res));
+            });
+            let ctx_done = ctx_ref.clone();
+            let refresh_done = refresh_weak.clone();
+            let on_changed_done = on_changed.clone();
+            let cur_done = cur_row.clone();
+            let new_done = new_row.clone();
+            let confirm_done = confirm_row.clone();
+            glib::MainContext::default().spawn_local(async move {
+                if let Ok((ticket, res)) = rx.await {
+                    let rotated = if let Ok(mut guard) = ctx_done.try_borrow_mut() {
+                        guard.finish_change_password(ticket, res).is_some()
+                    } else {
+                        false
+                    };
+                    let app_locked = ctx_done.borrow().snapshot_status().app_locked;
+                    if rotated || app_locked {
+                        clear_password_rotation_entries(&cur_done, &new_done, &confirm_done);
+                    }
+                    invoke_refresh_ui(&refresh_done);
+                    on_changed_done();
+                }
+            });
+        });
+    }
+
+    {
         let ctx_ref = ctx.clone();
         let sync_inputs = sync_token_inputs_to_state;
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
@@ -1031,8 +1525,12 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ep_ref = endpoint_row.clone();
         let u_ref = username_row.clone();
         let p_ref = password_row.clone();
+        let cur_pw_ref = current_password_row.clone();
+        let new_pw_ref = new_password_row.clone();
+        let confirm_pw_ref = confirm_password_row.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         let load_tokens = trigger_load_tokens.clone();
+        let load_passkeys = trigger_load_passkeys.clone();
         login_btn.connect_clicked(move |_| {
             let res =
                 ctx_ref
@@ -1041,9 +1539,11 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             match res {
                 Ok(user) => {
                     p_ref.set_text("");
+                    clear_password_rotation_entries(&cur_pw_ref, &new_pw_ref, &confirm_pw_ref);
                     banner_ref.set_text(&format!("Signed in as {user}"));
                     invoke_refresh_ui(&refresh_weak);
                     load_tokens();
+                    load_passkeys();
                     cb();
                 }
                 Err(err) => banner_ref.set_text(&format!("Sign in failed: {err}")),
@@ -1057,8 +1557,12 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let banner_ref = banner.clone();
         let ep_ref = endpoint_row.clone();
         let pat_ref = pat_row.clone();
+        let cur_pw_ref = current_password_row.clone();
+        let new_pw_ref = new_password_row.clone();
+        let confirm_pw_ref = confirm_password_row.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         let load_tokens = trigger_load_tokens.clone();
+        let load_passkeys = trigger_load_passkeys.clone();
         pat_btn.connect_clicked(move |_| {
             let res = ctx_ref
                 .borrow_mut()
@@ -1066,9 +1570,11 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             match res {
                 Ok(()) => {
                     pat_ref.set_text("");
+                    clear_password_rotation_entries(&cur_pw_ref, &new_pw_ref, &confirm_pw_ref);
                     banner_ref.set_text("PAT stored in Secret Service keyring & sync configured.");
                     invoke_refresh_ui(&refresh_weak);
                     load_tokens();
+                    load_passkeys();
                     cb();
                 }
                 Err(err) => banner_ref.set_text(&format!("PAT config failed: {err}")),
@@ -1080,11 +1586,15 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let cb = on_state_changed.clone();
         let banner_ref = banner.clone();
+        let cur_pw_ref = current_password_row.clone();
+        let new_pw_ref = new_password_row.clone();
+        let confirm_pw_ref = confirm_password_row.clone();
         let refresh_weak = Rc::downgrade(&refresh_ui_cell);
         logout_btn.connect_clicked(move |_| {
             let res = ctx_ref.borrow_mut().logout();
             match res {
                 Ok(()) => {
+                    clear_password_rotation_entries(&cur_pw_ref, &new_pw_ref, &confirm_pw_ref);
                     banner_ref.set_text("Signed out and cleared bearer token from keyring.");
                     invoke_refresh_ui(&refresh_weak);
                     cb();
@@ -1420,6 +1930,10 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
         let ctx_ref = ctx.clone();
         let refresh_cell = refresh_ui_cell.clone();
         let tokens_list_weak = glib::object::ObjectExt::downgrade(&tokens_list);
+        let passkeys_list_weak = glib::object::ObjectExt::downgrade(&passkeys_list);
+        let cur_pw_weak = glib::object::ObjectExt::downgrade(&current_password_row);
+        let new_pw_weak = glib::object::ObjectExt::downgrade(&new_password_row);
+        let confirm_pw_weak = glib::object::ObjectExt::downgrade(&confirm_password_row);
         let reveal_val_weak = glib::object::ObjectExt::downgrade(&reveal_value_label);
         let rec_buf_weak = glib::object::ObjectExt::downgrade(&recovery_output_buf);
         let incomplete_ref = incomplete_rotation_msg;
@@ -1433,7 +1947,19 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
             if let Some(buf) = rec_buf_weak.upgrade() {
                 buf.set_text("");
             }
+            if let Some(row) = cur_pw_weak.upgrade() {
+                row.set_text("");
+            }
+            if let Some(row) = new_pw_weak.upgrade() {
+                row.set_text("");
+            }
+            if let Some(row) = confirm_pw_weak.upgrade() {
+                row.set_text("");
+            }
             if let Some(list) = tokens_list_weak.upgrade() {
+                clear_list_box(&list);
+            }
+            if let Some(list) = passkeys_list_weak.upgrade() {
                 clear_list_box(&list);
             }
             *incomplete_ref.borrow_mut() = None;
@@ -1444,6 +1970,7 @@ pub fn present_auth_security_dialog<C: SecurityUiContext + 'static>(
     invoke_refresh_ui(&Rc::downgrade(&refresh_ui_cell));
     dialog.present(Some(parent));
     trigger_load_tokens();
+    trigger_load_passkeys();
 }
 
 #[cfg(test)]
@@ -1757,6 +2284,105 @@ mod tests {
         }
 
         fn clear_revealed_token(&mut self) {}
+
+        fn snapshot_passkeys(&self) -> PasskeyDialogSnapshot {
+            unreachable!()
+        }
+
+        fn begin_load_passkeys(&mut self) -> Result<PasskeyLoadTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_load_passkeys(
+            &mut self,
+            _ticket: PasskeyLoadTicket,
+            _result: Result<Vec<PasskeyRecord>, LinuxCoreError>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn begin_revoke_passkey(
+            &mut self,
+            _credential_id: &str,
+        ) -> Result<PasskeyRevokeTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_revoke_passkey(
+            &mut self,
+            _ticket: PasskeyRevokeTicket,
+            _result: Result<RevokePasskeyResponse, LinuxCoreError>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn snapshot_password_rotation(&self) -> PasswordRotationSnapshot {
+            unreachable!()
+        }
+
+        fn set_revoke_other_sessions(&mut self, _revoke_other_sessions: bool) {
+            unreachable!()
+        }
+
+        fn begin_change_password(
+            &mut self,
+            _request: ChangePasswordRequest,
+        ) -> Result<PasswordChangeTicket, LinuxCoreError> {
+            unreachable!()
+        }
+
+        fn finish_change_password(
+            &mut self,
+            _ticket: PasswordChangeTicket,
+            _result: Result<ChangePasswordResponse, LinuxCoreError>,
+        ) -> Option<ChangePasswordResponse> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn passkey_row_snapshots_format_transports_and_last_used() {
+        let records = vec![
+            PasskeyRecord {
+                credential_id: "cred_1".to_string(),
+                device_name: "Touch ID".to_string(),
+                transports: vec!["internal".to_string(), "hybrid".to_string()],
+                created_at: 1_700_000_000_000,
+                last_used_at: Some(1_700_000_123_000),
+            },
+            PasskeyRecord {
+                credential_id: "cred_2".to_string(),
+                device_name: "Security Key".to_string(),
+                transports: vec![],
+                created_at: 1_700_000_000_000,
+                last_used_at: None,
+            },
+        ];
+        let rows = build_passkey_row_snapshots(&records);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].subtitle.contains("ID: cred_1"));
+        assert!(rows[0].subtitle.contains("Transports: internal, hybrid"));
+        assert!(rows[0].subtitle.contains("Last used: 1700000123000 ms"));
+        assert!(rows[1].subtitle.contains("Transports: none"));
+        assert!(rows[1].subtitle.contains("Last used: Never"));
+    }
+
+    #[test]
+    fn password_rotation_input_validation_enforces_match_and_bounds() {
+        assert!(
+            validate_password_rotation_inputs("cur", "new-password-1", "mismatch", true).is_err()
+        );
+        assert!(
+            validate_password_rotation_inputs("", "new-password-1", "new-password-1", true)
+                .is_err()
+        );
+        assert!(validate_password_rotation_inputs("cur", "short", "short", true).is_err());
+        let ok =
+            validate_password_rotation_inputs("cur-pw", "new-password-1", "new-password-1", false)
+                .expect("valid rotation input");
+        assert_eq!(ok.current_password, "cur-pw");
+        assert_eq!(ok.new_password, "new-password-1");
+        assert!(!ok.revoke_other_sessions);
     }
 
     #[test]
@@ -1802,5 +2428,72 @@ mod tests {
 
         assert!(ctx.pending_outcome.is_none());
         assert!(consume_pending_rotation_presentation(&mut ctx).is_none());
+    }
+
+    #[test]
+    fn password_rotation_inputs_clear_on_endpoint_change_logout_and_lock() {
+        let make_status = |endpoint_url: &str,
+                           signed_in_user: Option<&str>,
+                           is_signed_in: bool,
+                           app_locked: bool| SecurityStatusSnapshot {
+            endpoint_url: endpoint_url.to_string(),
+            signed_in_user: signed_in_user.map(str::to_string),
+            is_signed_in,
+            pin_configured: false,
+            pin_failed_attempts: 0,
+            pin_lockout_seconds: 0,
+            vault_configured: false,
+            vault_unlocked: false,
+            vault_rotating: false,
+            app_locked,
+            sync_in_flight: false,
+        };
+        let make_pw_snap = |is_signed_in: bool| PasswordRotationSnapshot {
+            is_signed_in,
+            is_rotating: false,
+            revoke_other_sessions: true,
+            status_message: None,
+            error_message: None,
+        };
+
+        let status_a = make_status("https://a.example.com", Some("owner"), true, false);
+        let pw_signed_in = make_pw_snap(true);
+        let (clear_init, key_a) =
+            should_clear_password_rotation_inputs(None, &status_a, &pw_signed_in);
+        assert!(!clear_init);
+        assert_eq!(key_a.endpoint_url, "https://a.example.com");
+
+        let status_a_slash = make_status("https://a.example.com/", Some("owner"), true, false);
+        let (clear_same, key_a_same) =
+            should_clear_password_rotation_inputs(Some(&key_a), &status_a_slash, &pw_signed_in);
+        assert!(!clear_same);
+        assert_eq!(key_a_same, key_a);
+
+        let status_b = make_status("https://b.example.com", Some("owner"), true, false);
+        let (clear_b, key_b) =
+            should_clear_password_rotation_inputs(Some(&key_a), &status_b, &pw_signed_in);
+        assert!(clear_b);
+        assert_eq!(key_b.endpoint_url, "https://b.example.com");
+
+        let status_b_pat = make_status("https://b.example.com", Some("PAT Owner"), true, false);
+        let (clear_pat_same_host, key_b_pat) =
+            should_clear_password_rotation_inputs(Some(&key_b), &status_b_pat, &pw_signed_in);
+        assert!(clear_pat_same_host);
+
+        let status_logged_out = make_status("https://b.example.com", None, false, false);
+        let (clear_logout, key_logged_out) = should_clear_password_rotation_inputs(
+            Some(&key_b_pat),
+            &status_logged_out,
+            &make_pw_snap(false),
+        );
+        assert!(clear_logout);
+        assert!(!key_logged_out.is_signed_in);
+        assert!(key_logged_out.endpoint_url.is_empty());
+
+        let status_locked = make_status("https://b.example.com", Some("owner"), true, true);
+        let (clear_locked, key_locked) =
+            should_clear_password_rotation_inputs(Some(&key_b), &status_locked, &pw_signed_in);
+        assert!(clear_locked);
+        assert!(!key_locked.is_signed_in);
     }
 }
