@@ -131,6 +131,10 @@ public struct TypicaAuthView: View {
     @State private var password: String = ""
     @State private var passkeyDeviceName: String = "Typica Apple Device"
     @State private var patTokenInput: String = ""
+    @State private var currentPasswordInput: String = ""
+    @State private var newPasswordInput: String = ""
+    @State private var confirmNewPasswordInput: String = ""
+    @State private var revokeOtherSessions: Bool = true
 
     @State private var newTokenName: String = ""
     @State private var newTokenType: AuthTokenType = .pat
@@ -243,6 +247,22 @@ public struct TypicaAuthView: View {
         .frame(minWidth: 520, idealWidth: 720, minHeight: 460, idealHeight: 580)
         #endif
         .background(Color(authHex: tokens.bgPrimary))
+        .onChange(of: authStore.isSignedIn) { _, signedIn in
+            if !signedIn {
+                clearSensitiveInputs()
+            }
+        }
+        .onChange(of: authStore.normalizedEndpointURL) { _, _ in
+            clearSensitiveInputs()
+        }
+    }
+
+    private func clearSensitiveInputs() {
+        password = ""
+        currentPasswordInput = ""
+        newPasswordInput = ""
+        confirmNewPasswordInput = ""
+        revokeOtherSessions = true
     }
 
     private var accountSection: some View {
@@ -289,6 +309,7 @@ public struct TypicaAuthView: View {
                                 do {
                                     try await authStore.loginWithPassword(username: username, password: password)
                                     password = ""
+                                    try? await authStore.refreshPasskeys()
                                 } catch {
                                     authStore.errorMessage = error.localizedDescription
                                 }
@@ -301,6 +322,7 @@ public struct TypicaAuthView: View {
                             Task {
                                 do {
                                     try await authStore.loginWithPasskey()
+                                    try? await authStore.refreshPasskeys()
                                 } catch {
                                     authStore.errorMessage = error.localizedDescription
                                 }
@@ -321,6 +343,7 @@ public struct TypicaAuthView: View {
                                 Task {
                                     do {
                                         _ = try await authStore.registerPasskey(deviceName: passkeyDeviceName)
+                                        try? await authStore.refreshPasskeys()
                                     } catch {
                                         authStore.errorMessage = error.localizedDescription
                                     }
@@ -332,6 +355,11 @@ public struct TypicaAuthView: View {
                     }
                 }
                 .padding(.vertical, 4)
+            }
+
+            if authStore.isSignedIn {
+                enrolledPasskeysSection
+                rotatePasswordSection
             }
 
             GroupBox("Personal Access Token (Direct Sync)") {
@@ -355,6 +383,119 @@ public struct TypicaAuthView: View {
                 .padding(.vertical, 4)
             }
         }
+    }
+
+    private var enrolledPasskeysSection: some View {
+        GroupBox("Enrolled Passkeys") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Button("Refresh Passkeys") {
+                        Task {
+                            _ = try? await authStore.refreshPasskeys()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!authStore.isSignedIn || authStore.isBusy)
+                    Spacer()
+                }
+
+                if authStore.passkeys.isEmpty {
+                    Text("No enrolled passkeys loaded.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(authStore.passkeys) { passkey in
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(passkey.deviceName)
+                                    .font(.subheadline.weight(.medium))
+                                Text(passkeyTimestampsSummary(passkey))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if !passkey.transports.isEmpty {
+                                    Text("Transports: \(passkey.transports.joined(separator: ", "))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button("Revoke", role: .destructive) {
+                                Task {
+                                    _ = try? await authStore.revokePasskey(id: passkey.credentialId)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(authStore.isBusy)
+                        }
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private var rotatePasswordSection: some View {
+        GroupBox("Rotate Owner Password") {
+            VStack(alignment: .leading, spacing: 10) {
+                SecureField("Current Password", text: $currentPasswordInput)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("New Password (8+ characters)", text: $newPasswordInput)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Confirm New Password", text: $confirmNewPasswordInput)
+                    .textFieldStyle(.roundedBorder)
+                Toggle("Revoke other active sessions", isOn: $revokeOtherSessions)
+
+                HStack {
+                    Button("Update Owner Password") {
+                        Task {
+                            do {
+                                _ = try await authStore.changePassword(
+                                    currentPassword: currentPasswordInput,
+                                    newPassword: newPasswordInput,
+                                    confirmation: confirmNewPasswordInput,
+                                    revokeOtherSessions: revokeOtherSessions
+                                )
+                                currentPasswordInput = ""
+                                newPasswordInput = ""
+                                confirmNewPasswordInput = ""
+                            } catch {
+                                if authStore.errorMessage == nil {
+                                    authStore.errorMessage = error.localizedDescription
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        currentPasswordInput.isEmpty
+                            || newPasswordInput.isEmpty
+                            || confirmNewPasswordInput.isEmpty
+                            || !authStore.isSignedIn
+                            || authStore.isBusy
+                    )
+                    Spacer()
+                }
+
+                if let rotation = authStore.lastPasswordRotation {
+                    let sessionWord = rotation.revokedSessions == 1 ? "session" : "sessions"
+                    Text("Last rotated \(Self.formatEpochMilliseconds(rotation.updatedAt)) — \(rotation.revokedSessions) other \(sessionWord) revoked.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func passkeyTimestampsSummary(_ passkey: PasskeyRecord) -> String {
+        let createdText = Self.formatEpochMilliseconds(passkey.createdAt)
+        let lastUsedText = passkey.lastUsedAt.map(Self.formatEpochMilliseconds) ?? "Never"
+        return "Created: \(createdText) · Last used: \(lastUsedText)"
+    }
+
+    private static func formatEpochMilliseconds(_ epochMs: Int64) -> String {
+        Date(timeIntervalSince1970: TimeInterval(epochMs) / 1000.0)
+            .formatted(date: .abbreviated, time: .shortened)
     }
 
     private var tokensSection: some View {

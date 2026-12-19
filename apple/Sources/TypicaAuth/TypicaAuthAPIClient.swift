@@ -225,9 +225,114 @@ public struct PasskeyLoginVerifyResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct PasskeyRecord: Codable, Identifiable, Equatable, Sendable {
+    public let credentialId: String
+    public let deviceName: String
+    public let transports: [String]
+    public let createdAt: Int64
+    public let lastUsedAt: Int64?
+
+    public var id: String { credentialId }
+
+    enum CodingKeys: String, CodingKey {
+        case credentialId = "credential_id"
+        case deviceName = "device_name"
+        case transports
+        case createdAt = "created_at"
+        case lastUsedAt = "last_used_at"
+    }
+
+    public init(
+        credentialId: String,
+        deviceName: String,
+        transports: [String],
+        createdAt: Int64,
+        lastUsedAt: Int64?
+    ) {
+        self.credentialId = credentialId
+        self.deviceName = deviceName
+        self.transports = transports
+        self.createdAt = createdAt
+        self.lastUsedAt = lastUsedAt
+    }
+}
+
+public struct PasskeyListResponse: Codable, Equatable, Sendable {
+    public let passkeys: [PasskeyRecord]
+
+    public init(passkeys: [PasskeyRecord]) {
+        self.passkeys = passkeys
+    }
+}
+
+public struct RevokePasskeyResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let credentialId: String
+    public let deleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case credentialId = "credential_id"
+        case deleted
+    }
+
+    public init(ok: Bool, credentialId: String, deleted: Bool) {
+        self.ok = ok
+        self.credentialId = credentialId
+        self.deleted = deleted
+    }
+}
+
+public struct ChangePasswordRequest: Codable, Equatable, Sendable {
+    public let currentPassword: String
+    public let newPassword: String
+    public let revokeOtherSessions: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case currentPassword = "current_password"
+        case newPassword = "new_password"
+        case revokeOtherSessions = "revoke_other_sessions"
+    }
+
+    public init(
+        currentPassword: String,
+        newPassword: String,
+        revokeOtherSessions: Bool = true
+    ) {
+        self.currentPassword = currentPassword
+        self.newPassword = newPassword
+        self.revokeOtherSessions = revokeOtherSessions
+    }
+}
+
+public struct ChangePasswordResponse: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let updatedAt: Int64
+    public let revokedSessions: Int
+
+    enum CodingKeys: String, CodingKey {
+        case ok
+        case updatedAt = "updated_at"
+        case revokedSessions = "revoked_sessions"
+    }
+
+    public init(ok: Bool, updatedAt: Int64, revokedSessions: Int) {
+        self.ok = ok
+        self.updatedAt = updatedAt
+        self.revokedSessions = revokedSessions
+    }
+}
+
 private struct ErrorBodyResponse: Decodable {
     let error: String?
     let message: String?
+    let retryAfterSeconds: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case error
+        case message
+        case retryAfterSeconds = "retry_after_seconds"
+    }
 }
 
 public struct TypicaAuthAPIClient: Sendable {
@@ -351,6 +456,65 @@ public struct TypicaAuthAPIClient: Sendable {
         )
     }
 
+    public func listPasskeys(endpoint: URL, token: String) async throws -> [PasskeyRecord] {
+        let res: PasskeyListResponse = try await sendJSON(
+            endpoint: endpoint,
+            path: "/v1/auth/passkeys",
+            method: "GET",
+            token: token,
+            bodyObject: nil
+        )
+        return res.passkeys
+    }
+
+    @discardableResult
+    public func revokePasskey(endpoint: URL, token: String, id: String) async throws -> RevokePasskeyResponse {
+        let encodedId = Self.percentEncodePathSegment(id)
+        return try await sendJSON(
+            endpoint: endpoint,
+            path: "/v1/auth/passkeys/\(encodedId)",
+            method: "DELETE",
+            token: token,
+            bodyObject: nil
+        )
+    }
+
+    public func changePassword(
+        endpoint: URL,
+        token: String,
+        request: ChangePasswordRequest
+    ) async throws -> ChangePasswordResponse {
+        try await sendJSON(
+            endpoint: endpoint,
+            path: "/v1/auth/password",
+            method: "PUT",
+            token: token,
+            bodyObject: [
+                "current_password": request.currentPassword,
+                "new_password": request.newPassword,
+                "revoke_other_sessions": request.revokeOtherSessions,
+            ]
+        )
+    }
+
+    public func changePassword(
+        endpoint: URL,
+        token: String,
+        currentPassword: String,
+        newPassword: String,
+        revokeOtherSessions: Bool = true
+    ) async throws -> ChangePasswordResponse {
+        try await changePassword(
+            endpoint: endpoint,
+            token: token,
+            request: ChangePasswordRequest(
+                currentPassword: currentPassword,
+                newPassword: newPassword,
+                revokeOtherSessions: revokeOtherSessions
+            )
+        )
+    }
+
     public func listTokens(endpoint: URL, token: String) async throws -> [AuthTokenRecord] {
         let res: AuthTokenListResponse = try await sendJSON(
             endpoint: endpoint,
@@ -392,14 +556,18 @@ public struct TypicaAuthAPIClient: Sendable {
     }
 
     public func revokeToken(endpoint: URL, token: String, id: String) async throws {
-        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
-        let encodedId = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+        let encodedId = Self.percentEncodePathSegment(id)
         let _: [String: Bool] = try await sendEmptyOrIgnorable(
             endpoint: endpoint,
             path: "/v1/auth/tokens/\(encodedId)",
             method: "DELETE",
             token: token
         )
+    }
+
+    private static func percentEncodePathSegment(_ value: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/+"))
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
     public func fetchVaultParams(endpoint: URL, token: String) async throws -> VaultParamsResponse {
@@ -439,7 +607,16 @@ public struct TypicaAuthAPIClient: Sendable {
         token: String?,
         bodyObject: [String: Any]?
     ) throws -> URLRequest {
-        let targetURL = endpoint.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw AuthFlowError.invalidEndpoint
+        }
+        let basePath = components.percentEncodedPath
+        let trimmedBase = basePath == "/" ? "" : basePath.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let trimmedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        components.percentEncodedPath = trimmedPath.isEmpty ? (trimmedBase.isEmpty ? "/" : trimmedBase) : "\(trimmedBase)/\(trimmedPath)"
+        guard let targetURL = components.url else {
+            throw AuthFlowError.invalidEndpoint
+        }
         var request = URLRequest(url: targetURL)
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -469,7 +646,7 @@ public struct TypicaAuthAPIClient: Sendable {
         )
         let (data, response) = try await transport.send(request)
         guard (200..<300).contains(response.statusCode) else {
-            throw decodeError(status: response.statusCode, data: data)
+            throw decodeError(status: response.statusCode, data: data, response: response)
         }
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -493,18 +670,31 @@ public struct TypicaAuthAPIClient: Sendable {
         )
         let (data, response) = try await transport.send(request)
         guard (200..<300).contains(response.statusCode) else {
-            throw decodeError(status: response.statusCode, data: data)
+            throw decodeError(status: response.statusCode, data: data, response: response)
         }
         return [:]
     }
 
-    private func decodeError(status: Int, data: Data) -> AuthFlowError {
-        if let decoded = try? JSONDecoder().decode(ErrorBodyResponse.self, from: data),
-           let msg = decoded.error ?? decoded.message,
-           !msg.isEmpty {
-            return .httpError(status: status, message: msg)
+    private func decodeError(status: Int, data: Data, response: HTTPURLResponse) -> AuthFlowError {
+        let decoded = try? JSONDecoder().decode(ErrorBodyResponse.self, from: data)
+        var baseMessage: String?
+        if let message = decoded?.message, !message.isEmpty {
+            baseMessage = message
+        } else if let error = decoded?.error, !error.isEmpty {
+            baseMessage = error
         }
-        let fallback = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return .httpError(status: status, message: (fallback?.isEmpty == false ? fallback! : "Request failed"))
+        if baseMessage == nil {
+            let fallback = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            baseMessage = (fallback?.isEmpty == false ? fallback! : "Request failed")
+        }
+        var finalMessage = baseMessage ?? "Request failed"
+        if status == 429 {
+            let headerRetry = response.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let retryAfter = decoded?.retryAfterSeconds ?? headerRetry
+            if let retryAfter, retryAfter > 0, !finalMessage.contains("\(retryAfter)") {
+                finalMessage += " (retry after \(retryAfter)s)"
+            }
+        }
+        return .httpError(status: status, message: finalMessage)
     }
 }

@@ -796,4 +796,649 @@ final class TypicaAuthAndPinGateTests: XCTestCase {
         XCTAssertEqual(verifiedResetStore.pinFailedAttempts, 0)
         XCTAssertEqual(verifiedResetStore.pinLockoutRemainingSeconds, 0)
     }
+
+    @MainActor
+    func testPasskeyListAndRevokeStateUpdatesEndpointSwitchAndLogoutReset() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("owner_session_tok", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-passkey-mgmt-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let transport = MockAuthHTTPTransport { request in
+            let url = request.url!
+            if url.host == "notes.example.com" && url.path == "/v1/auth/passkeys" && request.httpMethod == "GET" {
+                let payload = """
+                {"passkeys":[
+                  {"credential_id":"cred/alpha+1","device_name":"MacBook Touch ID","transports":["internal"],"created_at":1700000000000,"last_used_at":1700000500000},
+                  {"credential_id":"cred-beta","device_name":"iPhone Face ID","transports":["internal","hybrid"],"created_at":1699999000000,"last_used_at":null}
+                ]}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.absoluteString == "https://notes.example.com/v1/auth/passkeys/cred%2Falpha%2B1" && request.httpMethod == "DELETE" {
+                let payload = "{\"ok\":true,\"credential_id\":\"cred/alpha+1\",\"deleted\":true}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.host == "other.example.com" && url.path == "/v1/auth/passkeys" && request.httpMethod == "GET" {
+                let payload = "{\"passkeys\":[{\"credential_id\":\"cred-gamma\",\"device_name\":\"iPad Passkey\",\"transports\":[\"internal\"],\"created_at\":1700001000000,\"last_used_at\":null}]}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{\"error\":\"not found\"}".utf8))
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://notes.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        let client = TypicaAuthAPIClient(transport: transport)
+        let listed = try await client.listPasskeys(
+            endpoint: URL(string: "https://notes.example.com")!,
+            token: "owner_session_tok"
+        )
+        XCTAssertEqual(listed.count, 2)
+        XCTAssertEqual(listed[0].credentialId, "cred/alpha+1")
+        XCTAssertEqual(listed[0].deviceName, "MacBook Touch ID")
+        XCTAssertEqual(listed[0].lastUsedAt, 1_700_000_500_000)
+        XCTAssertNil(listed[1].lastUsedAt)
+
+        try await authStore.refreshPasskeys()
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred/alpha+1", "cred-beta"])
+        XCTAssertNil(authStore.errorMessage)
+
+        let authView = TypicaAuthView(workspaceStore: store, authStore: authStore)
+        _ = authView.body
+
+        let revokeResponse = try await authStore.revokePasskey(id: "cred/alpha+1")
+        XCTAssertTrue(revokeResponse.ok)
+        XCTAssertTrue(revokeResponse.deleted)
+        XCTAssertEqual(revokeResponse.credentialId, "cred/alpha+1")
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred-beta"])
+        XCTAssertNotNil(authStore.statusMessage)
+
+        let deleteRequest = try XCTUnwrap(transport.requests().last(where: { $0.method == "DELETE" }))
+        XCTAssertEqual(deleteRequest.url.absoluteString, "https://notes.example.com/v1/auth/passkeys/cred%2Falpha%2B1")
+        XCTAssertEqual(deleteRequest.authorization, "Bearer owner_session_tok")
+
+        authStore.endpointURL = "https://other.example.com"
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+
+        try await authStore.refreshPasskeys()
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred-gamma"])
+
+        try await authStore.logout()
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertFalse(authStore.isSignedIn)
+    }
+
+    @MainActor
+    func testOwnerPasswordRotationUpdatesStateRevokedSessionsAndValidatesInput() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("owner_session_tok", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-password-rotate-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let transport = MockAuthHTTPTransport { request in
+            let url = request.url!
+            if url.path == "/v1/auth/password" && request.httpMethod == "PUT" {
+                let obj = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any]
+                let revoke = (obj?["revoke_other_sessions"] as? Bool) ?? true
+                let revokedCount = revoke ? 2 : 0
+                let payload = "{\"ok\":true,\"updated_at\":1700002000000,\"revoked_sessions\":\(revokedCount)}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(payload.utf8))
+            }
+            if url.path == "/v1/auth/logout" && request.httpMethod == "POST" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{\"ok\":true}".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://notes.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "",
+                newPassword: "new-strong-password-1",
+                confirmation: "new-strong-password-1",
+                revokeOtherSessions: true
+            )
+            XCTFail("Expected invalidInput for empty currentPassword")
+        } catch let error as AuthFlowError {
+            XCTAssertEqual(error, .invalidInput("Current password must not be empty."))
+        }
+
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "old-password",
+                newPassword: "short",
+                confirmation: "short",
+                revokeOtherSessions: true
+            )
+            XCTFail("Expected invalidInput for short newPassword")
+        } catch let error as AuthFlowError {
+            XCTAssertEqual(error, .invalidInput("New password must be at least 8 characters."))
+        }
+
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "old-password",
+                newPassword: "valid-password-1",
+                confirmation: "different-password-2",
+                revokeOtherSessions: true
+            )
+            XCTFail("Expected invalidInput for confirmation mismatch")
+        } catch let error as AuthFlowError {
+            XCTAssertEqual(error, .invalidInput("New password and confirmation do not match."))
+        }
+        XCTAssertTrue(transport.requests().isEmpty)
+
+        let revokeRes = try await authStore.changePassword(
+            currentPassword: "old-password",
+            newPassword: "new-strong-password-1",
+            confirmation: "new-strong-password-1",
+            revokeOtherSessions: true
+        )
+        XCTAssertTrue(revokeRes.ok)
+        XCTAssertEqual(revokeRes.revokedSessions, 2)
+        XCTAssertEqual(authStore.lastPasswordRotation?.revokedSessions, 2)
+        XCTAssertTrue(authStore.statusMessage?.contains("2") == true)
+        XCTAssertNil(authStore.errorMessage)
+
+        let keepRes = try await authStore.changePassword(
+            currentPassword: "new-strong-password-1",
+            newPassword: "new-strong-password-2",
+            confirmation: "new-strong-password-2",
+            revokeOtherSessions: false
+        )
+        XCTAssertEqual(keepRes.revokedSessions, 0)
+        XCTAssertEqual(authStore.lastPasswordRotation?.revokedSessions, 0)
+
+        let putRequests = transport.requests().filter { $0.method == "PUT" && $0.url.path == "/v1/auth/password" }
+        XCTAssertEqual(putRequests.count, 2)
+        let lastBody = try JSONSerialization.jsonObject(with: putRequests[1].body ?? Data()) as? [String: Any]
+        XCTAssertEqual(lastBody?["current_password"] as? String, "new-strong-password-1")
+        XCTAssertEqual(lastBody?["new_password"] as? String, "new-strong-password-2")
+        XCTAssertEqual(lastBody?["revoke_other_sessions"] as? Bool, false)
+
+        try await authStore.logout()
+        XCTAssertNil(authStore.lastPasswordRotation)
+    }
+
+    @MainActor
+    func testPasskeyAndPasswordErrorHandling401_403_429() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("pat_non_owner", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-auth-errors-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        enum Scenario: Sendable {
+            case forbidden
+            case unauthorized
+            case rateLimited
+        }
+        let scenarioBox = NSLock()
+        nonisolated(unsafe) var currentScenario: Scenario = .forbidden
+
+        let transport = MockAuthHTTPTransport { request in
+            let url = request.url!
+            let scenario = scenarioBox.withLock { currentScenario }
+            switch scenario {
+            case .forbidden:
+                if url.path == "/v1/auth/passkeys" && request.httpMethod == "GET" {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!,
+                        Data("{\"error\":\"Forbidden\",\"message\":\"Owner scope required\"}".utf8)
+                    )
+                }
+                if url.path.hasPrefix("/v1/auth/passkeys/") && request.httpMethod == "DELETE" {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!,
+                        Data("{\"error\":\"Forbidden\",\"message\":\"Revoking passkeys requires an owner session\"}".utf8)
+                    )
+                }
+                if url.path == "/v1/auth/password" && request.httpMethod == "PUT" {
+                    return (
+                        HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!,
+                        Data("{\"error\":\"Forbidden\",\"message\":\"Changing password requires an owner session\"}".utf8)
+                    )
+                }
+            case .unauthorized:
+                return (
+                    HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!,
+                    Data("{\"error\":\"Invalid current password\"}".utf8)
+                )
+            case .rateLimited:
+                return (
+                    HTTPURLResponse(
+                        url: url,
+                        statusCode: 429,
+                        httpVersion: nil,
+                        headerFields: ["Retry-After": "120"]
+                    )!,
+                    Data("{\"error\":\"Too many password attempts\",\"retry_after_seconds\":120}".utf8)
+                )
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: transport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://notes.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        do {
+            try await authStore.refreshPasskeys()
+            XCTFail("Expected 403 on listPasskeys")
+        } catch let error as AuthFlowError {
+            guard case .httpError(let status, _) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 403)
+            XCTAssertTrue(authStore.errorMessage?.contains("Owner scope required") == true)
+        }
+
+        do {
+            _ = try await authStore.revokePasskey(id: "cred-1")
+            XCTFail("Expected 403 on revokePasskey")
+        } catch let error as AuthFlowError {
+            guard case .httpError(let status, _) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 403)
+            XCTAssertTrue(authStore.errorMessage?.contains("owner session") == true)
+        }
+
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "old-password",
+                newPassword: "new-password-123"
+            )
+            XCTFail("Expected 403 on changePassword")
+        } catch let error as AuthFlowError {
+            guard case .httpError(let status, _) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 403)
+            XCTAssertTrue(authStore.errorMessage?.contains("owner session") == true)
+        }
+
+        scenarioBox.withLock { currentScenario = .unauthorized }
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "wrong-password",
+                newPassword: "new-password-123"
+            )
+            XCTFail("Expected 401 on changePassword")
+        } catch let error as AuthFlowError {
+            guard case .httpError(let status, _) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 401)
+            XCTAssertTrue(authStore.isSignedIn)
+            XCTAssertTrue(authStore.errorMessage?.contains("Invalid current password") == true)
+        }
+
+        scenarioBox.withLock { currentScenario = .rateLimited }
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "old-password",
+                newPassword: "new-password-123"
+            )
+            XCTFail("Expected 429 on changePassword")
+        } catch let error as AuthFlowError {
+            guard case .httpError(let status, let msg) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 429)
+            XCTAssertTrue(msg.contains("120"))
+            XCTAssertTrue(authStore.errorMessage?.contains("120") == true)
+        }
+    }
+
+    @MainActor
+    func testPasskeyListRevokeAndPasswordRotationOverMockSyncServer() async throws {
+        let server = try MockSyncHttpAndWsServer(expectedToken: "owner_sess_real")
+        defer { server.stop() }
+        server.setPasskeys([
+            [
+                "credential_id": "cred_local_1",
+                "device_name": "Mac Studio Touch ID",
+                "transports": ["internal"],
+                "created_at": 1_700_000_000_000,
+                "last_used_at": 1_700_000_100_000,
+            ],
+            [
+                "credential_id": "cred_local_2",
+                "device_name": "YubiKey 5C",
+                "transports": ["usb", "nfc"],
+                "created_at": 1_699_999_000_000,
+                "last_used_at": NSNull(),
+            ],
+        ])
+        server.setOwnerPassword("initial-strong-password")
+        server.setActiveOtherSessions(3)
+
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("owner_sess_real", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-mock-server-auth-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: URLSessionAuthTransport(),
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = server.baseURL
+        authStore.loadPersistedSessionIfUnlocked()
+
+        try await authStore.refreshPasskeys()
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred_local_1", "cred_local_2"])
+
+        let revoked = try await authStore.revokePasskey(id: "cred_local_1")
+        XCTAssertTrue(revoked.deleted)
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred_local_2"])
+        XCTAssertEqual(server.currentPasskeys().count, 1)
+
+        let rotated = try await authStore.changePassword(
+            currentPassword: "initial-strong-password",
+            newPassword: "rotated-strong-password",
+            confirmation: "rotated-strong-password",
+            revokeOtherSessions: true
+        )
+        XCTAssertTrue(rotated.ok)
+        XCTAssertEqual(rotated.revokedSessions, 3)
+        XCTAssertEqual(server.currentOwnerPassword(), "rotated-strong-password")
+        XCTAssertEqual(server.currentActiveOtherSessions(), 0)
+
+        server.setPasswordRateLimit(retryAfterSeconds: 45)
+        do {
+            _ = try await authStore.changePassword(
+                currentPassword: "rotated-strong-password",
+                newPassword: "another-strong-password"
+            )
+            XCTFail("Expected 429 rate limit")
+        } catch let error as AuthFlowError {
+            guard case .httpError(let status, _) = error else {
+                return XCTFail("Expected httpError, got \(error)")
+            }
+            XCTAssertEqual(status, 429)
+            XCTAssertTrue(authStore.errorMessage?.contains("45") == true)
+        }
+    }
+
+    @MainActor
+    func testStalePasskeyAndPasswordResponsesAreDiscardedOnEndpointSwitchLogoutAndResignIn() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("owner_session_a", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-stale-gen-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        continuation.resume()
+                    } else {
+                        enteredContinuation = continuation
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func enterAndSuspend() async {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    entered = true
+                    let waiter = enteredContinuation
+                    enteredContinuation = nil
+                    releaseContinuation = continuation
+                    lock.unlock()
+                    waiter?.resume()
+                }
+            }
+
+            func release() {
+                lock.lock()
+                let waiter = releaseContinuation
+                releaseContinuation = nil
+                lock.unlock()
+                waiter?.resume()
+            }
+        }
+
+        let refreshSwitchGate = Gate()
+        let refreshOverlapAGate = Gate()
+        let refreshOverlapBGate = Gate()
+        let refreshLogoutGate = Gate()
+        let revokeGate = Gate()
+        let passwordGate = Gate()
+
+        enum Mode: Sendable {
+            case refreshSwitch
+            case refreshOverlap
+            case refreshLogout
+            case revokeOnSessionChange
+            case passwordOnLogout
+        }
+        let modeLock = NSLock()
+        nonisolated(unsafe) var mode: Mode = .refreshSwitch
+
+        final class AsyncSuspendingTransport: AuthHTTPTransport, @unchecked Sendable {
+            private let fn: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+
+            init(_ fn: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)) {
+                self.fn = fn
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                try await fn(request)
+            }
+        }
+
+        let asyncTransport = AsyncSuspendingTransport { request in
+            let url = request.url!
+            let currentMode = modeLock.withLock { mode }
+            if url.path == "/v1/auth/logout" && request.httpMethod == "POST" {
+                return (
+                    Data("{\"ok\":true,\"revoked\":true}".utf8),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+
+            switch currentMode {
+            case .refreshSwitch:
+                if url.host == "a.example.com" && url.path == "/v1/auth/passkeys" {
+                    await refreshSwitchGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-stale-a\",\"device_name\":\"Stale A\",\"transports\":[\"internal\"],\"created_at\":1700000000000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            case .refreshOverlap:
+                if url.host == "a.example.com" && url.path == "/v1/auth/passkeys" {
+                    await refreshOverlapAGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-stale-overlap\",\"device_name\":\"Stale Overlap\",\"transports\":[\"internal\"],\"created_at\":1700000000000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                if url.host == "b.example.com" && url.path == "/v1/auth/passkeys" {
+                    await refreshOverlapBGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-fresh-b\",\"device_name\":\"Fresh B\",\"transports\":[\"internal\"],\"created_at\":1700000001000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            case .refreshLogout:
+                if url.path == "/v1/auth/passkeys" {
+                    await refreshLogoutGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-after-logout\",\"device_name\":\"After Logout\",\"transports\":[\"internal\"],\"created_at\":1700000000000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            case .revokeOnSessionChange:
+                if url.path == "/v1/auth/passkeys/cred-keep" && request.httpMethod == "DELETE" {
+                    await revokeGate.enterAndSuspend()
+                    return (
+                        Data("{\"error\":\"Unauthorized\"}".utf8),
+                        HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                    )
+                }
+            case .passwordOnLogout:
+                if url.path == "/v1/auth/password" && request.httpMethod == "PUT" {
+                    await passwordGate.enterAndSuspend()
+                    let json = "{\"ok\":true,\"updated_at\":1700003000000,\"revoked_sessions\":1}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            }
+            return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: asyncTransport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://a.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        let switchTask = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshSwitchGate.waitUntilEntered()
+        XCTAssertTrue(authStore.isBusy)
+        authStore.endpointURL = "https://b.example.com"
+        authStore.statusMessage = "Switched endpoint."
+        authStore.errorMessage = nil
+        refreshSwitchGate.release()
+        try await switchTask.value
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertEqual(authStore.statusMessage, "Switched endpoint.")
+        XCTAssertNil(authStore.errorMessage)
+        XCTAssertFalse(authStore.isBusy)
+
+        modeLock.withLock { mode = .refreshOverlap }
+        authStore.endpointURL = "https://a.example.com"
+        let overlapTaskA = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshOverlapAGate.waitUntilEntered()
+        authStore.endpointURL = "https://b.example.com"
+        let overlapTaskB = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshOverlapBGate.waitUntilEntered()
+        refreshOverlapAGate.release()
+        try await overlapTaskA.value
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertTrue(authStore.isBusy)
+        refreshOverlapBGate.release()
+        try await overlapTaskB.value
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred-fresh-b"])
+        XCTAssertFalse(authStore.isBusy)
+
+        modeLock.withLock { mode = .refreshLogout }
+        let logoutRefreshTask = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshLogoutGate.waitUntilEntered()
+        try await authStore.logout()
+        XCTAssertEqual(authStore.statusMessage, "Signed out.")
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        refreshLogoutGate.release()
+        try await logoutRefreshTask.value
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertEqual(authStore.statusMessage, "Signed out.")
+        XCTAssertNil(authStore.errorMessage)
+
+        modeLock.withLock { mode = .revokeOnSessionChange }
+        try authStore.configureManualPAT(endpoint: "https://b.example.com", token: "tok_session_1")
+        let revokeTask = Task { @MainActor in
+            do {
+                _ = try await authStore.revokePasskey(id: "cred-keep")
+                XCTFail("Expected 401 from stale revokePasskey")
+            } catch let error as AuthFlowError {
+                guard case .httpError(let status, _) = error else {
+                    XCTFail("Expected httpError, got \(error)")
+                    return
+                }
+                XCTAssertEqual(status, 401)
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+        await revokeGate.waitUntilEntered()
+        try authStore.configureManualPAT(endpoint: "https://b.example.com", token: "tok_session_2")
+        revokeGate.release()
+        await revokeTask.value
+        XCTAssertEqual(authStore.statusMessage, "Sync endpoint and PAT configured.")
+        XCTAssertNil(authStore.errorMessage)
+
+        modeLock.withLock { mode = .passwordOnLogout }
+        let passwordTask = Task { @MainActor in
+            try await authStore.changePassword(
+                currentPassword: "old-password-1",
+                newPassword: "new-password-2"
+            )
+        }
+        await passwordGate.waitUntilEntered()
+        try await authStore.logout()
+        passwordGate.release()
+        _ = try await passwordTask.value
+        XCTAssertNil(authStore.lastPasswordRotation)
+        XCTAssertEqual(authStore.statusMessage, "Signed out.")
+        XCTAssertNil(authStore.errorMessage)
+    }
 }
