@@ -190,6 +190,7 @@ pub struct AdaptiveLayoutState {
     pub is_inspector_open: bool,
     pub is_command_palette_open: bool,
     pub is_share_sheet_open: bool,
+    pub is_export_sheet_open: bool,
     pub is_graph_open: bool,
     pub command_palette_query: String,
     pub editor_scroll_offset: f64,
@@ -218,6 +219,7 @@ impl AdaptiveLayoutState {
             is_inspector_open: false,
             is_command_palette_open: false,
             is_share_sheet_open: false,
+            is_export_sheet_open: false,
             is_graph_open: false,
             command_palette_query: String::new(),
             editor_scroll_offset: 0.0,
@@ -273,6 +275,15 @@ impl AdaptiveLayoutState {
 
     pub fn close_share_sheet(&mut self) {
         self.is_share_sheet_open = false;
+    }
+
+    pub fn open_export_sheet(&mut self) {
+        self.close_command_palette();
+        self.is_export_sheet_open = true;
+    }
+
+    pub fn close_export_sheet(&mut self) {
+        self.is_export_sheet_open = false;
     }
 
     pub fn open_graph_dialog(&mut self) {

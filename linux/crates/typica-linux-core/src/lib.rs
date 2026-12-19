@@ -88,9 +88,9 @@ pub use viewers::{
     StructuredViewerMode, XmlTreeModel, XmlTreeNode, XmlViewerMode, parse_csv_table,
 };
 pub use workspace::{
-    ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxBlobService,
-    LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxSyncRunner, LinuxVaultRotationRunner,
-    LinuxWatchRunner, LinuxWorkspaceState, PendingRemoteKeymapOverrides, SaveDraftOutcome,
-    SyncConfiguration, SyncReport, SyncRunOutcome, VaultRotationExecution, VaultRotationOutcome,
-    VaultRotationTicket, WatchReport, WatchRunOutcome,
+    ColdStartSnapshot, ExportFormat, ExportedItem, FilterCriteria, ItemView, ItemViewDetail,
+    LinuxBlobService, LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxSyncRunner,
+    LinuxVaultRotationRunner, LinuxWatchRunner, LinuxWorkspaceState, PendingRemoteKeymapOverrides,
+    SaveDraftOutcome, SyncConfiguration, SyncReport, SyncRunOutcome, VaultRotationExecution,
+    VaultRotationOutcome, VaultRotationTicket, WatchReport, WatchRunOutcome,
 };
