@@ -20,10 +20,10 @@ use typica_linux_core::{
     ChangePasswordRequest, ChangePasswordResponse, ConfigFetchExecution, ConfigLoadRunner,
     ConfigLoadTicket, ConfigSaveExecution, ConfigSaveRunner, ConfigSaveTicket,
     CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse,
-    EditorFindReplaceState, EditorPresentationMode, ExportFormat, GraphLoadRunner, GraphLoadTicket,
-    GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction, ImeCoordinator,
-    KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError, LinuxFolderPatch,
-    LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
+    EditorFindReplaceState, EditorPresentationMode, ExportFormat, FocusPane, GraphLoadRunner,
+    GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction,
+    ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
+    LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
     LinuxVaultRotationRunner, LinuxWorkspaceState, PasskeyLoadTicket, PasskeyRecord,
     PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
     RevokeAuthTokenResponse, RevokePasskeyResponse, RevokePublicShareResponse, SaveDraftOutcome,
@@ -46,8 +46,9 @@ use crate::config_dialog::{
     present_workspace_config_dialog,
 };
 use crate::editor::{
-    MarkdownLiveDecorator, apply_buffer_edits_undoable, apply_find_highlights,
-    buffer_selection_char_range, select_and_scroll_find_match,
+    MarkdownLiveDecorator, apply_buffer_edits_undoable, apply_buffer_selection_chars,
+    apply_buffer_transform_undoable, apply_find_highlights, buffer_selection_char_range,
+    select_and_scroll_find_match,
 };
 use crate::knowledge_graph::{
     GraphDialogSnapshot, GraphFolderChoice, GraphUiContext, KnowledgeGraphHandle,
@@ -70,6 +71,12 @@ use crate::viewers::{MultiFormatViewerPane, ViewerBlobCallbacks};
 fn clear_list_box(list: &gtk4::ListBox) {
     while let Some(child) = list.first_child() {
         list.remove(&child);
+    }
+}
+
+fn clear_box(container: &gtk4::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
     }
 }
 
@@ -147,11 +154,16 @@ struct AppContext {
     keymap_approval_label: gtk4::Label,
     keymap_approval_approve_btn: gtk4::Button,
     keymap_approval_reject_btn: gtk4::Button,
+    nav_tabs_row: gtk4::Box,
+    nav_back_btn: gtk4::Button,
+    nav_forward_btn: gtk4::Button,
+    tabs_box: gtk4::Box,
     title_entry: gtk4::Entry,
     editor_mode_box: gtk4::Box,
     mode_live_btn: gtk4::ToggleButton,
     mode_source_btn: gtk4::ToggleButton,
     mode_split_btn: gtk4::ToggleButton,
+    format_bar_box: gtk4::Box,
     find_bar_box: gtk4::Box,
     find_entry: gtk4::Entry,
     find_count_label: gtk4::Label,
@@ -430,6 +442,48 @@ fn should_reveal_source_for_find(
 
 fn should_select_active_find_match(select_active: bool, has_active_match: bool) -> bool {
     select_active && has_active_match
+}
+
+fn should_show_markdown_format_bar(
+    app_locked: bool,
+    has_item: bool,
+    locked: bool,
+    in_trash: bool,
+    is_markdown: bool,
+) -> bool {
+    !app_locked && has_item && !locked && !in_trash && is_markdown
+}
+
+fn should_show_nav_tabs_bar(
+    app_locked: bool,
+    open_tabs_count: usize,
+    can_go_back: bool,
+    can_go_forward: bool,
+) -> bool {
+    !app_locked && (open_tabs_count > 0 || can_go_back || can_go_forward)
+}
+
+fn format_tab_button_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "Untitled".to_string();
+    }
+    truncate_snippet(trimmed, 24)
+}
+
+fn pane_focus_split_visibility(pane: FocusPane) -> (bool, bool) {
+    match pane {
+        FocusPane::Sidebar => (false, false),
+        FocusPane::List => (true, false),
+        FocusPane::Editor | FocusPane::Inspector => (true, true),
+    }
+}
+
+fn should_sync_editor_after_tab_change(
+    previous_selected_id: Option<&str>,
+    current_selected_id: Option<&str>,
+) -> bool {
+    previous_selected_id != current_selected_id
 }
 
 impl WorkspaceConfigUiContext for AppContext {
@@ -1450,6 +1504,7 @@ impl AppContext {
             markdown_preview_buffer,
             markdown_preview_scroller,
             editor_mode_box,
+            format_bar_box,
             find_bar_box,
             replace_row,
             find_entry,
@@ -1467,6 +1522,7 @@ impl AppContext {
             let guard = ctx.borrow();
             guard.refresh_inspector();
             guard.update_security_badge();
+            guard.sync_nav_and_tabs_ui();
             let app_locked = guard.workspace.is_app_locked();
             let detail = if app_locked {
                 None
@@ -1516,6 +1572,7 @@ impl AppContext {
                 guard.markdown_preview_buffer.clone(),
                 guard.markdown_preview_scroller.clone(),
                 guard.editor_mode_box.clone(),
+                guard.format_bar_box.clone(),
                 guard.find_bar_box.clone(),
                 guard.replace_row.clone(),
                 guard.find_entry.clone(),
@@ -1537,8 +1594,14 @@ impl AppContext {
         title_entry.set_text(&title);
         editor_buffer.set_text(&content);
         let in_trash = detail.as_ref().is_some_and(|d| d.item.deleted_at.is_some());
+        let is_md = detail
+            .as_ref()
+            .is_some_and(|d| d.item.kind == ItemKind::Markdown);
         title_entry.set_sensitive(has_item && !locked && !in_trash);
         editor_view.set_editable(has_item && !locked && !in_trash);
+        format_bar_box.set_visible(should_show_markdown_format_bar(
+            app_locked, has_item, locked, in_trash, is_md,
+        ));
         config_btn.set_sensitive(!app_locked);
         graph_btn.set_sensitive(!app_locked);
         share_btn.set_sensitive(has_item && !in_trash);
@@ -1548,6 +1611,7 @@ impl AppContext {
             markdown_preview_buffer.set_text("");
             markdown_preview_scroller.set_visible(false);
             editor_mode_box.set_visible(false);
+            format_bar_box.set_visible(false);
             find_entry.set_text("");
             replace_entry.set_text("");
             find_bar_box.set_visible(false);
@@ -1561,6 +1625,212 @@ impl AppContext {
         Self::sync_editor_presentation_ui(ctx);
         Self::sync_find_replace_ui(ctx, false, false);
         if should_fetch_ai {
+            Self::trigger_ai_status_refresh(ctx);
+        }
+    }
+
+    fn sync_nav_and_tabs_ui(&self) {
+        let app_locked = self.workspace.is_app_locked();
+        let can_back = !app_locked && self.workspace.layout().can_go_back();
+        let can_forward = !app_locked && self.workspace.layout().can_go_forward();
+        self.nav_back_btn.set_sensitive(can_back);
+        self.nav_forward_btn.set_sensitive(can_forward);
+        clear_box(&self.tabs_box);
+        if app_locked {
+            self.nav_tabs_row.set_visible(false);
+            return;
+        }
+        let open_tabs = self.workspace.layout().open_tabs().to_vec();
+        self.nav_tabs_row.set_visible(should_show_nav_tabs_bar(
+            app_locked,
+            open_tabs.len(),
+            can_back,
+            can_forward,
+        ));
+        let active_id = self
+            .workspace
+            .layout()
+            .draft
+            .selected_item_id
+            .as_deref()
+            .map(str::to_string);
+
+        for tab_id in open_tabs {
+            let title = self
+                .workspace
+                .get_item_snapshot(&tab_id)
+                .ok()
+                .flatten()
+                .map(|d| {
+                    if d.decryption_locked {
+                        "Locked Item".to_string()
+                    } else {
+                        d.item.title
+                    }
+                })
+                .unwrap_or_else(|| "Untitled".to_string());
+            let is_active = active_id.as_deref() == Some(tab_id.as_str());
+            let pill = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            pill.add_css_class("linked");
+            let tab_btn = gtk4::Button::with_label(&format_tab_button_title(&title));
+            if is_active {
+                tab_btn.add_css_class("suggested-action");
+            } else {
+                tab_btn.add_css_class("flat");
+            }
+            let close_btn = gtk4::Button::with_label("×");
+            close_btn.add_css_class("flat");
+            close_btn.set_tooltip_text(Some("Close Tab"));
+
+            if let Some(ref ctx_weak) = self.self_weak {
+                let ctx_open = ctx_weak.clone();
+                let open_id = tab_id.clone();
+                tab_btn.connect_clicked(move |_| {
+                    if let Some(ctx_rc) = ctx_open.upgrade() {
+                        AppContext::switch_to_tab(&ctx_rc, &open_id);
+                    }
+                });
+                let ctx_close = ctx_weak.clone();
+                let close_id = tab_id.clone();
+                close_btn.connect_clicked(move |_| {
+                    if let Some(ctx_rc) = ctx_close.upgrade() {
+                        AppContext::close_tab_by_id(&ctx_rc, &close_id);
+                    }
+                });
+            } else {
+                tab_btn.set_sensitive(false);
+                close_btn.set_sensitive(false);
+            }
+
+            pill.append(&tab_btn);
+            pill.append(&close_btn);
+            self.tabs_box.append(&pill);
+        }
+    }
+
+    fn switch_to_tab(ctx: &Rc<RefCell<Self>>, item_id: &str) {
+        let should_sync = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            if guard.workspace.layout().draft.selected_item_id.as_deref() == Some(item_id) {
+                false
+            } else {
+                match guard.workspace.select_item(Some(item_id)) {
+                    Ok(_) => {
+                        guard.clear_status();
+                        guard.refresh_item_list(None);
+                        true
+                    }
+                    Err(err) => {
+                        guard.set_error_status(&format!(
+                            "Could not switch tab; unsaved draft preserved: {err}"
+                        ));
+                        false
+                    }
+                }
+            }
+        };
+        if should_sync {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
+    fn close_tab_by_id(ctx: &Rc<RefCell<Self>>, item_id: &str) {
+        let (closed, should_sync_editor) = {
+            let mut guard = ctx.borrow_mut();
+            if guard.workspace.is_app_locked() {
+                return;
+            }
+            let prev_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+            match guard.workspace.close_tab(item_id) {
+                Ok(true) => {
+                    guard.clear_status();
+                    guard.refresh_item_list(None);
+                    let next_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let active_changed = should_sync_editor_after_tab_change(
+                        prev_selected_id.as_deref(),
+                        next_selected_id.as_deref(),
+                    );
+                    if !active_changed {
+                        guard.refresh_inspector();
+                        guard.sync_nav_and_tabs_ui();
+                    }
+                    (true, active_changed)
+                }
+                Ok(false) => {
+                    guard.sync_nav_and_tabs_ui();
+                    (false, false)
+                }
+                Err(err) => {
+                    guard.set_error_status(&format!("Could not close tab: {err}"));
+                    guard.sync_nav_and_tabs_ui();
+                    (false, false)
+                }
+            }
+        };
+        if closed && should_sync_editor {
+            if ctx.borrow().should_rerun_active_search() {
+                Self::trigger_search(ctx);
+            }
+            Self::sync_editor_from_draft(ctx);
+        }
+    }
+
+    fn apply_pane_focus(ctx: &Rc<RefCell<Self>>, pane: FocusPane) {
+        let (outer_show, inner_show) = pane_focus_split_visibility(pane);
+        let (target_widget, should_refresh_ai) = {
+            let mut guard = ctx.borrow_mut();
+            let width = if guard.window.width() > 0 {
+                guard.window.width()
+            } else {
+                guard.window.default_width()
+            };
+            guard.apply_adaptive_layout(width);
+            guard.outer_split.set_show_content(outer_show);
+            guard.inner_split.set_show_content(inner_show);
+            let mut refresh_ai = false;
+            let widget: gtk4::Widget = match pane {
+                FocusPane::Sidebar => guard
+                    .sidebar_list
+                    .selected_row()
+                    .map(|r| r.upcast())
+                    .unwrap_or_else(|| guard.sidebar_list.clone().upcast()),
+                FocusPane::List => guard
+                    .item_list
+                    .selected_row()
+                    .map(|r| r.upcast())
+                    .unwrap_or_else(|| guard.item_list.clone().upcast()),
+                FocusPane::Editor => guard
+                    .active_find_target()
+                    .map(|(v, _, _)| v.upcast())
+                    .unwrap_or_else(|| guard.editor_view.clone().upcast()),
+                FocusPane::Inspector => {
+                    guard.refresh_inspector();
+                    refresh_ai = !guard.workspace.is_app_locked()
+                        && guard.workspace.layout().is_inspector_open
+                        && guard.workspace.layout().draft.selected_item_id.is_some()
+                        && !guard.workspace.ai_state().is_vault_blocked
+                        && (guard.workspace.is_signed_in() || guard.workspace.is_sync_configured());
+                    if guard.item_org_section_box.is_visible() {
+                        guard.item_folder_dropdown.clone().upcast()
+                    } else if guard.trash_item_actions_box.is_visible() {
+                        guard.trash_restore_btn.clone().upcast()
+                    } else if guard.ai_refresh_btn.is_sensitive() {
+                        guard.ai_refresh_btn.clone().upcast()
+                    } else {
+                        guard.inspector_box.clone().upcast()
+                    }
+                }
+            };
+            (widget, refresh_ai)
+        };
+        target_widget.grab_focus();
+        if should_refresh_ai {
             Self::trigger_ai_status_refresh(ctx);
         }
     }
@@ -1918,16 +2188,33 @@ impl AppContext {
         ctx: &Rc<RefCell<Self>>,
         edits: &[TextBufferEdit],
     ) {
+        Self::apply_draft_content_to_active_buffer(ctx, edits, true);
+    }
+
+    fn apply_draft_content_to_active_buffer_after_transform(
+        ctx: &Rc<RefCell<Self>>,
+        edits: &[TextBufferEdit],
+    ) {
+        Self::apply_draft_content_to_active_buffer(ctx, edits, false);
+    }
+
+    fn apply_draft_content_to_active_buffer(
+        ctx: &Rc<RefCell<Self>>,
+        edits: &[TextBufferEdit],
+        select_find_match: bool,
+    ) {
         let (
             content,
             kind,
             mime_type,
             mode,
             cursor_offset,
+            selection_len,
             active_match_range,
             active_theme,
             sync_flag,
             decorator,
+            editor_view,
             editor_buffer,
             markdown_preview_buffer,
             viewer_pane,
@@ -1949,10 +2236,12 @@ impl AppContext {
                     .unwrap_or_default(),
                 guard.workspace.layout().editor_presentation_mode,
                 guard.workspace.layout().editor_cursor_offset,
+                guard.workspace.layout().editor_selection_len,
                 guard.workspace.layout().find_replace.active_match_range,
                 guard.workspace.active_theme().clone(),
                 guard.sync_programmatic_edit.clone(),
                 guard.decorator.clone(),
+                guard.editor_view.clone(),
                 guard.editor_buffer.clone(),
                 guard.markdown_preview_buffer.clone(),
                 guard.viewer_pane.clone(),
@@ -1962,12 +2251,20 @@ impl AppContext {
             let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
             match kind {
                 None | Some(ItemKind::Markdown) | Some(ItemKind::Plaintext) => {
-                    apply_buffer_edits_undoable(&editor_buffer, edits, &content);
-                    if active_match_range.is_none() {
-                        let total_chars = editor_buffer.end_iter().offset().max(0) as usize;
-                        let clamped = cursor_offset.min(total_chars) as i32;
-                        let iter = editor_buffer.iter_at_offset(clamped);
-                        editor_buffer.place_cursor(&iter);
+                    if !select_find_match {
+                        apply_buffer_transform_undoable(
+                            &editor_view,
+                            &editor_buffer,
+                            edits,
+                            &content,
+                            cursor_offset,
+                            selection_len,
+                        );
+                    } else {
+                        apply_buffer_edits_undoable(&editor_buffer, edits, &content);
+                        if active_match_range.is_none() {
+                            apply_buffer_selection_chars(&editor_buffer, cursor_offset, 0);
+                        }
                     }
                     let is_md = kind == Some(ItemKind::Markdown);
                     let mut dec = decorator.borrow_mut();
@@ -1984,18 +2281,20 @@ impl AppContext {
                 }
                 Some(k) => {
                     viewer_pane.update_source_text(k, &content, &mime_type, edits);
-                    if active_match_range.is_none()
-                        && let Some((_, buf)) = viewer_pane.active_source_view_and_buffer(k)
+                    if let Some((ref view, ref buf)) = viewer_pane.active_source_view_and_buffer(k)
                     {
-                        let total_chars = buf.end_iter().offset().max(0) as usize;
-                        let clamped = cursor_offset.min(total_chars) as i32;
-                        let iter = buf.iter_at_offset(clamped);
-                        buf.place_cursor(&iter);
+                        if !select_find_match {
+                            apply_buffer_selection_chars(buf, cursor_offset, selection_len);
+                            let insert_mark = buf.get_insert();
+                            view.scroll_mark_onscreen(&insert_mark);
+                        } else if active_match_range.is_none() {
+                            apply_buffer_selection_chars(buf, cursor_offset, 0);
+                        }
                     }
                 }
             }
         }
-        Self::sync_find_replace_ui(ctx, true, false);
+        Self::sync_find_replace_ui(ctx, select_find_match, false);
     }
 
     fn refresh_inspector(&self) {
@@ -3419,20 +3718,26 @@ impl AppContext {
                 true
             }
             CommandId::NavToggleSidebar => {
-                let mut guard = ctx.borrow_mut();
-                guard.workspace.layout_mut().toggle_sidebar();
-                let width = if guard.window.width() > 0 {
-                    guard.window.width()
-                } else {
-                    guard.window.default_width()
+                let res = {
+                    let mut guard = ctx.borrow_mut();
+                    let res = guard.workspace.dispatch_command_invocation(inv);
+                    let width = if guard.window.width() > 0 {
+                        guard.window.width()
+                    } else {
+                        guard.window.default_width()
+                    };
+                    guard.apply_adaptive_layout(width);
+                    res
                 };
-                guard.apply_adaptive_layout(width);
+                if let Err(err) = res {
+                    ctx.borrow().set_error_status(&err.to_string());
+                }
                 true
             }
             CommandId::NavToggleInspector => {
                 let should_refresh_ai = {
                     let mut guard = ctx.borrow_mut();
-                    guard.workspace.layout_mut().toggle_inspector();
+                    let _ = guard.workspace.dispatch_command_invocation(inv);
                     guard.refresh_inspector();
                     !guard.workspace.is_app_locked()
                         && guard.workspace.layout().is_inspector_open
@@ -3444,6 +3749,77 @@ impl AppContext {
                     Self::trigger_ai_status_refresh(ctx);
                 }
                 true
+            }
+            CommandId::NavFocusSidebar
+            | CommandId::NavFocusList
+            | CommandId::NavFocusEditor
+            | CommandId::NavFocusInspector => {
+                let pane_res = {
+                    let mut guard = ctx.borrow_mut();
+                    guard
+                        .workspace
+                        .dispatch_command_invocation(inv)
+                        .map(|handled| (handled, guard.workspace.layout().focused_pane))
+                };
+                match pane_res {
+                    Ok((handled, pane)) => {
+                        if handled {
+                            Self::apply_pane_focus(ctx, pane);
+                        }
+                        handled
+                    }
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        true
+                    }
+                }
+            }
+            CommandId::NavBack
+            | CommandId::NavForward
+            | CommandId::NavNextTab
+            | CommandId::NavPrevTab
+            | CommandId::NavCloseTab
+            | CommandId::EmacsSwitchBuffer
+            | CommandId::EmacsKillBuffer => {
+                let (res, should_sync_editor) = {
+                    let mut guard = ctx.borrow_mut();
+                    let prev_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let res = guard.workspace.dispatch_command_invocation(inv);
+                    let next_selected_id = guard.workspace.layout().draft.selected_item_id.clone();
+                    let active_changed = should_sync_editor_after_tab_change(
+                        prev_selected_id.as_deref(),
+                        next_selected_id.as_deref(),
+                    );
+                    if matches!(res, Ok(true)) {
+                        guard.clear_status();
+                        guard.refresh_item_list(None);
+                        if !active_changed {
+                            guard.refresh_inspector();
+                            guard.sync_nav_and_tabs_ui();
+                        }
+                    }
+                    (res, active_changed)
+                };
+                match res {
+                    Ok(true) => {
+                        if should_sync_editor {
+                            if ctx.borrow().should_rerun_active_search() {
+                                Self::trigger_search(ctx);
+                            }
+                            Self::sync_editor_from_draft(ctx);
+                        }
+                        true
+                    }
+                    Ok(false) => {
+                        ctx.borrow().sync_nav_and_tabs_ui();
+                        false
+                    }
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        ctx.borrow().sync_nav_and_tabs_ui();
+                        true
+                    }
+                }
             }
             CommandId::ItemRevisions => {
                 let (res, should_refresh_ai) = {
@@ -3474,6 +3850,32 @@ impl AppContext {
                     Err(err) => ctx.borrow().set_error_status(&err.to_string()),
                 }
                 true
+            }
+            CommandId::EditorToggleBold
+            | CommandId::EditorToggleItalic
+            | CommandId::EditorToggleCode
+            | CommandId::EditorInsertLink
+            | CommandId::EditorIndent
+            | CommandId::EditorOutdent => {
+                let (res, edits) = {
+                    let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
+                    let res = guard.workspace.dispatch_command_invocation(inv);
+                    let edits = guard.workspace.layout_mut().take_last_transform_edits();
+                    (res, edits)
+                };
+                match res {
+                    Ok(handled) => {
+                        if handled && !edits.is_empty() {
+                            Self::apply_draft_content_to_active_buffer_after_transform(ctx, &edits);
+                        }
+                        handled
+                    }
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        true
+                    }
+                }
             }
             CommandId::EditorFind => {
                 let (res, focus_search, find_visible) = {
@@ -4325,6 +4727,28 @@ pub fn build_application() -> adw::Application {
         keymap_approval_banner_box.append(&keymap_approval_reject_btn);
         keymap_approval_banner_box.append(&keymap_approval_approve_btn);
 
+        let nav_back_btn = gtk4::Button::with_label("←");
+        nav_back_btn.set_tooltip_text(Some("Navigate Back (Alt+Left)"));
+        nav_back_btn.set_sensitive(false);
+        let nav_forward_btn = gtk4::Button::with_label("→");
+        nav_forward_btn.set_tooltip_text(Some("Navigate Forward (Alt+Right)"));
+        nav_forward_btn.set_sensitive(false);
+        let nav_history_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        nav_history_box.add_css_class("linked");
+        nav_history_box.append(&nav_back_btn);
+        nav_history_box.append(&nav_forward_btn);
+        let tabs_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        let tabs_scroller = gtk4::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(false)
+            .child(&tabs_box)
+            .build();
+        tabs_scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+        let nav_tabs_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        nav_tabs_row.append(&nav_history_box);
+        nav_tabs_row.append(&tabs_scroller);
+        nav_tabs_row.set_visible(false);
+
         let title_entry = gtk4::Entry::new();
         title_entry.set_placeholder_text(Some("Item title"));
         title_entry.set_hexpand(true);
@@ -4343,6 +4767,28 @@ pub fn build_application() -> adw::Application {
         let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         title_row.append(&title_entry);
         title_row.append(&editor_mode_box);
+
+        let format_bold_btn = gtk4::Button::with_label("Bold");
+        format_bold_btn.set_tooltip_text(Some("Toggle Bold (Ctrl+B)"));
+        let format_italic_btn = gtk4::Button::with_label("Italic");
+        format_italic_btn.set_tooltip_text(Some("Toggle Italic (Ctrl+I)"));
+        let format_code_btn = gtk4::Button::with_label("Code");
+        format_code_btn.set_tooltip_text(Some("Toggle Inline Code (Ctrl+`)"));
+        let format_link_btn = gtk4::Button::with_label("Link");
+        format_link_btn.set_tooltip_text(Some("Insert Link (Ctrl+L)"));
+        let format_outdent_btn = gtk4::Button::with_label("Outdent");
+        format_outdent_btn.set_tooltip_text(Some("Outdent Lines (Ctrl+[)"));
+        let format_indent_btn = gtk4::Button::with_label("Indent");
+        format_indent_btn.set_tooltip_text(Some("Indent Lines (Ctrl+])"));
+        let format_bar_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        format_bar_box.add_css_class("linked");
+        format_bar_box.append(&format_bold_btn);
+        format_bar_box.append(&format_italic_btn);
+        format_bar_box.append(&format_code_btn);
+        format_bar_box.append(&format_link_btn);
+        format_bar_box.append(&format_outdent_btn);
+        format_bar_box.append(&format_indent_btn);
+        format_bar_box.set_visible(false);
 
         let find_entry = gtk4::Entry::new();
         find_entry.set_placeholder_text(Some("Find in item..."));
@@ -4454,7 +4900,9 @@ pub fn build_application() -> adw::Application {
         editor_column.set_margin_end(12);
         editor_column.append(&status_label);
         editor_column.append(&keymap_approval_banner_box);
+        editor_column.append(&nav_tabs_row);
         editor_column.append(&title_row);
+        editor_column.append(&format_bar_box);
         editor_column.append(&find_bar_box);
         editor_column.append(viewer_pane.widget());
 
@@ -4572,6 +5020,7 @@ pub fn build_application() -> adw::Application {
         revisions_section_box.set_visible(false);
         let inspector_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         inspector_box.add_css_class("typica-inspector");
+        inspector_box.set_focusable(true);
         inspector_box.set_width_request(260);
         inspector_box.set_margin_top(12);
         inspector_box.set_margin_bottom(12);
@@ -4650,11 +5099,16 @@ pub fn build_application() -> adw::Application {
             keymap_approval_label,
             keymap_approval_approve_btn: keymap_approval_approve_btn.clone(),
             keymap_approval_reject_btn: keymap_approval_reject_btn.clone(),
+            nav_tabs_row: nav_tabs_row.clone(),
+            nav_back_btn: nav_back_btn.clone(),
+            nav_forward_btn: nav_forward_btn.clone(),
+            tabs_box: tabs_box.clone(),
             title_entry: title_entry.clone(),
             editor_mode_box: editor_mode_box.clone(),
             mode_live_btn: mode_live_btn.clone(),
             mode_source_btn: mode_source_btn.clone(),
             mode_split_btn: mode_split_btn.clone(),
+            format_bar_box: format_bar_box.clone(),
             find_bar_box: find_bar_box.clone(),
             find_entry: find_entry.clone(),
             find_count_label: find_count_label.clone(),
@@ -5387,25 +5841,129 @@ pub fn build_application() -> adw::Application {
                     return glib::Propagation::Proceed;
                 }
                 let keyval = key.into_glib();
-                if let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods)
-                    && ev.modifiers.ctrl
-                    && !ev.modifiers.alt
-                    && !ev.modifiers.meta
-                {
-                    match ev.code {
-                        typica_keymap::KeyCode::Char('k') | typica_keymap::KeyCode::Char('K') => {
-                            AppContext::dispatch_command(&ctx_ref, CommandId::NavCommandPalette);
+                if let Some(ev) = typica_linux_core::translate_gdk_keyval(keyval, mods) {
+                    let is_default_mode =
+                        ctx_ref.borrow().key_controller.mode() == KeymapMode::Default;
+                    if ev.modifiers.ctrl && !ev.modifiers.alt && !ev.modifiers.meta {
+                        if ev.code == typica_keymap::KeyCode::Tab {
+                            if keyval == 0xfe20 || ev.modifiers.shift {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavPrevTab);
+                            } else {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavNextTab);
+                            }
                             return glib::Propagation::Stop;
                         }
-                        typica_keymap::KeyCode::Char('g') | typica_keymap::KeyCode::Char('G') => {
-                            AppContext::open_knowledge_graph(&ctx_ref);
-                            return glib::Propagation::Stop;
+                        if !ev.modifiers.shift {
+                            match ev.code {
+                                typica_keymap::KeyCode::Char('k')
+                                | typica_keymap::KeyCode::Char('K') => {
+                                    AppContext::dispatch_command(
+                                        &ctx_ref,
+                                        CommandId::NavCommandPalette,
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('g')
+                                | typica_keymap::KeyCode::Char('G') => {
+                                    AppContext::open_knowledge_graph(&ctx_ref);
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('f')
+                                | typica_keymap::KeyCode::Char('F') => {
+                                    AppContext::dispatch_command(&ctx_ref, CommandId::EditorFind);
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('1') if is_default_mode => {
+                                    AppContext::dispatch_command(
+                                        &ctx_ref,
+                                        CommandId::NavFocusSidebar,
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('2') if is_default_mode => {
+                                    AppContext::dispatch_command(
+                                        &ctx_ref,
+                                        CommandId::NavFocusList,
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('3') if is_default_mode => {
+                                    AppContext::dispatch_command(
+                                        &ctx_ref,
+                                        CommandId::NavFocusEditor,
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('4') if is_default_mode => {
+                                    AppContext::dispatch_command(
+                                        &ctx_ref,
+                                        CommandId::NavFocusInspector,
+                                    );
+                                    return glib::Propagation::Stop;
+                                }
+                                typica_keymap::KeyCode::Char('w')
+                                | typica_keymap::KeyCode::Char('W')
+                                    if is_default_mode =>
+                                {
+                                    AppContext::dispatch_command(&ctx_ref, CommandId::NavCloseTab);
+                                    return glib::Propagation::Stop;
+                                }
+                                _ => {}
+                            }
+                            let editor_focused = {
+                                let guard = ctx_ref.borrow();
+                                guard.editor_view.has_focus()
+                                    || guard
+                                        .active_find_target()
+                                        .is_some_and(|(v, _, _)| v.has_focus())
+                            };
+                            if is_default_mode && editor_focused {
+                                let cmd = match ev.code {
+                                    typica_keymap::KeyCode::Char('b')
+                                    | typica_keymap::KeyCode::Char('B') => {
+                                        Some(CommandId::EditorToggleBold)
+                                    }
+                                    typica_keymap::KeyCode::Char('i')
+                                    | typica_keymap::KeyCode::Char('I') => {
+                                        Some(CommandId::EditorToggleItalic)
+                                    }
+                                    typica_keymap::KeyCode::Char('`') => {
+                                        Some(CommandId::EditorToggleCode)
+                                    }
+                                    typica_keymap::KeyCode::Char('l')
+                                    | typica_keymap::KeyCode::Char('L') => {
+                                        Some(CommandId::EditorInsertLink)
+                                    }
+                                    typica_keymap::KeyCode::Char(']') => {
+                                        Some(CommandId::EditorIndent)
+                                    }
+                                    typica_keymap::KeyCode::Char('[') => {
+                                        Some(CommandId::EditorOutdent)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(command) = cmd {
+                                    AppContext::dispatch_command(&ctx_ref, command);
+                                    return glib::Propagation::Stop;
+                                }
+                            }
                         }
-                        typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F') => {
-                            AppContext::dispatch_command(&ctx_ref, CommandId::EditorFind);
-                            return glib::Propagation::Stop;
+                    } else if ev.modifiers.alt
+                        && !ev.modifiers.ctrl
+                        && !ev.modifiers.meta
+                        && !ev.modifiers.shift
+                    {
+                        match ev.code {
+                            typica_keymap::KeyCode::Left => {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavBack);
+                                return glib::Propagation::Stop;
+                            }
+                            typica_keymap::KeyCode::Right => {
+                                AppContext::dispatch_command(&ctx_ref, CommandId::NavForward);
+                                return glib::Propagation::Stop;
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 glib::Propagation::Proceed
@@ -5413,18 +5971,69 @@ pub fn build_application() -> adw::Application {
         }
         window.add_controller(window_key_ctrl);
 
+        {
+            let ctx_ref = ctx.clone();
+            nav_back_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::NavBack);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            nav_forward_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::NavForward);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            format_bold_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleBold);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            format_italic_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleItalic);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            format_code_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorToggleCode);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            format_link_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorInsertLink);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            format_outdent_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorOutdent);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            format_indent_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorIndent);
+            });
+        }
+
         AppContext::attach_mode_toggle_handler(
             &mode_live_btn,
             EditorPresentationMode::LivePreview,
             &sync_programmatic_edit,
             &ctx,
         );
+
         AppContext::attach_mode_toggle_handler(
             &mode_source_btn,
             EditorPresentationMode::Source,
             &sync_programmatic_edit,
             &ctx,
         );
+
         AppContext::attach_mode_toggle_handler(
             &mode_split_btn,
             EditorPresentationMode::Split,
@@ -6222,5 +6831,62 @@ mod tests {
         assert!(should_select_active_find_match(true, true));
         assert!(!should_select_active_find_match(false, true));
         assert!(!should_select_active_find_match(true, false));
+    }
+
+    #[test]
+    fn format_bar_nav_tabs_and_pane_focus_helpers_enforce_guards() {
+        assert!(should_show_markdown_format_bar(
+            false, true, false, false, true
+        ));
+        assert!(!should_show_markdown_format_bar(
+            true, true, false, false, true
+        ));
+        assert!(!should_show_markdown_format_bar(
+            false, false, false, false, true
+        ));
+        assert!(!should_show_markdown_format_bar(
+            false, true, true, false, true
+        ));
+        assert!(!should_show_markdown_format_bar(
+            false, true, false, true, true
+        ));
+        assert!(!should_show_markdown_format_bar(
+            false, true, false, false, false
+        ));
+
+        assert!(!should_show_nav_tabs_bar(false, 0, false, false));
+        assert!(should_show_nav_tabs_bar(false, 1, false, false));
+        assert!(should_show_nav_tabs_bar(false, 0, true, false));
+        assert!(!should_show_nav_tabs_bar(true, 2, true, true));
+
+        assert_eq!(format_tab_button_title("   "), "Untitled");
+        assert_eq!(format_tab_button_title("Short Note"), "Short Note");
+        assert_eq!(
+            format_tab_button_title("A Very Long Markdown Note Title For Tabs"),
+            "A Very Long Markdown No…"
+        );
+
+        assert_eq!(
+            pane_focus_split_visibility(FocusPane::Sidebar),
+            (false, false)
+        );
+        assert_eq!(pane_focus_split_visibility(FocusPane::List), (true, false));
+        assert_eq!(pane_focus_split_visibility(FocusPane::Editor), (true, true));
+        assert_eq!(
+            pane_focus_split_visibility(FocusPane::Inspector),
+            (true, true)
+        );
+
+        assert!(!should_sync_editor_after_tab_change(
+            Some("tab-a"),
+            Some("tab-a")
+        ));
+        assert!(!should_sync_editor_after_tab_change(None, None));
+        assert!(should_sync_editor_after_tab_change(
+            Some("tab-a"),
+            Some("tab-b")
+        ));
+        assert!(should_sync_editor_after_tab_change(Some("tab-a"), None));
+        assert!(should_sync_editor_after_tab_change(None, Some("tab-b")));
     }
 }

@@ -193,4 +193,75 @@ mod tests {
             Some(PaletteSelection::Command(CommandId::NavCommandPalette))
         );
     }
+
+    #[test]
+    fn palette_ranks_and_resolves_formatting_indent_focus_history_and_tab_commands() {
+        let cases = [
+            (
+                "toggle bold",
+                "editor.toggle_bold",
+                CommandId::EditorToggleBold,
+            ),
+            (
+                "toggle italic",
+                "editor.toggle_italic",
+                CommandId::EditorToggleItalic,
+            ),
+            (
+                "toggle inline code",
+                "editor.toggle_code",
+                CommandId::EditorToggleCode,
+            ),
+            (
+                "insert link",
+                "editor.insert_link",
+                CommandId::EditorInsertLink,
+            ),
+            ("indent", "editor.indent", CommandId::EditorIndent),
+            ("outdent", "editor.outdent", CommandId::EditorOutdent),
+            (
+                "focus sidebar",
+                "nav.focus_sidebar",
+                CommandId::NavFocusSidebar,
+            ),
+            ("focus item list", "nav.focus_list", CommandId::NavFocusList),
+            (
+                "focus editor",
+                "nav.focus_editor",
+                CommandId::NavFocusEditor,
+            ),
+            (
+                "focus inspector",
+                "nav.focus_inspector",
+                CommandId::NavFocusInspector,
+            ),
+            ("navigate back", "nav.back", CommandId::NavBack),
+            ("navigate forward", "nav.forward", CommandId::NavForward),
+            ("next tab", "nav.next_tab", CommandId::NavNextTab),
+            ("previous tab", "nav.prev_tab", CommandId::NavPrevTab),
+            ("close tab", "nav.close_tab", CommandId::NavCloseTab),
+            (
+                "switch buffer",
+                "emacs.switch_buffer",
+                CommandId::EmacsSwitchBuffer,
+            ),
+            (
+                "kill buffer",
+                "emacs.kill_buffer",
+                CommandId::EmacsKillBuffer,
+            ),
+        ];
+        for (query, canonical_id, expected_cmd) in cases {
+            let ranked = rank_palette_entries(query);
+            assert!(
+                ranked.iter().any(|e| e.canonical_id == canonical_id
+                    && e.selection == PaletteSelection::Command(expected_cmd)),
+                "missing palette entry {canonical_id} for query {query}"
+            );
+            assert_eq!(
+                resolve_palette_selection(canonical_id),
+                Some(PaletteSelection::Command(expected_cmd))
+            );
+        }
+    }
 }

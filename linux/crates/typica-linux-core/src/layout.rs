@@ -208,11 +208,387 @@ pub struct EditorMatchRange {
     pub char_end: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusPane {
+    Sidebar,
+    List,
+    #[default]
+    Editor,
+    Inspector,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextBufferEdit {
     pub char_start: usize,
     pub char_end: usize,
     pub replacement: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBufferTransform {
+    pub content: String,
+    pub cursor_offset: usize,
+    pub selection_len: usize,
+    pub edits: Vec<TextBufferEdit>,
+    pub changed: bool,
+}
+
+const MAX_NAV_HISTORY: usize = 100;
+
+fn char_to_byte_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(text.chars().count() + 1);
+    for (byte_idx, _) in text.char_indices() {
+        offsets.push(byte_idx);
+    }
+    offsets.push(text.len());
+    offsets
+}
+
+fn leading_char_run(s: &str, ch: char) -> usize {
+    s.chars().take_while(|&c| c == ch).count()
+}
+
+fn trailing_char_run(s: &str, ch: char) -> usize {
+    s.chars().rev().take_while(|&c| c == ch).count()
+}
+
+fn inner_has_delim_pair(inner: &str, prefix: &str, suffix: &str) -> bool {
+    if !inner.starts_with(prefix) || !inner.ends_with(suffix) {
+        return false;
+    }
+    if inner.len() < prefix.len() + suffix.len() {
+        return false;
+    }
+    match prefix {
+        "*" => leading_char_run(inner, '*') % 2 == 1 && trailing_char_run(inner, '*') % 2 == 1,
+        "**" => leading_char_run(inner, '*') >= 2 && trailing_char_run(inner, '*') >= 2,
+        "`" => leading_char_run(inner, '`') == 1 && trailing_char_run(inner, '`') == 1,
+        _ => true,
+    }
+}
+
+fn surrounding_has_delim_pair(before: &str, after: &str, prefix: &str, suffix: &str) -> bool {
+    if !before.ends_with(prefix) || !after.starts_with(suffix) {
+        return false;
+    }
+    match prefix {
+        "*" => trailing_char_run(before, '*') % 2 == 1 && leading_char_run(after, '*') % 2 == 1,
+        "**" => trailing_char_run(before, '*') >= 2 && leading_char_run(after, '*') >= 2,
+        "`" => trailing_char_run(before, '`') == 1 && leading_char_run(after, '`') == 1,
+        _ => true,
+    }
+}
+
+pub fn toggle_markdown_inline_format(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+    prefix: &str,
+    suffix: &str,
+) -> TextBufferTransform {
+    let offsets = char_to_byte_offsets(text);
+    let total_chars = offsets.len() - 1;
+    let sel_start = cursor_char.min(total_chars);
+    let sel_end = sel_start.saturating_add(selection_len).min(total_chars);
+    let start_b = offsets[sel_start];
+    let end_b = offsets[sel_end];
+    let inner = &text[start_b..end_b];
+    let prefix_chars = prefix.chars().count();
+    let suffix_chars = suffix.chars().count();
+
+    if inner_has_delim_pair(inner, prefix, suffix) {
+        let unwrapped = &inner[prefix.len()..inner.len() - suffix.len()];
+        let unwrapped_chars = unwrapped.chars().count();
+        let mut updated = String::with_capacity(text.len() - prefix.len() - suffix.len());
+        updated.push_str(&text[..start_b]);
+        updated.push_str(unwrapped);
+        updated.push_str(&text[end_b..]);
+        return TextBufferTransform {
+            content: updated,
+            cursor_offset: sel_start,
+            selection_len: unwrapped_chars,
+            edits: vec![TextBufferEdit {
+                char_start: sel_start,
+                char_end: sel_end,
+                replacement: unwrapped.to_string(),
+            }],
+            changed: true,
+        };
+    }
+
+    let before = &text[..start_b];
+    let after = &text[end_b..];
+    if sel_start >= prefix_chars
+        && sel_end + suffix_chars <= total_chars
+        && surrounding_has_delim_pair(before, after, prefix, suffix)
+    {
+        let outer_start_c = sel_start - prefix_chars;
+        let outer_end_c = sel_end + suffix_chars;
+        let outer_start_b = offsets[outer_start_c];
+        let outer_end_b = offsets[outer_end_c];
+        let mut updated = String::with_capacity(text.len() - prefix.len() - suffix.len());
+        updated.push_str(&text[..outer_start_b]);
+        updated.push_str(inner);
+        updated.push_str(&text[outer_end_b..]);
+        return TextBufferTransform {
+            content: updated,
+            cursor_offset: outer_start_c,
+            selection_len: sel_end - sel_start,
+            edits: vec![TextBufferEdit {
+                char_start: outer_start_c,
+                char_end: outer_end_c,
+                replacement: inner.to_string(),
+            }],
+            changed: true,
+        };
+    }
+
+    let wrapped = format!("{prefix}{inner}{suffix}");
+    let mut updated = String::with_capacity(text.len() + prefix.len() + suffix.len());
+    updated.push_str(&text[..start_b]);
+    updated.push_str(&wrapped);
+    updated.push_str(&text[end_b..]);
+    TextBufferTransform {
+        content: updated,
+        cursor_offset: sel_start + prefix_chars,
+        selection_len: sel_end - sel_start,
+        edits: vec![TextBufferEdit {
+            char_start: sel_start,
+            char_end: sel_end,
+            replacement: wrapped,
+        }],
+        changed: true,
+    }
+}
+
+pub fn toggle_markdown_bold(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+) -> TextBufferTransform {
+    toggle_markdown_inline_format(text, cursor_char, selection_len, "**", "**")
+}
+
+pub fn toggle_markdown_italic(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+) -> TextBufferTransform {
+    toggle_markdown_inline_format(text, cursor_char, selection_len, "*", "*")
+}
+
+pub fn toggle_markdown_code(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+) -> TextBufferTransform {
+    toggle_markdown_inline_format(text, cursor_char, selection_len, "`", "`")
+}
+
+pub fn insert_markdown_link(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+    link_text: Option<&str>,
+    link_url: Option<&str>,
+) -> TextBufferTransform {
+    let offsets = char_to_byte_offsets(text);
+    let total_chars = offsets.len() - 1;
+    let sel_start = cursor_char.min(total_chars);
+    let sel_end = sel_start.saturating_add(selection_len).min(total_chars);
+    let start_b = offsets[sel_start];
+    let end_b = offsets[sel_end];
+    let inner = &text[start_b..end_b];
+
+    let (replacement, new_cursor, new_sel_len) = match (link_text, link_url) {
+        (Some(t), Some(u)) => {
+            let rep = format!("[{t}]({u})");
+            let cursor = sel_start + rep.chars().count();
+            (rep, cursor, 0)
+        }
+        (Some(t), None) => {
+            let rep = format!("[{t}](url)");
+            let url_start = sel_start + 1 + t.chars().count() + 2;
+            (rep, url_start, 3)
+        }
+        (None, Some(u)) => {
+            let rep = format!("[{inner}]({u})");
+            let cursor = if inner.is_empty() {
+                sel_start + 1
+            } else {
+                sel_start + rep.chars().count()
+            };
+            (rep, cursor, 0)
+        }
+        (None, None) => {
+            if inner.is_empty() {
+                ("[](url)".to_string(), sel_start + 1, 0)
+            } else {
+                let rep = format!("[{inner}](url)");
+                let url_start = sel_start + 1 + inner.chars().count() + 2;
+                (rep, url_start, 3)
+            }
+        }
+    };
+
+    let mut updated = String::with_capacity(text.len() + replacement.len());
+    updated.push_str(&text[..start_b]);
+    updated.push_str(&replacement);
+    updated.push_str(&text[end_b..]);
+
+    TextBufferTransform {
+        content: updated,
+        cursor_offset: new_cursor,
+        selection_len: new_sel_len,
+        edits: vec![TextBufferEdit {
+            char_start: sel_start,
+            char_end: sel_end,
+            replacement,
+        }],
+        changed: true,
+    }
+}
+
+pub fn indent_text_lines(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+    spaces: usize,
+    count: usize,
+) -> TextBufferTransform {
+    transform_line_indentation(text, cursor_char, selection_len, true, spaces, count)
+}
+
+pub fn outdent_text_lines(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+    spaces: usize,
+    count: usize,
+) -> TextBufferTransform {
+    transform_line_indentation(text, cursor_char, selection_len, false, spaces, count)
+}
+
+fn transform_line_indentation(
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+    indent: bool,
+    spaces: usize,
+    count: usize,
+) -> TextBufferTransform {
+    let offsets = char_to_byte_offsets(text);
+    let total_chars = offsets.len() - 1;
+    let sel_start = cursor_char.min(total_chars);
+    let sel_end = sel_start.saturating_add(selection_len).min(total_chars);
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut block_char_start = sel_start;
+    while block_char_start > 0 && chars[block_char_start - 1] != '\n' {
+        block_char_start -= 1;
+    }
+    let last_probe = if sel_end > sel_start {
+        sel_end - 1
+    } else {
+        sel_start
+    };
+    let mut block_char_end = last_probe;
+    while block_char_end < total_chars && chars[block_char_end] != '\n' {
+        block_char_end += 1;
+    }
+
+    let block_start_b = offsets[block_char_start];
+    let block_end_b = offsets[block_char_end];
+    let block = &text[block_start_b..block_end_b];
+
+    let spaces_per_step = spaces.clamp(1, 8);
+    let steps = count.max(1);
+    let pad = " ".repeat(spaces_per_step * steps);
+    let pad_chars = spaces_per_step * steps;
+
+    let lines: Vec<&str> = block.split('\n').collect();
+    let is_single_line = lines.len() == 1;
+    let mut transformed_lines = Vec::with_capacity(lines.len());
+    let mut first_delta: isize = 0;
+    let mut total_delta: isize = 0;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let (next_line, delta): (String, isize) = if indent {
+            if !is_single_line && line.is_empty() {
+                (String::new(), 0)
+            } else {
+                (format!("{pad}{line}"), pad_chars as isize)
+            }
+        } else {
+            let mut rest = *line;
+            let mut removed = 0usize;
+            for _ in 0..steps {
+                if let Some(stripped) = rest.strip_prefix('\t') {
+                    rest = stripped;
+                    removed += 1;
+                } else {
+                    let leading_spaces = rest
+                        .chars()
+                        .take(spaces_per_step)
+                        .take_while(|&c| c == ' ')
+                        .count();
+                    if leading_spaces == 0 {
+                        break;
+                    }
+                    rest = &rest[leading_spaces..];
+                    removed += leading_spaces;
+                }
+            }
+            (rest.to_string(), -(removed as isize))
+        };
+        if idx == 0 {
+            first_delta = delta;
+        }
+        total_delta += delta;
+        transformed_lines.push(next_line);
+    }
+
+    let new_block = transformed_lines.join("\n");
+    if new_block == block {
+        return TextBufferTransform {
+            content: text.to_string(),
+            cursor_offset: sel_start,
+            selection_len: sel_end - sel_start,
+            edits: Vec::new(),
+            changed: false,
+        };
+    }
+
+    let (new_cursor, new_sel_len) = if sel_end == sel_start {
+        let next_c = ((sel_start as isize) + first_delta).max(block_char_start as isize) as usize;
+        (next_c, 0)
+    } else {
+        let next_start = if sel_start == block_char_start {
+            block_char_start
+        } else {
+            ((sel_start as isize) + first_delta).max(block_char_start as isize) as usize
+        };
+        let next_end = ((sel_end as isize) + total_delta).max(next_start as isize) as usize;
+        (next_start, next_end.saturating_sub(next_start))
+    };
+
+    let mut updated = String::with_capacity(text.len() + new_block.len());
+    updated.push_str(&text[..block_start_b]);
+    updated.push_str(&new_block);
+    updated.push_str(&text[block_end_b..]);
+
+    TextBufferTransform {
+        content: updated,
+        cursor_offset: new_cursor,
+        selection_len: new_sel_len,
+        edits: vec![TextBufferEdit {
+            char_start: block_char_start,
+            char_end: block_char_end,
+            replacement: new_block,
+        }],
+        changed: true,
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -355,6 +731,7 @@ pub struct AdaptiveLayoutState {
     pub is_graph_open: bool,
     pub command_palette_query: String,
     pub is_search_focused: bool,
+    pub focused_pane: FocusPane,
     pub editor_scroll_offset: f64,
     pub editor_cursor_offset: usize,
     pub editor_selection_len: usize,
@@ -362,9 +739,13 @@ pub struct AdaptiveLayoutState {
     pub editor_presentation_mode: EditorPresentationMode,
     pub find_replace: EditorFindReplaceState,
     pub draft: DraftState,
+    open_tabs: Vec<String>,
+    nav_back_stack: Vec<String>,
+    nav_forward_stack: Vec<String>,
     user_hid_sidebar: bool,
     last_non_split_editor_mode: EditorPresentationMode,
     last_replace_edits: Vec<TextBufferEdit>,
+    last_transform_edits: Vec<TextBufferEdit>,
 }
 
 impl Default for AdaptiveLayoutState {
@@ -389,6 +770,7 @@ impl AdaptiveLayoutState {
             is_graph_open: false,
             command_palette_query: String::new(),
             is_search_focused: false,
+            focused_pane: FocusPane::Editor,
             editor_scroll_offset: 0.0,
             editor_cursor_offset: 0,
             editor_selection_len: 0,
@@ -396,9 +778,13 @@ impl AdaptiveLayoutState {
             editor_presentation_mode: EditorPresentationMode::LivePreview,
             find_replace: EditorFindReplaceState::default(),
             draft: DraftState::default(),
+            open_tabs: Vec::new(),
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
             user_hid_sidebar: false,
             last_non_split_editor_mode: EditorPresentationMode::LivePreview,
             last_replace_edits: Vec::new(),
+            last_transform_edits: Vec::new(),
         }
     }
 
@@ -423,11 +809,130 @@ impl AdaptiveLayoutState {
             self.user_hid_sidebar = true;
             self.split_visibility = SplitVisibility::DetailOnly;
             self.is_sidebar_visible = false;
+            if self.focused_pane == FocusPane::Sidebar {
+                self.focused_pane = FocusPane::Editor;
+            }
         }
     }
 
     pub fn toggle_inspector(&mut self) {
         self.is_inspector_open = !self.is_inspector_open;
+        if !self.is_inspector_open && self.focused_pane == FocusPane::Inspector {
+            self.focused_pane = FocusPane::Editor;
+        }
+    }
+
+    pub fn focus_pane(&mut self, pane: FocusPane) {
+        self.is_search_focused = false;
+        match pane {
+            FocusPane::Sidebar => {
+                if self.split_visibility == SplitVisibility::DetailOnly || !self.is_sidebar_visible
+                {
+                    self.user_hid_sidebar = false;
+                    self.split_visibility = Self::default_visibility(self.mode);
+                    self.is_sidebar_visible = true;
+                }
+            }
+            FocusPane::Inspector => {
+                self.is_inspector_open = true;
+            }
+            FocusPane::List | FocusPane::Editor => {}
+        }
+        self.focused_pane = pane;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_back_stack.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.nav_forward_stack.is_empty()
+    }
+
+    pub fn open_tabs(&self) -> &[String] {
+        &self.open_tabs
+    }
+
+    pub fn ensure_tab_open(&mut self, item_id: &str) {
+        if !self.open_tabs.iter().any(|id| id == item_id) {
+            self.open_tabs.push(item_id.to_string());
+        }
+    }
+
+    pub fn record_navigation_visit(&mut self, from_item_id: Option<&str>, to_item_id: &str) {
+        self.ensure_tab_open(to_item_id);
+        if let Some(prev) = from_item_id
+            && prev != to_item_id
+            && self.nav_back_stack.last().map(String::as_str) != Some(prev)
+        {
+            self.nav_back_stack.push(prev.to_string());
+            if self.nav_back_stack.len() > MAX_NAV_HISTORY {
+                self.nav_back_stack.remove(0);
+            }
+        }
+        self.nav_forward_stack.clear();
+    }
+
+    pub fn nav_back_candidates(&self) -> &[String] {
+        &self.nav_back_stack
+    }
+
+    pub fn nav_forward_candidates(&self) -> &[String] {
+        &self.nav_forward_stack
+    }
+
+    pub fn clear_nav_back(&mut self) {
+        self.nav_back_stack.clear();
+    }
+
+    pub fn clear_nav_forward(&mut self) {
+        self.nav_forward_stack.clear();
+    }
+
+    pub fn commit_nav_back_to(&mut self, idx: usize, push_forward: Option<&str>) {
+        self.nav_back_stack.truncate(idx);
+        if let Some(prev) = push_forward
+            && self.nav_forward_stack.last().map(String::as_str) != Some(prev)
+        {
+            self.nav_forward_stack.push(prev.to_string());
+            if self.nav_forward_stack.len() > MAX_NAV_HISTORY {
+                self.nav_forward_stack.remove(0);
+            }
+        }
+    }
+
+    pub fn commit_nav_forward_to(&mut self, idx: usize, push_back: Option<&str>) {
+        self.nav_forward_stack.truncate(idx);
+        if let Some(prev) = push_back
+            && self.nav_back_stack.last().map(String::as_str) != Some(prev)
+        {
+            self.nav_back_stack.push(prev.to_string());
+            if self.nav_back_stack.len() > MAX_NAV_HISTORY {
+                self.nav_back_stack.remove(0);
+            }
+        }
+    }
+
+    pub fn next_tab_after_close(&self, item_id: &str) -> Option<String> {
+        let pos = self.open_tabs.iter().position(|id| id == item_id)?;
+        self.open_tabs.get(pos + 1).cloned().or_else(|| {
+            pos.checked_sub(1)
+                .and_then(|i| self.open_tabs.get(i).cloned())
+        })
+    }
+
+    pub fn remove_tab(&mut self, item_id: &str) -> bool {
+        let before = self.open_tabs.len();
+        self.open_tabs.retain(|id| id != item_id);
+        self.open_tabs.len() != before
+    }
+
+    pub fn remove_item_from_navigation(&mut self, item_id: &str) {
+        self.open_tabs.retain(|id| id != item_id);
+        self.nav_back_stack.retain(|id| id != item_id);
+        self.nav_back_stack.dedup();
+        self.nav_forward_stack.retain(|id| id != item_id);
+        self.nav_forward_stack.dedup();
     }
 
     pub fn open_command_palette(&mut self) {
@@ -658,6 +1163,24 @@ impl AdaptiveLayoutState {
 
     pub fn take_last_replace_edits(&mut self) -> Vec<TextBufferEdit> {
         std::mem::take(&mut self.last_replace_edits)
+    }
+
+    pub fn take_last_transform_edits(&mut self) -> Vec<TextBufferEdit> {
+        std::mem::take(&mut self.last_transform_edits)
+    }
+
+    pub fn apply_text_transform(&mut self, transform: TextBufferTransform) -> bool {
+        self.last_transform_edits = transform.edits;
+        if !transform.changed {
+            return false;
+        }
+        self.draft.content_draft = transform.content;
+        self.editor_cursor_offset = transform.cursor_offset;
+        self.editor_selection_len = transform.selection_len;
+        if self.find_replace.visible || !self.find_replace.query.is_empty() {
+            self.refresh_editor_find_matches(false);
+        }
+        true
     }
 
     pub fn replace_current_editor_match(&mut self) -> bool {
