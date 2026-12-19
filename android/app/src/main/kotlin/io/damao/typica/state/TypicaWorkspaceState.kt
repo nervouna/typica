@@ -104,6 +104,13 @@ data class EditorDraftState(
         get() = itemId != null && !isLocked && !isReadOnly && (title != cleanTitle || content != cleanContent)
 }
 
+data class PendingExportRequest(
+    val itemId: String,
+    val format: ExportFormat,
+    val destinationUri: String? = null,
+    val destinationLabel: String? = null,
+)
+
 data class WorkspaceUiState(
     val folders: List<FfiFolder> = emptyList(),
     val tags: List<FfiTag> = emptyList(),
@@ -201,6 +208,7 @@ data class WorkspaceUiState(
     val exportStatusMessage: String? = null,
     val exportError: String? = null,
     val exportVaultLockedError: Boolean = false,
+    val pendingExportRequest: PendingExportRequest? = null,
     val authInitialTab: AuthSectionTab = AuthSectionTab.ACCOUNT,
     val commandPaletteQuery: String = "",
     val isSearchFocused: Boolean = false,
@@ -290,6 +298,7 @@ class TypicaWorkspaceState(
     private var lockedSnapshot: FfiColdStartSnapshot? = null
     private var pendingUnsavedDraftBeforeLock: EditorDraftState? = null
     private var pendingLockSaveError: String? = null
+    private var retainedPendingExportRequest: PendingExportRequest? = null
 
     private fun rejectIfVaultRotating(): Boolean {
         if (!vaultRotationInProgress.get()) {
@@ -435,6 +444,7 @@ class TypicaWorkspaceState(
                         exportStatusMessage = null,
                         exportError = null,
                         exportVaultLockedError = false,
+                        pendingExportRequest = null,
                         isInspectorVisible = false,
                         coldStartLatencyMs = loaded.elapsedMs,
                         outboxPending = snap.outboxPending,
@@ -500,6 +510,7 @@ class TypicaWorkspaceState(
                     isActiveKeymapOverridesLocallyApproved = evaluatedOverrides.isLocallyApproved,
                     keymapConfigIsCachedFallback = false,
                     commands = commands,
+                    pendingExportRequest = retainedPendingExportRequest,
                     isSidebarVisible = nextSidebarVisible,
                     coldStartLatencyMs = loaded.elapsedMs,
                     outboxPending = outboxPending,
@@ -824,6 +835,7 @@ class TypicaWorkspaceState(
     private fun applyOpenedItemDetail(
         detail: FfiItemDetail?,
         expectedGeneration: Long? = null,
+        clearPendingExport: Boolean = true,
     ): Boolean {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
@@ -834,6 +846,11 @@ class TypicaWorkspaceState(
             }
             val nextDraft = draftFromDetail(detail)
             val isVaultExcluded = detail != null && isDetailVaultExcluded(detail)
+            val switchingItem = detail?.item?.id != _uiState.value.selectedItemId
+            val shouldClearPendingExport = clearPendingExport && switchingItem
+            if (shouldClearPendingExport) {
+                retainedPendingExportRequest = null
+            }
             cancelExportPreparation()
             cancelAiOperations()
             var applied = false
@@ -875,6 +892,7 @@ class TypicaWorkspaceState(
                     exportStatusMessage = null,
                     exportError = null,
                     exportVaultLockedError = false,
+                    pendingExportRequest = if (shouldClearPendingExport) null else current.pendingExportRequest,
                     isOpeningRemoteItem = false,
                     aiIndexStatus = null,
                     lastAiReindexResult = null,
@@ -1310,6 +1328,7 @@ class TypicaWorkspaceState(
                         state.isSidebarVisible
                     }
                     val isVaultExcluded = isDetailVaultExcluded(created)
+                    retainedPendingExportRequest = null
                     cancelRemoteItemResolution()
                     cancelExportPreparation()
                     cancelAiOperations()
@@ -1346,6 +1365,7 @@ class TypicaWorkspaceState(
                         exportStatusMessage = null,
                         exportError = null,
                         exportVaultLockedError = false,
+                        pendingExportRequest = null,
                         aiIndexStatus = null,
                         lastAiReindexResult = null,
                         isAiStatusLoading = false,
@@ -1743,6 +1763,9 @@ class TypicaWorkspaceState(
                         state.compactRoute
                     }
                     if (clearedSelection) {
+                        if (retainedPendingExportRequest?.itemId == itemId) {
+                            retainedPendingExportRequest = null
+                        }
                         cancelRemoteItemResolution()
                         cancelRevisionsLoad()
                         cancelExportPreparation()
@@ -1774,6 +1797,11 @@ class TypicaWorkspaceState(
                         exportStatusMessage = if (clearedSelection) null else state.exportStatusMessage,
                         exportError = if (clearedSelection) null else state.exportError,
                         exportVaultLockedError = if (clearedSelection) false else state.exportVaultLockedError,
+                        pendingExportRequest = if (clearedSelection && state.pendingExportRequest?.itemId == itemId) {
+                            null
+                        } else {
+                            state.pendingExportRequest
+                        },
                         aiIndexStatus = if (clearedSelection) null else state.aiIndexStatus,
                         lastAiReindexResult = if (clearedSelection) null else state.lastAiReindexResult,
                         isAiStatusLoading = if (clearedSelection) false else state.isAiStatusLoading,
@@ -3354,16 +3382,80 @@ class TypicaWorkspaceState(
 
     fun closeExportSheet() {
         cancelExportPreparation()
-        _uiState.update {
-            it.copy(
-                isExportSheetVisible = false,
-                isPreparingExport = false,
-                isWritingExport = false,
-                preparedExport = null,
-                exportStatusMessage = null,
-                exportError = null,
-                exportVaultLockedError = false,
+        synchronized(editorDraftLock) {
+            retainedPendingExportRequest = null
+            _uiState.update {
+                it.copy(
+                    isExportSheetVisible = false,
+                    isPreparingExport = false,
+                    isWritingExport = false,
+                    preparedExport = null,
+                    exportStatusMessage = null,
+                    exportError = null,
+                    exportVaultLockedError = false,
+                    pendingExportRequest = null,
+                )
+            }
+        }
+    }
+
+    fun setPendingExportRequest(request: PendingExportRequest) {
+        val normalizedItemId = request.itemId.trim()
+        if (normalizedItemId.isEmpty()) {
+            clearPendingExportRequest()
+            return
+        }
+        val normalizedRequest = request.copy(
+            itemId = normalizedItemId,
+            destinationUri = request.destinationUri?.trim()?.takeIf { it.isNotEmpty() },
+            destinationLabel = request.destinationLabel?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        synchronized(editorDraftLock) {
+            retainedPendingExportRequest = normalizedRequest
+            _uiState.update { current ->
+                if (current.isAppLocked) {
+                    current.copy(pendingExportRequest = null)
+                } else {
+                    current.copy(pendingExportRequest = normalizedRequest)
+                }
+            }
+        }
+    }
+
+    fun retainPendingExportDestination(
+        destinationUri: String,
+        destinationLabel: String? = null,
+    ): Boolean {
+        val trimmedUri = destinationUri.trim().takeIf { it.isNotEmpty() } ?: return false
+        val trimmedLabel = destinationLabel?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(editorDraftLock) {
+            val existing = retainedPendingExportRequest ?: return false
+            val updated = existing.copy(
+                destinationUri = trimmedUri,
+                destinationLabel = trimmedLabel,
             )
+            retainedPendingExportRequest = updated
+            _uiState.update { current ->
+                if (current.isAppLocked) {
+                    current.copy(pendingExportRequest = null)
+                } else {
+                    current.copy(pendingExportRequest = updated)
+                }
+            }
+            return true
+        }
+    }
+
+    fun currentPendingExportRequest(): PendingExportRequest? {
+        return synchronized(editorDraftLock) {
+            retainedPendingExportRequest
+        }
+    }
+
+    fun clearPendingExportRequest() {
+        synchronized(editorDraftLock) {
+            retainedPendingExportRequest = null
+            _uiState.update { it.copy(pendingExportRequest = null) }
         }
     }
 
@@ -3487,62 +3579,229 @@ class TypicaWorkspaceState(
             return false
         }
         val snapshot = _uiState.value
-        val itemId = snapshot.selectedItemDetail?.item?.id ?: snapshot.selectedItemId ?: return false
-        val format = snapshot.exportFormat
-        _uiState.update {
-            it.copy(
-                isWritingExport = true,
-                exportStatusMessage = null,
-                exportError = null,
-                exportVaultLockedError = false,
-            )
+        val pending = synchronized(editorDraftLock) { retainedPendingExportRequest }
+        val itemId = pending?.itemId
+            ?: snapshot.selectedItemDetail?.item?.id
+            ?: snapshot.selectedItemId
+            ?: return false
+        val format = pending?.format ?: snapshot.exportFormat
+        return executeExportWrite(
+            request = PendingExportRequest(
+                itemId = itemId,
+                format = format,
+                destinationUri = pending?.destinationUri,
+                destinationLabel = destinationLabel ?: pending?.destinationLabel,
+            ),
+            writeBytes = writeBytes,
+        )
+    }
+
+    suspend fun writePendingExport(
+        request: PendingExportRequest,
+        writeBytes: suspend (ByteArray) -> Unit,
+    ): Boolean {
+        val normalizedItemId = request.itemId.trim()
+        if (normalizedItemId.isEmpty()) {
+            clearPendingExportRequest()
+            return false
         }
-        return try {
-            val exported = snapshot.preparedExport ?: exportItemNow(itemId, format)
-            val (_, vaultIsolated) = validateExportRequest(itemId)
-            withContext(ioDispatcher) {
-                writeBytes(exported.bytes)
+        val normalizedRequest = request.copy(
+            itemId = normalizedItemId,
+            destinationUri = request.destinationUri?.trim()?.takeIf { it.isNotEmpty() },
+            destinationLabel = request.destinationLabel?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        if (isClosed.get()) {
+            return false
+        }
+        if (_uiState.value.isAppLocked) {
+            synchronized(editorDraftLock) {
+                retainedPendingExportRequest = normalizedRequest
+                _uiState.update { it.copy(pendingExportRequest = null) }
             }
-            if (isClosed.get() || _uiState.value.isAppLocked) {
+            return false
+        }
+        return executeExportWrite(normalizedRequest, writeBytes)
+    }
+
+    suspend fun resumePendingExport(
+        writeBytes: suspend (ByteArray) -> Unit,
+    ): Boolean {
+        if (isClosed.get() || _uiState.value.isAppLocked) {
+            return false
+        }
+        val request = synchronized(editorDraftLock) { retainedPendingExportRequest } ?: return false
+        return executeExportWrite(request, writeBytes)
+    }
+
+    private suspend fun executeExportWrite(
+        request: PendingExportRequest,
+        writeBytes: suspend (ByteArray) -> Unit,
+    ): Boolean {
+        synchronized(editorDraftLock) {
+            if (isClosed.get()) {
                 return false
             }
-            if (vaultIsolated && !(_uiState.value.vaultUnlocked && repository.isVaultUnlocked())) {
-                throw FfiException.VaultLocked("Unlock Privacy Vault before exporting this item.")
+            retainedPendingExportRequest = request
+            if (_uiState.value.isAppLocked) {
+                _uiState.update { it.copy(pendingExportRequest = null) }
+                return false
             }
-            val label = destinationLabel?.trim()?.takeIf { it.isNotEmpty() }
-            val message = if (label != null && label != exported.filename) {
-                "Exported ${exported.filename} to $label."
-            } else {
-                "Exported ${exported.filename}."
-            }
-            _uiState.update {
-                it.copy(
-                    isWritingExport = false,
-                    exportStatusMessage = message,
-                    exportError = null,
-                    exportVaultLockedError = false,
-                    lastError = null,
-                )
-            }
-            true
-        } catch (err: CancellationException) {
-            _uiState.update { it.copy(isWritingExport = false) }
-            throw err
-        } catch (err: Throwable) {
-            val isVaultLocked = err is FfiException.VaultLocked
-            val msg = unwrapFfiErrorMessage(err)
-            if (!isClosed.get() && !_uiState.value.isAppLocked) {
-                _uiState.update {
-                    it.copy(
-                        isWritingExport = false,
-                        exportStatusMessage = null,
-                        exportError = msg,
-                        exportVaultLockedError = isVaultLocked,
-                    )
+        }
+        return stateScope.async {
+            var lockEpoch = 0L
+            var writeGeneration = 0L
+            var reusablePrepared: ExportedItem? = null
+            synchronized(editorDraftLock) {
+                if (isClosed.get() || _uiState.value.isAppLocked) {
+                    return@async false
+                }
+                lockEpoch = appLockEpoch.get()
+                val current = _uiState.value
+                if (current.selectedItemId != request.itemId || current.selectedItemDetail?.item?.id != request.itemId) {
+                    val canSwitch = !current.editorDraft.isDirty ||
+                        current.editorDraft.itemId == null ||
+                        current.editorDraft.itemId == request.itemId ||
+                        saveCurrentDraft()
+                    if (canSwitch) {
+                        val targetDetail = runCatching { repository.getItem(request.itemId) }.getOrNull()
+                        if (targetDetail != null) {
+                            applyOpenedItemDetail(targetDetail, clearPendingExport = false)
+                        }
+                    }
+                }
+                writeGeneration = cancelExportPreparation()
+                val afterSelect = _uiState.value
+                val isTargetSelected = afterSelect.selectedItemId == request.itemId &&
+                    afterSelect.selectedItemDetail?.item?.id == request.itemId
+                reusablePrepared = afterSelect.preparedExport.takeIf {
+                    it != null &&
+                        isTargetSelected &&
+                        afterSelect.exportFormat == request.format &&
+                        !afterSelect.editorDraft.isDirty &&
+                        !afterSelect.exportVaultLockedError
+                }
+                if (isTargetSelected) {
+                    _uiState.update {
+                        it.copy(
+                            isExportSheetVisible = true,
+                            exportFormat = request.format,
+                            preparedExport = reusablePrepared,
+                            isPreparingExport = false,
+                            isWritingExport = true,
+                            exportStatusMessage = null,
+                            exportError = null,
+                            exportVaultLockedError = false,
+                        )
+                    }
                 }
             }
-            false
-        }
+            try {
+                val exported = reusablePrepared ?: exportItemNow(request.itemId, request.format)
+                val (_, vaultIsolated) = validateExportRequest(request.itemId)
+                withContext(ioDispatcher) {
+                    writeBytes(exported.bytes)
+                }
+                if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
+                    return@async false
+                }
+                if (vaultIsolated && !(_uiState.value.vaultUnlocked && repository.isVaultUnlocked())) {
+                    throw FfiException.VaultLocked("Unlock Privacy Vault before exporting this item.")
+                }
+                val label = request.destinationLabel?.trim()?.takeIf { it.isNotEmpty() }
+                val message = if (label != null && label != exported.filename) {
+                    "Exported ${exported.filename} to $label."
+                } else {
+                    "Exported ${exported.filename}."
+                }
+                synchronized(editorDraftLock) {
+                    if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
+                        return@async false
+                    }
+                    if (retainedPendingExportRequest == request) {
+                        retainedPendingExportRequest = null
+                    }
+                    val current = _uiState.value
+                    val matchesActiveSession = exportGeneration.get() == writeGeneration &&
+                        current.selectedItemId == request.itemId &&
+                        current.selectedItemDetail?.item?.id == request.itemId
+                    if (matchesActiveSession) {
+                        _uiState.update {
+                            it.copy(
+                                isExportSheetVisible = true,
+                                exportFormat = request.format,
+                                preparedExport = exported,
+                                isPreparingExport = false,
+                                isWritingExport = false,
+                                exportStatusMessage = message,
+                                exportError = null,
+                                exportVaultLockedError = false,
+                                pendingExportRequest = null,
+                                lastError = null,
+                            )
+                        }
+                    } else if (current.pendingExportRequest == request) {
+                        _uiState.update { it.copy(pendingExportRequest = null) }
+                    }
+                }
+                true
+            } catch (err: CancellationException) {
+                synchronized(editorDraftLock) {
+                    if (!isClosed.get() &&
+                        !_uiState.value.isAppLocked &&
+                        appLockEpoch.get() == lockEpoch &&
+                        exportGeneration.get() == writeGeneration
+                    ) {
+                        _uiState.update { it.copy(isWritingExport = false) }
+                    }
+                }
+                throw err
+            } catch (err: Throwable) {
+                val isVaultLocked = err is FfiException.VaultLocked
+                val msg = unwrapFfiErrorMessage(err)
+                synchronized(editorDraftLock) {
+                    if (!isClosed.get() && !_uiState.value.isAppLocked && appLockEpoch.get() == lockEpoch) {
+                        if (retainedPendingExportRequest == request) {
+                            retainedPendingExportRequest = null
+                        }
+                        val current = _uiState.value
+                        val matchesActiveSession = exportGeneration.get() == writeGeneration &&
+                            current.selectedItemId == request.itemId &&
+                            current.selectedItemDetail?.item?.id == request.itemId
+                        if (matchesActiveSession) {
+                            _uiState.update {
+                                it.copy(
+                                    isWritingExport = false,
+                                    isExportSheetVisible = true,
+                                    exportFormat = request.format,
+                                    exportStatusMessage = null,
+                                    exportError = msg,
+                                    exportVaultLockedError = isVaultLocked,
+                                    pendingExportRequest = null,
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                val clearPending = if (it.pendingExportRequest == request) {
+                                    null
+                                } else {
+                                    it.pendingExportRequest
+                                }
+                                val nextLastError = if (it.selectedItemDetail == null && exportGeneration.get() == writeGeneration) {
+                                    msg
+                                } else {
+                                    it.lastError
+                                }
+                                it.copy(
+                                    pendingExportRequest = clearPending,
+                                    lastError = nextLastError,
+                                )
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }.await()
     }
 
     private fun launchExportPreparation(
@@ -4699,6 +4958,7 @@ class TypicaWorkspaceState(
                     exportStatusMessage = null,
                     exportError = null,
                     exportVaultLockedError = false,
+                    pendingExportRequest = null,
                     isInspectorVisible = false,
                     isAppLocked = true,
                     pinFailedAttempts = repository.pinFailedAttempts(),
@@ -5691,6 +5951,7 @@ class TypicaWorkspaceState(
             val initialDraft = restoredDraft?.copy(detailSyncToken = nextDetailSyncToken())
                 ?: draftFromDetail(lastDetail)
             val restoredError = if (restoredDraft != null) savedPendingError else null
+            val restoredPendingExport = retainedPendingExportRequest
             _uiState.update { current ->
                 val nextCompactRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && lastDetail != null) {
                     CompactRoute.EDITOR
@@ -5738,6 +5999,8 @@ class TypicaWorkspaceState(
                     pinFailedAttempts = 0,
                     pinLockoutRemainingSeconds = 0,
                     compactRoute = nextCompactRoute,
+                    exportFormat = restoredPendingExport?.format ?: current.exportFormat,
+                    pendingExportRequest = restoredPendingExport,
                     lastError = restoredError,
                 )
             }
@@ -6232,6 +6495,7 @@ class TypicaWorkspaceState(
         }
         pendingUnsavedDraftBeforeLock = null
         pendingLockSaveError = null
+        retainedPendingExportRequest = null
         repository.close()
     }
 
