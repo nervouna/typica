@@ -3491,22 +3491,25 @@ fn write_export_atomically(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let base_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty())
-        .unwrap_or("export");
     for attempt in 0..16_u32 {
-        let tmp_path = parent.join(format!(".{base_name}.tmp-{pid}-{nonce}-{attempt}"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
+        let tmp_path = parent.join(format!(".typica-export.tmp-{pid}-{nonce}-{attempt}"));
+        let mut open_options = fs::OpenOptions::new();
+        open_options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_options.mode(0o600);
+        }
+        match open_options.open(&tmp_path) {
             Ok(mut file) => {
                 let write_res = (|| -> std::io::Result<()> {
                     file.write_all(bytes)?;
                     file.sync_all()?;
+                    match fs::metadata(dest) {
+                        Ok(metadata) => fs::set_permissions(&tmp_path, metadata.permissions())?,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
+                    }
                     Ok(())
                 })();
                 if let Err(err) = write_res {
@@ -5054,6 +5057,86 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(entries, vec!["note.md".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_export_atomically_handles_243_byte_cjk_filename() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "typica-linux-app-export-cjk-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let filename = format!("{}.md", "测".repeat(80));
+        assert_eq!(filename.len(), 243);
+        let dest = dir.join(&filename);
+
+        write_export_atomically(&dest, b"cjk export payload").expect("cjk write");
+        assert_eq!(fs::read(&dest).expect("read cjk"), b"cjk export payload");
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![filename]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_atomically_sets_0o600_and_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "typica-linux-app-export-perm-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let fresh_dest = dir.join("fresh.md");
+        write_export_atomically(&fresh_dest, b"secret").expect("fresh write");
+        let fresh_mode = fs::metadata(&fresh_dest)
+            .expect("fresh metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(fresh_mode, 0o600);
+
+        let restricted_dest = dir.join("restricted.md");
+        fs::write(&restricted_dest, b"old secret").expect("seed restricted");
+        fs::set_permissions(&restricted_dest, fs::Permissions::from_mode(0o600))
+            .expect("set 0o600");
+        write_export_atomically(&restricted_dest, b"new secret").expect("overwrite 0o600");
+        assert_eq!(
+            fs::read(&restricted_dest).expect("read restricted"),
+            b"new secret"
+        );
+        let restricted_mode = fs::metadata(&restricted_dest)
+            .expect("restricted metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(restricted_mode, 0o600);
+
+        let shared_dest = dir.join("shared.md");
+        fs::write(&shared_dest, b"old shared").expect("seed shared");
+        fs::set_permissions(&shared_dest, fs::Permissions::from_mode(0o644)).expect("set 0o644");
+        write_export_atomically(&shared_dest, b"new shared").expect("overwrite 0o644");
+        let shared_mode = fs::metadata(&shared_dest)
+            .expect("shared metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(shared_mode, 0o644);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
