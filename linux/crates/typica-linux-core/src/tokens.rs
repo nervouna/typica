@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-use crate::auth::{EndpointValidator, redact_secret};
+use crate::auth::{
+    ChangePasswordRequest, ChangePasswordResponse, EndpointValidator, PasskeyRecord,
+    RevokePasskeyResponse, redact_secret,
+};
 use crate::error::LinuxCoreError;
 
 const MAX_TOKEN_NAME_CHARS: usize = 128;
@@ -826,5 +829,368 @@ impl TokenManagementState {
         self.status_message =
             Some("Copied token to clipboard. Dismiss or close when you have saved it.".to_string());
         self.error_message = None;
+    }
+}
+
+pub struct PasskeyLoadTicket {
+    pub epoch: u64,
+    pub generation: u64,
+    pub(crate) endpoint: String,
+    pub(crate) token: String,
+}
+
+impl fmt::Debug for PasskeyLoadTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyLoadTicket")
+            .field("epoch", &self.epoch)
+            .field("generation", &self.generation)
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for PasskeyLoadTicket {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+pub struct PasskeyRevokeTicket {
+    pub epoch: u64,
+    pub credential_id: String,
+    pub generation: u64,
+    pub(crate) endpoint: String,
+    pub(crate) token: String,
+}
+
+impl fmt::Debug for PasskeyRevokeTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyRevokeTicket")
+            .field("epoch", &self.epoch)
+            .field("credential_id", &self.credential_id)
+            .field("generation", &self.generation)
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for PasskeyRevokeTicket {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasskeyManagementState {
+    pub passkeys: Vec<PasskeyRecord>,
+    pub is_loading: bool,
+    pub revoking_ids: BTreeSet<String>,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+    active_endpoint: Option<String>,
+    state_epoch: u64,
+    load_generation: u64,
+    revoke_generations_by_id: HashMap<String, u64>,
+}
+
+impl PasskeyManagementState {
+    pub(crate) fn active_endpoint(&self) -> Option<&str> {
+        self.active_endpoint.as_deref()
+    }
+
+    pub fn reset_for_endpoint_or_logout(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.revoke_generations_by_id.clear();
+        self.passkeys.clear();
+        self.revoking_ids.clear();
+        self.active_endpoint = None;
+        self.is_loading = false;
+        self.status_message = None;
+        self.error_message = None;
+    }
+
+    pub(crate) fn clear_messages(&mut self) {
+        self.status_message = None;
+        self.error_message = None;
+    }
+
+    pub(crate) fn reset_if_endpoint_changed(&mut self, endpoint: &str) {
+        let changed = self
+            .active_endpoint
+            .as_deref()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok())
+            .is_some_and(|ep| ep != endpoint);
+        if changed {
+            self.reset_for_endpoint_or_logout();
+        }
+    }
+
+    pub fn invalidate_load(&mut self) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_loading = false;
+    }
+
+    pub(crate) fn invalidate_stale_load(&mut self, ticket: &PasskeyLoadTicket) {
+        if self.state_epoch == ticket.epoch && self.load_generation == ticket.generation {
+            self.invalidate_load();
+        }
+    }
+
+    pub(crate) fn invalidate_stale_revoke(&mut self, ticket: &PasskeyRevokeTicket) {
+        if self.state_epoch == ticket.epoch
+            && self.revoke_generations_by_id.get(&ticket.credential_id) == Some(&ticket.generation)
+        {
+            self.revoking_ids.remove(&ticket.credential_id);
+            self.revoke_generations_by_id.insert(
+                ticket.credential_id.clone(),
+                ticket.generation.wrapping_add(1),
+            );
+        }
+    }
+
+    pub(crate) fn begin_load(&mut self, endpoint: String, token: String) -> PasskeyLoadTicket {
+        self.reset_if_endpoint_changed(&endpoint);
+        self.error_message = None;
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.is_loading = true;
+        PasskeyLoadTicket {
+            epoch: self.state_epoch,
+            generation: self.load_generation,
+            endpoint,
+            token,
+        }
+    }
+
+    pub(crate) fn finish_load(
+        &mut self,
+        ticket: PasskeyLoadTicket,
+        result: Result<Vec<PasskeyRecord>, LinuxCoreError>,
+    ) -> bool {
+        if self.state_epoch != ticket.epoch || self.load_generation != ticket.generation {
+            return false;
+        }
+        self.is_loading = false;
+        match result {
+            Ok(passkeys) => {
+                self.passkeys = passkeys;
+                self.active_endpoint = Some(ticket.endpoint.clone());
+                self.error_message = None;
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(redact_secret(&err.to_string(), &ticket.token));
+                true
+            }
+        }
+    }
+
+    pub(crate) fn begin_revoke(
+        &mut self,
+        credential_id: &str,
+        endpoint: String,
+        token: String,
+    ) -> PasskeyRevokeTicket {
+        self.status_message = None;
+        self.error_message = None;
+        let next_gen = self
+            .revoke_generations_by_id
+            .get(credential_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.revoke_generations_by_id
+            .insert(credential_id.to_string(), next_gen);
+        self.revoking_ids.insert(credential_id.to_string());
+        PasskeyRevokeTicket {
+            epoch: self.state_epoch,
+            credential_id: credential_id.to_string(),
+            generation: next_gen,
+            endpoint,
+            token,
+        }
+    }
+
+    pub(crate) fn finish_revoke(
+        &mut self,
+        ticket: PasskeyRevokeTicket,
+        result: Result<RevokePasskeyResponse, LinuxCoreError>,
+    ) -> bool {
+        let is_latest = self.state_epoch == ticket.epoch
+            && self.revoke_generations_by_id.get(&ticket.credential_id) == Some(&ticket.generation);
+        if is_latest {
+            self.revoking_ids.remove(&ticket.credential_id);
+        } else {
+            return false;
+        }
+        match result {
+            Ok(revoked) => {
+                self.invalidate_load();
+                self.passkeys
+                    .retain(|p| p.credential_id != ticket.credential_id);
+                self.active_endpoint = Some(ticket.endpoint.clone());
+                self.status_message = Some(format!("Revoked passkey {}.", revoked.credential_id));
+                self.error_message = None;
+                true
+            }
+            Err(err) => {
+                self.error_message = Some(redact_secret(&err.to_string(), &ticket.token));
+                false
+            }
+        }
+    }
+}
+
+pub struct PasswordChangeTicket {
+    pub epoch: u64,
+    pub generation: u64,
+    pub request: ChangePasswordRequest,
+    pub(crate) endpoint: String,
+    pub(crate) token: String,
+}
+
+impl fmt::Debug for PasswordChangeTicket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordChangeTicket")
+            .field("epoch", &self.epoch)
+            .field("generation", &self.generation)
+            .field("request", &self.request)
+            .field("endpoint", &self.endpoint)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for PasswordChangeTicket {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordRotationState {
+    pub is_rotating: bool,
+    pub revoke_other_sessions: bool,
+    pub last_rotated_at: Option<i64>,
+    pub last_revoked_sessions: Option<u64>,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+    active_endpoint: Option<String>,
+    state_epoch: u64,
+    rotation_generation: u64,
+}
+
+impl Default for PasswordRotationState {
+    fn default() -> Self {
+        Self {
+            is_rotating: false,
+            revoke_other_sessions: true,
+            last_rotated_at: None,
+            last_revoked_sessions: None,
+            status_message: None,
+            error_message: None,
+            active_endpoint: None,
+            state_epoch: 0,
+            rotation_generation: 0,
+        }
+    }
+}
+
+impl PasswordRotationState {
+    pub(crate) fn active_endpoint(&self) -> Option<&str> {
+        self.active_endpoint.as_deref()
+    }
+
+    pub fn reset_for_endpoint_or_logout(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
+        self.rotation_generation = self.rotation_generation.wrapping_add(1);
+        self.is_rotating = false;
+        self.revoke_other_sessions = true;
+        self.last_rotated_at = None;
+        self.last_revoked_sessions = None;
+        self.status_message = None;
+        self.error_message = None;
+        self.active_endpoint = None;
+    }
+
+    pub(crate) fn clear_messages(&mut self) {
+        self.status_message = None;
+        self.error_message = None;
+    }
+
+    pub(crate) fn reset_if_endpoint_changed(&mut self, endpoint: &str) {
+        let changed = self
+            .active_endpoint
+            .as_deref()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok())
+            .is_some_and(|ep| ep != endpoint);
+        if changed {
+            self.reset_for_endpoint_or_logout();
+        }
+    }
+
+    pub(crate) fn invalidate_stale_change(&mut self, ticket: &PasswordChangeTicket) {
+        if self.state_epoch == ticket.epoch && self.rotation_generation == ticket.generation {
+            self.rotation_generation = self.rotation_generation.wrapping_add(1);
+            self.is_rotating = false;
+        }
+    }
+
+    pub(crate) fn begin_change_password(
+        &mut self,
+        request: ChangePasswordRequest,
+        endpoint: String,
+        token: String,
+    ) -> PasswordChangeTicket {
+        self.reset_if_endpoint_changed(&endpoint);
+        self.status_message = None;
+        self.error_message = None;
+        self.rotation_generation = self.rotation_generation.wrapping_add(1);
+        self.is_rotating = true;
+        self.revoke_other_sessions = request.revoke_other_sessions;
+        PasswordChangeTicket {
+            epoch: self.state_epoch,
+            generation: self.rotation_generation,
+            request,
+            endpoint,
+            token,
+        }
+    }
+
+    pub(crate) fn finish_change_password(
+        &mut self,
+        ticket: PasswordChangeTicket,
+        result: Result<ChangePasswordResponse, LinuxCoreError>,
+    ) -> Option<ChangePasswordResponse> {
+        if self.state_epoch != ticket.epoch || self.rotation_generation != ticket.generation {
+            return None;
+        }
+        self.is_rotating = false;
+        match result {
+            Ok(resp) => {
+                self.active_endpoint = Some(ticket.endpoint.clone());
+                self.last_rotated_at = Some(resp.updated_at);
+                self.last_revoked_sessions = Some(resp.revoked_sessions);
+                self.error_message = None;
+                self.status_message = Some(if ticket.request.revoke_other_sessions {
+                    format!(
+                        "Owner password updated; revoked {} other session(s).",
+                        resp.revoked_sessions
+                    )
+                } else {
+                    "Owner password updated (other sessions kept).".to_string()
+                });
+                Some(resp)
+            }
+            Err(err) => {
+                let redacted = redact_secret(&err.to_string(), &ticket.token);
+                let redacted = redact_secret(&redacted, &ticket.request.current_password);
+                let redacted = redact_secret(&redacted, &ticket.request.new_password);
+                self.error_message = Some(redacted);
+                None
+            }
+        }
     }
 }
