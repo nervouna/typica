@@ -460,6 +460,416 @@ public sealed class AuthAndWebAuthnTests : IDisposable
         Assert.Equal("pk-restart-token", lockedSyncHub.CurrentConfiguration?.BearerToken);
     }
 
+    [Fact]
+    public async Task PasskeyListAndRevokeFlowViaMockServerEncodesIdsAndHandlesErrors()
+    {
+        using var server = new MockSyncHttpAndWsServer("owner_session_pk");
+        server.AddNonSessionOwnerToken("owner_pat_only");
+        server.AddNonOwnerToken("scoped_reader_tok");
+        server.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred+abc/123=xyz",
+            "Windows Hello Laptop",
+            ["internal", "hybrid"],
+            1700000001000L,
+            1700000005000L));
+        server.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-secondary",
+            "YubiKey 5C",
+            ["usb"],
+            1700000002000L,
+            null));
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
+        await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RevokePasskeyAsync("cred-secondary"));
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "scoped_reader_tok");
+        var listForbiddenEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
+        Assert.Equal(AuthErrorKind.Forbidden, listForbiddenEx.Kind);
+        Assert.Equal(403, listForbiddenEx.StatusCode);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_pat_only");
+        var patListed = await coordinator.RefreshPasskeysAsync();
+        Assert.Equal(2, patListed.Count);
+        var revokeForbiddenEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RevokePasskeyAsync("cred-secondary"));
+        Assert.Equal(AuthErrorKind.Forbidden, revokeForbiddenEx.Kind);
+        Assert.Equal(403, revokeForbiddenEx.StatusCode);
+        Assert.Equal(2, coordinator.Passkeys.Count);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_session_pk");
+        var emptyRevokeEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RevokePasskeyAsync("   "));
+        Assert.Equal(AuthErrorKind.InvalidInput, emptyRevokeEx.Kind);
+
+        var passkeys = await coordinator.RefreshPasskeysAsync();
+        Assert.Equal(2, passkeys.Count);
+        Assert.Equal("cred-secondary", passkeys[0].CredentialId);
+        Assert.Null(passkeys[0].LastUsedAt);
+        Assert.Equal("cred+abc/123=xyz", passkeys[1].CredentialId);
+        Assert.Equal(1700000005000L, passkeys[1].LastUsedAt);
+
+        var revoked = await coordinator.RevokePasskeyAsync("  cred+abc/123=xyz  ");
+        Assert.True(revoked.Ok);
+        Assert.True(revoked.Deleted);
+        Assert.Equal("cred+abc/123=xyz", revoked.CredentialId);
+        Assert.Single(coordinator.Passkeys);
+        Assert.Equal("cred-secondary", coordinator.Passkeys[0].CredentialId);
+        Assert.Single(server.CurrentPasskeys());
+
+        var deletePaths = server.RecordedHttpRequests()
+            .Where(r => r.Method == "DELETE" && r.Path.StartsWith("/v1/auth/passkeys/", StringComparison.Ordinal))
+            .Select(r => r.Path)
+            .ToArray();
+        Assert.Equal(
+            ["/v1/auth/passkeys/cred-secondary", "/v1/auth/passkeys/cred%2Babc%2F123%3Dxyz"],
+            deletePaths);
+
+        var notFoundEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RevokePasskeyAsync("missing-cred"));
+        Assert.Equal(AuthErrorKind.HttpError, notFoundEx.Kind);
+        Assert.Equal(404, notFoundEx.StatusCode);
+        Assert.Single(coordinator.Passkeys);
+    }
+
+    [Fact]
+    public async Task OwnerPasswordRotationValidatesInputsAndHandlesServerResponsesViaMockServer()
+    {
+        using var server = new MockSyncHttpAndWsServer("owner_session_pw");
+        server.AddNonSessionOwnerToken("owner_pat_pw");
+        server.SetOwnerPassword("old-secret-1234", otherActiveSessions: 3);
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        var notSignedInEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("old-secret-1234", "new-secret-1234", "new-secret-1234"));
+        Assert.Equal(AuthErrorKind.NotSignedIn, notSignedInEx.Kind);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_pat_pw");
+        var patForbiddenEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("old-secret-1234", "new-secret-1234", "new-secret-1234"));
+        Assert.Equal(AuthErrorKind.Forbidden, patForbiddenEx.Kind);
+        Assert.Equal(403, patForbiddenEx.StatusCode);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_session_pw");
+
+        var emptyCurrentEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync(string.Empty, "new-secret-1234", "new-secret-1234"));
+        Assert.Equal(AuthErrorKind.InvalidInput, emptyCurrentEx.Kind);
+
+        var shortNewEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("old-secret-1234", "short", "short"));
+        Assert.Equal(AuthErrorKind.InvalidInput, shortNewEx.Kind);
+
+        var tooLongNewEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("old-secret-1234", new string('a', 1025), new string('a', 1025)));
+        Assert.Equal(AuthErrorKind.InvalidInput, tooLongNewEx.Kind);
+
+        var mismatchEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("old-secret-1234", "new-secret-1234", "different-secret"));
+        Assert.Equal(AuthErrorKind.InvalidInput, mismatchEx.Kind);
+
+        Assert.DoesNotContain(server.RecordedHttpRequests(), r => r.Method == "PUT" && r.Path == "/v1/auth/password" && r.Body.Contains("different-secret", StringComparison.Ordinal));
+
+        var wrongCurrentEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("wrong-current", "new-secret-1234", "new-secret-1234"));
+        Assert.Equal(AuthErrorKind.Unauthorized, wrongCurrentEx.Kind);
+        Assert.Equal(401, wrongCurrentEx.StatusCode);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        server.QueuePasswordRateLimit(45);
+        var rateLimitedEx = await Assert.ThrowsAsync<AuthFlowException>(() =>
+            coordinator.ChangePasswordAsync("old-secret-1234", "new-secret-1234", "new-secret-1234"));
+        Assert.Equal(AuthErrorKind.RateLimited, rateLimitedEx.Kind);
+        Assert.Equal(429, rateLimitedEx.StatusCode);
+        Assert.Contains("45", rateLimitedEx.Message, StringComparison.Ordinal);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        var firstRotation = await coordinator.ChangePasswordAsync(
+            "old-secret-1234",
+            "new-secret-1234",
+            "new-secret-1234",
+            revokeOtherSessions: false);
+        Assert.True(firstRotation.Ok);
+        Assert.Equal(0, firstRotation.RevokedSessions);
+        Assert.Equal("new-secret-1234", server.CurrentOwnerPassword());
+        Assert.Equal(firstRotation, coordinator.LastPasswordRotation);
+
+        var secondRotation = await authClient.ChangePasswordAsync(
+            server.BaseUrl,
+            "owner_session_pw",
+            "new-secret-1234",
+            "final-secret-5678",
+            revokeOtherSessions: true);
+        Assert.True(secondRotation.Ok);
+        Assert.Equal(3, secondRotation.RevokedSessions);
+        Assert.Equal("final-secret-5678", server.CurrentOwnerPassword());
+
+        var putBodies = server.RecordedHttpRequests()
+            .Where(r => r.Method == "PUT" && r.Path == "/v1/auth/password")
+            .Select(r => r.Body)
+            .ToList();
+        Assert.Contains(putBodies, body =>
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.GetProperty("current_password").GetString() == "old-secret-1234"
+                && doc.RootElement.GetProperty("new_password").GetString() == "new-secret-1234"
+                && doc.RootElement.GetProperty("revoke_other_sessions").GetBoolean() == false;
+        });
+    }
+
+    [Fact]
+    public async Task PasskeyAndPasswordStateClearsOnLogoutEndpointSwitchLockAndDiscardsStaleResponses()
+    {
+        using var serverA = new MockSyncHttpAndWsServer("owner_a");
+        using var serverB = new MockSyncHttpAndWsServer("owner_b");
+        serverA.SetOwnerPassword("pass-a-123456", otherActiveSessions: 2);
+        serverA.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-server-a",
+            "Surface Laptop",
+            ["internal"],
+            1700000000000L,
+            null));
+        serverB.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-server-b",
+            "Desktop Key",
+            ["usb"],
+            1700000010000L,
+            null));
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        coordinator.ConfigureManualPat(serverA.BaseUrl, "owner_a");
+        await coordinator.RefreshPasskeysAsync();
+        await coordinator.ChangePasswordAsync("pass-a-123456", "pass-a-next-789", "pass-a-next-789");
+        Assert.Single(coordinator.Passkeys);
+        Assert.NotNull(coordinator.LastPasswordRotation);
+
+        await coordinator.LogoutAsync();
+        Assert.Empty(coordinator.Passkeys);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        coordinator.ConfigureManualPat(serverA.BaseUrl, "owner_a");
+        await coordinator.RefreshPasskeysAsync();
+        await coordinator.ChangePasswordAsync("pass-a-next-789", "pass-a-third-000", "pass-a-third-000");
+        Assert.Single(coordinator.Passkeys);
+        Assert.NotNull(coordinator.LastPasswordRotation);
+
+        coordinator.ConfigureManualPat(serverB.BaseUrl, "owner_b");
+        Assert.Empty(coordinator.Passkeys);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        await coordinator.RefreshPasskeysAsync();
+        Assert.Single(coordinator.Passkeys);
+        Assert.Equal("cred-server-b", coordinator.Passkeys[0].CredentialId);
+
+        coordinator.SetLocalPin("4242");
+        coordinator.LockWorkspace(LockReason.UserInitiated);
+        Assert.Empty(coordinator.Passkeys);
+        Assert.Null(coordinator.LastPasswordRotation);
+        Assert.True(coordinator.VerifyPinAndUnlock("4242"));
+        Assert.Empty(coordinator.Passkeys);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        var arrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        serverB.SetRequestGate("GET /v1/auth/passkeys", arrival, release);
+
+        var inFlightRefresh = coordinator.RefreshPasskeysAsync();
+        await arrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await coordinator.LogoutAsync();
+        release.SetResult();
+
+        var staleResult = await inFlightRefresh;
+        Assert.Empty(staleResult);
+        Assert.Empty(coordinator.Passkeys);
+    }
+
+    [Fact]
+    public async Task ReplacingOwnerSessionWithScopedPatAtSameEndpointClearsCachedPasskeys()
+    {
+        using var server = new MockSyncHttpAndWsServer("owner_session_same_ep");
+        server.AddNonOwnerToken("scoped_pat_same_ep");
+        server.SetOwnerPassword("owner-pw-123456", otherActiveSessions: 1);
+        server.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-owner-1",
+            "Owner Hello",
+            ["internal"],
+            1700000000000L,
+            null));
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_session_same_ep");
+        await coordinator.RefreshPasskeysAsync();
+        await coordinator.ChangePasswordAsync("owner-pw-123456", "owner-pw-654321", "owner-pw-654321");
+        Assert.Single(coordinator.Passkeys);
+        Assert.NotNull(coordinator.LastPasswordRotation);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "scoped_pat_same_ep");
+        Assert.Empty(coordinator.Passkeys);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        var forbiddenEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
+        Assert.Equal(AuthErrorKind.Forbidden, forbiddenEx.Kind);
+        Assert.Empty(coordinator.Passkeys);
+    }
+
+    [Fact]
+    public async Task LogoutBlocksNewAuthOpsImmediatelyAndDiscardsInFlightRefreshAfterClearance()
+    {
+        using var server = new MockSyncHttpAndWsServer("owner_logout_race");
+        server.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-logout-race",
+            "Hello Key",
+            ["internal"],
+            1700000000000L,
+            null));
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_logout_race");
+
+        var propertyEvents = new List<(string? PropertyName, bool IsSignedIn, bool IsLoggingOut)>();
+        coordinator.PropertyChanged += (_, e) =>
+            propertyEvents.Add((e.PropertyName, coordinator.IsSignedIn, coordinator.IsLoggingOut));
+
+        var logoutArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logoutRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetRequestGate("POST /v1/auth/logout", logoutArrival, logoutRelease);
+
+        var logoutTask = coordinator.LogoutAsync();
+        await logoutArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(coordinator.IsLoggingOut);
+        Assert.False(coordinator.IsSignedIn);
+        Assert.Contains(propertyEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsLoggingOut) && e.IsLoggingOut);
+        Assert.DoesNotContain(propertyEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn));
+
+        var duringLogoutEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
+        Assert.Equal(AuthErrorKind.NotSignedIn, duringLogoutEx.Kind);
+
+        logoutRelease.SetResult();
+        await logoutTask;
+        Assert.Empty(coordinator.Passkeys);
+        Assert.False(coordinator.IsLoggingOut);
+        Assert.False(coordinator.IsSignedIn);
+        Assert.Contains(propertyEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn) && !e.IsSignedIn);
+
+        var failLogoutArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failLogoutRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failingLogoutTransport = new MockAuthTransport(async req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/auth/logout")
+            {
+                failLogoutArrival.TrySetResult();
+                await failLogoutRelease.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                return (HttpStatusCode.InternalServerError, "{\"error\":\"logout failed\"}", new Dictionary<string, string>());
+            }
+            return (HttpStatusCode.NotFound, "{}", new Dictionary<string, string>());
+        });
+
+        var failCoordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: new TypicaAuthApiClient(failingLogoutTransport));
+        failCoordinator.ConfigureManualPat("https://notes.example.com", "owner-fail-logout-tok");
+
+        var failEvents = new List<(string? PropertyName, bool IsSignedIn, bool IsLoggingOut)>();
+        failCoordinator.PropertyChanged += (_, e) =>
+            failEvents.Add((e.PropertyName, failCoordinator.IsSignedIn, failCoordinator.IsLoggingOut));
+
+        var failingLogoutTask = failCoordinator.LogoutAsync();
+        await failLogoutArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(failCoordinator.IsLoggingOut);
+        Assert.False(failCoordinator.IsSignedIn);
+        Assert.Contains(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsLoggingOut) && e.IsLoggingOut);
+        Assert.DoesNotContain(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn));
+
+        failLogoutRelease.SetResult();
+        var logoutFailEx = await Assert.ThrowsAsync<AuthFlowException>(() => failingLogoutTask);
+        Assert.Equal(500, logoutFailEx.StatusCode);
+        Assert.False(failCoordinator.IsLoggingOut);
+        Assert.True(failCoordinator.IsSignedIn);
+        Assert.DoesNotContain(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn) && !e.IsSignedIn);
+        Assert.Contains(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn) && e.IsSignedIn);
+
+        var refreshArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var raceTransport = new MockAuthTransport(async req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/auth/passkeys")
+            {
+                refreshArrival.TrySetResult();
+                await refreshRelease.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                return (
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new
+                    {
+                        passkeys = new[]
+                        {
+                            new
+                            {
+                                credential_id = "cred-stale-after-logout",
+                                device_name = "Stale Key",
+                                transports = new[] { "internal" },
+                                created_at = 1700000000000L,
+                                last_used_at = (long?)null
+                            }
+                        }
+                    }),
+                    new Dictionary<string, string>());
+            }
+            if (req.RequestUri.AbsolutePath == "/v1/auth/logout")
+            {
+                return (HttpStatusCode.OK, "{}", new Dictionary<string, string>());
+            }
+            return (HttpStatusCode.NotFound, "{}", new Dictionary<string, string>());
+        });
+
+        var raceCoordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: new TypicaAuthApiClient(raceTransport));
+        raceCoordinator.ConfigureManualPat("https://notes.example.com", "owner-race-tok");
+
+        var staleRefreshTask = raceCoordinator.RefreshPasskeysAsync();
+        await refreshArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await raceCoordinator.LogoutAsync();
+        refreshRelease.SetResult();
+
+        var staleRefreshResult = await staleRefreshTask;
+        Assert.Empty(staleRefreshResult);
+        Assert.Empty(raceCoordinator.Passkeys);
+        Assert.False(raceCoordinator.IsSignedIn);
+    }
+
     private sealed class MockAuthTransport(
         Func<HttpRequestMessage, Task<(HttpStatusCode Status, string Body, IReadOnlyDictionary<string, string> Headers)>> handler)
         : IAuthHttpTransport

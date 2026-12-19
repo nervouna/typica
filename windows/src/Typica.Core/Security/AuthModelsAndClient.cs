@@ -157,6 +157,31 @@ public sealed record PasskeyLoginVerifyResponse(
     [property: JsonPropertyName("scopes")] IReadOnlyList<string> Scopes,
     [property: JsonPropertyName("expires_at")] long? ExpiresAt);
 
+public sealed record PasskeyRecord(
+    [property: JsonPropertyName("credential_id")] string CredentialId,
+    [property: JsonPropertyName("device_name")] string DeviceName,
+    [property: JsonPropertyName("transports")] IReadOnlyList<string> Transports,
+    [property: JsonPropertyName("created_at")] long CreatedAt,
+    [property: JsonPropertyName("last_used_at")] long? LastUsedAt);
+
+public sealed record PasskeyListResponse(
+    [property: JsonPropertyName("passkeys")] IReadOnlyList<PasskeyRecord> Passkeys);
+
+public sealed record RevokePasskeyResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("credential_id")] string CredentialId,
+    [property: JsonPropertyName("deleted")] bool Deleted);
+
+public sealed record ChangePasswordRequest(
+    [property: JsonPropertyName("current_password")] string CurrentPassword,
+    [property: JsonPropertyName("new_password")] string NewPassword,
+    [property: JsonPropertyName("revoke_other_sessions")] bool RevokeOtherSessions = true);
+
+public sealed record ChangePasswordResponse(
+    [property: JsonPropertyName("ok")] bool Ok,
+    [property: JsonPropertyName("updated_at")] long UpdatedAt,
+    [property: JsonPropertyName("revoked_sessions")] int RevokedSessions);
+
 public sealed record AuthTokenRecord(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("name")] string Name,
@@ -423,6 +448,95 @@ public sealed class TypicaAuthApiClient
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<PasskeyRecord>> ListPasskeysAsync(
+        string endpointUrl,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = EndpointValidator.NormalizeOrThrow(endpointUrl);
+        RequireBearer(bearerToken);
+
+        var response = await SendJsonAsync<PasskeyListResponse>(
+            HttpMethod.Get,
+            $"{baseUrl}/v1/auth/passkeys",
+            bearerToken,
+            body: null,
+            extraHeaders: null,
+            cancellationToken).ConfigureAwait(false);
+
+        return response.Passkeys ?? [];
+    }
+
+    public async Task<RevokePasskeyResponse> RevokePasskeyAsync(
+        string endpointUrl,
+        string bearerToken,
+        string credentialId,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = EndpointValidator.NormalizeOrThrow(endpointUrl);
+        RequireBearer(bearerToken);
+        if (string.IsNullOrWhiteSpace(credentialId))
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "Passkey credential ID is required.");
+        }
+
+        return await SendJsonAsync<RevokePasskeyResponse>(
+            HttpMethod.Delete,
+            $"{baseUrl}/v1/auth/passkeys/{Uri.EscapeDataString(credentialId.Trim())}",
+            bearerToken,
+            body: null,
+            extraHeaders: null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    public Task<ChangePasswordResponse> ChangePasswordAsync(
+        string endpointUrl,
+        string bearerToken,
+        string currentPassword,
+        string newPassword,
+        bool revokeOtherSessions = true,
+        CancellationToken cancellationToken = default) =>
+        ChangePasswordAsync(
+            endpointUrl,
+            bearerToken,
+            new ChangePasswordRequest(currentPassword, newPassword, revokeOtherSessions),
+            cancellationToken);
+
+    public async Task<ChangePasswordResponse> ChangePasswordAsync(
+        string endpointUrl,
+        string bearerToken,
+        ChangePasswordRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var baseUrl = EndpointValidator.NormalizeOrThrow(endpointUrl);
+        RequireBearer(bearerToken);
+        ArgumentNullException.ThrowIfNull(request);
+        if (string.IsNullOrEmpty(request.CurrentPassword))
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "Current password is required.");
+        }
+        if (request.CurrentPassword.Length > 1024)
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "Current password must be at most 1024 characters.");
+        }
+        if (string.IsNullOrEmpty(request.NewPassword) || request.NewPassword.Length < 8)
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "New password must be at least 8 characters.");
+        }
+        if (request.NewPassword.Length > 1024)
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "New password must be at most 1024 characters.");
+        }
+
+        return await SendJsonAsync<ChangePasswordResponse>(
+            HttpMethod.Put,
+            $"{baseUrl}/v1/auth/password",
+            bearerToken,
+            body: request,
+            extraHeaders: null,
+            cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<AuthTokenRecord>> ListTokensAsync(
         string endpointUrl,
         string bearerToken,
@@ -671,7 +785,7 @@ public sealed class TypicaAuthApiClient
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
         }
 
-        var (status, responseBody, _) = await _transport.SendAsync(req, cancellationToken).ConfigureAwait(false);
+        var (status, responseBody, headers) = await _transport.SendAsync(req, cancellationToken).ConfigureAwait(false);
         if ((int)status >= 200 && (int)status < 300)
         {
             return (status, responseBody);
@@ -688,7 +802,7 @@ public sealed class TypicaAuthApiClient
 
         throw new AuthFlowException(
             kind,
-            $"HTTP {(int)status} from {url}: {ExtractErrorMessage(responseBody)}",
+            $"HTTP {(int)status} from {url}: {ExtractErrorMessage(responseBody, status, headers)}",
             (int)status);
     }
 
@@ -792,27 +906,53 @@ public sealed class TypicaAuthApiClient
             allowIds);
     }
 
-    private static string ExtractErrorMessage(string body)
+    private static string ExtractErrorMessage(
+        string body,
+        HttpStatusCode status,
+        IReadOnlyDictionary<string, string> headers)
     {
-        if (string.IsNullOrWhiteSpace(body))
+        var baseMessage = "Unknown error";
+        int? retryAfter = null;
+        if (!string.IsNullOrWhiteSpace(body))
         {
-            return "Unknown error";
-        }
-        try
-        {
-            using var doc = JsonDocument.Parse(body);
-            if (doc.RootElement.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String)
+            baseMessage = body;
+            try
             {
-                return msg.GetString() ?? body;
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.String)
+                {
+                    baseMessage = msg.GetString() ?? body;
+                }
+                else if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                {
+                    baseMessage = err.GetString() ?? body;
+                }
+                if (doc.RootElement.TryGetProperty("retry_after_seconds", out var retryEl)
+                    && retryEl.ValueKind == JsonValueKind.Number
+                    && retryEl.TryGetInt32(out var parsedRetry))
+                {
+                    retryAfter = parsedRetry;
+                }
             }
-            if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+            catch (JsonException)
             {
-                return err.GetString() ?? body;
             }
         }
-        catch (JsonException)
+
+        if (status == (HttpStatusCode)429)
         {
+            if (retryAfter is null
+                && headers.TryGetValue("Retry-After", out var headerVal)
+                && int.TryParse(headerVal.Trim(), out var parsedHeaderRetry))
+            {
+                retryAfter = parsedHeaderRetry;
+            }
+            if (retryAfter is > 0 && !baseMessage.Contains(retryAfter.Value.ToString(), StringComparison.Ordinal))
+            {
+                baseMessage = $"{baseMessage} (retry after {retryAfter.Value}s)";
+            }
         }
-        return body;
+
+        return baseMessage;
     }
 }
