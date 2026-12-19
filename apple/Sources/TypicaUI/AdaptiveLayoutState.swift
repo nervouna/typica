@@ -20,6 +20,13 @@ public enum CompactNavigationRoute: Hashable, Sendable {
     case item(String)
 }
 
+public enum WorkspacePaneFocus: String, Equatable, Sendable {
+    case sidebar
+    case list
+    case editor
+    case inspector
+}
+
 public enum EditorPresentationMode: String, CaseIterable, Equatable, Sendable {
     case livePreview
     case source
@@ -57,7 +64,14 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var editorSelectionLength: Int = 0
     public var editorScrollOffset: Double = 0
     public var editorSplitPreviewScrollOffset: Double = 0
-    public var isEditorFocused: Bool = false
+    public var isEditorFocused: Bool = false {
+        didSet {
+            if isEditorFocused {
+                focusedPane = .editor
+                isSearchFocused = false
+            }
+        }
+    }
     public var editorPresentationMode: EditorPresentationMode = .livePreview {
         didSet {
             if editorPresentationMode != .split {
@@ -83,13 +97,34 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var isGraphPresented: Bool = false
     public var isConfigPresented: Bool = false
     public var commandPaletteQuery: String = ""
-    public var isSearchFocused: Bool = false
+    public var isSearchFocused: Bool = false {
+        didSet {
+            if isSearchFocused {
+                focusedPane = .list
+                isEditorFocused = false
+            }
+        }
+    }
+    public var focusedPane: WorkspacePaneFocus?
+    public private(set) var focusRequestToken: Int = 0
+    public private(set) var openTabItemIds: [String] = []
+    public private(set) var navigationBackStack: [String] = []
+    public private(set) var navigationForwardStack: [String] = []
     public var lastDispatchedCommandId: String?
     public var compactPath: [CompactNavigationRoute] = []
 
     @ObservationIgnored public let editorReplaceBridge = TypicaEditorReplaceBridge()
+    @ObservationIgnored private var isApplyingHistoryOrTabTransition: Bool = false
     private var userHidSidebar: Bool = false
     private var lastNonSplitEditorMode: EditorPresentationMode = .livePreview
+
+    public var canNavigateBack: Bool {
+        !navigationBackStack.isEmpty
+    }
+
+    public var canNavigateForward: Bool {
+        !navigationForwardStack.isEmpty
+    }
 
     public var editorFindMatchCount: Int {
         editorFindMatchRanges.count
@@ -111,7 +146,10 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public func bind(to store: TypicaWorkspaceStore) {
         store.addObserver(self)
         guard !store.isAppLocked else {
-            selectItem(nil)
+            withoutHistoryRecording {
+                selectItem(nil)
+            }
+            resetNavigationAndFocusState()
             selectedFolderId = nil
             isCommandPalettePresented = false
             isInspectorPresented = false
@@ -157,8 +195,18 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         baseRevision: UInt64? = nil,
         isLocked: Bool = false
     ) {
-        let changed = selectedItemId != itemId
+        let previousItemId = selectedItemId
+        let changed = previousItemId != itemId
+        if changed && !isApplyingHistoryOrTabTransition, let previousItemId {
+            if navigationBackStack.last != previousItemId {
+                navigationBackStack.append(previousItemId)
+            }
+            navigationForwardStack.removeAll()
+        }
         selectedItemId = itemId
+        if let itemId, !openTabItemIds.contains(itemId) {
+            openTabItemIds.append(itemId)
+        }
         if itemId == nil || isLocked {
             editorTitleDraft = ""
             editorContentDraft = ""
@@ -166,6 +214,9 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             editorCleanContent = ""
             editorDraftBaseRevision = itemId == nil ? nil : baseRevision
             editorDraftLocked = itemId != nil && isLocked
+            if isEditorFocused {
+                isEditorFocused = false
+            }
         } else {
             editorTitleDraft = title
             editorContentDraft = content
@@ -220,6 +271,9 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         editorCleanTitle = ""
         editorCleanContent = ""
         editorDraftLocked = true
+        if isEditorFocused {
+            isEditorFocused = false
+        }
         if let baseRevision {
             editorDraftBaseRevision = baseRevision
         }
@@ -347,7 +401,10 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     }
 
     public func workspaceStoreDidLockApp(_ store: TypicaWorkspaceStore) {
-        selectItem(nil)
+        withoutHistoryRecording {
+            selectItem(nil)
+        }
+        resetNavigationAndFocusState()
         selectedFolderId = nil
         isCommandPalettePresented = false
         isInspectorPresented = false
@@ -367,11 +424,144 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         } else {
             userHidSidebar = true
             splitVisibility = .detailOnly
+            if focusedPane == .sidebar || focusedPane == .list {
+                focusedPane = selectedItemId != nil ? .editor : nil
+            }
         }
     }
 
     public func toggleInspector() {
         isInspectorPresented.toggle()
+        if !isInspectorPresented && focusedPane == .inspector {
+            focusedPane = selectedItemId != nil ? .editor : nil
+        }
+    }
+
+    public func focusPane(_ pane: WorkspacePaneFocus) {
+        focusedPane = pane
+        focusRequestToken &+= 1
+        switch pane {
+        case .sidebar:
+            isEditorFocused = false
+            isSearchFocused = false
+            if mode == .compact {
+                compactPath = []
+            } else if splitVisibility == .detailOnly {
+                userHidSidebar = false
+                splitVisibility = Self.defaultVisibility(for: mode)
+            }
+        case .list:
+            isEditorFocused = false
+            isSearchFocused = false
+            if mode == .compact {
+                compactPath = [.folder(selectedFolderId)]
+            } else if splitVisibility == .detailOnly {
+                userHidSidebar = false
+                splitVisibility = Self.defaultVisibility(for: mode)
+            }
+        case .editor:
+            isSearchFocused = false
+            isEditorFocused = selectedItemId != nil && !editorDraftLocked
+            if mode == .compact, let activeId = selectedItemId {
+                ensureCompactItemRouteIfNeeded(activeId)
+            }
+        case .inspector:
+            isEditorFocused = false
+            isSearchFocused = false
+            isInspectorPresented = true
+        }
+    }
+
+    @discardableResult
+    public func withoutHistoryRecording<T>(_ body: () -> T) -> T {
+        let previous = isApplyingHistoryOrTabTransition
+        isApplyingHistoryOrTabTransition = true
+        defer { isApplyingHistoryOrTabTransition = previous }
+        return body()
+    }
+
+    @discardableResult
+    public func navigateBack(using selectHandler: ((String) -> Bool)? = nil) -> Bool {
+        navigateHistory(forward: false, using: selectHandler)
+    }
+
+    @discardableResult
+    public func navigateForward(using selectHandler: ((String) -> Bool)? = nil) -> Bool {
+        navigateHistory(forward: true, using: selectHandler)
+    }
+
+    public func tabTargetId(forward: Bool) -> String? {
+        guard !openTabItemIds.isEmpty else {
+            return nil
+        }
+        guard let currentId = selectedItemId,
+              let currentIndex = openTabItemIds.firstIndex(of: currentId) else {
+            return forward ? openTabItemIds.first : openTabItemIds.last
+        }
+        let step = forward ? 1 : -1
+        let nextIndex = (currentIndex + step + openTabItemIds.count) % openTabItemIds.count
+        return openTabItemIds[nextIndex]
+    }
+
+    @discardableResult
+    public func closeTab(
+        _ itemId: String? = nil,
+        using selectHandler: ((String?) -> Bool)? = nil
+    ) -> Bool {
+        guard let targetId = itemId ?? selectedItemId else {
+            return false
+        }
+        if let removedIndex = openTabItemIds.firstIndex(of: targetId) {
+            var remaining = openTabItemIds
+            remaining.remove(at: removedIndex)
+            openTabItemIds = remaining
+            if targetId != selectedItemId {
+                return true
+            }
+            var searchIndex = removedIndex
+            while !remaining.isEmpty {
+                let fallbackIndex = min(searchIndex, remaining.count - 1)
+                let fallbackId = remaining[fallbackIndex]
+                let accepted = withoutHistoryRecording {
+                    if let selectHandler {
+                        return selectHandler(fallbackId)
+                    }
+                    selectItem(fallbackId)
+                    return true
+                }
+                if accepted {
+                    trimAdjacentTopHistoryMatchingCurrentSelection()
+                    return true
+                }
+                remaining.remove(at: fallbackIndex)
+                openTabItemIds = remaining
+                searchIndex = fallbackIndex
+            }
+            return withoutHistoryRecording {
+                if let selectHandler {
+                    return selectHandler(nil)
+                }
+                selectItem(nil)
+                return true
+            }
+        }
+        guard targetId == selectedItemId else {
+            return false
+        }
+        return withoutHistoryRecording {
+            if let selectHandler {
+                return selectHandler(nil)
+            }
+            selectItem(nil)
+            return true
+        }
+    }
+
+    public func removeItemFromNavigation(_ itemId: String) {
+        openTabItemIds.removeAll { $0 == itemId }
+        navigationBackStack = Self.filteringHistory(navigationBackStack, removing: itemId)
+        navigationForwardStack = Self.filteringHistory(navigationForwardStack, removing: itemId)
+        trimAdjacentTopHistoryMatchingCurrentSelection()
     }
 
     public func openCommandPalette() {
@@ -721,6 +911,73 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             return forward
         }
         return 0
+    }
+
+    private func navigateHistory(
+        forward: Bool,
+        using selectHandler: ((String) -> Bool)?
+    ) -> Bool {
+        let previousId = selectedItemId
+        while let candidate = (forward ? navigationForwardStack.popLast() : navigationBackStack.popLast()) {
+            if candidate == previousId {
+                continue
+            }
+            let accepted = withoutHistoryRecording {
+                if let selectHandler {
+                    return selectHandler(candidate)
+                }
+                selectItem(candidate)
+                return true
+            }
+            if accepted {
+                if let previousId {
+                    if forward {
+                        if navigationBackStack.last != previousId {
+                            navigationBackStack.append(previousId)
+                        }
+                    } else {
+                        if navigationForwardStack.last != previousId {
+                            navigationForwardStack.append(previousId)
+                        }
+                    }
+                }
+                return true
+            }
+            openTabItemIds.removeAll { $0 == candidate }
+        }
+        return false
+    }
+
+    private func trimAdjacentTopHistoryMatchingCurrentSelection() {
+        guard let currentId = selectedItemId else {
+            return
+        }
+        while navigationBackStack.last == currentId {
+            navigationBackStack.removeLast()
+        }
+        while navigationForwardStack.last == currentId {
+            navigationForwardStack.removeLast()
+        }
+    }
+
+    private func resetNavigationAndFocusState() {
+        focusedPane = nil
+        isEditorFocused = false
+        isSearchFocused = false
+        openTabItemIds = []
+        navigationBackStack = []
+        navigationForwardStack = []
+        compactPath = []
+    }
+
+    private static func filteringHistory(_ stack: [String], removing targetId: String) -> [String] {
+        var filtered: [String] = []
+        for id in stack where id != targetId {
+            if filtered.last != id {
+                filtered.append(id)
+            }
+        }
+        return filtered
     }
 
     private static func resolveMode(width: Double, isCompactSizeClass: Bool) -> WorkspaceLayoutMode {

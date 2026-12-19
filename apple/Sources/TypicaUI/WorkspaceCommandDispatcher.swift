@@ -135,6 +135,107 @@ public struct WorkspaceCommandDispatcher {
         return true
     }
 
+    public func focusPane(_ pane: WorkspacePaneFocus) {
+        guard !store.isAppLocked else {
+            return
+        }
+        layout.focusPane(pane)
+    }
+
+    @discardableResult
+    public func navigateBack() -> Bool {
+        navigateHistory(forward: false)
+    }
+
+    @discardableResult
+    public func navigateForward() -> Bool {
+        navigateHistory(forward: true)
+    }
+
+    @discardableResult
+    public func cycleTab(forward: Bool) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard let targetId = layout.tabTargetId(forward: forward) else {
+            return false
+        }
+        if targetId == layout.selectedItemId && store.selectedItemId == targetId {
+            if let detail = store.selectedItemDetail {
+                layout.reconcile(with: detail)
+            }
+            return true
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        if applyValidatedStoreSelection(targetId) {
+            return true
+        }
+        layout.removeItemFromNavigation(targetId)
+        guard let fallbackId = layout.tabTargetId(forward: forward) else {
+            return false
+        }
+        return applyValidatedStoreSelection(fallbackId)
+    }
+
+    @discardableResult
+    public func closeTab(itemId: String? = nil) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        guard let targetId = itemId ?? layout.selectedItemId else {
+            return false
+        }
+        if targetId == layout.selectedItemId {
+            guard commitPendingDraftIfNeeded() else {
+                return false
+            }
+        }
+        return layout.closeTab(targetId) { nextId in
+            applyValidatedStoreSelection(nextId)
+        }
+    }
+
+    private func navigateHistory(forward: Bool) -> Bool {
+        guard !store.isAppLocked else {
+            return false
+        }
+        let hasHistory = forward ? layout.canNavigateForward : layout.canNavigateBack
+        guard hasHistory else {
+            return false
+        }
+        guard commitPendingDraftIfNeeded() else {
+            return false
+        }
+        if forward {
+            return layout.navigateForward { candidate in
+                applyValidatedStoreSelection(candidate)
+            }
+        }
+        return layout.navigateBack { candidate in
+            applyValidatedStoreSelection(candidate)
+        }
+    }
+
+    private func applyValidatedStoreSelection(_ itemId: String?) -> Bool {
+        guard let itemId else {
+            store.selectItem(nil)
+            layout.applyItemDetail(nil)
+            return true
+        }
+        guard let existing = try? store.bridge.getItem(id: itemId),
+              existing.item.deletedAt == nil || store.trashOnlyFilter else {
+            return false
+        }
+        store.selectItem(itemId)
+        guard store.selectedItemDetail?.item.id == itemId else {
+            return false
+        }
+        layout.applyItemDetail(store.selectedItemDetail)
+        return true
+    }
+
     public func selectFolder(_ folderId: String?) {
         guard !store.isAppLocked else {
             return
@@ -214,6 +315,24 @@ public struct WorkspaceCommandDispatcher {
             layout.toggleSidebar()
         case "nav.toggle_inspector":
             layout.toggleInspector()
+        case "nav.focus_sidebar":
+            focusPane(.sidebar)
+        case "nav.focus_list":
+            focusPane(.list)
+        case "nav.focus_editor":
+            focusPane(.editor)
+        case "nav.focus_inspector":
+            focusPane(.inspector)
+        case "nav.back":
+            _ = navigateBack()
+        case "nav.forward":
+            _ = navigateForward()
+        case "nav.next_tab", "emacs.switch_buffer":
+            _ = cycleTab(forward: true)
+        case "nav.prev_tab":
+            _ = cycleTab(forward: false)
+        case "nav.close_tab", "emacs.kill_buffer":
+            _ = closeTab()
         case "nav.quick_open", "nav.search":
             layout.isSearchFocused = true
         case "editor.find":
@@ -294,6 +413,7 @@ public struct WorkspaceCommandDispatcher {
             if let id = store.selectedItemId {
                 do {
                     try store.deleteItem(id: id)
+                    layout.removeItemFromNavigation(id)
                     layout.selectItem(nil)
                 } catch {
                     store.lastError = error.localizedDescription

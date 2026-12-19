@@ -30,6 +30,7 @@ public struct TypicaWorkspaceView: View {
     private let shareFlushCoordinator: ShareBlobFlushCoordinator
     @FocusState private var isEditorFindFieldFocused: Bool
     @FocusState private var isWorkspaceSearchFocused: Bool
+    @FocusState private var focusedPaneTarget: WorkspacePaneFocus?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
 
@@ -159,6 +160,21 @@ public struct TypicaWorkspaceView: View {
                     isCompactSizeClass: newClass == .compact
                 )
             }
+            .onChange(of: layout.focusRequestToken) { _, _ in
+                if let pane = layout.focusedPane {
+                    focusedPaneTarget = pane
+                }
+            }
+            .onChange(of: layout.focusedPane) { _, newPane in
+                if let newPane, focusedPaneTarget != newPane {
+                    focusedPaneTarget = newPane
+                }
+            }
+            .onChange(of: focusedPaneTarget) { _, newTarget in
+                if let newTarget, layout.focusedPane != newTarget {
+                    layout.focusedPane = newTarget
+                }
+            }
     }
 
     private func applyPrimaryWorkspaceSheets<Content: View>(to content: Content) -> some View {
@@ -255,6 +271,22 @@ public struct TypicaWorkspaceView: View {
                 dispatcher.execute(commandId: "editor.find")
             }
             .keyboardShortcut("f", modifiers: .command)
+            Button("") {
+                dispatcher.execute(commandId: "nav.back")
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            Button("") {
+                dispatcher.execute(commandId: "nav.forward")
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            Button("") {
+                dispatcher.execute(commandId: "nav.prev_tab")
+            }
+            .keyboardShortcut("[", modifiers: [.command, .shift])
+            Button("") {
+                dispatcher.execute(commandId: "nav.next_tab")
+            }
+            .keyboardShortcut("]", modifiers: [.command, .shift])
         }
         .opacity(0)
         .frame(width: 0, height: 0)
@@ -422,6 +454,7 @@ public struct TypicaWorkspaceView: View {
                     }
                 }
             }
+            .focused($focusedPaneTarget, equals: .sidebar)
             .navigationTitle("Typica")
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -726,6 +759,7 @@ public struct TypicaWorkspaceView: View {
                 }
             }
         }
+        .focused($focusedPaneTarget, equals: .sidebar)
         .navigationTitle("Typica")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -939,6 +973,7 @@ public struct TypicaWorkspaceView: View {
                 .listStyle(.plain)
             }
         }
+        .focused($focusedPaneTarget, equals: .list)
         .navigationTitle("Items")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -993,6 +1028,7 @@ public struct TypicaWorkspaceView: View {
 
     private var detailEditorView: some View {
         VStack(spacing: 0) {
+            openTabsStripView
             if let errorMessage = store.lastError {
                 detailErrorBanner(errorMessage)
             }
@@ -1001,9 +1037,78 @@ public struct TypicaWorkspaceView: View {
             }
             detailBodyContent
         }
+        .focused($focusedPaneTarget, equals: .editor)
         .toolbar {
             detailToolbar
         }
+    }
+
+    @ViewBuilder
+    private var openTabsStripView: some View {
+        if !layout.openTabItemIds.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(layout.openTabItemIds, id: \.self) { tabId in
+                        let isActive = layout.selectedItemId == tabId
+                        HStack(spacing: 6) {
+                            Button {
+                                selectItem(tabId)
+                            } label: {
+                                Text(tabTitle(for: tabId))
+                                    .font(.caption.weight(isActive ? .semibold : .regular))
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                _ = dispatcher.closeTab(itemId: tabId)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Color(
+                                typicaHex: isActive
+                                    ? store.activeTheme.tokens.bgElevated
+                                    : store.activeTheme.tokens.bgSecondary
+                            )
+                        )
+                        .foregroundStyle(
+                            Color(
+                                typicaHex: isActive
+                                    ? store.activeTheme.tokens.fgPrimary
+                                    : store.activeTheme.tokens.fgSecondary
+                            )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
+            Divider()
+        }
+    }
+
+    private func tabTitle(for itemId: String) -> String {
+        if store.selectedItemDetail?.item.id == itemId {
+            if layout.selectedItemId == itemId && !layout.editorDraftLocked {
+                let draftTitle = layout.editorTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                return draftTitle.isEmpty ? "Untitled" : draftTitle
+            }
+            let detailTitle = store.selectedItemDetail?.item.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return detailTitle.isEmpty ? "Untitled" : detailTitle
+        }
+        if let item = store.items.first(where: { $0.id == itemId }) {
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? "Untitled" : title
+        }
+        return "Item"
     }
 
     private func detailErrorBanner(_ errorMessage: String) -> some View {
@@ -1179,6 +1284,20 @@ public struct TypicaWorkspaceView: View {
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                dispatcher.execute(commandId: "nav.back")
+            } label: {
+                Label("Back", systemImage: "chevron.left")
+            }
+            .disabled(!layout.canNavigateBack)
+
+            Button {
+                dispatcher.execute(commandId: "nav.forward")
+            } label: {
+                Label("Forward", systemImage: "chevron.right")
+            }
+            .disabled(!layout.canNavigateForward)
+
             Button {
                 dispatcher.execute(commandId: "item.save")
             } label: {
@@ -1422,6 +1541,7 @@ public struct TypicaWorkspaceView: View {
                 }
             }
         }
+        .focused($focusedPaneTarget, equals: .inspector)
         .navigationTitle("Inspector")
     }
 
