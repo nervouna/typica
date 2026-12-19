@@ -299,7 +299,7 @@ public sealed class WorkspaceNavigationAndFocusTests : IDisposable
     {
         var appLocked = false;
         var (bridge, store, layout, dispatcher, _) = CreateWorkspace("executor-and-lock", isAppLocked: () => appLocked);
-        using var _ = bridge;
+        using var scopeBridge = bridge;
 
         var itemA = store.CreateItem("One", "1")!;
         var itemB = store.CreateItem("Two", "2")!;
@@ -609,5 +609,129 @@ public sealed class WorkspaceNavigationAndFocusTests : IDisposable
         Assert.Equal(itemC.Item.Id, layout.SelectedItemId);
         Assert.Empty(layout.NavigationForwardStack);
         Assert.False(layout.CanNavigateForward);
+    }
+
+    [Fact]
+    public void FocusPaneUpdatesFlagsAndVisibilityBeforeNotifyingFocusProperties()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("focus-property-order");
+        using var scopeBridge = bridge;
+
+        var note = store.CreateItem("Focus Order", "Body")!;
+        Assert.True(dispatcher.SelectItem(note.Item.Id));
+
+        layout.ToggleSidebar();
+        layout.ToggleInspector();
+        Assert.False(layout.IsSidebarVisible);
+        Assert.False(layout.IsInspectorVisible);
+
+        var observations = new List<(
+            string? PropertyName,
+            WorkspacePaneFocus? FocusedPane,
+            bool IsEditorFocused,
+            bool IsSearchFocused,
+            bool IsSidebarVisible,
+            bool IsInspectorVisible)>();
+
+        layout.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(WorkspaceLayoutState.FocusedPane)
+                or nameof(WorkspaceLayoutState.FocusRequestToken))
+            {
+                observations.Add((
+                    e.PropertyName,
+                    layout.FocusedPane,
+                    layout.IsEditorFocused,
+                    layout.IsSearchFocused,
+                    layout.IsSidebarVisible,
+                    layout.IsInspectorVisible));
+            }
+        };
+
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Sidebar));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Sidebar, o.FocusedPane);
+            Assert.True(o.IsSidebarVisible);
+            Assert.False(o.IsEditorFocused);
+            Assert.False(o.IsSearchFocused);
+        });
+
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Inspector));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Inspector, o.FocusedPane);
+            Assert.True(o.IsInspectorVisible);
+            Assert.False(o.IsEditorFocused);
+            Assert.False(o.IsSearchFocused);
+        });
+
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Editor));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Editor, o.FocusedPane);
+            Assert.True(o.IsEditorFocused);
+            Assert.False(o.IsSearchFocused);
+        });
+
+        layout.UpdateWindowWidth(500);
+        Assert.Equal(WorkspaceBreakpoint.Narrow, layout.Breakpoint);
+
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Sidebar));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Sidebar, o.FocusedPane);
+            Assert.True(o.IsSidebarVisible);
+            Assert.False(o.IsInspectorVisible);
+            Assert.False(o.IsEditorFocused);
+        });
+
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Inspector));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Inspector, o.FocusedPane);
+            Assert.True(o.IsInspectorVisible);
+            Assert.False(o.IsSidebarVisible);
+            Assert.False(o.IsEditorFocused);
+        });
+
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Editor));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Editor, o.FocusedPane);
+            Assert.True(o.IsEditorFocused);
+            Assert.False(o.IsSidebarVisible);
+            Assert.False(o.IsInspectorVisible);
+        });
+
+        layout.NotifySearchFocused();
+        observations.Clear();
+        Assert.True(layout.FocusPane(WorkspacePaneFocus.Editor));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusedPane));
+        Assert.Contains(observations, o => o.PropertyName == nameof(WorkspaceLayoutState.FocusRequestToken));
+        Assert.All(observations, o =>
+        {
+            Assert.Equal(WorkspacePaneFocus.Editor, o.FocusedPane);
+            Assert.True(o.IsEditorFocused);
+            Assert.False(o.IsSearchFocused);
+        });
     }
 }

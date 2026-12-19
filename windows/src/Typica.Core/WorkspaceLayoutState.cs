@@ -888,8 +888,6 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             return false;
         }
 
-        FocusedPane = pane;
-        FocusRequestToken = unchecked(_focusRequestToken + 1);
         switch (pane)
         {
             case WorkspacePaneFocus.Sidebar:
@@ -932,6 +930,9 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
                 }
                 break;
         }
+
+        FocusedPane = pane;
+        FocusRequestToken = unchecked(_focusRequestToken + 1);
         return true;
     }
 
@@ -943,15 +944,15 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             return;
         }
 
-        FocusedPane = WorkspacePaneFocus.List;
         IsEditorFocused = false;
         IsSearchFocused = true;
-        FocusRequestToken = unchecked(_focusRequestToken + 1);
         if (Breakpoint == WorkspaceBreakpoint.Narrow)
         {
             IsSidebarVisible = false;
             IsInspectorVisible = false;
         }
+        FocusedPane = WorkspacePaneFocus.List;
+        FocusRequestToken = unchecked(_focusRequestToken + 1);
     }
 
     public void ClearTransientFocus()
