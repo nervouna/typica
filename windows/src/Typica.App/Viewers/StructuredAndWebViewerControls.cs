@@ -13,6 +13,7 @@ public sealed class PlaintextViewerControl : UserControl, ITypicaItemViewerContr
     private readonly TextBlock _metaLabel = new();
     private readonly TextBox _editor = new() { AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap };
     private Action<string>? _onDraftChanged;
+    private Action<int, int>? _onSelectionChanged;
     private bool _syncing;
 
     public PlaintextViewerControl()
@@ -22,6 +23,13 @@ public sealed class PlaintextViewerControl : UserControl, ITypicaItemViewerContr
             if (!_syncing)
             {
                 _onDraftChanged?.Invoke(_editor.Text);
+            }
+        };
+        _editor.SelectionChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                _onSelectionChanged?.Invoke(_editor.SelectionStart, _editor.SelectionLength);
             }
         };
 
@@ -47,6 +55,36 @@ public sealed class PlaintextViewerControl : UserControl, ITypicaItemViewerContr
             {
                 _editor.Text = draftContent;
             }
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
+    {
+        _onSelectionChanged = onSelectionChanged;
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = _editor.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _syncing = true;
+        try
+        {
+            _editor.Select(safeStart, safeLength);
         }
         finally
         {
@@ -133,6 +171,7 @@ public sealed class HtmlViewerControl : UserControl, ITypicaItemViewerControl
     private readonly ToggleSwitch _jsToggle = new() { Header = "Enable Scripts", IsOn = false };
     private readonly ComboBox _modeCombo = new();
     private Action<string>? _onDraftChanged;
+    private Action<int, int>? _onSelectionChanged;
     private bool _syncing;
     private bool _webViewReady;
 
@@ -159,6 +198,13 @@ public sealed class HtmlViewerControl : UserControl, ITypicaItemViewerControl
             _model.Load(_sourceBox.Text);
             _onDraftChanged?.Invoke(_sourceBox.Text);
             await ReloadWebViewAsync();
+        };
+        _sourceBox.SelectionChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                _onSelectionChanged?.Invoke(_sourceBox.SelectionStart, _sourceBox.SelectionLength);
+            }
         };
 
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
@@ -236,6 +282,40 @@ public sealed class HtmlViewerControl : UserControl, ITypicaItemViewerControl
         _sourceBox.Visibility = idx == 0 ? Visibility.Collapsed : Visibility.Visible;
         _webView.Visibility = idx == 1 ? Visibility.Collapsed : Visibility.Visible;
     }
+
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
+    {
+        _onSelectionChanged = onSelectionChanged;
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        if (_modeCombo.SelectedIndex == 0)
+        {
+            _modeCombo.SelectedIndex = 2;
+        }
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _syncing = true;
+        try
+        {
+            _sourceBox.Select(safeStart, safeLength);
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
 }
 
 public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
@@ -246,6 +326,7 @@ public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
     private readonly TextBox _jsonPathBox = new() { PlaceholderText = "JSONPath (e.g. $.items[0])", Text = "$" };
     private readonly TextBlock _resultLabel = new() { TextWrapping = TextWrapping.Wrap };
     private Action<string>? _onDraftChanged;
+    private Action<int, int>? _onSelectionChanged;
     private bool _syncing;
 
     public JsonViewerControl()
@@ -277,6 +358,13 @@ public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
             _model.Load(_sourceBox.Text);
             RebuildTree();
             _onDraftChanged?.Invoke(_sourceBox.Text);
+        };
+        _sourceBox.SelectionChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                _onSelectionChanged?.Invoke(_sourceBox.SelectionStart, _sourceBox.SelectionLength);
+            }
         };
 
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -343,6 +431,36 @@ public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
             winNode.Children.Add(BuildWinUiNode(child));
         }
         return winNode;
+    }
+
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
+    {
+        _onSelectionChanged = onSelectionChanged;
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _syncing = true;
+        try
+        {
+            _sourceBox.Select(safeStart, safeLength);
+        }
+        finally
+        {
+            _syncing = false;
+        }
     }
 }
 
@@ -434,6 +552,7 @@ public sealed class XmlViewerControl : UserControl, ITypicaItemViewerControl
     private readonly TextBlock _xpathResultLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly WebView2 _svgPreview = new() { Visibility = Visibility.Collapsed };
     private Action<string>? _onDraftChanged;
+    private Action<int, int>? _onSelectionChanged;
     private bool _syncing;
     private bool _svgWebViewReady;
 
@@ -458,6 +577,13 @@ public sealed class XmlViewerControl : UserControl, ITypicaItemViewerControl
             RebuildTree();
             await UpdateSvgPreviewAsync();
             _onDraftChanged?.Invoke(_sourceBox.Text);
+        };
+        _sourceBox.SelectionChanged += (_, _) =>
+        {
+            if (!_syncing)
+            {
+                _onSelectionChanged?.Invoke(_sourceBox.SelectionStart, _sourceBox.SelectionLength);
+            }
         };
 
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -551,6 +677,36 @@ public sealed class XmlViewerControl : UserControl, ITypicaItemViewerControl
         }
         catch
         {
+        }
+    }
+
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
+    {
+        _onSelectionChanged = onSelectionChanged;
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _syncing = true;
+        try
+        {
+            _sourceBox.Select(safeStart, safeLength);
+        }
+        finally
+        {
+            _syncing = false;
         }
     }
 }

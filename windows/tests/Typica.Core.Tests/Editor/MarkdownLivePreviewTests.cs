@@ -105,4 +105,39 @@ public sealed class MarkdownLivePreviewTests
         Assert.True(hugePlan.SkippedDueToSize);
         Assert.Empty(hugePlan.Runs);
     }
+
+    [Fact]
+    public void SelectionFreePreviewMutesFirstLineSyntaxMarkers()
+    {
+        var theme = BuildTheme(cjkLatinAutoSpacing: false);
+
+        var headingSource = "# 🚀 Heading\n\nBody **bold**";
+        using var headingSession = new MarkdownEditorDocumentSession(headingSource);
+        var headingPlan = MarkdownLivePreviewPlanner.Build(
+            headingSource,
+            headingSession.Document,
+            selectionStartUtf16: -1,
+            selectionEndUtf16: -1,
+            activePreeditUtf16Range: null,
+            theme);
+
+        Assert.False(headingPlan.SuspendedForPreedit);
+        Assert.False(headingPlan.SkippedDueToSize);
+        Assert.DoesNotContain(headingPlan.Runs, r => r.Role == MarkdownDecorationRole.SyntaxRevealed);
+        Assert.Contains(headingPlan.Runs, r => r.Role == MarkdownDecorationRole.SyntaxMuted && r.Utf16Start == 0 && r.Utf16Length == 2);
+
+        var boldSource = "**bold** on first line\n\nTail";
+        using var boldSession = new MarkdownEditorDocumentSession(boldSource);
+        var boldPlan = MarkdownLivePreviewPlanner.Build(
+            boldSource,
+            boldSession.Document,
+            selectionStartUtf16: -1,
+            selectionEndUtf16: -1,
+            activePreeditUtf16Range: null,
+            theme);
+
+        Assert.DoesNotContain(boldPlan.Runs, r => r.Role == MarkdownDecorationRole.SyntaxRevealed);
+        Assert.Contains(boldPlan.Runs, r => r.Role == MarkdownDecorationRole.SyntaxMuted && r.Utf16Start == 0 && r.Utf16Length == 2);
+        Assert.Contains(boldPlan.Runs, r => r.Role == MarkdownDecorationRole.SyntaxMuted && r.Utf16Start == 6 && r.Utf16Length == 2);
+    }
 }

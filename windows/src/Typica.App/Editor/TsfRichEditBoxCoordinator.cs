@@ -243,6 +243,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
     private readonly RichEditBoxTextBufferAdapter _buffer;
     private readonly Action<string>? _onTextCommitted;
     private readonly Func<IntPtr>? _hwndProvider;
+    private readonly Action<int, int>? _onSelectionChanged;
 
     private MarkdownEditorDocumentSession? _markdownSession;
     private FfiResolvedTheme _theme;
@@ -260,12 +261,14 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         Action<string>? onTextCommitted = null,
         Func<IntPtr>? hwndProvider = null,
         string? keymapOverridesJson = null,
-        bool keymapOverridesLocallyApproved = true)
+        bool keymapOverridesLocallyApproved = true,
+        Action<int, int>? onSelectionChanged = null)
     {
         _richEditBox = richEditBox ?? throw new ArgumentNullException(nameof(richEditBox));
         _theme = theme ?? throw new ArgumentNullException(nameof(theme));
         _onTextCommitted = onTextCommitted;
         _hwndProvider = hwndProvider;
+        _onSelectionChanged = onSelectionChanged;
 
         _keymap = new TypicaKeymapController(
             keymapMode,
@@ -351,6 +354,24 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             _isSyncingText = false;
         }
 
+        ApplyDecorationsIfIdle();
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = CurrentText;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeEnd = Math.Clamp(safeStart + Math.Max(0, length), safeStart, text.Length);
+        _isSyncingText = true;
+        try
+        {
+            _richEditBox.Document.Selection.SetRange(safeStart, safeEnd);
+            _richEditBox.Document.Selection.ScrollIntoView(PointOptions.Start);
+        }
+        finally
+        {
+            _isSyncingText = false;
+        }
         ApplyDecorationsIfIdle();
     }
 
@@ -495,6 +516,9 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             _executor.InvalidateYankSequence();
         }
 
+        var sel = _buffer.SelectedUtf16Range;
+        _onSelectionChanged?.Invoke(sel.Start, sel.Length);
+
         ApplyDecorationsIfIdle();
     }
 
@@ -507,7 +531,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
 
     private void ApplyDecorationsIfIdle()
     {
-        if (!_livePreviewEnabled || _keymap.Ime.HasActivePreedit || _markdownSession is null)
+        if (_keymap.Ime.HasActivePreedit || _markdownSession is null)
         {
             return;
         }
@@ -515,6 +539,32 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         var source = _buffer.BufferText;
         if (string.IsNullOrEmpty(source))
         {
+            return;
+        }
+
+        if (!_livePreviewEnabled)
+        {
+            _isApplyingFormatting = true;
+            try
+            {
+                var doc = _richEditBox.Document;
+                var fullRange = doc.GetRange(0, source.Length);
+                var sourceFmt = fullRange.CharacterFormat;
+                sourceFmt.Name = Typica.Core.Theme.CustomThemeDraft.ResolveWindowsFontFamilyName(_theme.Typography.MonoFont, "Cascadia Mono");
+                sourceFmt.Size = (float)_theme.Typography.FontSize;
+                sourceFmt.Bold = FormatEffect.Off;
+                sourceFmt.Italic = FormatEffect.Off;
+                sourceFmt.Strikethrough = FormatEffect.Off;
+                sourceFmt.Underline = UnderlineType.None;
+                sourceFmt.ForegroundColor = ParseHexColor(_theme.Tokens.FgPrimary);
+                sourceFmt.BackgroundColor = ParseHexColor(_theme.Tokens.BgPrimary);
+                sourceFmt.Spacing = 0f;
+                fullRange.CharacterFormat = sourceFmt;
+            }
+            finally
+            {
+                _isApplyingFormatting = false;
+            }
             return;
         }
 

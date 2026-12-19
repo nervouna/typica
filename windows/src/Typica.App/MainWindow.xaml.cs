@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -13,6 +14,7 @@ using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using Windows.System;
+using Windows.UI.Core;
 using WinRT.Interop;
 
 namespace Typica.App;
@@ -42,6 +44,7 @@ public sealed partial class MainWindow : Window
     private bool _wasInspectorVisibleForAiPolicy;
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
+    private bool _isRevealingSelection;
     private bool _dialogOpen;
     private bool _isClosed;
 
@@ -73,7 +76,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new SizeInt32(1320, 840));
         ContentViewerHost.ConfigureEditorHost(
             onWorkspaceCommand: commandId => _ = _dispatcher.Execute(commandId),
-            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this));
+            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
+            onSelectionChanged: OnViewerSelectionChanged);
         BacklinksRevisionsPanel.AttachCoordinator(_editorCoordinator);
 
         PopulateKindFilters();
@@ -85,6 +89,7 @@ public sealed partial class MainWindow : Window
         _store.FilterUpdated += OnStoreFilterUpdated;
         _store.KeymapChanged += OnStoreKeymapChanged;
         _layout.PropertyChanged += OnLayoutPropertyChanged;
+        _layout.FindReplace.PropertyChanged += OnFindReplacePropertyChanged;
         Closed += OnWindowClosed;
 
         InitializeThemeSupport();
@@ -94,7 +99,10 @@ public sealed partial class MainWindow : Window
             hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
             keymapMode: _store.KeymapMode,
             keymapOverridesJson: _store.KeymapOverridesJson,
-            keymapOverridesLocallyApproved: _store.IsActiveKeymapOverridesLocallyApproved);
+            keymapOverridesLocallyApproved: _store.IsActiveKeymapOverridesLocallyApproved,
+            presentationMode: _layout.EditorPresentationMode,
+            onPresentationModeChanged: mode => _layout.EditorPresentationMode = mode,
+            onSelectionChanged: OnViewerSelectionChanged);
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -143,6 +151,13 @@ public sealed partial class MainWindow : Window
         AddAccelerator(VirtualKey.B, VirtualKeyModifiers.Control, "nav.toggle_sidebar");
         AddAccelerator(VirtualKey.I, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.toggle_inspector");
         AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.search");
+        AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control, "editor.find");
+        AddAccelerator(VirtualKey.H, VirtualKeyModifiers.Control, "editor.replace");
+        AddAccelerator(VirtualKey.F3, VirtualKeyModifiers.None, "editor.find_next");
+        AddAccelerator(VirtualKey.F3, VirtualKeyModifiers.Shift, "editor.find_prev");
+        AddAccelerator(VirtualKey.E, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "editor.toggle_preview");
+        AddAccelerator((VirtualKey)220, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "editor.toggle_split");
+        AddAccelerator(VirtualKey.H, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "item.revisions");
         AddAccelerator(VirtualKey.G, VirtualKeyModifiers.Control, "graph.open");
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control, "item.new");
         AddAccelerator(VirtualKey.N, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "item.quick_capture");
@@ -269,6 +284,8 @@ public sealed partial class MainWindow : Window
         _isClosed = true;
         _syncCoordinator.CancelWatchLoop();
         _store.KeymapChanged -= OnStoreKeymapChanged;
+        _layout.PropertyChanged -= OnLayoutPropertyChanged;
+        _layout.FindReplace.PropertyChanged -= OnFindReplacePropertyChanged;
         _store.SetUiDispatcher(null);
         ContentViewerHost.Clear();
     }
@@ -364,6 +381,16 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (propertyName == nameof(WorkspaceStore.SelectedRevisions))
+        {
+            if (!IsContentProtected && _store.SelectedItemDetail is { } revDetail)
+            {
+                InspectorRevisionText.Text = $"Revision: {revDetail.Item.Revision} ({_store.SelectedRevisions.Count} saved)";
+                BacklinksRevisionsPanel.Refresh();
+            }
+            return;
+        }
+
         RefreshAllViews();
     }
 
@@ -378,6 +405,13 @@ public sealed partial class MainWindow : Window
             {
                 MaybeAutoRefreshAiStatus();
             }
+            return;
+        }
+
+        if (e.PropertyName == nameof(WorkspaceLayoutState.EditorPresentationMode))
+        {
+            ContentViewerHost.SetMarkdownPresentationMode(_layout.EditorPresentationMode);
+            RefreshMarkdownModeBar();
             return;
         }
 
@@ -642,10 +676,14 @@ public sealed partial class MainWindow : Window
     {
         if (IsContentProtected)
         {
+            _layout.FindReplace.Clear(closeBar: true, clearQueries: IsAppLocked);
             TitleTextBox.Text = string.Empty;
             TitleTextBox.IsEnabled = false;
             ContentViewerHost.Clear();
             ContentViewerHost.IsEnabled = false;
+            MarkdownModeBar.Visibility = Visibility.Collapsed;
+            EditorFindReplaceBar.Visibility = Visibility.Collapsed;
+            EditorReplaceRow.Visibility = Visibility.Collapsed;
             TrashItemBanner.Visibility = Visibility.Collapsed;
             SaveButton.IsEnabled = false;
             SaveButton.Content = "Save";
@@ -734,6 +772,8 @@ public sealed partial class MainWindow : Window
         RefreshAiInspector();
         RefreshErrorBanner();
         RefreshRemoteKeymapApprovalBanner();
+        RefreshMarkdownModeBar();
+        RefreshFindReplaceBar();
         MaybeAutoRefreshAiStatus();
 
         if (_store.ActiveConflict is { } conflict)
@@ -797,6 +837,189 @@ public sealed partial class MainWindow : Window
 
     private void OnKeymapStudioClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("studio.keymap");
+
+    private void OnFindReplacePropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        DispatchToUiThread(() =>
+        {
+            RefreshFindReplaceBar();
+            if (e.PropertyName == nameof(EditorFindReplaceState.IsVisible) && _layout.FindReplace.IsVisible)
+            {
+                EditorFindTextBox.Focus(FocusState.Programmatic);
+                EditorFindTextBox.SelectAll();
+            }
+            if (e.PropertyName == nameof(EditorFindReplaceState.RevealToken) && _layout.FindReplace.IsVisible)
+            {
+                _isRevealingSelection = true;
+                try
+                {
+                    ContentViewerHost.RevealSelection(_layout.EditorSelectionStart, _layout.EditorSelectionLength);
+                }
+                finally
+                {
+                    _isRevealingSelection = false;
+                }
+            }
+        });
+    }
+
+    private void OnViewerSelectionChanged(int start, int length)
+    {
+        if (_isSyncingUi || _isRevealingSelection)
+        {
+            return;
+        }
+        _layout.SetEditorSelection(start, length);
+    }
+
+    private void RefreshMarkdownModeBar()
+    {
+        var show = !IsContentProtected
+            && _store.SelectedItemDetail is { } detail
+            && detail.Item.DeletedAt is null
+            && !detail.Item.DecryptionLocked
+            && detail.Item.Kind == FfiItemKind.Markdown;
+
+        MarkdownModeBar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show)
+        {
+            return;
+        }
+
+        var mode = _layout.EditorPresentationMode;
+        MarkdownLiveModeButton.IsChecked = mode == EditorPresentationMode.LivePreview;
+        MarkdownSourceModeButton.IsChecked = mode == EditorPresentationMode.Source;
+        MarkdownSplitModeButton.IsChecked = mode == EditorPresentationMode.Split;
+    }
+
+    private void RefreshFindReplaceBar()
+    {
+        var wasSyncing = _isSyncingUi;
+        _isSyncingUi = true;
+        try
+        {
+            var canShow = !IsContentProtected
+                && _layout.FindReplace.IsVisible
+                && _layout.CanUseInEditorFind;
+
+            EditorFindReplaceBar.Visibility = canShow ? Visibility.Visible : Visibility.Collapsed;
+            if (!canShow)
+            {
+                EditorReplaceRow.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            if (!string.Equals(EditorFindTextBox.Text, _layout.FindReplace.FindText, StringComparison.Ordinal))
+            {
+                EditorFindTextBox.Text = _layout.FindReplace.FindText;
+            }
+            if (!string.Equals(EditorReplaceTextBox.Text, _layout.FindReplace.ReplaceText, StringComparison.Ordinal))
+            {
+                EditorReplaceTextBox.Text = _layout.FindReplace.ReplaceText;
+            }
+
+            EditorFindCaseButton.IsChecked = _layout.FindReplace.IsCaseSensitive;
+            EditorToggleReplaceButton.IsChecked = _layout.FindReplace.IsReplaceVisible;
+            EditorReplaceRow.Visibility = _layout.FindReplace.IsReplaceVisible ? Visibility.Visible : Visibility.Collapsed;
+            EditorFindMatchCountText.Text = _layout.FindReplace.MatchBadgeText;
+
+            var hasMatches = _layout.FindReplace.MatchCount > 0;
+            EditorFindPrevButton.IsEnabled = hasMatches;
+            EditorFindNextButton.IsEnabled = hasMatches;
+            EditorReplaceOneButton.IsEnabled = hasMatches;
+            EditorReplaceAllButton.IsEnabled = hasMatches;
+        }
+        finally
+        {
+            _isSyncingUi = wasSyncing;
+        }
+    }
+
+    private void OnMarkdownLiveModeClick(object sender, RoutedEventArgs e)
+    {
+        _layout.EditorPresentationMode = EditorPresentationMode.LivePreview;
+        RefreshMarkdownModeBar();
+    }
+
+    private void OnMarkdownSourceModeClick(object sender, RoutedEventArgs e)
+    {
+        _layout.EditorPresentationMode = EditorPresentationMode.Source;
+        RefreshMarkdownModeBar();
+    }
+
+    private void OnMarkdownSplitModeClick(object sender, RoutedEventArgs e)
+    {
+        _layout.EditorPresentationMode = EditorPresentationMode.Split;
+        RefreshMarkdownModeBar();
+    }
+
+    private void OnEditorFindTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isSyncingUi)
+        {
+            return;
+        }
+        _layout.FindReplace.SetFindText(EditorFindTextBox.Text);
+    }
+
+    private void OnEditorReplaceTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isSyncingUi)
+        {
+            return;
+        }
+        _layout.FindReplace.SetReplaceText(EditorReplaceTextBox.Text);
+    }
+
+    private void OnEditorFindCaseClick(object sender, RoutedEventArgs e) =>
+        _layout.FindReplace.SetCaseSensitive(EditorFindCaseButton.IsChecked == true);
+
+    private void OnEditorFindPrevClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("editor.find_prev");
+
+    private void OnEditorFindNextClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("editor.find_next");
+
+    private void OnEditorToggleReplaceClick(object sender, RoutedEventArgs e) =>
+        _layout.FindReplace.IsReplaceVisible = EditorToggleReplaceButton.IsChecked == true;
+
+    private void OnEditorFindCloseClick(object sender, RoutedEventArgs e) =>
+        _layout.FindReplace.Close();
+
+    private void OnEditorReplaceOneClick(object sender, RoutedEventArgs e) =>
+        _layout.FindReplace.ReplaceCurrent();
+
+    private void OnEditorReplaceAllClick(object sender, RoutedEventArgs e) =>
+        _layout.FindReplace.ReplaceAll();
+
+    private void OnEditorFindTextBoxKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            var shiftDown = (InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift) & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+            _dispatcher.Execute(shiftDown ? "editor.find_prev" : "editor.find_next");
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Escape)
+        {
+            _layout.FindReplace.Close();
+            e.Handled = true;
+        }
+    }
+
+    private void OnEditorReplaceTextBoxKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            _layout.FindReplace.ReplaceCurrent();
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Escape)
+        {
+            _layout.FindReplace.Close();
+            e.Handled = true;
+        }
+    }
 
     private void OnGraphClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("graph.open");
