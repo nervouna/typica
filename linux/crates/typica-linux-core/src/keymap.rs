@@ -211,6 +211,23 @@ pub fn validate_keymap_overrides_json(json: &str) -> Result<KeymapOverrides, Lin
     Ok(overrides)
 }
 
+pub fn validate_remote_keymap_overrides_json(
+    json: &str,
+    locally_approved: bool,
+) -> Result<KeymapOverrides, LinuxCoreError> {
+    let overrides = KeymapOverrides::from_remote_json_str(json, locally_approved)?;
+    Ok(overrides)
+}
+
+pub fn list_sensitive_remote_keymap_commands(json: &str) -> Result<Vec<String>, LinuxCoreError> {
+    let overrides = KeymapOverrides::from_json_str(json)?;
+    Ok(overrides
+        .sensitive_commands()
+        .into_iter()
+        .map(|cmd| cmd.as_str().to_owned())
+        .collect())
+}
+
 pub fn default_keymap_overrides_pretty_json() -> String {
     serde_json::to_string_pretty(&KeymapOverrides::default())
         .unwrap_or_else(|_| "{\n  \"version\": 1,\n  \"imeAutoSwitch\": true,\n  \"disabled\": [],\n  \"global\": [],\n  \"presets\": {}\n}".to_string())
@@ -249,6 +266,16 @@ impl KeyController {
         Ok(())
     }
 
+    pub fn set_remote_overrides_json(
+        &mut self,
+        json: &str,
+        locally_approved: bool,
+    ) -> Result<(), LinuxCoreError> {
+        self.engine
+            .set_remote_overrides_json(json, locally_approved)?;
+        Ok(())
+    }
+
     pub fn reset_overrides(&mut self) -> Result<(), LinuxCoreError> {
         self.engine.set_overrides(KeymapOverrides::default())?;
         Ok(())
@@ -259,9 +286,18 @@ impl KeyController {
         mode: KeymapMode,
         overrides_json: Option<&str>,
     ) -> Result<(), LinuxCoreError> {
+        self.apply_synced_config_with_approval(mode, overrides_json, false)
+    }
+
+    pub fn apply_synced_config_with_approval(
+        &mut self,
+        mode: KeymapMode,
+        overrides_json: Option<&str>,
+        locally_approved: bool,
+    ) -> Result<(), LinuxCoreError> {
         self.set_mode(mode);
         match overrides_json.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(json) => self.set_overrides_json(json)?,
+            Some(json) => self.set_remote_overrides_json(json, locally_approved)?,
             None => self.reset_overrides()?,
         }
         Ok(())
