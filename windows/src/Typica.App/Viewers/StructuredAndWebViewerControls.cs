@@ -91,6 +91,8 @@ public sealed class PlaintextViewerControl : UserControl, ITypicaItemViewerContr
             _syncing = false;
         }
     }
+
+    public bool FocusEditor() => _editor.Focus(FocusState.Programmatic);
 }
 
 public sealed class LinkViewerControl : UserControl, ITypicaItemViewerControl
@@ -316,6 +318,15 @@ public sealed class HtmlViewerControl : UserControl, ITypicaItemViewerControl
             _syncing = false;
         }
     }
+
+    public bool FocusEditor()
+    {
+        if (_modeCombo.SelectedIndex == 0)
+        {
+            _modeCombo.SelectedIndex = 2;
+        }
+        return _sourceBox.Focus(FocusState.Programmatic);
+    }
 }
 
 public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
@@ -462,6 +473,8 @@ public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
             _syncing = false;
         }
     }
+
+    public bool FocusEditor() => _sourceBox.Focus(FocusState.Programmatic);
 }
 
 public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
@@ -687,6 +700,19 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
         }
     }
 
+    public bool FocusEditor()
+    {
+        if (_isFileBacked)
+        {
+            return _rowsList.Focus(FocusState.Programmatic);
+        }
+        if (_modeCombo.SelectedIndex == 0)
+        {
+            _modeCombo.SelectedIndex = 2;
+        }
+        return _sourceBox.Focus(FocusState.Programmatic);
+    }
+
     private void ApplyModeVisibility()
     {
         var idx = _modeCombo.SelectedIndex;
@@ -878,4 +904,6 @@ public sealed class XmlViewerControl : UserControl, ITypicaItemViewerControl
             _syncing = false;
         }
     }
+
+    public bool FocusEditor() => _sourceBox.Focus(FocusState.Programmatic);
 }

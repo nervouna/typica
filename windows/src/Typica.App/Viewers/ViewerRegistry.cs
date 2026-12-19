@@ -39,6 +39,11 @@ public interface ITypicaItemViewerControl
     void RevealSelection(int start, int length)
     {
     }
+
+    bool FocusEditor()
+    {
+        return false;
+    }
 }
 
 public sealed class ViewerRegistry
@@ -164,6 +169,11 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
     public void RevealSelection(int start, int length)
     {
         _editor.RevealSelection(start, length);
+    }
+
+    public bool FocusEditor()
+    {
+        return _editor.FocusEditor();
     }
 
     public void BindItem(FfiItemDetail detail, string draftContent, TypicaWorkspaceBridge bridge, Action<string>? onDraftChanged)
@@ -435,6 +445,19 @@ public sealed class ViewerHostControl : UserControl
     public void RevealSelection(int start, int length)
     {
         _activeViewer?.RevealSelection(start, length);
+    }
+
+    public bool FocusEditor()
+    {
+        if (_activeViewer is not null && _activeViewer.FocusEditor())
+        {
+            return true;
+        }
+        if (_activeViewer is Control control && control.IsEnabled)
+        {
+            return control.Focus(FocusState.Programmatic);
+        }
+        return false;
     }
 
     public void DisplayItem(

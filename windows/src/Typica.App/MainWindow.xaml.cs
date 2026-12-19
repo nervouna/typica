@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Input;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Typica.App.Share;
 using Typica.App.Theme;
@@ -150,6 +152,15 @@ public sealed partial class MainWindow : Window
         AddAccelerator(VirtualKey.X, VirtualKeyModifiers.Menu, "emacs.execute_extended_command");
         AddAccelerator(VirtualKey.B, VirtualKeyModifiers.Control, "nav.toggle_sidebar");
         AddAccelerator(VirtualKey.I, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.toggle_inspector");
+        AddAccelerator(VirtualKey.Number1, VirtualKeyModifiers.Control, "nav.focus_sidebar");
+        AddAccelerator(VirtualKey.Number2, VirtualKeyModifiers.Control, "nav.focus_list");
+        AddAccelerator(VirtualKey.Number3, VirtualKeyModifiers.Control, "nav.focus_editor");
+        AddAccelerator(VirtualKey.Number4, VirtualKeyModifiers.Control, "nav.focus_inspector");
+        AddAccelerator(VirtualKey.Left, VirtualKeyModifiers.Menu, "nav.back");
+        AddAccelerator(VirtualKey.Right, VirtualKeyModifiers.Menu, "nav.forward");
+        AddAccelerator(VirtualKey.Tab, VirtualKeyModifiers.Control, "nav.next_tab");
+        AddAccelerator(VirtualKey.Tab, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.prev_tab");
+        AddAccelerator(VirtualKey.W, VirtualKeyModifiers.Control, "nav.close_tab");
         AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, "nav.search");
         AddAccelerator(VirtualKey.F, VirtualKeyModifiers.Control, "editor.find");
         AddAccelerator(VirtualKey.H, VirtualKeyModifiers.Control, "editor.replace");
@@ -174,6 +185,14 @@ public sealed partial class MainWindow : Window
         var accelerator = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
         accelerator.Invoked += (_, args) =>
         {
+            if (string.Equals(commandId, "nav.close_tab", StringComparison.Ordinal)
+                && _store.KeymapMode == FfiKeymapMode.Emacs
+                && RootGrid.XamlRoot is not null
+                && FocusManager.GetFocusedElement(RootGrid.XamlRoot) is RichEditBox)
+            {
+                args.Handled = false;
+                return;
+            }
             args.Handled = _dispatcher.Execute(commandId);
         };
         RootGrid.KeyboardAccelerators.Add(accelerator);
@@ -408,6 +427,28 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (e.PropertyName is nameof(WorkspaceLayoutState.CanNavigateBack)
+            or nameof(WorkspaceLayoutState.CanNavigateForward))
+        {
+            RefreshNavigationButtons();
+            return;
+        }
+
+        if (e.PropertyName is nameof(WorkspaceLayoutState.OpenTabItemIds)
+            or nameof(WorkspaceLayoutState.TabTitlesByItemId)
+            or nameof(WorkspaceLayoutState.SelectedItemId))
+        {
+            RefreshWorkspaceTabs();
+            return;
+        }
+
+        if (e.PropertyName is nameof(WorkspaceLayoutState.FocusRequestToken)
+            or nameof(WorkspaceLayoutState.FocusedPane))
+        {
+            ApplyPaneFocus();
+            return;
+        }
+
         if (e.PropertyName == nameof(WorkspaceLayoutState.EditorPresentationMode))
         {
             ContentViewerHost.SetMarkdownPresentationMode(_layout.EditorPresentationMode);
@@ -468,14 +509,15 @@ public sealed partial class MainWindow : Window
         if (_layout.Breakpoint == WorkspaceBreakpoint.Narrow)
         {
             var showSidebar = _layout.IsSidebarVisible;
+            var showInspector = !showSidebar && _layout.IsInspectorVisible;
             SidebarPanel.Visibility = showSidebar ? Visibility.Visible : Visibility.Collapsed;
             SidebarColumn.Width = showSidebar ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-            ListColumn.Width = !showSidebar && _store.SelectedItemDetail is null
+            ListColumn.Width = !showSidebar && !showInspector && _store.SelectedItemDetail is null
                 ? new GridLength(1, GridUnitType.Star)
-                : !showSidebar ? new GridLength(240) : new GridLength(0);
-            EditorColumn.Width = !showSidebar ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-            InspectorPanel.Visibility = Visibility.Collapsed;
-            InspectorColumn.Width = new GridLength(0);
+                : !showSidebar && !showInspector ? new GridLength(240) : new GridLength(0);
+            EditorColumn.Width = !showSidebar && !showInspector ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            InspectorPanel.Visibility = showInspector ? Visibility.Visible : Visibility.Collapsed;
+            InspectorColumn.Width = showInspector ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
             return;
         }
 
@@ -485,6 +527,77 @@ public sealed partial class MainWindow : Window
         EditorColumn.Width = new GridLength(1, GridUnitType.Star);
         InspectorPanel.Visibility = _layout.IsInspectorVisible ? Visibility.Visible : Visibility.Collapsed;
         InspectorColumn.Width = _layout.IsInspectorVisible ? new GridLength(280) : new GridLength(0);
+    }
+
+    private void ApplyPaneFocus()
+    {
+        if (IsContentProtected || _layout.FocusedPane is not { } pane)
+        {
+            return;
+        }
+
+        ApplyLayoutVisibility();
+
+        switch (pane)
+        {
+            case WorkspacePaneFocus.Sidebar:
+                if (FoldersListView.Items.Count > 0)
+                {
+                    FoldersListView.Focus(FocusState.Programmatic);
+                }
+                else
+                {
+                    AllNotesFilterButton.Focus(FocusState.Programmatic);
+                }
+                break;
+
+            case WorkspacePaneFocus.List:
+                if (_layout.IsSearchFocused)
+                {
+                    SearchBox.Focus(FocusState.Programmatic);
+                }
+                else if (SearchHitsListView.Visibility == Visibility.Visible)
+                {
+                    SearchHitsListView.Focus(FocusState.Programmatic);
+                }
+                else if (ItemsListView.Items.Count > 0)
+                {
+                    ItemsListView.Focus(FocusState.Programmatic);
+                }
+                else
+                {
+                    KindFilterCombo.Focus(FocusState.Programmatic);
+                }
+                break;
+
+            case WorkspacePaneFocus.Editor:
+                if (_layout.IsEditorFocused
+                    && _store.SelectedItemDetail is { } detail
+                    && !detail.Item.DecryptionLocked
+                    && detail.Item.DeletedAt is null)
+                {
+                    if (!ContentViewerHost.FocusEditor())
+                    {
+                        TitleTextBox.Focus(FocusState.Programmatic);
+                    }
+                }
+                else if (TitleTextBox.IsEnabled)
+                {
+                    TitleTextBox.Focus(FocusState.Programmatic);
+                }
+                break;
+
+            case WorkspacePaneFocus.Inspector:
+                if (InspectorFolderCombo.IsEnabled)
+                {
+                    InspectorFolderCombo.Focus(FocusState.Programmatic);
+                }
+                else
+                {
+                    GlobalAiIndexingToggle.Focus(FocusState.Programmatic);
+                }
+                break;
+        }
     }
 
     private bool IsContentProtected => IsAppLocked || _store.IsVaultLockedScreenActive;
@@ -529,6 +642,8 @@ public sealed partial class MainWindow : Window
             RefreshSidebarCollections();
             RefreshItemLists();
             RefreshEditorAndInspector();
+            RefreshNavigationButtons();
+            RefreshWorkspaceTabs();
             RefreshStatusChrome();
         }
         finally
@@ -822,6 +937,98 @@ public sealed partial class MainWindow : Window
 
     private void OnToggleInspectorClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("nav.toggle_inspector");
+
+    private void OnNavBackClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("nav.back");
+
+    private void OnNavForwardClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("nav.forward");
+
+    private void OnPrevTabClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("nav.prev_tab");
+
+    private void OnNextTabClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("nav.next_tab");
+
+    private void OnCloseTabClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("nav.close_tab");
+
+    private void RefreshNavigationButtons()
+    {
+        var enabled = !IsContentProtected;
+        NavBackButton.IsEnabled = enabled && _layout.CanNavigateBack;
+        NavForwardButton.IsEnabled = enabled && _layout.CanNavigateForward;
+    }
+
+    private void RefreshWorkspaceTabs()
+    {
+        WorkspaceTabsPanel.Children.Clear();
+        if (IsContentProtected || _layout.OpenTabItemIds.Count == 0)
+        {
+            WorkspaceTabsBar.Visibility = Visibility.Collapsed;
+            PrevTabButton.IsEnabled = false;
+            NextTabButton.IsEnabled = false;
+            CloseTabButton.IsEnabled = false;
+            return;
+        }
+
+        WorkspaceTabsBar.Visibility = Visibility.Visible;
+        var hasMultiple = _layout.OpenTabItemIds.Count > 1;
+        PrevTabButton.IsEnabled = hasMultiple;
+        NextTabButton.IsEnabled = hasMultiple;
+        CloseTabButton.IsEnabled = _layout.SelectedItemId is not null;
+
+        foreach (var tabId in _layout.OpenTabItemIds)
+        {
+            var isActive = string.Equals(tabId, _layout.SelectedItemId, StringComparison.Ordinal);
+            var tabButton = new ToggleButton
+            {
+                Content = _layout.GetTabTitle(tabId),
+                IsChecked = isActive,
+                Padding = new Thickness(10, 4, 10, 4),
+                FontSize = 12,
+                FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal
+            };
+            var capturedId = tabId;
+            tabButton.Click += (_, _) =>
+            {
+                if (!IsContentProtected)
+                {
+                    if (!_dispatcher.SelectTab(capturedId))
+                    {
+                        RefreshAllViews();
+                    }
+                    else
+                    {
+                        RefreshWorkspaceTabs();
+                    }
+                }
+            };
+
+            var closeButton = new Button
+            {
+                Content = "×",
+                Padding = new Thickness(6, 4, 6, 4),
+                FontSize = 12
+            };
+            closeButton.Click += (_, _) =>
+            {
+                if (!IsContentProtected)
+                {
+                    _dispatcher.CloseTab(capturedId);
+                }
+            };
+
+            var group = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 2
+            };
+            group.Children.Add(tabButton);
+            group.Children.Add(closeButton);
+            WorkspaceTabsPanel.Children.Add(group);
+        }
+    }
 
     private void OnNewNoteClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("item.new");
@@ -1673,6 +1880,7 @@ public sealed partial class MainWindow : Window
         try
         {
             _store.UpdateDraft(TitleTextBox.Text, _store.DraftContent);
+            RefreshWorkspaceTabs();
         }
         finally
         {

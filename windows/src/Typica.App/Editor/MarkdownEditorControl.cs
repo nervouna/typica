@@ -232,6 +232,11 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
         _editorBox.Document.Selection.ScrollIntoView(PointOptions.Start);
     }
 
+    public bool FocusEditor()
+    {
+        return _editorBox.Focus(FocusState.Programmatic);
+    }
+
     public void UpdateKeymapConfig(FfiKeymapMode keymapMode, string? keymapOverridesJson, bool locallyApproved = false)
     {
         _isSyncingKeymap = true;

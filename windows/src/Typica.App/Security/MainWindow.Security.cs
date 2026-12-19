@@ -72,6 +72,7 @@ public sealed partial class MainWindow
                 {
                     _syncCoordinator.CancelWatchLoop();
                     DismissDialogsOnLock();
+                    _layout.ResetNavigationAndFocusState();
                 }
                 else if (e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn)
                          && !_securityCoordinator.IsSignedIn)

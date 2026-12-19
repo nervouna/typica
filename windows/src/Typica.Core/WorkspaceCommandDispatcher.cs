@@ -75,8 +75,47 @@ public sealed class WorkspaceCommandDispatcher
                 {
                     return false;
                 }
+                _layout.NotifySearchFocused();
                 _onFocusSearch?.Invoke();
                 return true;
+
+            case "nav.focus_sidebar":
+                _layout.CloseCommandPalette();
+                return FocusPane(WorkspacePaneFocus.Sidebar);
+
+            case "nav.focus_list":
+                _layout.CloseCommandPalette();
+                return FocusPane(WorkspacePaneFocus.List);
+
+            case "nav.focus_editor":
+                _layout.CloseCommandPalette();
+                return FocusPane(WorkspacePaneFocus.Editor);
+
+            case "nav.focus_inspector":
+                _layout.CloseCommandPalette();
+                return FocusPane(WorkspacePaneFocus.Inspector);
+
+            case "nav.back":
+                _layout.CloseCommandPalette();
+                return NavigateBack();
+
+            case "nav.forward":
+                _layout.CloseCommandPalette();
+                return NavigateForward();
+
+            case "nav.next_tab":
+            case "emacs.switch_buffer":
+                _layout.CloseCommandPalette();
+                return CycleTab(forward: true);
+
+            case "nav.prev_tab":
+                _layout.CloseCommandPalette();
+                return CycleTab(forward: false);
+
+            case "nav.close_tab":
+            case "emacs.kill_buffer":
+                _layout.CloseCommandPalette();
+                return CloseTab();
 
             case "editor.find":
                 _layout.CloseCommandPalette();
@@ -90,6 +129,7 @@ public sealed class WorkspaceCommandDispatcher
                     return _layout.FindReplace.Open(includeReplace: false);
                 }
                 _layout.FindReplace.Close();
+                _layout.NotifySearchFocused();
                 _onFocusSearch?.Invoke();
                 return true;
 
@@ -296,6 +336,10 @@ public sealed class WorkspaceCommandDispatcher
                     _store.LockVault();
                 }
                 _layout.FindReplace.Clear(closeBar: true, clearQueries: false);
+                if (_isAppLocked?.Invoke() == true || _store.IsAppLocked)
+                {
+                    _layout.ResetNavigationAndFocusState();
+                }
                 return true;
 
             case "app.lock_vault":
@@ -314,6 +358,187 @@ public sealed class WorkspaceCommandDispatcher
             default:
                 return false;
         }
+    }
+
+    public bool CommitPendingDraftIfNeeded()
+    {
+        if (_store.SelectedItemDetail is not { } detail)
+        {
+            return true;
+        }
+        if (detail.Item.DecryptionLocked || _store.IsVaultLockedScreenActive)
+        {
+            return true;
+        }
+        if (_store.ActiveConflict is not null)
+        {
+            return false;
+        }
+        if (!_store.HasUnsavedChanges)
+        {
+            return true;
+        }
+        return _store.SaveDraft();
+    }
+
+    public bool SelectItem(string? itemId)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            if (_layout.SelectedItemId is null && _store.SelectedItemDetail is null)
+            {
+                return true;
+            }
+            if (!CommitPendingDraftIfNeeded())
+            {
+                return false;
+            }
+            _store.SelectItem(null);
+            return true;
+        }
+
+        if (!_store.IsItemSelectable(itemId))
+        {
+            _layout.RemoveItemFromNavigation(itemId);
+            if (string.Equals(_layout.SelectedItemId, itemId, StringComparison.Ordinal))
+            {
+                _layout.WithoutHistoryRecording(() =>
+                {
+                    _store.SelectItem(null);
+                    return true;
+                });
+            }
+            return false;
+        }
+
+        if (string.Equals(itemId, _layout.SelectedItemId, StringComparison.Ordinal)
+            && string.Equals(_store.SelectedItemDetail?.Item.Id, itemId, StringComparison.Ordinal))
+        {
+            _store.InvalidatePendingSelection();
+            return true;
+        }
+
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+
+        if (ApplyValidatedStoreSelection(itemId))
+        {
+            return true;
+        }
+
+        _layout.RemoveItemFromNavigation(itemId);
+        return false;
+    }
+
+    public bool SelectTab(string itemId) => SelectItem(itemId);
+
+    public bool FocusPane(WorkspacePaneFocus pane)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            _layout.ClearTransientFocus();
+            return false;
+        }
+        return _layout.FocusPane(pane);
+    }
+
+    public bool NavigateBack() => NavigateHistory(forward: false);
+
+    public bool NavigateForward() => NavigateHistory(forward: true);
+
+    public bool CycleTab(bool forward)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+
+        while (_layout.TabTargetId(forward) is { } targetId)
+        {
+            if (string.Equals(targetId, _layout.SelectedItemId, StringComparison.Ordinal)
+                && string.Equals(_store.SelectedItemDetail?.Item.Id, targetId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (!CommitPendingDraftIfNeeded())
+            {
+                return false;
+            }
+            if (ApplyValidatedStoreSelection(targetId))
+            {
+                return true;
+            }
+            _layout.RemoveItemFromNavigation(targetId);
+        }
+
+        return false;
+    }
+
+    public bool CloseTab(string? itemId = null)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+
+        var activeId = _layout.SelectedItemId ?? _store.SelectedItemDetail?.Item.Id;
+        var targetId = itemId ?? activeId;
+        if (string.IsNullOrWhiteSpace(targetId))
+        {
+            return false;
+        }
+
+        if (string.Equals(targetId, activeId, StringComparison.Ordinal) && !CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+
+        return _layout.CloseTab(targetId, ApplyValidatedStoreSelection);
+    }
+
+    private bool NavigateHistory(bool forward)
+    {
+        if (_isAppLocked?.Invoke() == true || _store.IsAppLocked || _store.IsVaultLockedScreenActive)
+        {
+            return false;
+        }
+
+        var hasHistory = forward ? _layout.CanNavigateForward : _layout.CanNavigateBack;
+        if (!hasHistory)
+        {
+            return false;
+        }
+
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return false;
+        }
+
+        return forward
+            ? _layout.NavigateForward(ApplyValidatedStoreSelection)
+            : _layout.NavigateBack(ApplyValidatedStoreSelection);
+    }
+
+    private bool ApplyValidatedStoreSelection(string? itemId)
+    {
+        if (string.IsNullOrWhiteSpace(itemId))
+        {
+            _store.SelectItem(null);
+            return _store.SelectedItemDetail is null;
+        }
+        if (!_store.IsItemSelectable(itemId))
+        {
+            return false;
+        }
+        _store.SelectItem(itemId);
+        return string.Equals(_store.SelectedItemDetail?.Item.Id, itemId, StringComparison.Ordinal);
     }
 
     public void SelectFolder(string? folderId)
@@ -367,6 +592,10 @@ public sealed class WorkspaceCommandDispatcher
         {
             return null;
         }
+        if (!CommitPendingDraftIfNeeded())
+        {
+            return null;
+        }
 
         IReadOnlyList<string> tags = string.IsNullOrWhiteSpace(_store.SelectedTagName)
             ? []
@@ -385,6 +614,10 @@ public sealed class WorkspaceCommandDispatcher
     public bool SubmitQuickCapture(string text, FfiItemKind kind = FfiItemKind.Markdown)
     {
         if (_isAppLocked?.Invoke() == true || _store.IsVaultLockedScreenActive || string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+        if (!CommitPendingDraftIfNeeded())
         {
             return false;
         }
