@@ -506,15 +506,20 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
             {
                 return;
             }
-            _model.LoadInline(_sourceBox.Text);
+            var normalized = JsonlTableModel.NormalizeLineEndings(_sourceBox.Text);
+            _model.LoadInline(normalized);
             RefreshRows();
-            _onDraftChanged?.Invoke(_sourceBox.Text);
+            _onDraftChanged?.Invoke(normalized);
         };
         _sourceBox.SelectionChanged += (_, _) =>
         {
             if (!_syncing && !_isFileBacked)
             {
-                _onSelectionChanged?.Invoke(_sourceBox.SelectionStart, _sourceBox.SelectionLength);
+                var mapped = JsonlTableModel.MapRawRangeToLf(
+                    _sourceBox.Text,
+                    _sourceBox.SelectionStart,
+                    _sourceBox.SelectionLength);
+                _onSelectionChanged?.Invoke(mapped.Start, mapped.Length);
             }
         };
         _rowsList.SelectionChanged += (_, _) =>
@@ -527,17 +532,19 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
                 && _rowsList.SelectedIndex < _model.Rows.Count
                 && _model.TryGetSourceRangeForRow(_model.Rows[_rowsList.SelectedIndex].RowIndex, out var range))
             {
+                var rawText = _sourceBox.Text ?? string.Empty;
+                var rawRange = JsonlTableModel.MapLfRangeToRaw(rawText, range.Start, 0);
                 _syncing = true;
                 try
                 {
-                    var textLength = (_sourceBox.Text ?? string.Empty).Length;
-                    _sourceBox.Select(Math.Clamp(range.Start, 0, textLength), 0);
+                    _sourceBox.Select(rawRange.Start, 0);
                 }
                 finally
                 {
                     _syncing = false;
                 }
-                _onSelectionChanged?.Invoke(range.Start, 0);
+                var lfRange = JsonlTableModel.MapRawRangeToLf(rawText, rawRange.Start, 0);
+                _onSelectionChanged?.Invoke(lfRange.Start, lfRange.Length);
             }
         };
 
@@ -611,12 +618,13 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
             {
                 _modeCombo.SelectedIndex = 0;
             }
-            var text = draftContent ?? string.Empty;
-            if (!string.Equals(_sourceBox.Text, text, StringComparison.Ordinal))
+            var normalizedDraft = JsonlTableModel.NormalizeLineEndings(draftContent);
+            var normalizedSource = JsonlTableModel.NormalizeLineEndings(_sourceBox.Text);
+            if (!string.Equals(normalizedSource, normalizedDraft, StringComparison.Ordinal))
             {
-                _sourceBox.Text = text;
+                _sourceBox.Text = normalizedDraft;
             }
-            _model.LoadInline(text);
+            _model.LoadInline(normalizedDraft);
             RefreshRows();
         }
         finally
@@ -649,10 +657,10 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
         {
             _modeCombo.SelectedIndex = 2;
         }
-        var text = _sourceBox.Text ?? string.Empty;
-        var safeStart = Math.Clamp(start, 0, text.Length);
-        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
-        var matchedRow = _model.RevealSourceRange(safeStart, safeLength);
+        var rawText = _sourceBox.Text ?? string.Empty;
+        var rawRange = JsonlTableModel.MapLfRangeToRaw(rawText, start, length);
+        var lfRange = JsonlTableModel.MapRawRangeToLf(rawText, rawRange.Start, rawRange.Length);
+        var matchedRow = _model.RevealSourceRange(lfRange.Start, lfRange.Length);
         _syncing = true;
         try
         {
@@ -672,7 +680,7 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
                     }
                 }
             }
-            _sourceBox.Select(safeStart, safeLength);
+            _sourceBox.Select(rawRange.Start, rawRange.Length);
         }
         finally
         {

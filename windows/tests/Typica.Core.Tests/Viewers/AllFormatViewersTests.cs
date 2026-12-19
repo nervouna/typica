@@ -264,6 +264,8 @@ public sealed class AllFormatViewersTests : IDisposable
             "{\"id\":4,\"msg\":\"delta\"}",
             "{\"id\":5,\"msg\":\"alpha\"}");
 
+        var normalizedText = JsonlTableModel.NormalizeLineEndings(jsonlText);
+
         var model = new JsonlTableModel(pageSize: 2);
         model.LoadInline(jsonlText);
 
@@ -271,7 +273,9 @@ public sealed class AllFormatViewersTests : IDisposable
         Assert.Equal(1, model.CurrentPage);
         Assert.Equal(3, model.TotalPages);
 
-        var deltaOffset = jsonlText.IndexOf("delta", StringComparison.Ordinal);
+        var rawDeltaOffset = jsonlText.IndexOf("delta", StringComparison.Ordinal);
+        var deltaOffset = normalizedText.IndexOf("delta", StringComparison.Ordinal);
+        Assert.Equal(deltaOffset, JsonlTableModel.MapRawOffsetToLf(jsonlText, rawDeltaOffset));
         var revealedRow = model.RevealSourceRange(deltaOffset, "delta".Length);
         Assert.NotNull(revealedRow);
         Assert.Equal(4, revealedRow.RowIndex);
@@ -279,9 +283,11 @@ public sealed class AllFormatViewersTests : IDisposable
         Assert.Equal("4", revealedRow.Cells["id"]);
 
         Assert.True(model.TryGetSourceRangeForRow(revealedRow.RowIndex, out var rowRange));
-        Assert.Equal("{\"id\":4,\"msg\":\"delta\"}", jsonlText.Substring(rowRange.Start, rowRange.Length));
+        Assert.Equal("{\"id\":4,\"msg\":\"delta\"}", normalizedText.Substring(rowRange.Start, rowRange.Length));
+        var rawRowRange = JsonlTableModel.MapLfRangeToRaw(jsonlText, rowRange.Start, rowRange.Length);
+        Assert.Equal("{\"id\":4,\"msg\":\"delta\"}", jsonlText.Substring(rawRowRange.Start, rawRowRange.Length));
 
-        var lastAlphaOffset = jsonlText.LastIndexOf("alpha", StringComparison.Ordinal);
+        var lastAlphaOffset = normalizedText.LastIndexOf("alpha", StringComparison.Ordinal);
         var lastRow = model.RevealSourceRange(lastAlphaOffset, "alpha".Length);
         Assert.NotNull(lastRow);
         Assert.Equal(5, lastRow.RowIndex);
@@ -291,5 +297,64 @@ public sealed class AllFormatViewersTests : IDisposable
         Assert.Equal(2UL, model.MatchedRows);
         Assert.Null(model.RevealSourceRange(deltaOffset, "delta".Length));
         Assert.False(model.TryGetSourceRangeForRow(1, out _));
+    }
+
+    [Fact]
+    public void JsonlTableModelNormalizesBareCarriageReturnAndCrlfWithUtf16OffsetMapping()
+    {
+        var bareCrJsonl = "{\"id\":1,\"msg\":\"alpha\"}\r{\"id\":2,\"msg\":\"beta\"}\r\r{\"id\":3,\"msg\":\"gamma\"}";
+        var normalizedBareCr = JsonlTableModel.NormalizeLineEndings(bareCrJsonl);
+        Assert.Equal("{\"id\":1,\"msg\":\"alpha\"}\n{\"id\":2,\"msg\":\"beta\"}\n\n{\"id\":3,\"msg\":\"gamma\"}", normalizedBareCr);
+
+        var bareCrModel = new JsonlTableModel(pageSize: 10);
+        bareCrModel.LoadInline(bareCrJsonl);
+        Assert.Null(bareCrModel.ErrorMessage);
+        Assert.Equal(3UL, bareCrModel.TotalLines);
+        Assert.Equal(3, bareCrModel.Rows.Count);
+        Assert.Equal("alpha", bareCrModel.Rows[0].Cells["msg"]);
+        Assert.Equal("beta", bareCrModel.Rows[1].Cells["msg"]);
+        Assert.Equal("gamma", bareCrModel.Rows[2].Cells["msg"]);
+
+        var gammaLfOffset = normalizedBareCr.IndexOf("gamma", StringComparison.Ordinal);
+        var gammaRow = bareCrModel.RevealSourceRange(gammaLfOffset, "gamma".Length);
+        Assert.NotNull(gammaRow);
+        Assert.Equal(3, gammaRow.RowIndex);
+        Assert.True(bareCrModel.TryGetSourceRangeForRow(2, out var secondRowRange));
+        Assert.Equal("{\"id\":2,\"msg\":\"beta\"}", normalizedBareCr.Substring(secondRowRange.Start, secondRowRange.Length));
+
+        var mixedRaw = "{\"id\":1}\r\n{\"id\":2}\r{\"id\":3}\n{\"id\":4}";
+        var mixedLf = JsonlTableModel.NormalizeLineEndings(mixedRaw);
+        Assert.Equal("{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":4}", mixedLf);
+
+        var mixedModel = new JsonlTableModel(pageSize: 10);
+        mixedModel.LoadInline(mixedRaw);
+        Assert.Null(mixedModel.ErrorMessage);
+        Assert.Equal(4UL, mixedModel.TotalLines);
+
+        var row3LfStart = mixedLf.IndexOf("{\"id\":3}", StringComparison.Ordinal);
+        var row3RawStart = mixedRaw.IndexOf("{\"id\":3}", StringComparison.Ordinal);
+        Assert.Equal(row3LfStart + 1, row3RawStart);
+        Assert.Equal(row3LfStart, JsonlTableModel.MapRawOffsetToLf(mixedRaw, row3RawStart));
+        Assert.Equal(row3RawStart, JsonlTableModel.MapLfOffsetToRaw(mixedRaw, row3LfStart));
+
+        var rawCrlfSpan = JsonlTableModel.MapLfRangeToRaw(mixedRaw, 8, 1);
+        Assert.Equal(new Utf16Range(8, 2), rawCrlfSpan);
+        Assert.Equal(new Utf16Range(8, 1), JsonlTableModel.MapRawRangeToLf(mixedRaw, 8, 2));
+        Assert.Equal(8, JsonlTableModel.MapRawOffsetToLf(mixedRaw, 9));
+
+        var row4RangeLf = new Utf16Range(mixedLf.IndexOf("{\"id\":4}", StringComparison.Ordinal), 8);
+        var row4RangeRaw = JsonlTableModel.MapLfRangeToRaw(mixedRaw, row4RangeLf.Start, row4RangeLf.Length);
+        Assert.Equal("{\"id\":4}", mixedRaw.Substring(row4RangeRaw.Start, row4RangeRaw.Length));
+        Assert.Equal(row4RangeLf, JsonlTableModel.MapRawRangeToLf(mixedRaw, row4RangeRaw.Start, row4RangeRaw.Length));
+
+        Assert.Equal(string.Empty, JsonlTableModel.NormalizeLineEndings(null));
+        Assert.Equal(0, JsonlTableModel.MapRawOffsetToLf(null, 5));
+        Assert.Equal(0, JsonlTableModel.MapLfOffsetToRaw(null, 5));
+        Assert.Equal(0, JsonlTableModel.MapRawOffsetToLf(mixedRaw, -3));
+        Assert.Equal(0, JsonlTableModel.MapLfOffsetToRaw(mixedRaw, -3));
+        Assert.Equal(mixedLf.Length, JsonlTableModel.MapRawOffsetToLf(mixedRaw, mixedRaw.Length + 20));
+        Assert.Equal(mixedRaw.Length, JsonlTableModel.MapLfOffsetToRaw(mixedRaw, mixedLf.Length + 20));
+        Assert.Equal(new Utf16Range(0, 0), JsonlTableModel.MapRawRangeToLf(null, 0, 5));
+        Assert.Equal(new Utf16Range(0, 0), JsonlTableModel.MapLfRangeToRaw(null, 0, 5));
     }
 }

@@ -931,9 +931,95 @@ public sealed class JsonlTableModel
         }
     }
 
+    public static string NormalizeLineEndings(string? raw) =>
+        string.IsNullOrEmpty(raw)
+            ? string.Empty
+            : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+
+    public static int MapRawOffsetToLf(string? raw, int rawOffset)
+    {
+        if (string.IsNullOrEmpty(raw) || rawOffset <= 0)
+        {
+            return 0;
+        }
+
+        var clampedOffset = Math.Min(rawOffset, raw.Length);
+        var lfOffset = 0;
+        var i = 0;
+        while (i < clampedOffset)
+        {
+            if (raw[i] == '\r' && i + 1 < raw.Length && raw[i + 1] == '\n')
+            {
+                if (i + 1 < clampedOffset)
+                {
+                    lfOffset++;
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            lfOffset++;
+            i++;
+        }
+        return lfOffset;
+    }
+
+    public static int MapLfOffsetToRaw(string? raw, int lfOffset)
+    {
+        if (string.IsNullOrEmpty(raw) || lfOffset <= 0)
+        {
+            return 0;
+        }
+
+        var rawOffset = 0;
+        var lfPos = 0;
+        while (rawOffset < raw.Length && lfPos < lfOffset)
+        {
+            if (raw[rawOffset] == '\r' && rawOffset + 1 < raw.Length && raw[rawOffset + 1] == '\n')
+            {
+                rawOffset += 2;
+            }
+            else
+            {
+                rawOffset++;
+            }
+            lfPos++;
+        }
+        return rawOffset;
+    }
+
+    public static Utf16Range MapRawRangeToLf(string? raw, int start, int length)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return new Utf16Range(0, 0);
+        }
+
+        var safeStart = Math.Clamp(start, 0, raw.Length);
+        var safeLength = Math.Clamp(length, 0, raw.Length - safeStart);
+        var lfStart = MapRawOffsetToLf(raw, safeStart);
+        var lfEnd = MapRawOffsetToLf(raw, safeStart + safeLength);
+        return new Utf16Range(lfStart, Math.Max(0, lfEnd - lfStart));
+    }
+
+    public static Utf16Range MapLfRangeToRaw(string? raw, int start, int length)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return new Utf16Range(0, 0);
+        }
+
+        var safeStart = Math.Max(0, start);
+        var safeLength = Math.Max(0, length);
+        var lfEnd = (int)Math.Min((long)safeStart + safeLength, int.MaxValue);
+        var rawStart = MapLfOffsetToRaw(raw, safeStart);
+        var rawEnd = MapLfOffsetToRaw(raw, lfEnd);
+        return new Utf16Range(rawStart, Math.Max(0, rawEnd - rawStart));
+    }
+
     public void LoadInline(string text)
     {
-        _inlineText = text ?? string.Empty;
+        _inlineText = NormalizeLineEndings(text);
         _activeFilePath = null;
         Columns = Array.Empty<JsonlColumnDescriptor>();
         Offset = 0;
@@ -1071,12 +1157,7 @@ public sealed class JsonlTableModel
         while (lineStart <= _inlineText.Length)
         {
             var newlineIdx = _inlineText.IndexOf('\n', lineStart);
-            var rawEnd = newlineIdx >= 0 ? newlineIdx : _inlineText.Length;
-            var contentEnd = rawEnd;
-            if (contentEnd > lineStart && _inlineText[contentEnd - 1] == '\r')
-            {
-                contentEnd--;
-            }
+            var contentEnd = newlineIdx >= 0 ? newlineIdx : _inlineText.Length;
 
             var length = contentEnd - lineStart;
             if (length > 0 && !_inlineText.AsSpan(lineStart, length).IsWhiteSpace())
