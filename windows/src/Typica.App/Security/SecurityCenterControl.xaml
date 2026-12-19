@@ -43,6 +43,90 @@
                                 Click="OnLogoutClick" />
                         </StackPanel>
 
+                        <Border
+                            x:Name="EnrolledPasskeysPanel"
+                            Padding="10"
+                            CornerRadius="6"
+                            BorderThickness="1"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            Background="{ThemeResource LayerFillColorDefaultBrush}">
+                            <StackPanel Spacing="8">
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock
+                                        x:Name="PasskeysHeaderText"
+                                        Grid.Column="0"
+                                        Text="Enrolled Passkeys"
+                                        FontWeight="SemiBold"
+                                        VerticalAlignment="Center" />
+                                    <Button
+                                        x:Name="RefreshPasskeysButton"
+                                        Grid.Column="1"
+                                        Content="Refresh Passkeys"
+                                        Click="OnRefreshPasskeysClick" />
+                                </Grid>
+                                <TextBlock
+                                    x:Name="EmptyPasskeysText"
+                                    Text="Sign in to load enrolled passkeys."
+                                    FontSize="12"
+                                    TextWrapping="Wrap"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <StackPanel x:Name="PasskeysListPanel" Spacing="8" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border
+                            x:Name="RotatePasswordPanel"
+                            Padding="10"
+                            CornerRadius="6"
+                            BorderThickness="1"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            Background="{ThemeResource LayerFillColorDefaultBrush}">
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="Rotate Owner Password" FontWeight="SemiBold" />
+                                <PasswordBox
+                                    x:Name="CurrentPasswordBox"
+                                    Header="Current Password"
+                                    PlaceholderText="Enter current owner password" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <PasswordBox
+                                        x:Name="NewPasswordBox"
+                                        Grid.Column="0"
+                                        Header="New Password (8+ characters)"
+                                        PlaceholderText="New password" />
+                                    <PasswordBox
+                                        x:Name="ConfirmNewPasswordBox"
+                                        Grid.Column="1"
+                                        Header="Confirm New Password"
+                                        PlaceholderText="Re-enter new password" />
+                                </Grid>
+                                <CheckBox
+                                    x:Name="RevokeOtherSessionsCheckBox"
+                                    Content="Revoke other active sessions"
+                                    IsChecked="True" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button
+                                        x:Name="UpdateOwnerPasswordButton"
+                                        Style="{ThemeResource AccentButtonStyle}"
+                                        Content="Update Owner Password"
+                                        Click="OnChangePasswordClick" />
+                                </StackPanel>
+                                <TextBlock
+                                    x:Name="LastPasswordRotationText"
+                                    FontSize="12"
+                                    TextWrapping="Wrap"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
+
                         <TextBlock Text="Direct PAT Configuration" FontWeight="SemiBold" Margin="0,8,0,0" />
                         <Grid ColumnSpacing="8">
                             <Grid.ColumnDefinitions>

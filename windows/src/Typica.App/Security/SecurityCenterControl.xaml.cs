@@ -1,6 +1,8 @@
 using System.ComponentModel;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Typica.Core.Security;
 
 namespace Typica.App.Security;
@@ -10,13 +12,20 @@ public sealed partial class SecurityCenterControl : UserControl
     private readonly WorkspaceSecurityCoordinator _coordinator;
     private bool _isBinding;
     private bool _isVaultBusy;
+    private bool _isAuthBusy;
+    private string? _revokingCredentialId;
+    private bool _lastObservedSignedIn;
+    private string? _lastObservedEndpoint;
     private bool _detached;
 
     public SecurityCenterControl(WorkspaceSecurityCoordinator coordinator)
     {
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
         InitializeComponent();
+        _lastObservedSignedIn = _coordinator.IsSignedIn;
+        _lastObservedEndpoint = _coordinator.EndpointUrl;
         _coordinator.PropertyChanged += OnCoordinatorPropertyChanged;
+        Loaded += OnControlLoaded;
         Unloaded += OnControlUnloaded;
         RefreshSummary();
     }
@@ -31,6 +40,7 @@ public sealed partial class SecurityCenterControl : UserControl
         }
         _detached = true;
         _coordinator.PropertyChanged -= OnCoordinatorPropertyChanged;
+        Loaded -= OnControlLoaded;
         Unloaded -= OnControlUnloaded;
     }
 
@@ -39,6 +49,9 @@ public sealed partial class SecurityCenterControl : UserControl
         ClearSensitiveInputs();
         CreatedTokenSecretBox.Text = string.Empty;
         TokensListView.Items.Clear();
+        PasskeysListPanel.Children.Clear();
+        LastPasswordRotationText.Text = string.Empty;
+        LastPasswordRotationText.Visibility = Visibility.Collapsed;
         IncompleteRotationInfoBar.IsOpen = false;
         IncompleteRotationInfoBar.Message = string.Empty;
         SecurityFeedbackText.Text = string.Empty;
@@ -47,6 +60,7 @@ public sealed partial class SecurityCenterControl : UserControl
     private void ClearSensitiveInputs()
     {
         PasswordInputBox.Password = string.Empty;
+        ClearPasswordRotationInputs();
         ManualPatBox.Password = string.Empty;
         NewPinBox.Password = string.Empty;
         ConfirmPinBox.Password = string.Empty;
@@ -56,6 +70,23 @@ public sealed partial class SecurityCenterControl : UserControl
         RecoveryKeyBase32Box.Visibility = Visibility.Collapsed;
         AcknowledgeRecoveryKeyButton.Visibility = Visibility.Collapsed;
         RotatedVaultPassphraseBox.Password = string.Empty;
+    }
+
+    private void ClearPasswordRotationInputs()
+    {
+        CurrentPasswordBox.Password = string.Empty;
+        NewPasswordBox.Password = string.Empty;
+        ConfirmNewPasswordBox.Password = string.Empty;
+        RevokeOtherSessionsCheckBox.IsChecked = true;
+    }
+
+    private async void OnControlLoaded(object sender, RoutedEventArgs e)
+    {
+        if (_detached || _coordinator.IsAppLocked || !_coordinator.IsSignedIn)
+        {
+            return;
+        }
+        await TryRefreshPasskeysSilentlyAsync();
     }
 
     private void OnControlUnloaded(object sender, RoutedEventArgs e)
@@ -92,6 +123,14 @@ public sealed partial class SecurityCenterControl : UserControl
                 ClearSensitiveInputs();
                 CreatedTokenSecretBox.Text = string.Empty;
                 TokensListView.Items.Clear();
+                PasskeysListPanel.Children.Clear();
+                PasskeysHeaderText.Text = "Enrolled Passkeys";
+                EmptyPasskeysText.Text = "Workspace locked.";
+                EmptyPasskeysText.Visibility = Visibility.Visible;
+                LastPasswordRotationText.Text = string.Empty;
+                LastPasswordRotationText.Visibility = Visibility.Collapsed;
+                _lastObservedSignedIn = false;
+                _lastObservedEndpoint = null;
                 EndpointTextBox.Text = string.Empty;
                 SessionStatusText.Text = "Workspace locked.";
                 LockStatusText.Text = _coordinator.PinConfigured
@@ -100,13 +139,26 @@ public sealed partial class SecurityCenterControl : UserControl
                 VaultStatusText.Text = "Privacy Vault locked.";
                 IncompleteRotationInfoBar.IsOpen = false;
                 IncompleteRotationInfoBar.Message = string.Empty;
+                UpdateAuthActionButtonsEnabled();
                 UpdateVaultActionButtonsEnabled();
                 return;
             }
 
-            EndpointTextBox.Text = _coordinator.EndpointUrl ?? string.Empty;
-            SessionStatusText.Text = _coordinator.IsSignedIn
-                ? $"Signed in to {_coordinator.EndpointUrl}"
+            var signedIn = _coordinator.IsSignedIn;
+            var endpoint = _coordinator.EndpointUrl;
+            var signedOutTransition = _lastObservedSignedIn && !signedIn;
+            var endpointChanged = !string.IsNullOrWhiteSpace(_lastObservedEndpoint)
+                && !string.Equals(_lastObservedEndpoint, endpoint, StringComparison.OrdinalIgnoreCase);
+            if (signedOutTransition || endpointChanged)
+            {
+                ClearPasswordRotationInputs();
+            }
+            _lastObservedSignedIn = signedIn;
+            _lastObservedEndpoint = endpoint;
+
+            EndpointTextBox.Text = endpoint ?? string.Empty;
+            SessionStatusText.Text = signedIn
+                ? $"Signed in to {endpoint}"
                 : "Not currently signed in.";
 
             LockStatusText.Text = _coordinator.PinConfigured
@@ -154,6 +206,36 @@ public sealed partial class SecurityCenterControl : UserControl
             }
 
             CreatedTokenSecretBox.Text = _coordinator.LastCreatedRawToken ?? string.Empty;
+
+            var passkeys = _coordinator.Passkeys;
+            PasskeysHeaderText.Text = $"Enrolled Passkeys ({passkeys.Count})";
+            if (passkeys.Count == 0)
+            {
+                EmptyPasskeysText.Text = signedIn
+                    ? "No enrolled passkeys loaded."
+                    : "Sign in to load enrolled passkeys.";
+                EmptyPasskeysText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                EmptyPasskeysText.Visibility = Visibility.Collapsed;
+            }
+            RebuildPasskeyRows(passkeys);
+
+            if (signedIn && _coordinator.LastPasswordRotation is { } rotation)
+            {
+                var sessionWord = rotation.RevokedSessions == 1 ? "session" : "sessions";
+                LastPasswordRotationText.Text =
+                    $"Last rotated {FormatEpochMilliseconds(rotation.UpdatedAt)} · {rotation.RevokedSessions} other {sessionWord} revoked.";
+                LastPasswordRotationText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                LastPasswordRotationText.Text = string.Empty;
+                LastPasswordRotationText.Visibility = Visibility.Collapsed;
+            }
+
+            UpdateAuthActionButtonsEnabled();
             UpdateVaultActionButtonsEnabled();
         }
         finally
@@ -161,6 +243,95 @@ public sealed partial class SecurityCenterControl : UserControl
             _isBinding = false;
         }
     }
+
+    private void UpdateAuthActionButtonsEnabled()
+    {
+        var signedInAndReady = !_coordinator.IsAppLocked && _coordinator.IsSignedIn && !_isAuthBusy;
+        RefreshPasskeysButton.IsEnabled = signedInAndReady;
+        UpdateOwnerPasswordButton.IsEnabled = signedInAndReady;
+    }
+
+    private void RebuildPasskeyRows(IReadOnlyList<PasskeyRecord> passkeys)
+    {
+        PasskeysListPanel.Children.Clear();
+        var secondaryBrush = Application.Current?.Resources["TextFillColorSecondaryBrush"] as Brush;
+        var borderBrush = Application.Current?.Resources["CardStrokeColorDefaultBrush"] as Brush;
+
+        foreach (var passkey in passkeys)
+        {
+            var titleText = new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(passkey.DeviceName) ? passkey.CredentialId : passkey.DeviceName,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            };
+            var lastUsed = passkey.LastUsedAt.HasValue
+                ? FormatEpochMilliseconds(passkey.LastUsedAt.Value)
+                : "Never";
+            var metaText = new TextBlock
+            {
+                Text = $"Created: {FormatEpochMilliseconds(passkey.CreatedAt)} · Last used: {lastUsed}",
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap
+            };
+            if (secondaryBrush is not null)
+            {
+                metaText.Foreground = secondaryBrush;
+            }
+
+            var detailsStack = new StackPanel { Spacing = 2 };
+            detailsStack.Children.Add(titleText);
+            detailsStack.Children.Add(metaText);
+            if (passkey.Transports is { Count: > 0 })
+            {
+                var transportsText = new TextBlock
+                {
+                    Text = $"Transports: {string.Join(", ", passkey.Transports)}",
+                    FontSize = 11,
+                    TextWrapping = TextWrapping.Wrap
+                };
+                if (secondaryBrush is not null)
+                {
+                    transportsText.Foreground = secondaryBrush;
+                }
+                detailsStack.Children.Add(transportsText);
+            }
+
+            var credId = passkey.CredentialId;
+            var isRevoking = string.Equals(_revokingCredentialId, credId, StringComparison.Ordinal);
+            var revokeButton = new Button
+            {
+                Content = isRevoking ? "Revoking..." : "Revoke",
+                IsEnabled = !_isAuthBusy && _coordinator.IsSignedIn && !_coordinator.IsAppLocked,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            revokeButton.Click += async (_, _) => await RevokePasskeyRowAsync(credId);
+
+            var rowGrid = new Grid { ColumnSpacing = 8 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(detailsStack, 0);
+            Grid.SetColumn(revokeButton, 1);
+            rowGrid.Children.Add(detailsStack);
+            rowGrid.Children.Add(revokeButton);
+
+            var card = new Border
+            {
+                Padding = new Thickness(8),
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(1),
+                Child = rowGrid
+            };
+            if (borderBrush is not null)
+            {
+                card.BorderBrush = borderBrush;
+            }
+            PasskeysListPanel.Children.Add(card);
+        }
+    }
+
+    private static string FormatEpochMilliseconds(long epochMs) =>
+        $"{DateTimeOffset.FromUnixTimeMilliseconds(epochMs).LocalDateTime:g}";
 
     private void UpdateVaultActionButtonsEnabled()
     {
@@ -199,6 +370,7 @@ public sealed partial class SecurityCenterControl : UserControl
             PasswordInputBox.Password = string.Empty;
             RefreshSummary();
             SecurityFeedbackText.Text = $"Signed in as {res.Owner.Username}.";
+            await TryRefreshPasskeysSilentlyAsync();
         }
         catch (Exception ex)
         {
@@ -217,6 +389,7 @@ public sealed partial class SecurityCenterControl : UserControl
             var res = await _coordinator.LoginWithPasskeyAsync(EndpointTextBox.Text);
             RefreshSummary();
             SecurityFeedbackText.Text = $"Passkey login succeeded for {res.Owner.Username}.";
+            await TryRefreshPasskeysSilentlyAsync();
         }
         catch (Exception ex)
         {
@@ -235,10 +408,157 @@ public sealed partial class SecurityCenterControl : UserControl
             var res = await _coordinator.RegisterPasskeyAsync("Windows Hello");
             RefreshSummary();
             SecurityFeedbackText.Text = $"Registered passkey credential {res.CredentialId}.";
+            await TryRefreshPasskeysSilentlyAsync();
         }
         catch (Exception ex)
         {
             SecurityFeedbackText.Text = ex.Message;
+        }
+    }
+
+    private async void OnRefreshPasskeysClick(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureUnlockedForAction() || _isAuthBusy)
+        {
+            return;
+        }
+        _isAuthBusy = true;
+        UpdateAuthActionButtonsEnabled();
+        try
+        {
+            await _coordinator.RefreshPasskeysAsync();
+            if (_detached || _coordinator.IsAppLocked)
+            {
+                return;
+            }
+            RefreshSummary();
+            SecurityFeedbackText.Text = $"Loaded {_coordinator.Passkeys.Count} passkey(s).";
+        }
+        catch (Exception ex)
+        {
+            if (!_detached && !_coordinator.IsAppLocked)
+            {
+                SecurityFeedbackText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            _isAuthBusy = false;
+            if (!_detached)
+            {
+                UpdateAuthActionButtonsEnabled();
+                RefreshSummary();
+            }
+        }
+    }
+
+    private async Task RevokePasskeyRowAsync(string credentialId)
+    {
+        if (!EnsureUnlockedForAction() || _isAuthBusy)
+        {
+            return;
+        }
+        _isAuthBusy = true;
+        _revokingCredentialId = credentialId;
+        UpdateAuthActionButtonsEnabled();
+        RefreshSummary();
+        try
+        {
+            var existingName = _coordinator.Passkeys
+                .FirstOrDefault(p => string.Equals(p.CredentialId, credentialId, StringComparison.Ordinal))
+                ?.DeviceName;
+            await _coordinator.RevokePasskeyAsync(credentialId);
+            if (_detached || _coordinator.IsAppLocked)
+            {
+                return;
+            }
+            var label = string.IsNullOrWhiteSpace(existingName) ? credentialId : existingName;
+            SecurityFeedbackText.Text = $"Revoked passkey {label}.";
+        }
+        catch (Exception ex)
+        {
+            if (!_detached && !_coordinator.IsAppLocked)
+            {
+                SecurityFeedbackText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            _isAuthBusy = false;
+            _revokingCredentialId = null;
+            if (!_detached)
+            {
+                UpdateAuthActionButtonsEnabled();
+                RefreshSummary();
+            }
+        }
+    }
+
+    private async void OnChangePasswordClick(object sender, RoutedEventArgs e)
+    {
+        if (!EnsureUnlockedForAction() || _isAuthBusy)
+        {
+            return;
+        }
+
+        var currentPassword = CurrentPasswordBox.Password;
+        var newPassword = NewPasswordBox.Password;
+        var confirmNewPassword = ConfirmNewPasswordBox.Password;
+        var revokeOtherSessions = RevokeOtherSessionsCheckBox.IsChecked ?? true;
+
+        _isAuthBusy = true;
+        UpdateAuthActionButtonsEnabled();
+        try
+        {
+            var result = await _coordinator.ChangePasswordAsync(
+                currentPassword,
+                newPassword,
+                confirmNewPassword,
+                revokeOtherSessions);
+            if (_detached || _coordinator.IsAppLocked)
+            {
+                return;
+            }
+            CurrentPasswordBox.Password = string.Empty;
+            NewPasswordBox.Password = string.Empty;
+            ConfirmNewPasswordBox.Password = string.Empty;
+            RefreshSummary();
+            var sessionWord = result.RevokedSessions == 1 ? "session" : "sessions";
+            SecurityFeedbackText.Text = $"Owner password updated ({result.RevokedSessions} other {sessionWord} revoked).";
+        }
+        catch (Exception ex)
+        {
+            if (!_detached && !_coordinator.IsAppLocked)
+            {
+                SecurityFeedbackText.Text = ex.Message;
+            }
+        }
+        finally
+        {
+            _isAuthBusy = false;
+            if (!_detached)
+            {
+                UpdateAuthActionButtonsEnabled();
+            }
+        }
+    }
+
+    private async Task TryRefreshPasskeysSilentlyAsync()
+    {
+        if (_detached || _coordinator.IsAppLocked || !_coordinator.IsSignedIn)
+        {
+            return;
+        }
+        try
+        {
+            await _coordinator.RefreshPasskeysAsync();
+            if (!_detached && !_coordinator.IsAppLocked)
+            {
+                RefreshSummary();
+            }
+        }
+        catch
+        {
         }
     }
 
@@ -261,7 +581,7 @@ public sealed partial class SecurityCenterControl : UserControl
         }
     }
 
-    private void OnConfigureManualPatClick(object sender, RoutedEventArgs e)
+    private async void OnConfigureManualPatClick(object sender, RoutedEventArgs e)
     {
         if (!EnsureUnlockedForAction())
         {
@@ -273,6 +593,7 @@ public sealed partial class SecurityCenterControl : UserControl
             ManualPatBox.Password = string.Empty;
             RefreshSummary();
             SecurityFeedbackText.Text = "Saved endpoint and PAT to secret store.";
+            await TryRefreshPasskeysSilentlyAsync();
         }
         catch (Exception ex)
         {

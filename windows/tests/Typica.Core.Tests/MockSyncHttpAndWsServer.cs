@@ -86,6 +86,13 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         string Actor = "owner",
         long CreatedAt = 1700000000000L);
 
+    public sealed record SeededPasskey(
+        string CredentialId,
+        string DeviceName,
+        IReadOnlyList<string> Transports,
+        long CreatedAt,
+        long? LastUsedAt = null);
+
     private sealed class MultipartSession
     {
         public required string UploadId { get; init; }
@@ -121,6 +128,12 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private readonly Dictionary<string, Queue<(string ValueJson, long? RevisionOverride)>> _queuedConfigPutOverrides = new(StringComparer.Ordinal);
     private readonly List<SeededConfigDelta> _configDeltas = [];
     private readonly HashSet<string> _folderScopedTokens = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _nonSessionOwnerTokens = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _nonOwnerTokens = new(StringComparer.Ordinal);
+    private readonly List<SeededPasskey> _passkeys = [];
+    private string _ownerPassword = "initial-owner-password";
+    private int _otherActiveSessionsCount;
+    private readonly Queue<int> _queuedPasswordRateLimits = new();
     private readonly List<RecordedConfigCall> _recordedConfigCalls = [];
     private string? _remoteSearchModeUsedOverride;
     private bool _remoteSearchDegraded;
@@ -236,6 +249,67 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         lock (_syncGate)
         {
             _folderScopedTokens.Add(token);
+        }
+    }
+
+    public void AddNonSessionOwnerToken(string token)
+    {
+        lock (_syncGate)
+        {
+            _nonSessionOwnerTokens.Add(token);
+        }
+    }
+
+    public void AddNonOwnerToken(string token)
+    {
+        lock (_syncGate)
+        {
+            _nonOwnerTokens.Add(token);
+        }
+    }
+
+    public void SeedPasskey(SeededPasskey passkey)
+    {
+        lock (_syncGate)
+        {
+            _passkeys.RemoveAll(p => string.Equals(p.CredentialId, passkey.CredentialId, StringComparison.Ordinal));
+            _passkeys.Add(passkey);
+        }
+    }
+
+    public IReadOnlyList<SeededPasskey> CurrentPasskeys()
+    {
+        lock (_syncGate)
+        {
+            return _passkeys
+                .OrderByDescending(p => p.CreatedAt)
+                .ThenBy(p => p.CredentialId, StringComparer.Ordinal)
+                .ToList();
+        }
+    }
+
+    public void SetOwnerPassword(string password, int otherActiveSessions = 0)
+    {
+        lock (_syncGate)
+        {
+            _ownerPassword = password;
+            _otherActiveSessionsCount = otherActiveSessions;
+        }
+    }
+
+    public string CurrentOwnerPassword()
+    {
+        lock (_syncGate)
+        {
+            return _ownerPassword;
+        }
+    }
+
+    public void QueuePasswordRateLimit(int retryAfterSeconds)
+    {
+        lock (_syncGate)
+        {
+            _queuedPasswordRateLimits.Enqueue(retryAfterSeconds);
         }
     }
 
@@ -1168,6 +1242,200 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             return;
         }
 
+        if (method == "GET" && path == "/v1/auth/passkeys")
+        {
+            if (IsNonOwnerToken(headers) || IsFolderScopedToken(headers))
+            {
+                await WriteJsonResponseAsync(
+                    stream,
+                    403,
+                    "{\"error\":\"Forbidden\",\"message\":\"Missing owner scope\"}",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            List<SeededPasskey> snapshot;
+            lock (_syncGate)
+            {
+                snapshot = _passkeys
+                    .OrderByDescending(p => p.CreatedAt)
+                    .ThenBy(p => p.CredentialId, StringComparer.Ordinal)
+                    .ToList();
+            }
+
+            var json = JsonSerializer.Serialize(new
+            {
+                passkeys = snapshot.Select(p => new
+                {
+                    credential_id = p.CredentialId,
+                    device_name = p.DeviceName,
+                    transports = p.Transports,
+                    created_at = p.CreatedAt,
+                    last_used_at = p.LastUsedAt
+                })
+            });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "DELETE" && path.StartsWith("/v1/auth/passkeys/", StringComparison.Ordinal))
+        {
+            if (IsNonOwnerToken(headers) || IsFolderScopedToken(headers) || IsNonSessionOwnerToken(headers))
+            {
+                await WriteJsonResponseAsync(
+                    stream,
+                    403,
+                    "{\"error\":\"Forbidden\",\"message\":\"Revoking passkeys requires an owner session\"}",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            var rawId = path["/v1/auth/passkeys/".Length..];
+            var credentialId = Uri.UnescapeDataString(rawId).Trim();
+            if (string.IsNullOrWhiteSpace(credentialId))
+            {
+                await WriteJsonResponseAsync(
+                    stream,
+                    400,
+                    "{\"error\":\"Passkey credential_id is required\"}",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            bool removed;
+            lock (_syncGate)
+            {
+                removed = _passkeys.RemoveAll(p => string.Equals(p.CredentialId, credentialId, StringComparison.Ordinal)) > 0;
+            }
+
+            if (!removed)
+            {
+                await WriteJsonResponseAsync(stream, 404, "{\"error\":\"Passkey not found\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            var json = JsonSerializer.Serialize(new
+            {
+                ok = true,
+                credential_id = credentialId,
+                deleted = true
+            });
+            await WriteJsonResponseAsync(stream, 200, json, ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (method == "PUT" && path == "/v1/auth/password")
+        {
+            if (IsNonOwnerToken(headers) || IsFolderScopedToken(headers) || IsNonSessionOwnerToken(headers))
+            {
+                await WriteJsonResponseAsync(
+                    stream,
+                    403,
+                    "{\"error\":\"Forbidden\",\"message\":\"Changing password requires an owner session\"}",
+                    ct).ConfigureAwait(false);
+                return;
+            }
+
+            int? retryAfter = null;
+            lock (_syncGate)
+            {
+                if (_queuedPasswordRateLimits.Count > 0)
+                {
+                    retryAfter = _queuedPasswordRateLimits.Dequeue();
+                }
+            }
+            if (retryAfter.HasValue)
+            {
+                var rateJson = JsonSerializer.Serialize(new
+                {
+                    error = "Too many password attempts",
+                    retry_after_seconds = retryAfter.Value
+                });
+                var rateHeaders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Retry-After"] = retryAfter.Value.ToString()
+                };
+                await WriteJsonResponseAsync(stream, 429, rateJson, ct, rateHeaders).ConfigureAwait(false);
+                return;
+            }
+
+            string? currentPassword = null;
+            string? newPassword = null;
+            var revokeOtherSessions = true;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("current_password", out var curProp) && curProp.ValueKind == JsonValueKind.String)
+                {
+                    currentPassword = curProp.GetString();
+                }
+                if (root.TryGetProperty("new_password", out var newProp) && newProp.ValueKind == JsonValueKind.String)
+                {
+                    newPassword = newProp.GetString();
+                }
+                if (root.TryGetProperty("revoke_other_sessions", out var revProp)
+                    && (revProp.ValueKind == JsonValueKind.True || revProp.ValueKind == JsonValueKind.False))
+                {
+                    revokeOtherSessions = revProp.GetBoolean();
+                }
+            }
+            catch (JsonException)
+            {
+                await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Invalid JSON\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(currentPassword)
+                || currentPassword.Length > 1024
+                || string.IsNullOrEmpty(newPassword)
+                || newPassword.Length < 8
+                || newPassword.Length > 1024)
+            {
+                await WriteJsonResponseAsync(stream, 400, "{\"error\":\"Validation failed\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            int revokedSessions;
+            long updatedAt;
+            bool passwordMatches;
+            lock (_syncGate)
+            {
+                passwordMatches = string.Equals(_ownerPassword, currentPassword, StringComparison.Ordinal);
+                if (passwordMatches)
+                {
+                    _ownerPassword = newPassword;
+                    _configClock++;
+                    updatedAt = _configClock;
+                    revokedSessions = revokeOtherSessions ? _otherActiveSessionsCount : 0;
+                    if (revokeOtherSessions)
+                    {
+                        _otherActiveSessionsCount = 0;
+                    }
+                }
+                else
+                {
+                    updatedAt = 0;
+                    revokedSessions = 0;
+                }
+            }
+
+            if (!passwordMatches)
+            {
+                await WriteJsonResponseAsync(stream, 401, "{\"error\":\"Invalid current password\"}", ct).ConfigureAwait(false);
+                return;
+            }
+
+            var okJson = JsonSerializer.Serialize(new
+            {
+                ok = true,
+                updated_at = updatedAt,
+                revoked_sessions = revokedSessions
+            });
+            await WriteJsonResponseAsync(stream, 200, okJson, ct).ConfigureAwait(false);
+            return;
+        }
+
         if (method == "POST" && path == "/v1/blobs/presign")
         {
             using var doc = JsonDocument.Parse(body);
@@ -1862,7 +2130,33 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         }
         lock (_syncGate)
         {
-            return _folderScopedTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal));
+            return _folderScopedTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal))
+                || _nonSessionOwnerTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal))
+                || _nonOwnerTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal));
+        }
+    }
+
+    private bool IsNonSessionOwnerToken(Dictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue("authorization", out var auth))
+        {
+            return false;
+        }
+        lock (_syncGate)
+        {
+            return _nonSessionOwnerTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal));
+        }
+    }
+
+    private bool IsNonOwnerToken(Dictionary<string, string> headers)
+    {
+        if (!headers.TryGetValue("authorization", out var auth))
+        {
+            return false;
+        }
+        lock (_syncGate)
+        {
+            return _nonOwnerTokens.Any(tok => string.Equals(auth, $"Bearer {tok}", StringComparison.Ordinal));
         }
     }
 
@@ -2038,15 +2332,21 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         return ms.ToArray();
     }
 
-    private static Task WriteJsonResponseAsync(NetworkStream stream, int statusCode, string json, CancellationToken ct) =>
-        WriteBytesResponseAsync(stream, statusCode, "application/json", Encoding.UTF8.GetBytes(json), ct);
+    private static Task WriteJsonResponseAsync(
+        NetworkStream stream,
+        int statusCode,
+        string json,
+        CancellationToken ct,
+        IReadOnlyDictionary<string, string>? extraHeaders = null) =>
+        WriteBytesResponseAsync(stream, statusCode, "application/json", Encoding.UTF8.GetBytes(json), ct, extraHeaders);
 
     private static async Task WriteBytesResponseAsync(
         NetworkStream stream,
         int statusCode,
         string contentType,
         byte[] payload,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyDictionary<string, string>? extraHeaders = null)
     {
         var reason = statusCode switch
         {
@@ -2059,10 +2359,20 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
             404 => "Not Found",
             409 => "Conflict",
             422 => "Unprocessable Entity",
+            429 => "Too Many Requests",
             _ => "Error"
         };
-        var header = $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {payload.Length}\r\nConnection: keep-alive\r\n\r\n";
-        var headerBytes = Encoding.ASCII.GetBytes(header);
+        var sb = new StringBuilder();
+        sb.Append($"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {payload.Length}\r\nConnection: keep-alive\r\n");
+        if (extraHeaders is not null)
+        {
+            foreach (var kv in extraHeaders)
+            {
+                sb.Append($"{kv.Key}: {kv.Value}\r\n");
+            }
+        }
+        sb.Append("\r\n");
+        var headerBytes = Encoding.ASCII.GetBytes(sb.ToString());
         await stream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
         if (payload.Length > 0)
         {

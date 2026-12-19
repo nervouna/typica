@@ -185,6 +185,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private string? _activeBearerToken;
     private string? _lastCreatedRawToken;
     private IReadOnlyList<AuthTokenRecord> _tokens = [];
+    private IReadOnlyList<PasskeyRecord> _passkeys = [];
+    private ChangePasswordResponse? _lastPasswordRotation;
     private string _draftTitle = string.Empty;
     private string _draftContent = string.Empty;
     private bool _hasUnsavedChanges;
@@ -193,6 +195,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private uint _lastColdStartLimit = 100;
     private long _vaultLockEpoch;
     private long _appLockEpoch;
+    private long _sessionEpoch;
     private PrivacyVaultSetupOutcome? _pendingRecoverySetup;
     private PrivacyVaultRotationOutcome? _lastVaultRotationResult;
     private PrivacyVaultSetupOutcome? _deferredRecoverySetupWhileLocked;
@@ -273,6 +276,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     public string? ActiveBearerToken => IsAppLocked ? null : _activeBearerToken;
     public string? LastCreatedRawToken => IsAppLocked ? null : _lastCreatedRawToken;
     public IReadOnlyList<AuthTokenRecord> Tokens => IsAppLocked ? [] : _tokens;
+    public IReadOnlyList<PasskeyRecord> Passkeys => IsAppLocked ? [] : _passkeys;
+    public ChangePasswordResponse? LastPasswordRotation => IsAppLocked ? null : _lastPasswordRotation;
 
     public bool IsAppLocked => StartupGate.IsLocked;
     public bool PinConfigured => _bridge.ColdStartSnapshot(0).PinConfigured;
@@ -335,6 +340,11 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         var token = _activeBearerToken ?? _secretStore.ReadString(SecretAccountKeys.BearerToken);
         var endpoint = _endpointUrl ?? ReadPersistedEndpoint();
 
+        lock (_lockStateGate)
+        {
+            _sessionEpoch++;
+        }
+
         if (!string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(token))
         {
             await _authClient.LogoutAsync(endpoint, token, cancellationToken).ConfigureAwait(false);
@@ -343,6 +353,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         _activeBearerToken = null;
         _lastCreatedRawToken = null;
         _tokens = [];
+        _passkeys = [];
+        _lastPasswordRotation = null;
         _secretStore.DeleteSecret(SecretAccountKeys.BearerToken);
         if (_workspaceStore is not null)
         {
@@ -430,6 +442,146 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         OnPropertyChanged(nameof(Tokens));
     }
 
+    public async Task<IReadOnlyList<PasskeyRecord>> RefreshPasskeysAsync(CancellationToken cancellationToken = default)
+    {
+        var (endpoint, token) = RequireSignedInCredentials();
+        long startAppEpoch;
+        long startSessionEpoch;
+        lock (_lockStateGate)
+        {
+            startAppEpoch = _appLockEpoch;
+            startSessionEpoch = _sessionEpoch;
+        }
+
+        var fetched = await _authClient.ListPasskeysAsync(endpoint, token, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<PasskeyRecord> result = [];
+        await DispatchToUiThreadAsync(() =>
+        {
+            long currentAppEpoch;
+            long currentSessionEpoch;
+            lock (_lockStateGate)
+            {
+                currentAppEpoch = _appLockEpoch;
+                currentSessionEpoch = _sessionEpoch;
+            }
+            if (IsAppLocked || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
+            {
+                return;
+            }
+            _passkeys = fetched;
+            result = _passkeys;
+            OnPropertyChanged(nameof(Passkeys));
+        }).ConfigureAwait(false);
+        return result;
+    }
+
+    public async Task<RevokePasskeyResponse> RevokePasskeyAsync(
+        string credentialId,
+        CancellationToken cancellationToken = default)
+    {
+        var (endpoint, token) = RequireSignedInCredentials();
+        if (string.IsNullOrWhiteSpace(credentialId))
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "Passkey credential ID must not be empty.");
+        }
+
+        var trimmedId = credentialId.Trim();
+        long startAppEpoch;
+        long startSessionEpoch;
+        lock (_lockStateGate)
+        {
+            startAppEpoch = _appLockEpoch;
+            startSessionEpoch = _sessionEpoch;
+        }
+
+        var response = await _authClient.RevokePasskeyAsync(endpoint, token, trimmedId, cancellationToken)
+            .ConfigureAwait(false);
+
+        await DispatchToUiThreadAsync(() =>
+        {
+            long currentAppEpoch;
+            long currentSessionEpoch;
+            lock (_lockStateGate)
+            {
+                currentAppEpoch = _appLockEpoch;
+                currentSessionEpoch = _sessionEpoch;
+            }
+            if (IsAppLocked || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
+            {
+                return;
+            }
+            _passkeys = _passkeys
+                .Where(p => !string.Equals(p.CredentialId, trimmedId, StringComparison.Ordinal))
+                .ToList();
+            OnPropertyChanged(nameof(Passkeys));
+        }).ConfigureAwait(false);
+
+        return response;
+    }
+
+    public async Task<ChangePasswordResponse> ChangePasswordAsync(
+        string currentPassword,
+        string newPassword,
+        string? confirmNewPassword = null,
+        bool revokeOtherSessions = true,
+        CancellationToken cancellationToken = default)
+    {
+        var (endpoint, token) = RequireSignedInCredentials();
+        if (string.IsNullOrEmpty(currentPassword))
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "Current password must not be empty.");
+        }
+        if (currentPassword.Length > 1024)
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "Current password must be at most 1024 characters.");
+        }
+        if (string.IsNullOrEmpty(newPassword) || newPassword.Length < 8)
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "New password must be at least 8 characters.");
+        }
+        if (newPassword.Length > 1024)
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "New password must be at most 1024 characters.");
+        }
+        if (confirmNewPassword is not null && !string.Equals(newPassword, confirmNewPassword, StringComparison.Ordinal))
+        {
+            throw new AuthFlowException(AuthErrorKind.InvalidInput, "New password and confirmation do not match.");
+        }
+
+        long startAppEpoch;
+        long startSessionEpoch;
+        lock (_lockStateGate)
+        {
+            startAppEpoch = _appLockEpoch;
+            startSessionEpoch = _sessionEpoch;
+        }
+
+        var response = await _authClient.ChangePasswordAsync(
+            endpoint,
+            token,
+            new ChangePasswordRequest(currentPassword, newPassword, revokeOtherSessions),
+            cancellationToken).ConfigureAwait(false);
+
+        await DispatchToUiThreadAsync(() =>
+        {
+            long currentAppEpoch;
+            long currentSessionEpoch;
+            lock (_lockStateGate)
+            {
+                currentAppEpoch = _appLockEpoch;
+                currentSessionEpoch = _sessionEpoch;
+            }
+            if (IsAppLocked || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
+            {
+                return;
+            }
+            _lastPasswordRotation = response;
+            OnPropertyChanged(nameof(LastPasswordRotation));
+        }).ConfigureAwait(false);
+
+        return response;
+    }
+
     public void BootstrapColdStartGated(uint recentLimit = 100)
     {
         _lastColdStartLimit = recentLimit;
@@ -440,7 +592,15 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
         if (requireUnlock)
         {
+            lock (_lockStateGate)
+            {
+                _sessionEpoch++;
+            }
             _activeBearerToken = null;
+            _lastCreatedRawToken = null;
+            _tokens = [];
+            _passkeys = [];
+            _lastPasswordRotation = null;
             _privacyShield.ApplyLockedShield();
             _workspaceStore?.LockVault();
         }
@@ -490,10 +650,13 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         {
             _appLockEpoch++;
             _vaultLockEpoch++;
+            _sessionEpoch++;
         }
         _activeBearerToken = null;
         _lastCreatedRawToken = null;
         _tokens = [];
+        _passkeys = [];
+        _lastPasswordRotation = null;
         StartupGate.Lock(reason);
         _privacyShield.ApplyLockedShield();
         _privacyVault.LockVault();
@@ -1081,8 +1244,20 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     private void ApplySignedInSession(string normalizedEndpoint, string token)
     {
+        var endpointChanged = !string.Equals(_endpointUrl, normalizedEndpoint, StringComparison.OrdinalIgnoreCase);
+        lock (_lockStateGate)
+        {
+            _sessionEpoch++;
+        }
         _endpointUrl = normalizedEndpoint;
         _activeBearerToken = token;
+        if (endpointChanged)
+        {
+            _tokens = [];
+            _passkeys = [];
+        }
+        _lastCreatedRawToken = null;
+        _lastPasswordRotation = null;
         _secretStore.SaveString(SecretAccountKeys.BearerToken, token);
         _secretStore.SaveString(SecretAccountKeys.EndpointUrl, normalizedEndpoint);
         ConfigureSyncSession(normalizedEndpoint, token);
@@ -1182,6 +1357,8 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         OnPropertyChanged(nameof(EndpointUrl));
         OnPropertyChanged(nameof(LastCreatedRawToken));
         OnPropertyChanged(nameof(Tokens));
+        OnPropertyChanged(nameof(Passkeys));
+        OnPropertyChanged(nameof(LastPasswordRotation));
     }
 
     private void RaiseLockAndHydrationChanged()
