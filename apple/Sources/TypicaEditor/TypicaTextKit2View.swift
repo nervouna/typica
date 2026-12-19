@@ -2,6 +2,116 @@ import SwiftUI
 import TypicaCore
 import TypicaFFI
 
+@MainActor
+public protocol TypicaUndoableTextEditor: AnyObject {
+    var editorItemId: String? { get }
+    var editorText: String { get }
+    var isEditorEditable: Bool { get }
+    func applyUndoableReplacements(
+        ranges: [NSRange],
+        with replacement: String,
+        actionName: String,
+        resultingSelection: NSRange?
+    ) -> Bool
+}
+
+@MainActor
+public final class TypicaEditorReplaceBridge {
+    private final class WeakEditor {
+        weak var editor: (any TypicaUndoableTextEditor)?
+        init(_ editor: any TypicaUndoableTextEditor) {
+            self.editor = editor
+        }
+    }
+
+    private var entries: [ObjectIdentifier: WeakEditor] = [:]
+    private var order: [ObjectIdentifier] = []
+
+    public init() {}
+
+    public func register(_ editor: any TypicaUndoableTextEditor) {
+        let id = ObjectIdentifier(editor)
+        entries[id] = WeakEditor(editor)
+        order.removeAll { $0 == id }
+        order.append(id)
+        prune()
+    }
+
+    public func unregister(_ editor: any TypicaUndoableTextEditor) {
+        let id = ObjectIdentifier(editor)
+        entries.removeValue(forKey: id)
+        order.removeAll { $0 == id }
+        prune()
+    }
+
+    @discardableResult
+    public func applyReplacements(
+        itemId: String,
+        expectedText: String,
+        ranges: [NSRange],
+        with replacement: String,
+        actionName: String,
+        resultingSelection: NSRange?
+    ) -> Bool {
+        prune()
+        for id in order.reversed() {
+            guard let editor = entries[id]?.editor,
+                  editor.isEditorEditable,
+                  editor.editorItemId == itemId,
+                  editor.editorText == expectedText else {
+                continue
+            }
+            if editor.applyUndoableReplacements(
+                ranges: ranges,
+                with: replacement,
+                actionName: actionName,
+                resultingSelection: resultingSelection
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func prune() {
+        order.removeAll { entries[$0]?.editor == nil }
+        entries = entries.filter { $0.value.editor != nil }
+    }
+}
+
+private struct TypicaEditorReplaceBridgeKey: EnvironmentKey {
+    static let defaultValue: TypicaEditorReplaceBridge? = nil
+}
+
+public extension EnvironmentValues {
+    var typicaEditorReplaceBridge: TypicaEditorReplaceBridge? {
+        get { self[TypicaEditorReplaceBridgeKey.self] }
+        set { self[TypicaEditorReplaceBridgeKey.self] = newValue }
+    }
+}
+
+private func validatedDescendingRanges(_ ranges: [NSRange], utf16Length: Int) -> [NSRange]? {
+    guard !ranges.isEmpty else {
+        return nil
+    }
+    let sorted = ranges.sorted { lhs, rhs in
+        if lhs.location != rhs.location {
+            return lhs.location > rhs.location
+        }
+        return lhs.length > rhs.length
+    }
+    var previousLocation = utf16Length
+    for range in sorted {
+        guard range.location >= 0,
+              range.length >= 0,
+              NSMaxRange(range) <= previousLocation else {
+            return nil
+        }
+        previousLocation = range.location
+    }
+    return sorted
+}
+
 struct TypicaSelectionRestyleState {
     var lastActiveLineRange: NSRange?
     var lastStyledSpanWindow: MarkdownStyledSpanWindow?
@@ -197,8 +307,8 @@ public struct TypicaMacEditorContainer {
 struct MacTextViewRepresentable: NSViewRepresentable {
     let itemId: String?
     @Binding var text: String
-    @Binding var selectionStart: Int
-    @Binding var selectionLength: Int
+    let selectionStart: Binding<Int>?
+    let selectionLength: Binding<Int>?
     @Binding var scrollOffset: Double
     @Binding var isFocused: Bool
     let theme: WorkspaceTheme
@@ -214,10 +324,12 @@ struct MacTextViewRepresentable: NSViewRepresentable {
     let onCommand: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
+        let syncExternalSelection = selectionStart != nil || selectionLength != nil
+        return Coordinator(
             itemId: itemId,
             initialText: text,
             theme: theme,
+            syncExternalSelection: syncExternalSelection,
             isLivePreviewEnabled: isLivePreviewEnabled,
             isEditable: isEditable,
             revealActiveLineSyntax: revealActiveLineSyntax,
@@ -231,11 +343,11 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 }
             },
             onSelectionChange: { start, length in
-                if selectionStart != start {
-                    selectionStart = start
+                if let selectionStart, selectionStart.wrappedValue != start {
+                    selectionStart.wrappedValue = start
                 }
-                if selectionLength != length {
-                    selectionLength = length
+                if let selectionLength, selectionLength.wrappedValue != length {
+                    selectionLength.wrappedValue = length
                 }
             },
             onScrollChange: { offset in
@@ -263,15 +375,17 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         )
         let coordinator = context.coordinator
         coordinator.attach(container: container)
+        coordinator.updateReplaceBridge(context.environment.typicaEditorReplaceBridge)
         return container.scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.updateReplaceBridge(context.environment.typicaEditorReplaceBridge)
         context.coordinator.update(
             itemId: itemId,
             text: text,
-            selectionStart: selectionStart,
-            selectionLength: selectionLength,
+            selectionStart: selectionStart?.wrappedValue ?? 0,
+            selectionLength: selectionLength?.wrappedValue ?? 0,
             scrollOffset: scrollOffset,
             isFocused: isFocused,
             theme: theme,
@@ -286,13 +400,18 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         )
     }
 
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.detachReplaceBridge()
+    }
+
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, @preconcurrency NSTextStorageDelegate, TypicaUndoableTextEditor {
         private var currentItemId: String?
         private var markdownDocument: FfiMarkdownDocument?
         private var parsedSource: String?
         private let attributeMapper = MarkdownAttributeMapper()
         private let keymapCoordinator: TypicaKeymapCoordinator
+        private let syncExternalSelection: Bool
         private var currentTheme: WorkspaceTheme
         private var currentLivePreviewEnabled: Bool
         private var currentIsEditable: Bool
@@ -302,11 +421,14 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         private var currentUseMonospaceFont: Bool?
         private weak var containerScrollView: NSScrollView?
         private weak var textView: TypicaMacTextView?
+        private weak var replaceBridge: TypicaEditorReplaceBridge?
         private var selectionRestyleState = TypicaSelectionRestyleState()
         private(set) var restyleCount = 0
         private var lastContainerWidth: CGFloat = 0
         private var isSyncingFromView = false
         private var isSyncingFromSwiftUI = false
+        private var isApplyingUndoableReplacements = false
+        private var hasPendingUndoTextSync = false
         private var isApplyingAttributes = false
         private var hasAppliedInitialState = false
         private var pendingSelectionFromView: NSRange?
@@ -317,10 +439,15 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         private let onFocusChange: (Bool) -> Void
         private let onCommand: (String) -> Void
 
+        var editorItemId: String? { currentItemId }
+        var editorText: String { textView?.string ?? "" }
+        var isEditorEditable: Bool { currentIsEditable && (textView?.isEditable ?? false) }
+
         init(
             itemId: String?,
             initialText: String,
             theme: WorkspaceTheme,
+            syncExternalSelection: Bool = true,
             isLivePreviewEnabled: Bool = true,
             isEditable: Bool = true,
             revealActiveLineSyntax: Bool = true,
@@ -335,6 +462,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             onCommand: @escaping (String) -> Void
         ) {
             self.currentItemId = itemId
+            self.syncExternalSelection = syncExternalSelection
             if isMarkdown && isLivePreviewEnabled && (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
                 self.parsedSource = initialText
@@ -381,6 +509,83 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             restyleDocument()
         }
 
+        func updateReplaceBridge(_ bridge: TypicaEditorReplaceBridge?) {
+            if replaceBridge !== bridge {
+                replaceBridge?.unregister(self)
+                replaceBridge = bridge
+            }
+            if currentIsEditable {
+                replaceBridge?.register(self)
+            } else {
+                replaceBridge?.unregister(self)
+            }
+        }
+
+        func detachReplaceBridge() {
+            replaceBridge?.unregister(self)
+            replaceBridge = nil
+        }
+
+        func applyUndoableReplacements(
+            ranges: [NSRange],
+            with replacement: String,
+            actionName: String,
+            resultingSelection: NSRange?
+        ) -> Bool {
+            guard currentIsEditable,
+                  let textView,
+                  textView.isEditable,
+                  !textView.hasMarkedText() else {
+                return false
+            }
+            let ns = textView.string as NSString
+            guard let sortedRanges = validatedDescendingRanges(ranges, utf16Length: ns.length) else {
+                return false
+            }
+            let undoManager = textView.undoManager
+            let shouldToggleGroupsByEvent = (undoManager?.groupsByEvent == true && undoManager?.groupingLevel == 0)
+            textView.breakUndoCoalescing()
+            if shouldToggleGroupsByEvent {
+                undoManager?.groupsByEvent = false
+            }
+            isApplyingUndoableReplacements = true
+            undoManager?.beginUndoGrouping()
+            var appliedAny = false
+            for range in sortedRanges {
+                if textView.shouldChangeText(in: range, replacementString: replacement) {
+                    textView.textStorage?.replaceCharacters(in: range, with: replacement)
+                    textView.didChangeText()
+                    appliedAny = true
+                }
+            }
+            if appliedAny {
+                undoManager?.setActionName(actionName)
+            }
+            undoManager?.endUndoGrouping()
+            if shouldToggleGroupsByEvent {
+                undoManager?.groupsByEvent = true
+            }
+            textView.breakUndoCoalescing()
+            isApplyingUndoableReplacements = false
+            if appliedAny {
+                if let resultingSelection {
+                    let updatedNS = textView.string as NSString
+                    let loc = max(0, min(resultingSelection.location, updatedNS.length))
+                    let len = max(0, min(resultingSelection.length, updatedNS.length - loc))
+                    let clamped = NSRange(location: loc, length: len)
+                    pendingSelectionFromView = nil
+                    isSyncingFromSwiftUI = true
+                    textView.setSelectedRange(clamped)
+                    if clamped.length > 0 {
+                        textView.scrollRangeToVisible(clamped)
+                    }
+                    isSyncingFromSwiftUI = false
+                }
+                restyleDocument()
+            }
+            return appliedAny
+        }
+
         @objc private func clipBoundsDidChange(_ notification: Notification) {
             handleClipBoundsChanged()
         }
@@ -415,6 +620,11 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 currentIsEditable = isEditable
                 textView.isEditable = isEditable
                 textView.isSelectable = true
+                if isEditable {
+                    replaceBridge?.register(self)
+                } else {
+                    replaceBridge?.unregister(self)
+                }
             }
             if textView.hasMarkedText() {
                 return
@@ -469,24 +679,39 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                     textView.string = text
                     updateParsedDocument(for: text)
                 }
-                textView.setSelectedRange(desiredSelection)
-                selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                let targetSelection: NSRange
+                if syncExternalSelection {
+                    targetSelection = desiredSelection
+                    textView.setSelectedRange(targetSelection)
+                } else if itemChanged {
+                    targetSelection = NSRange(location: 0, length: 0)
+                    textView.setSelectedRange(targetSelection)
+                } else {
+                    let prevLoc = max(0, min(previousSelection.location, ns.length))
+                    let prevLen = max(0, min(previousSelection.length, ns.length - prevLoc))
+                    targetSelection = NSRange(location: prevLoc, length: prevLen)
+                    if textChanged {
+                        textView.setSelectedRange(targetSelection)
+                    }
+                }
+                selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: targetSelection.location, length: 0))
                 restyleDocument()
-                let selectionChangedForMatch = desiredSelection.length > 0 && (itemChanged || desiredSelection != previousSelection)
+                let selectionChangedForMatch = syncExternalSelection && targetSelection.length > 0 && (itemChanged || targetSelection != previousSelection)
                 if selectionChangedForMatch && textChanged && !itemChanged {
                     restoreScrollOffset(scrollOffset)
-                    textView.scrollRangeToVisible(desiredSelection)
+                    textView.scrollRangeToVisible(targetSelection)
                 } else if scrollOffset > 0 {
                     restoreScrollOffset(scrollOffset)
-                } else if desiredSelection.length > 0 {
-                    textView.scrollRangeToVisible(desiredSelection)
+                } else if syncExternalSelection && targetSelection.length > 0 {
+                    textView.scrollRangeToVisible(targetSelection)
                 } else {
                     restoreScrollOffset(scrollOffset)
                 }
                 isSyncingFromSwiftUI = false
             } else {
                 var needsRestyle = themeChanged || styleModeChanged
-                if !isSyncingFromView,
+                if syncExternalSelection,
+                   !isSyncingFromView,
                    pendingSelectionFromView == nil,
                    textView.selectedRange() != desiredSelection {
                     isSyncingFromSwiftUI = true
@@ -515,11 +740,17 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             range editedRange: NSRange,
             changeInLength delta: Int
         ) {
-            guard currentIsMarkdown,
-                  currentLivePreviewEnabled,
-                  !isApplyingAttributes,
+            guard !isApplyingAttributes,
                   !isSyncingFromSwiftUI,
+                  !isApplyingUndoableReplacements,
                   editedMask.contains(.editedCharacters) else {
+                return
+            }
+            if let undoManager = textView?.undoManager,
+               undoManager.isUndoing || undoManager.isRedoing {
+                scheduleUndoRedoSync()
+            }
+            guard currentIsMarkdown, currentLivePreviewEnabled else {
                 return
             }
             let currentSource = textStorage.string
@@ -544,8 +775,25 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             parsedSource = currentSource
         }
 
+        private func scheduleUndoRedoSync() {
+            isSyncingFromView = true
+            guard !hasPendingUndoTextSync else {
+                return
+            }
+            hasPendingUndoTextSync = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.hasPendingUndoTextSync = false
+                if let textView = self.textView {
+                    self.restyleDocument()
+                    self.onTextChange(textView.string)
+                }
+                self.isSyncingFromView = false
+            }
+        }
+
         func textDidChange(_ notification: Notification) {
-            guard let textView, !isSyncingFromSwiftUI else {
+            guard let textView, !isSyncingFromSwiftUI, !isApplyingUndoableReplacements else {
                 return
             }
             restyleDocument()
@@ -559,13 +807,16 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView, !isSyncingFromSwiftUI else {
+            guard let textView, !isSyncingFromSwiftUI, !isApplyingUndoableReplacements else {
                 return
             }
             let sel = textView.selectedRange()
             let ns = textView.string as NSString
             if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: sel) {
                 restyleDocument()
+            }
+            guard syncExternalSelection else {
+                return
             }
             pendingSelectionFromView = sel
             DispatchQueue.main.async { [weak self] in
@@ -842,8 +1093,8 @@ public struct TypicaIOSEditorContainer {
 struct IOSTextViewRepresentable: UIViewRepresentable {
     let itemId: String?
     @Binding var text: String
-    @Binding var selectionStart: Int
-    @Binding var selectionLength: Int
+    let selectionStart: Binding<Int>?
+    let selectionLength: Binding<Int>?
     @Binding var scrollOffset: Double
     @Binding var isFocused: Bool
     let theme: WorkspaceTheme
@@ -859,10 +1110,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
     let onCommand: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
+        let syncExternalSelection = selectionStart != nil || selectionLength != nil
+        return Coordinator(
             itemId: itemId,
             initialText: text,
             theme: theme,
+            syncExternalSelection: syncExternalSelection,
             isLivePreviewEnabled: isLivePreviewEnabled,
             isEditable: isEditable,
             revealActiveLineSyntax: revealActiveLineSyntax,
@@ -876,11 +1129,11 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 }
             },
             onSelectionChange: { start, length in
-                if selectionStart != start {
-                    selectionStart = start
+                if let selectionStart, selectionStart.wrappedValue != start {
+                    selectionStart.wrappedValue = start
                 }
-                if selectionLength != length {
-                    selectionLength = length
+                if let selectionLength, selectionLength.wrappedValue != length {
+                    selectionLength.wrappedValue = length
                 }
             },
             onScrollChange: { offset in
@@ -907,15 +1160,17 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             onCommand: onCommand
         )
         context.coordinator.attach(container: container)
+        context.coordinator.updateReplaceBridge(context.environment.typicaEditorReplaceBridge)
         return container.textView
     }
 
     func updateUIView(_ textView: TypicaIOSTextView, context: Context) {
+        context.coordinator.updateReplaceBridge(context.environment.typicaEditorReplaceBridge)
         context.coordinator.update(
             itemId: itemId,
             text: text,
-            selectionStart: selectionStart,
-            selectionLength: selectionLength,
+            selectionStart: selectionStart?.wrappedValue ?? 0,
+            selectionLength: selectionLength?.wrappedValue ?? 0,
             scrollOffset: scrollOffset,
             isFocused: isFocused,
             theme: theme,
@@ -930,13 +1185,18 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         )
     }
 
+    static func dismantleUIView(_ textView: TypicaIOSTextView, coordinator: Coordinator) {
+        coordinator.detachReplaceBridge()
+    }
+
     @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate, @preconcurrency NSTextStorageDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, @preconcurrency NSTextStorageDelegate, TypicaUndoableTextEditor {
         private var currentItemId: String?
         private var markdownDocument: FfiMarkdownDocument?
         private var parsedSource: String?
         private let attributeMapper = MarkdownAttributeMapper()
         private let keymapCoordinator: TypicaKeymapCoordinator
+        private let syncExternalSelection: Bool
         private var currentTheme: WorkspaceTheme
         private var currentLivePreviewEnabled: Bool
         private var currentIsEditable: Bool
@@ -945,11 +1205,13 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         private var currentUseReadableMeasure: Bool
         private var currentUseMonospaceFont: Bool?
         private weak var textView: TypicaIOSTextView?
+        private weak var replaceBridge: TypicaEditorReplaceBridge?
         private var selectionRestyleState = TypicaSelectionRestyleState()
         private(set) var restyleCount = 0
         private var lastContainerWidth: CGFloat = 0
         private var isSyncingFromView = false
         private var isSyncingFromSwiftUI = false
+        private var isApplyingUndoableReplacements = false
         private var isApplyingAttributes = false
         private var hasAppliedInitialState = false
         private var pendingSelectionFromView: NSRange?
@@ -960,10 +1222,15 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         private let onFocusChange: (Bool) -> Void
         private let onCommand: (String) -> Void
 
+        var editorItemId: String? { currentItemId }
+        var editorText: String { textView?.text ?? "" }
+        var isEditorEditable: Bool { currentIsEditable && (textView?.isEditable ?? false) }
+
         init(
             itemId: String?,
             initialText: String,
             theme: WorkspaceTheme,
+            syncExternalSelection: Bool = true,
             isLivePreviewEnabled: Bool = true,
             isEditable: Bool = true,
             revealActiveLineSyntax: Bool = true,
@@ -978,6 +1245,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             onCommand: @escaping (String) -> Void
         ) {
             self.currentItemId = itemId
+            self.syncExternalSelection = syncExternalSelection
             if isMarkdown && isLivePreviewEnabled && (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
                 self.parsedSource = initialText
@@ -1013,6 +1281,82 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             restyleDocument()
         }
 
+        func updateReplaceBridge(_ bridge: TypicaEditorReplaceBridge?) {
+            if replaceBridge !== bridge {
+                replaceBridge?.unregister(self)
+                replaceBridge = bridge
+            }
+            if currentIsEditable {
+                replaceBridge?.register(self)
+            } else {
+                replaceBridge?.unregister(self)
+            }
+        }
+
+        func detachReplaceBridge() {
+            replaceBridge?.unregister(self)
+            replaceBridge = nil
+        }
+
+        func applyUndoableReplacements(
+            ranges: [NSRange],
+            with replacement: String,
+            actionName: String,
+            resultingSelection: NSRange?
+        ) -> Bool {
+            guard currentIsEditable,
+                  let textView,
+                  textView.isEditable,
+                  textView.markedTextRange == nil else {
+                return false
+            }
+            let ns = (textView.text ?? "") as NSString
+            guard let sortedRanges = validatedDescendingRanges(ranges, utf16Length: ns.length) else {
+                return false
+            }
+            let undoManager = textView.undoManager
+            let shouldToggleGroupsByEvent = (undoManager?.groupsByEvent == true && undoManager?.groupingLevel == 0)
+            if shouldToggleGroupsByEvent {
+                undoManager?.groupsByEvent = false
+            }
+            isApplyingUndoableReplacements = true
+            undoManager?.beginUndoGrouping()
+            var appliedAny = false
+            for range in sortedRanges {
+                if let start = textView.position(from: textView.beginningOfDocument, offset: range.location),
+                   let end = textView.position(from: start, offset: range.length),
+                   let textRange = textView.textRange(from: start, to: end) {
+                    textView.replace(textRange, withText: replacement)
+                    appliedAny = true
+                }
+            }
+            if appliedAny {
+                undoManager?.setActionName(actionName)
+            }
+            undoManager?.endUndoGrouping()
+            if shouldToggleGroupsByEvent {
+                undoManager?.groupsByEvent = true
+            }
+            isApplyingUndoableReplacements = false
+            if appliedAny {
+                if let resultingSelection {
+                    let updatedNS = (textView.text ?? "") as NSString
+                    let loc = max(0, min(resultingSelection.location, updatedNS.length))
+                    let len = max(0, min(resultingSelection.length, updatedNS.length - loc))
+                    let clamped = NSRange(location: loc, length: len)
+                    pendingSelectionFromView = nil
+                    isSyncingFromSwiftUI = true
+                    textView.selectedRange = clamped
+                    if clamped.length > 0 {
+                        textView.scrollRangeToVisible(clamped)
+                    }
+                    isSyncingFromSwiftUI = false
+                }
+                restyleDocument()
+            }
+            return appliedAny
+        }
+
         func update(
             itemId: String?,
             text: String,
@@ -1043,6 +1387,11 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 currentIsEditable = isEditable
                 textView.isEditable = isEditable
                 textView.isSelectable = true
+                if isEditable {
+                    replaceBridge?.register(self)
+                } else {
+                    replaceBridge?.unregister(self)
+                }
             }
             if textView.markedTextRange != nil {
                 return
@@ -1089,8 +1438,22 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                     textView.text = text
                     updateParsedDocument(for: text)
                 }
-                textView.selectedRange = desiredSelection
-                selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
+                let targetSelection: NSRange
+                if syncExternalSelection {
+                    targetSelection = desiredSelection
+                    textView.selectedRange = targetSelection
+                } else if itemChanged {
+                    targetSelection = NSRange(location: 0, length: 0)
+                    textView.selectedRange = targetSelection
+                } else {
+                    let prevLoc = max(0, min(previousSelection.location, ns.length))
+                    let prevLen = max(0, min(previousSelection.length, ns.length - prevLoc))
+                    targetSelection = NSRange(location: prevLoc, length: prevLen)
+                    if textChanged {
+                        textView.selectedRange = targetSelection
+                    }
+                }
+                selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: targetSelection.location, length: 0))
                 restyleDocument()
                 if scrollOffset > 0 {
                     if let layoutManager = textView.textLayoutManager {
@@ -1098,19 +1461,20 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                     }
                     textView.layoutIfNeeded()
                 }
-                let selectionChangedForMatch = desiredSelection.length > 0 && (itemChanged || desiredSelection != previousSelection)
+                let selectionChangedForMatch = syncExternalSelection && targetSelection.length > 0 && (itemChanged || targetSelection != previousSelection)
                 if selectionChangedForMatch && textChanged && !itemChanged {
                     textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
-                    textView.scrollRangeToVisible(desiredSelection)
-                } else if scrollOffset <= 0 && desiredSelection.length > 0 {
-                    textView.scrollRangeToVisible(desiredSelection)
+                    textView.scrollRangeToVisible(targetSelection)
+                } else if scrollOffset <= 0 && syncExternalSelection && targetSelection.length > 0 {
+                    textView.scrollRangeToVisible(targetSelection)
                 } else {
                     textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
                 }
                 isSyncingFromSwiftUI = false
             } else {
                 var needsRestyle = themeChanged || styleModeChanged
-                if !isSyncingFromView,
+                if syncExternalSelection,
+                   !isSyncingFromView,
                    pendingSelectionFromView == nil,
                    textView.selectedRange != desiredSelection {
                     isSyncingFromSwiftUI = true
@@ -1143,6 +1507,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                   currentLivePreviewEnabled,
                   !isApplyingAttributes,
                   !isSyncingFromSwiftUI,
+                  !isApplyingUndoableReplacements,
                   editedMask.contains(.editedCharacters) else {
                 return
             }
@@ -1169,7 +1534,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            guard !isSyncingFromSwiftUI else {
+            guard !isSyncingFromSwiftUI, !isApplyingUndoableReplacements else {
                 return
             }
             restyleDocument()
@@ -1183,13 +1548,16 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
-            guard !isSyncingFromSwiftUI else {
+            guard !isSyncingFromSwiftUI, !isApplyingUndoableReplacements else {
                 return
             }
             let sel = textView.selectedRange
             let ns = (textView.text ?? "") as NSString
             if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: sel) {
                 restyleDocument()
+            }
+            guard syncExternalSelection else {
+                return
             }
             pendingSelectionFromView = sel
             DispatchQueue.main.async { [weak self] in
@@ -1293,8 +1661,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
 public struct TypicaTextKit2View: View {
     private let itemId: String?
     @Binding private var text: String
-    @Binding private var selectionStart: Int
-    @Binding private var selectionLength: Int
+    private let selectionStartBinding: Binding<Int>?
+    private let selectionLengthBinding: Binding<Int>?
     @Binding private var scrollOffset: Double
     @Binding private var isFocused: Bool
     private let theme: WorkspaceTheme
@@ -1312,8 +1680,8 @@ public struct TypicaTextKit2View: View {
     public init(
         itemId: String? = nil,
         text: Binding<String>,
-        selectionStart: Binding<Int> = .constant(0),
-        selectionLength: Binding<Int> = .constant(0),
+        selectionStart: Binding<Int>? = nil,
+        selectionLength: Binding<Int>? = nil,
         scrollOffset: Binding<Double> = .constant(0),
         isFocused: Binding<Bool> = .constant(false),
         theme: WorkspaceTheme = .fallbackLight,
@@ -1329,8 +1697,8 @@ public struct TypicaTextKit2View: View {
     ) {
         self.itemId = itemId
         self._text = text
-        self._selectionStart = selectionStart
-        self._selectionLength = selectionLength
+        self.selectionStartBinding = selectionStart
+        self.selectionLengthBinding = selectionLength
         self._scrollOffset = scrollOffset
         self._isFocused = isFocused
         self.theme = theme
@@ -1354,8 +1722,8 @@ public struct TypicaTextKit2View: View {
             MacTextViewRepresentable(
                 itemId: itemId,
                 text: $text,
-                selectionStart: $selectionStart,
-                selectionLength: $selectionLength,
+                selectionStart: selectionStartBinding,
+                selectionLength: selectionLengthBinding,
                 scrollOffset: $scrollOffset,
                 isFocused: $isFocused,
                 theme: theme,
@@ -1374,8 +1742,8 @@ public struct TypicaTextKit2View: View {
             IOSTextViewRepresentable(
                 itemId: itemId,
                 text: $text,
-                selectionStart: $selectionStart,
-                selectionLength: $selectionLength,
+                selectionStart: selectionStartBinding,
+                selectionLength: selectionLengthBinding,
                 scrollOffset: $scrollOffset,
                 isFocused: $isFocused,
                 theme: theme,

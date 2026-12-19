@@ -1104,13 +1104,16 @@ public struct TypicaWorkspaceView: View {
 
     @ViewBuilder
     private func selectedItemBodyPane(detail: WorkspaceItemDetail) -> some View {
-        if detail.item.kind == .markdown {
-            markdownDetailEditorView(detail: detail)
-        } else if detail.item.kind == .plaintext {
-            plaintextEditorView(detail: detail)
-        } else {
-            viewerRouterView(detail: detail)
+        Group {
+            if detail.item.kind == .markdown {
+                markdownDetailEditorView(detail: detail)
+            } else if detail.item.kind == .plaintext {
+                plaintextEditorView(detail: detail)
+            } else {
+                viewerRouterView(detail: detail)
+            }
         }
+        .environment(\.typicaEditorReplaceBridge, layout.editorReplaceBridge)
     }
 
     private func plaintextEditorView(detail: WorkspaceItemDetail) -> some View {

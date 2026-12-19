@@ -644,4 +644,125 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertTrue(ctx.dispatcher.selectItem(noteB.item.id))
         XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 0)
     }
+
+    func testFindReplaceAndReplaceAllRegisterUndoAndRedoInTextView() throws {
+        #if canImport(AppKit)
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let initialContent = "你好😀 alpha mid alpha tail alpha"
+        let note = try ctx.store.createItem(title: "Undo Note", content: initialContent, kind: .markdown)
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        let hosting = NSHostingView(rootView: TypicaWorkspaceView(store: ctx.store, layout: ctx.layout))
+        hosting.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+
+        func findEditableTextView(in view: NSView) -> TypicaMacTextView? {
+            if let tv = view as? TypicaMacTextView, tv.isEditable {
+                return tv
+            }
+            for sub in view.subviews {
+                if let found = findEditableTextView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let textView = try XCTUnwrap(findEditableTextView(in: hosting))
+        let undoManager = try XCTUnwrap(textView.undoManager)
+        undoManager.removeAllActions()
+        undoManager.groupsByEvent = false
+
+        ctx.dispatcher.execute(commandId: "editor.find")
+        ctx.layout.updateEditorFindQuery("alpha")
+        ctx.layout.editorReplaceQuery = "BETA_LONG"
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertTrue(ctx.layout.replaceCurrentEditorMatch())
+        let afterFirstReplace = "你好😀 BETA_LONG mid alpha tail alpha"
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterFirstReplace)
+        XCTAssertEqual(textView.string, afterFirstReplace)
+        XCTAssertTrue(undoManager.canUndo)
+        XCTAssertEqual(undoManager.undoActionName, "Replace")
+
+        XCTAssertTrue(ctx.layout.replaceCurrentEditorMatch())
+        let afterSecondReplace = "你好😀 BETA_LONG mid BETA_LONG tail alpha"
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterSecondReplace)
+        XCTAssertEqual(textView.string, afterSecondReplace)
+
+        undoManager.undo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, afterFirstReplace)
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterFirstReplace)
+
+        undoManager.undo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, initialContent)
+        XCTAssertEqual(ctx.layout.editorContentDraft, initialContent)
+
+        undoManager.redo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, afterFirstReplace)
+        undoManager.redo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, afterSecondReplace)
+
+        undoManager.removeAllActions()
+        ctx.layout.editorReplaceQuery = "omega"
+        ctx.layout.updateEditorFindQuery("BETA_LONG")
+        ctx.layout.editorContentDraft = initialContent
+        ctx.layout.updateEditorFindQuery("alpha")
+        ctx.layout.editorReplaceQuery = "omegaX"
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        let replacedCount = ctx.layout.replaceAllEditorMatches()
+        XCTAssertEqual(replacedCount, 3)
+        let afterReplaceAll = "你好😀 omegaX mid omegaX tail omegaX"
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterReplaceAll)
+        XCTAssertEqual(textView.string, afterReplaceAll)
+        XCTAssertTrue(undoManager.canUndo)
+
+        undoManager.undo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, initialContent)
+        XCTAssertEqual(ctx.layout.editorContentDraft, initialContent)
+        XCTAssertFalse(undoManager.canUndo)
+
+        undoManager.redo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, afterReplaceAll)
+        XCTAssertEqual(ctx.layout.editorContentDraft, afterReplaceAll)
+
+        undoManager.removeAllActions()
+        undoManager.groupsByEvent = true
+        ctx.layout.editorContentDraft = initialContent
+        ctx.layout.updateEditorFindQuery("alpha")
+        ctx.layout.editorReplaceQuery = "alpha"
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(ctx.layout.replaceAllEditorMatches(), 3)
+        XCTAssertFalse(undoManager.canUndo)
+
+        ctx.layout.editorReplaceQuery = "delta"
+        XCTAssertEqual(ctx.layout.replaceAllEditorMatches(), 3)
+        XCTAssertEqual(textView.string, "你好😀 delta mid delta tail delta")
+        XCTAssertTrue(undoManager.canUndo)
+        XCTAssertEqual(undoManager.undoActionName, "Replace All")
+
+        undoManager.undo()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertEqual(textView.string, initialContent)
+        XCTAssertEqual(ctx.layout.editorContentDraft, initialContent)
+        XCTAssertFalse(undoManager.canUndo)
+        #endif
+    }
 }

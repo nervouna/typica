@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import TypicaCore
+import TypicaEditor
 
 public enum WorkspaceLayoutMode: String, Equatable, Sendable {
     case compact
@@ -86,6 +87,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var lastDispatchedCommandId: String?
     public var compactPath: [CompactNavigationRoute] = []
 
+    @ObservationIgnored public let editorReplaceBridge = TypicaEditorReplaceBridge()
     private var userHidSidebar: Bool = false
     private var lastNonSplitEditorMode: EditorPresentationMode = .livePreview
 
@@ -566,28 +568,44 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         let postCursor = targetRange.location + replacementLength
         editorFindRevealToken &+= 1
 
-        if updated != editorContentDraft {
-            editorContentDraft = updated
-        }
         let nextMatches = computeEditorFindMatches(
             in: updated,
             query: editorFindQuery,
             caseSensitive: isEditorFindCaseSensitive
         )
-        editorFindMatchRanges = nextMatches
+        let nextSelection: NSRange
+        let nextActiveIndex: Int?
+        let nextActiveRange: NSRange?
         if nextMatches.isEmpty {
-            editorFindActiveMatchIndex = nil
-            editorFindActiveMatchRange = nil
-            editorSelectionStart = min(postCursor, (updated as NSString).length)
-            editorSelectionLength = 0
+            nextActiveIndex = nil
+            nextActiveRange = nil
+            nextSelection = NSRange(location: min(postCursor, (updated as NSString).length), length: 0)
         } else {
             let nextIdx = nextMatches.firstIndex(where: { $0.location >= postCursor }) ?? 0
             let nextRange = nextMatches[nextIdx]
-            editorFindActiveMatchIndex = nextIdx
-            editorFindActiveMatchRange = nextRange
-            editorSelectionStart = nextRange.location
-            editorSelectionLength = nextRange.length
+            nextActiveIndex = nextIdx
+            nextActiveRange = nextRange
+            nextSelection = nextRange
         }
+
+        if updated != editorContentDraft {
+            if let itemId = selectedItemId {
+                _ = editorReplaceBridge.applyReplacements(
+                    itemId: itemId,
+                    expectedText: editorContentDraft,
+                    ranges: [targetRange],
+                    with: editorReplaceQuery,
+                    actionName: "Replace",
+                    resultingSelection: nextSelection
+                )
+            }
+            editorContentDraft = updated
+        }
+        editorFindMatchRanges = nextMatches
+        editorFindActiveMatchIndex = nextActiveIndex
+        editorFindActiveMatchRange = nextActiveRange
+        editorSelectionStart = nextSelection.location
+        editorSelectionLength = nextSelection.length
         return true
     }
 
@@ -622,26 +640,41 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             mutable.append(ns.substring(from: cursor))
         }
         let updated = mutable as String
-        if updated != editorContentDraft {
-            editorContentDraft = updated
-        }
         let remaining = computeEditorFindMatches(
             in: updated,
             query: editorFindQuery,
             caseSensitive: isEditorFindCaseSensitive
         )
-        editorFindMatchRanges = remaining
+        let nextSelection: NSRange
+        let nextActiveIndex: Int?
+        let nextActiveRange: NSRange?
         if remaining.isEmpty {
-            editorFindActiveMatchIndex = nil
-            editorFindActiveMatchRange = nil
-            editorSelectionStart = min(editorSelectionStart, (updated as NSString).length)
-            editorSelectionLength = 0
+            nextActiveIndex = nil
+            nextActiveRange = nil
+            nextSelection = NSRange(location: min(editorSelectionStart, (updated as NSString).length), length: 0)
         } else {
-            editorFindActiveMatchIndex = 0
-            editorFindActiveMatchRange = remaining[0]
-            editorSelectionStart = remaining[0].location
-            editorSelectionLength = remaining[0].length
+            nextActiveIndex = 0
+            nextActiveRange = remaining[0]
+            nextSelection = remaining[0]
         }
+        if updated != editorContentDraft {
+            if let itemId = selectedItemId {
+                _ = editorReplaceBridge.applyReplacements(
+                    itemId: itemId,
+                    expectedText: editorContentDraft,
+                    ranges: matches,
+                    with: editorReplaceQuery,
+                    actionName: "Replace All",
+                    resultingSelection: nextSelection
+                )
+            }
+            editorContentDraft = updated
+        }
+        editorFindMatchRanges = remaining
+        editorFindActiveMatchIndex = nextActiveIndex
+        editorFindActiveMatchRange = nextActiveRange
+        editorSelectionStart = nextSelection.location
+        editorSelectionLength = nextSelection.length
         return matches.count
     }
 
