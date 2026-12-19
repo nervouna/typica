@@ -586,4 +586,146 @@ final class ItemExportTests: XCTestCase {
         ctx.dispatcher.execute(commandId: "item.export")
         XCTAssertFalse(ctx.layout.isExportSheetPresented)
     }
+
+    func testRevisionChangeInvalidatesCachedPreparedExport() async throws {
+        let gate = ExportExecutorGate()
+        let gatedCtx = try makeWorkspace(
+            exportItemExecutor: { id, format in
+                gate.recordCall(id: id, format: format)
+                let key = "\(id):\(format.rawValue):\(gate.callCount())"
+                return try await withCheckedThrowingContinuation { cont in
+                    gate.storeContinuation(key: key, cont)
+                }
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: gatedCtx.tempDir) }
+
+        let note = try gatedCtx.store.createItem(title: "Sync Note", content: "v1")
+        let gatedModel = ItemExportSheetModel()
+        gatedModel.selectedFormat = .raw
+
+        let v1Export = WorkspaceExportedItem(
+            filename: "Sync-Note.md",
+            mimeType: "text/markdown",
+            bytes: Data("v1".utf8),
+            textPreview: "v1"
+        )
+        let firstPrepareTask = Task {
+            await gatedModel.prepareExportAsync(itemId: note.item.id, store: gatedCtx.store)
+        }
+        for _ in 0..<40 {
+            if gate.hasContinuation(key: "\(note.item.id):raw:1") {
+                break
+            }
+            await Task.yield()
+        }
+        gate.resume(key: "\(note.item.id):raw:1", returning: v1Export)
+        let firstPrepared = await firstPrepareTask.value
+        XCTAssertEqual(firstPrepared, v1Export)
+        XCTAssertEqual(gatedModel.preparedExport, v1Export)
+        XCTAssertEqual(gate.callCount(), 1)
+
+        await gatedModel.beginExportAsync(itemId: note.item.id, store: gatedCtx.store)
+        XCTAssertTrue(gatedModel.isPresentingFileExporter)
+        XCTAssertEqual(gate.callCount(), 1)
+
+        gatedModel.isPresentingFileExporter = false
+        let updated = try gatedCtx.store.updateSelectedItem(title: "Sync Note", content: "v2")
+        XCTAssertEqual(updated?.item.revision, note.item.revision + 1)
+
+        let v2Export = WorkspaceExportedItem(
+            filename: "Sync-Note.md",
+            mimeType: "text/markdown",
+            bytes: Data("v2".utf8),
+            textPreview: "v2"
+        )
+        let beginAfterRevisionTask = Task {
+            await gatedModel.beginExportAsync(itemId: note.item.id, store: gatedCtx.store)
+        }
+        for _ in 0..<40 {
+            if gate.hasContinuation(key: "\(note.item.id):raw:2") {
+                break
+            }
+            await Task.yield()
+        }
+        XCTAssertEqual(gate.callCount(), 2)
+        XCTAssertTrue(gatedModel.isPreparing)
+        XCTAssertNil(gatedModel.preparedExport)
+        gate.resume(key: "\(note.item.id):raw:2", returning: v2Export)
+        await beginAfterRevisionTask.value
+        XCTAssertTrue(gatedModel.isPresentingFileExporter)
+        XCTAssertFalse(gatedModel.isPreparing)
+        XCTAssertEqual(gatedModel.preparedExport, v2Export)
+        XCTAssertEqual(gate.callCount(), 2)
+
+        let server = try MockSyncHttpAndWsServer(expectedToken: "pat_export_sync_rev")
+        defer { server.stop() }
+        let syncCtx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: syncCtx.tempDir) }
+        try syncCtx.store.configureSync(
+            WorkspaceSyncConfig(
+                baseUrl: server.baseURL,
+                bearerToken: "pat_export_sync_rev",
+                deviceId: "apple-export-sync-rev-test"
+            )
+        )
+        let syncedItemId = "01JEXPORTREVINVALIDATION01"
+        _ = server.seedItem(
+            id: syncedItemId,
+            title: "Synced Export",
+            contentInline: "Remote Revision 1",
+            revision: 1
+        )
+        await syncCtx.store.triggerSync()
+        XCTAssertTrue(syncCtx.dispatcher.selectItem(syncedItemId))
+
+        let syncModel = ItemExportSheetModel()
+        syncModel.selectedFormat = .raw
+        let remoteV1 = await syncModel.prepareExportAsync(itemId: syncedItemId, store: syncCtx.store)
+        XCTAssertEqual(String(data: remoteV1?.bytes ?? Data(), encoding: .utf8), "Remote Revision 1")
+
+        _ = server.seedItem(
+            id: syncedItemId,
+            title: "Synced Export",
+            contentInline: "Remote Revision 2",
+            revision: 2
+        )
+        await syncCtx.store.triggerSync()
+        XCTAssertEqual(syncCtx.store.selectedItemDetail?.item.revision, 2)
+
+        await syncModel.beginExportAsync(itemId: syncedItemId, store: syncCtx.store)
+        XCTAssertTrue(syncModel.isPresentingFileExporter)
+        XCTAssertEqual(String(data: syncModel.preparedExport?.bytes ?? Data(), encoding: .utf8), "Remote Revision 2")
+
+        let baseViewItem = WorkspaceItem(
+            id: syncedItemId,
+            kind: .markdown,
+            mimeType: "text/markdown",
+            title: "Synced Export",
+            revision: 1,
+            updatedAt: 1_000
+        )
+        let bumpedRevisionItem = WorkspaceItem(
+            id: syncedItemId,
+            kind: .markdown,
+            mimeType: "text/markdown",
+            title: "Synced Export",
+            revision: 2,
+            updatedAt: 1_000
+        )
+        let bumpedUpdatedAtItem = WorkspaceItem(
+            id: syncedItemId,
+            kind: .markdown,
+            mimeType: "text/markdown",
+            title: "Synced Export",
+            revision: 1,
+            updatedAt: 2_000
+        )
+        let baseSheet = ItemExportSheetView(item: baseViewItem, store: syncCtx.store, model: syncModel)
+        let revSheet = ItemExportSheetView(item: bumpedRevisionItem, store: syncCtx.store, model: syncModel)
+        let updatedAtSheet = ItemExportSheetView(item: bumpedUpdatedAtItem, store: syncCtx.store, model: syncModel)
+        XCTAssertNotEqual(baseSheet.previewTaskID, revSheet.previewTaskID)
+        XCTAssertNotEqual(baseSheet.previewTaskID, updatedAtSheet.previewTaskID)
+        _ = revSheet.body
+    }
 }
