@@ -765,4 +765,95 @@ class ImeEditorAndKeymapTest {
             ),
         )
     }
+
+    @Test
+    fun repeatedVimAndEmacsMotionsCollapseSelectionWhileFormattingPreservesRange() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        try {
+            var buffer = TextBufferState(text = "  alpha beta\ngamma delta", cursor = 2)
+            assertEquals(2, buffer.selectionEnd)
+
+            fun sendVimAndAssertCollapsed(vararg keys: HardwareKeyInput): TextBufferState {
+                for (key in keys) {
+                    val res = bridge.processKey(key, hasActiveComposition = false)
+                    buffer = KeymapInvocationDispatcher.dispatch(buffer, res)
+                    assertEquals(buffer.cursor, buffer.selectionEnd)
+                }
+                return buffer
+            }
+
+            sendVimAndAssertCollapsed(HardwareKeyInput("l"))
+            assertEquals(3, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("l"))
+            assertEquals(4, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("h"))
+            assertEquals(3, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("w"))
+            assertEquals(8, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("b"))
+            assertEquals(2, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("e"))
+            assertEquals(6, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("$"))
+            assertEquals(12, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("0"))
+            assertEquals(0, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("^"))
+            assertEquals(2, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("j"))
+            assertEquals(15, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("k"))
+            assertEquals(2, buffer.cursor)
+
+            sendVimAndAssertCollapsed(HardwareKeyInput("a"))
+            assertEquals(3, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("escape"))
+            assertEquals(3, buffer.cursor)
+
+            var applierBuffer = TextBufferState(text = "alpha\nbeta", cursor = 1, selectionEnd = 4)
+            applierBuffer = TextBufferCommandApplier.applyAll(applierBuffer, listOf("vim.move_right"))
+            assertEquals(2, applierBuffer.cursor)
+            assertEquals(2, applierBuffer.selectionEnd)
+            applierBuffer = TextBufferCommandApplier.applyAll(applierBuffer, listOf("emacs.move_line_end"))
+            assertEquals(5, applierBuffer.cursor)
+            assertEquals(5, applierBuffer.selectionEnd)
+            applierBuffer = TextBufferCommandApplier.applyAll(applierBuffer, listOf("emacs.move_line_start"))
+            assertEquals(0, applierBuffer.cursor)
+            assertEquals(0, applierBuffer.selectionEnd)
+            applierBuffer = TextBufferCommandApplier.applyAll(applierBuffer, listOf("vim.move_doc_end"))
+            assertEquals(10, applierBuffer.cursor)
+            assertEquals(10, applierBuffer.selectionEnd)
+            applierBuffer = TextBufferCommandApplier.applyAll(applierBuffer, listOf("vim.move_doc_start"))
+            assertEquals(0, applierBuffer.cursor)
+            assertEquals(0, applierBuffer.selectionEnd)
+
+            bridge.setMode(FfiKeymapMode.EMACS)
+            buffer = TextBufferState(text = "abcdef", cursor = 0)
+            sendVimAndAssertCollapsed(
+                HardwareKeyInput("f", ctrl = true),
+                HardwareKeyInput("f", ctrl = true),
+                HardwareKeyInput("f", ctrl = true),
+            )
+            assertEquals(3, buffer.cursor)
+            sendVimAndAssertCollapsed(HardwareKeyInput("b", ctrl = true))
+            assertEquals(2, buffer.cursor)
+
+            bridge.setMode(FfiKeymapMode.DEFAULT)
+            val boldRes = bridge.processKey(HardwareKeyInput("b", meta = true), hasActiveComposition = false)
+            buffer = KeymapInvocationDispatcher.dispatch(
+                initialState = TextBufferState(text = "hello world", cursor = 0, selectionEnd = 5),
+                result = boldRes,
+            )
+            assertEquals("**hello** world", buffer.text)
+            assertEquals(2, buffer.cursor)
+            assertEquals(7, buffer.selectionEnd)
+
+            bridge.setMode(FfiKeymapMode.VIM)
+            sendVimAndAssertCollapsed(HardwareKeyInput("l"), HardwareKeyInput("l"))
+            assertEquals(4, buffer.cursor)
+            assertEquals(4, buffer.selectionEnd)
+        } finally {
+            bridge.close()
+        }
+    }
 }

@@ -24,6 +24,13 @@ enum class CompactRoute {
     GRAPH,
 }
 
+enum class WorkspacePaneFocus {
+    SIDEBAR,
+    LIST,
+    EDITOR,
+    INSPECTOR,
+}
+
 enum class WidthSizeBucket {
     COMPACT,
     MEDIUM,

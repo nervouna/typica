@@ -16,6 +16,7 @@ import io.damao.typica.data.WorkspaceSearchResult
 import io.damao.typica.data.defaultAiGlobalPolicy
 import io.damao.typica.data.unwrapFfiErrorMessage
 import io.damao.typica.editor.AndroidKeymapBridge
+import io.damao.typica.editor.EditorFormattingCommands
 import io.damao.typica.editor.EditorPendingEdit
 import io.damao.typica.editor.EditorTextPatch
 import kotlinx.coroutines.CancellationException
@@ -255,6 +256,7 @@ data class WorkspaceUiState(
     val authInitialTab: AuthSectionTab = AuthSectionTab.ACCOUNT,
     val commandPaletteQuery: String = "",
     val isSearchFocused: Boolean = false,
+    val searchFocusRequestToken: Long = 0L,
     val windowGeometry: WindowGeometry = WindowGeometry(),
     val layoutMode: AdaptiveLayoutMode = AdaptiveLayoutMode.COMPACT,
     val compactRoute: CompactRoute = CompactRoute.ITEM_LIST,
@@ -275,7 +277,17 @@ data class WorkspaceUiState(
     val pinLockoutRemainingSeconds: Int = 0,
     val lastDispatchedCommandId: String? = null,
     val lastError: String? = null,
-)
+    val navigationBackStack: List<String> = emptyList(),
+    val navigationForwardStack: List<String> = emptyList(),
+    val focusedPane: WorkspacePaneFocus? = null,
+    val focusRequestToken: Long = 0L,
+) {
+    val canNavigateBack: Boolean
+        get() = navigationBackStack.isNotEmpty()
+
+    val canNavigateForward: Boolean
+        get() = navigationForwardStack.isNotEmpty()
+}
 
 class TypicaWorkspaceState(
     private val repository: TypicaRepository,
@@ -367,6 +379,23 @@ class TypicaWorkspaceState(
         FfiItemKind.XML,
         FfiItemKind.HTML,
         FfiItemKind.LINK -> true
+        FfiItemKind.IMAGE,
+        FfiItemKind.AUDIO,
+        FfiItemKind.VIDEO,
+        FfiItemKind.FILE -> false
+    }
+
+    private fun supportsEditorMarkdownFormatting(kind: FfiItemKind): Boolean =
+        kind == FfiItemKind.MARKDOWN || kind == FfiItemKind.PLAINTEXT
+
+    private fun supportsEditorIndent(kind: FfiItemKind): Boolean = when (kind) {
+        FfiItemKind.MARKDOWN,
+        FfiItemKind.PLAINTEXT,
+        FfiItemKind.JSON,
+        FfiItemKind.JSONL,
+        FfiItemKind.XML,
+        FfiItemKind.HTML -> true
+        FfiItemKind.LINK,
         FfiItemKind.IMAGE,
         FfiItemKind.AUDIO,
         FfiItemKind.VIDEO,
@@ -526,6 +555,10 @@ class TypicaWorkspaceState(
                         pinFailedAttempts = failedAttempts,
                         pinLockoutRemainingSeconds = lockoutRemaining,
                         lastError = null,
+                        navigationBackStack = emptyList(),
+                        navigationForwardStack = emptyList(),
+                        focusedPane = null,
+                        isSearchFocused = false,
                     )
                 }
                 notifyKeymapBridges(FfiKeymapMode.DEFAULT, null, locallyApproved = false)
@@ -593,6 +626,9 @@ class TypicaWorkspaceState(
                     pinLockoutRemainingSeconds = lockoutRemaining,
                     compactRoute = nextCompactRoute,
                     lastError = null,
+                    navigationBackStack = emptyList(),
+                    navigationForwardStack = emptyList(),
+                    focusedPane = null,
                 )
             }
             notifyKeymapBridges(
@@ -906,6 +942,9 @@ class TypicaWorkspaceState(
         detail: FfiItemDetail?,
         expectedGeneration: Long? = null,
         clearPendingExport: Boolean = true,
+        recordHistory: Boolean = true,
+        overrideBackStack: List<String>? = null,
+        overrideForwardStack: List<String>? = null,
     ): Boolean {
         synchronized(editorDraftLock) {
             if (isClosed.get() || _uiState.value.isAppLocked) {
@@ -932,6 +971,22 @@ class TypicaWorkspaceState(
                     return@update current
                 }
                 applied = true
+                val previousItemId = current.selectedItemId
+                val nextItemId = detail?.item?.id
+                val nextBackStack = overrideBackStack ?: if (recordHistory && previousItemId != nextItemId) {
+                    if (previousItemId != null && current.navigationBackStack.lastOrNull() != previousItemId) {
+                        current.navigationBackStack + previousItemId
+                    } else {
+                        current.navigationBackStack
+                    }
+                } else {
+                    current.navigationBackStack
+                }
+                val nextForwardStack = overrideForwardStack ?: if (recordHistory && previousItemId != nextItemId) {
+                    emptyList()
+                } else {
+                    current.navigationForwardStack
+                }
                 val nextRoute = if (current.layoutMode == AdaptiveLayoutMode.COMPACT && detail != null) {
                     CompactRoute.EDITOR
                 } else {
@@ -944,7 +999,7 @@ class TypicaWorkspaceState(
                 }
                 shouldFetchAi = current.isInspectorVisible && detail != null && !isVaultExcluded && current.syncConfigured
                 current.copy(
-                    selectedItemId = detail?.item?.id,
+                    selectedItemId = nextItemId,
                     selectedItemDetail = detail,
                     selectedRevisions = emptyList(),
                     isLoadingRevisions = detail != null,
@@ -982,6 +1037,8 @@ class TypicaWorkspaceState(
                         else -> null
                     },
                     lastError = null,
+                    navigationBackStack = nextBackStack,
+                    navigationForwardStack = nextForwardStack,
                 )
             }
             if (!applied) {
@@ -1403,6 +1460,15 @@ class TypicaWorkspaceState(
                         state.isSidebarVisible
                     }
                     val isVaultExcluded = isDetailVaultExcluded(created)
+                    val previousItemId = state.selectedItemId
+                    val nextBackStack = if (previousItemId != null &&
+                        previousItemId != created.item.id &&
+                        state.navigationBackStack.lastOrNull() != previousItemId
+                    ) {
+                        state.navigationBackStack + previousItemId
+                    } else {
+                        state.navigationBackStack
+                    }
                     retainedPendingExportRequest = null
                     cancelRemoteItemResolution()
                     cancelExportPreparation()
@@ -1453,6 +1519,8 @@ class TypicaWorkspaceState(
                             null
                         },
                         lastError = null,
+                        navigationBackStack = nextBackStack,
+                        navigationForwardStack = emptyList(),
                     )
                 }
                 if (current.isGraphVisible) {
@@ -1892,6 +1960,14 @@ class TypicaWorkspaceState(
                         aiStatusOfflineFallback = if (clearedSelection) false else state.aiStatusOfflineFallback,
                         aiStatusMessage = if (clearedSelection) null else state.aiStatusMessage,
                         lastError = null,
+                        navigationBackStack = trimAdjacentTopHistory(
+                            filteringHistory(state.navigationBackStack, itemId),
+                            if (clearedSelection) null else state.selectedItemId,
+                        ),
+                        navigationForwardStack = trimAdjacentTopHistory(
+                            filteringHistory(state.navigationForwardStack, itemId),
+                            if (clearedSelection) null else state.selectedItemId,
+                        ),
                     )
                 }
                 if (current.isGraphVisible) {
@@ -2027,6 +2103,7 @@ class TypicaWorkspaceState(
             return try {
                 val current = _uiState.value
                 val trashedItems = repository.listTrashedItems(limit = 10_000u)
+                val purgedIds = trashedItems.mapTo(mutableSetOf()) { it.id }
                 var clearedSelection = false
                 for (item in trashedItems) {
                     repository.deleteItem(item.id, permanent = true)
@@ -2086,6 +2163,14 @@ class TypicaWorkspaceState(
                         editorDraft = if (clearedSelection) EditorDraftState(detailSyncToken = nextDetailSyncToken()) else state.editorDraft,
                         outboxPending = outbox,
                         lastError = null,
+                        navigationBackStack = trimAdjacentTopHistory(
+                            filteringHistorySet(state.navigationBackStack, purgedIds),
+                            if (clearedSelection) null else state.selectedItemId,
+                        ),
+                        navigationForwardStack = trimAdjacentTopHistory(
+                            filteringHistorySet(state.navigationForwardStack, purgedIds),
+                            if (clearedSelection) null else state.selectedItemId,
+                        ),
                     )
                 }
                 if (current.isGraphVisible) {
@@ -3291,7 +3376,18 @@ class TypicaWorkspaceState(
         if (_uiState.value.isAppLocked) {
             return
         }
-        _uiState.update { it.copy(isSidebarVisible = !it.isSidebarVisible) }
+        _uiState.update { current ->
+            val nextVisible = !current.isSidebarVisible
+            val nextFocused = if (!nextVisible && current.focusedPane == WorkspacePaneFocus.SIDEBAR) {
+                if (current.selectedItemId != null) WorkspacePaneFocus.EDITOR else WorkspacePaneFocus.LIST
+            } else {
+                current.focusedPane
+            }
+            current.copy(
+                isSidebarVisible = nextVisible,
+                focusedPane = nextFocused,
+            )
+        }
     }
 
     fun toggleInspector() {
@@ -3311,8 +3407,14 @@ class TypicaWorkspaceState(
         val syncConfigured = _uiState.value.syncConfigured
         val wasVisible = _uiState.value.isInspectorVisible
         _uiState.update {
+            val nextFocused = if (!visible && it.focusedPane == WorkspacePaneFocus.INSPECTOR) {
+                if (it.selectedItemId != null) WorkspacePaneFocus.EDITOR else null
+            } else {
+                it.focusedPane
+            }
             it.copy(
                 isInspectorVisible = visible,
+                focusedPane = nextFocused,
                 aiExcludedByVault = isVaultExcluded,
                 aiStatusOfflineFallback = visible && detail != null && !isVaultExcluded && !syncConfigured,
                 aiStatusMessage = when {
@@ -3328,6 +3430,255 @@ class TypicaWorkspaceState(
         }
         if (visible && detail != null && !isVaultExcluded && syncConfigured && !wasVisible) {
             launchAiStatusFetch(detail.item.id)
+        }
+    }
+
+    fun focusPane(pane: WorkspacePaneFocus) {
+        synchronized(editorDraftLock) {
+            if (isClosed.get() || _uiState.value.isAppLocked) {
+                return
+            }
+            if (pane == WorkspacePaneFocus.INSPECTOR) {
+                setInspectorVisible(visible = true, forceRefreshRevisions = false)
+            }
+            _uiState.update { current ->
+                val nextCompactRoute = when (pane) {
+                    WorkspacePaneFocus.SIDEBAR -> if (current.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                        CompactRoute.FOLDERS
+                    } else {
+                        current.compactRoute
+                    }
+                    WorkspacePaneFocus.LIST -> if (current.layoutMode == AdaptiveLayoutMode.COMPACT) {
+                        CompactRoute.ITEM_LIST
+                    } else {
+                        current.compactRoute
+                    }
+                    WorkspacePaneFocus.EDITOR -> if (current.layoutMode == AdaptiveLayoutMode.COMPACT && current.selectedItemId != null) {
+                        CompactRoute.EDITOR
+                    } else {
+                        current.compactRoute
+                    }
+                    WorkspacePaneFocus.INSPECTOR -> current.compactRoute
+                }
+                val nextSidebarVisible = when (pane) {
+                    WorkspacePaneFocus.SIDEBAR -> if (current.layoutMode != AdaptiveLayoutMode.COMPACT) {
+                        true
+                    } else {
+                        current.isSidebarVisible
+                    }
+                    else -> current.isSidebarVisible
+                }
+                val nextGraphVisible = when (pane) {
+                    WorkspacePaneFocus.SIDEBAR, WorkspacePaneFocus.LIST ->
+                        if (current.layoutMode == AdaptiveLayoutMode.COMPACT) false else current.isGraphVisible
+                    WorkspacePaneFocus.EDITOR ->
+                        if (current.selectedItemId != null) false else current.isGraphVisible
+                    WorkspacePaneFocus.INSPECTOR -> current.isGraphVisible
+                }
+                val canFocusEditor = pane == WorkspacePaneFocus.EDITOR &&
+                    current.selectedItemId != null &&
+                    !current.editorDraft.isLocked
+                current.copy(
+                    focusedPane = pane,
+                    focusRequestToken = current.focusRequestToken + 1L,
+                    isSearchFocused = false,
+                    isCommandPaletteVisible = false,
+                    isSidebarVisible = nextSidebarVisible,
+                    isInspectorVisible = if (pane == WorkspacePaneFocus.INSPECTOR) true else current.isInspectorVisible,
+                    isGraphVisible = nextGraphVisible,
+                    compactRoute = nextCompactRoute,
+                    editorDraft = current.editorDraft.copy(isFocused = canFocusEditor),
+                )
+            }
+        }
+    }
+
+    fun navigateBack(): Boolean = navigateHistory(forward = false)
+
+    fun navigateForward(): Boolean = navigateHistory(forward = true)
+
+    private fun navigateHistory(forward: Boolean): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            if (isClosed.get() || current.isAppLocked) {
+                return false
+            }
+            if (rejectIfVaultRotating()) {
+                return false
+            }
+            val initialSource = if (forward) current.navigationForwardStack else current.navigationBackStack
+            if (initialSource.isEmpty()) {
+                return false
+            }
+            if (!saveCurrentDraft()) {
+                return false
+            }
+            val latest = _uiState.value
+            val previousId = latest.selectedItemId
+            var backStack = latest.navigationBackStack.toMutableList()
+            var forwardStack = latest.navigationForwardStack.toMutableList()
+            var targetDetail: FfiItemDetail? = null
+            var targetId: String? = null
+
+            while (true) {
+                val activeStack = if (forward) forwardStack else backStack
+                if (activeStack.isEmpty()) {
+                    break
+                }
+                val candidate = activeStack.removeAt(activeStack.lastIndex)
+                if (candidate == previousId) {
+                    continue
+                }
+                val detail = runCatching { repository.getItem(candidate) }.getOrNull()
+                val isSelectable = detail != null && (detail.item.deletedAt == null || latest.trashOnly)
+                if (isSelectable) {
+                    targetDetail = detail
+                    targetId = detail!!.item.id
+                    break
+                }
+                backStack = filteringHistory(backStack, candidate).toMutableList()
+                forwardStack = filteringHistory(forwardStack, candidate).toMutableList()
+            }
+
+            if (targetDetail == null || targetId == null) {
+                _uiState.update { state ->
+                    state.copy(
+                        navigationBackStack = trimAdjacentTopHistory(backStack, state.selectedItemId),
+                        navigationForwardStack = trimAdjacentTopHistory(forwardStack, state.selectedItemId),
+                    )
+                }
+                return false
+            }
+
+            if (previousId != null) {
+                if (forward) {
+                    if (backStack.lastOrNull() != previousId) {
+                        backStack.add(previousId)
+                    }
+                } else {
+                    if (forwardStack.lastOrNull() != previousId) {
+                        forwardStack.add(previousId)
+                    }
+                }
+            }
+            val cleanBack = trimAdjacentTopHistory(backStack, targetId)
+            val cleanForward = trimAdjacentTopHistory(forwardStack, targetId)
+            cancelRemoteItemResolution()
+            return try {
+                applyOpenedItemDetail(
+                    detail = targetDetail,
+                    recordHistory = false,
+                    overrideBackStack = cleanBack,
+                    overrideForwardStack = cleanForward,
+                )
+            } catch (err: Throwable) {
+                _uiState.update { it.copy(lastError = err.message ?: "Failed to open item") }
+                false
+            }
+        }
+    }
+
+    private fun filteringHistory(stack: List<String>, removing: String): List<String> {
+        val filtered = mutableListOf<String>()
+        for (id in stack) {
+            if (id == removing) {
+                continue
+            }
+            if (filtered.lastOrNull() != id) {
+                filtered.add(id)
+            }
+        }
+        return filtered
+    }
+
+    private fun filteringHistorySet(stack: List<String>, removing: Set<String>): List<String> {
+        if (removing.isEmpty()) {
+            return stack
+        }
+        val filtered = mutableListOf<String>()
+        for (id in stack) {
+            if (id in removing) {
+                continue
+            }
+            if (filtered.lastOrNull() != id) {
+                filtered.add(id)
+            }
+        }
+        return filtered
+    }
+
+    private fun trimAdjacentTopHistory(stack: List<String>, currentId: String?): List<String> {
+        if (currentId == null || stack.isEmpty()) {
+            return stack
+        }
+        var end = stack.size
+        while (end > 0 && stack[end - 1] == currentId) {
+            end -= 1
+        }
+        return if (end == stack.size) stack else stack.subList(0, end)
+    }
+
+    fun applyEditorFormattingCommand(commandId: String, argsJson: String? = null): Boolean {
+        synchronized(editorDraftLock) {
+            val current = _uiState.value
+            val detail = current.selectedItemDetail
+            if (isClosed.get() ||
+                current.isAppLocked ||
+                detail == null ||
+                current.editorDraft.isLocked ||
+                current.editorDraft.isReadOnly ||
+                detail.item.deletedAt != null
+            ) {
+                return false
+            }
+            val kindSupported = when (commandId) {
+                "editor.indent", "editor.outdent" -> supportsEditorIndent(detail.item.kind)
+                "editor.toggle_bold", "editor.toggle_italic", "editor.toggle_code", "editor.insert_link" ->
+                    supportsEditorMarkdownFormatting(detail.item.kind)
+                else -> false
+            }
+            if (!kindSupported) {
+                return false
+            }
+            val draft = current.editorDraft
+            val transformed = EditorFormattingCommands.applyCommand(
+                commandId = commandId,
+                text = draft.content,
+                selectionStart = draft.selectionStart,
+                selectionEnd = draft.selectionEnd,
+                count = 1,
+                argsJson = argsJson,
+            ) ?: return false
+            if (transformed.patches.isEmpty()) {
+                return false
+            }
+            val pendingEdit = EditorPendingEdit(
+                token = nextEditorPendingEditToken(),
+                detailSyncToken = draft.detailSyncToken,
+                patches = transformed.patches,
+                expectedContent = transformed.text,
+                selectionStart = transformed.selectionStart,
+                selectionEnd = transformed.selectionEnd,
+            )
+            _uiState.update { state ->
+                val nextPendingEdits = (state.editorDraft.pendingEdits + pendingEdit).takeLast(MAX_PENDING_EDITOR_EDITS)
+                val withDraft = state.copy(
+                    editorDraft = state.editorDraft.copy(
+                        content = transformed.text,
+                        selectionStart = transformed.selectionStart,
+                        selectionEnd = transformed.selectionEnd,
+                        compositionStart = null,
+                        compositionEnd = null,
+                        pendingEdits = nextPendingEdits,
+                    ),
+                )
+                if (withDraft.isEditorFindVisible || withDraft.editorFindQuery.isNotEmpty()) {
+                    refreshEditorFindMatchesInState(withDraft, syncSelection = false)
+                } else {
+                    withDraft
+                }
+            }
+            return true
         }
     }
 
@@ -5111,9 +5462,19 @@ class TypicaWorkspaceState(
             "app.lock_vault" -> lockVault()
             "nav.toggle_sidebar" -> toggleSidebar()
             "nav.toggle_inspector" -> toggleInspector()
-            "nav.quick_open", "nav.search" -> {
-                _uiState.update { it.copy(isSearchFocused = true) }
-            }
+            "nav.focus_sidebar" -> focusPane(WorkspacePaneFocus.SIDEBAR)
+            "nav.focus_list" -> focusPane(WorkspacePaneFocus.LIST)
+            "nav.focus_editor" -> focusPane(WorkspacePaneFocus.EDITOR)
+            "nav.focus_inspector" -> focusPane(WorkspacePaneFocus.INSPECTOR)
+            "nav.back" -> navigateBack()
+            "nav.forward" -> navigateForward()
+            "nav.quick_open", "nav.search" -> focusWorkspaceSearch()
+            "editor.toggle_bold",
+            "editor.toggle_italic",
+            "editor.toggle_code",
+            "editor.insert_link",
+            "editor.indent",
+            "editor.outdent" -> applyEditorFormattingCommand(commandId)
             "editor.find" -> {
                 val current = _uiState.value
                 val detail = current.selectedItemDetail
@@ -5121,7 +5482,7 @@ class TypicaWorkspaceState(
                     openEditorFind(includeReplace = false)
                 } else {
                     closeEditorFind()
-                    _uiState.update { it.copy(isSearchFocused = true) }
+                    focusWorkspaceSearch()
                 }
             }
             "editor.find_next" -> {
@@ -5183,6 +5544,19 @@ class TypicaWorkspaceState(
             "sync.trigger" -> triggerSyncAsync()
         }
         closeCommandPalette()
+    }
+
+    private fun focusWorkspaceSearch() {
+        _uiState.update { current ->
+            val isCompact = current.layoutMode == AdaptiveLayoutMode.COMPACT
+            current.copy(
+                isSearchFocused = true,
+                searchFocusRequestToken = current.searchFocusRequestToken + 1L,
+                compactRoute = if (isCompact) CompactRoute.ITEM_LIST else current.compactRoute,
+                isGraphVisible = if (isCompact) false else current.isGraphVisible,
+                editorDraft = current.editorDraft.copy(isFocused = false),
+            )
+        }
     }
 
     fun selectTheme(themeId: String) {
@@ -5805,6 +6179,10 @@ class TypicaWorkspaceState(
                     pinFailedAttempts = repository.pinFailedAttempts(),
                     pinLockoutRemainingSeconds = repository.pinLockoutRemainingSeconds(),
                     lastError = null,
+                    navigationBackStack = emptyList(),
+                    navigationForwardStack = emptyList(),
+                    focusedPane = null,
+                    isSearchFocused = false,
                 )
             }
             notifyKeymapBridges(FfiKeymapMode.DEFAULT, null, locallyApproved = false)
