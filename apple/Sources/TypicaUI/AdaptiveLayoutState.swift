@@ -55,6 +55,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var editorSelectionStart: Int = 0
     public var editorSelectionLength: Int = 0
     public var editorScrollOffset: Double = 0
+    public var editorSplitPreviewScrollOffset: Double = 0
     public var isEditorFocused: Bool = false
     public var editorPresentationMode: EditorPresentationMode = .livePreview {
         didSet {
@@ -71,6 +72,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public private(set) var editorFindMatchRanges: [NSRange] = []
     public private(set) var editorFindActiveMatchIndex: Int?
     public private(set) var editorFindActiveMatchRange: NSRange?
+    public private(set) var editorFindRevealToken: Int = 0
     public var isInspectorPresented: Bool = false
     public var isCommandPalettePresented: Bool = false
     public var isSettingsPresented: Bool = false
@@ -174,6 +176,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             editorSelectionStart = 0
             editorSelectionLength = 0
             editorScrollOffset = 0
+            editorSplitPreviewScrollOffset = 0
         }
         if itemId == nil || isLocked {
             clearEditorFindState(closeBar: true, clearQueries: false)
@@ -407,6 +410,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         if includeReplace {
             isEditorReplacePresented = true
         }
+        editorFindRevealToken &+= 1
         refreshEditorFindMatches(syncSelection: !editorFindQuery.isEmpty)
     }
 
@@ -488,6 +492,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         editorFindActiveMatchRange = range
         editorSelectionStart = range.location
         editorSelectionLength = range.length
+        editorFindRevealToken &+= 1
         return true
     }
 
@@ -524,6 +529,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         editorFindActiveMatchRange = range
         editorSelectionStart = range.location
         editorSelectionLength = range.length
+        editorFindRevealToken &+= 1
         return true
     }
 
@@ -558,6 +564,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         let updated = ns.replacingCharacters(in: targetRange, with: editorReplaceQuery)
         let replacementLength = (editorReplaceQuery as NSString).length
         let postCursor = targetRange.location + replacementLength
+        editorFindRevealToken &+= 1
 
         if updated != editorContentDraft {
             editorContentDraft = updated

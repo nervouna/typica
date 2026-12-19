@@ -70,7 +70,7 @@ let package = Package(
         ),
         .target(
             name: "TypicaViewers",
-            dependencies: ["TypicaCore", "TypicaFFI"]
+            dependencies: ["TypicaCore", "TypicaFFI", "TypicaEditor"]
         ),
         .target(
             name: "TypicaSettings",

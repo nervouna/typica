@@ -1,16 +1,51 @@
 import SwiftUI
 import TypicaCore
+import TypicaEditor
 
 public struct XmlViewerView: View {
+    let itemId: String?
     @Binding var sourceText: String
+    @Binding var selectionStart: Int
+    @Binding var selectionLength: Int
+    @Binding var scrollOffset: Double
+    @Binding var isFocused: Bool
+    let isFindPresented: Bool
+    let findRevealToken: Int
     let mimeType: String
     let theme: WorkspaceTheme
+    let keymapMode: KeymapMode
+    let keymapOverridesJson: String?
+    let onCommand: (String) -> Void
     @State private var viewModel = XmlViewerViewModel()
 
-    public init(sourceText: Binding<String>, mimeType: String, theme: WorkspaceTheme) {
+    public init(
+        itemId: String? = nil,
+        sourceText: Binding<String>,
+        selectionStart: Binding<Int> = .constant(0),
+        selectionLength: Binding<Int> = .constant(0),
+        scrollOffset: Binding<Double> = .constant(0),
+        isFocused: Binding<Bool> = .constant(false),
+        isFindPresented: Bool = false,
+        findRevealToken: Int = 0,
+        mimeType: String,
+        theme: WorkspaceTheme,
+        keymapMode: KeymapMode = .default,
+        keymapOverridesJson: String? = nil,
+        onCommand: @escaping (String) -> Void = { _ in }
+    ) {
+        self.itemId = itemId
         self._sourceText = sourceText
+        self._selectionStart = selectionStart
+        self._selectionLength = selectionLength
+        self._scrollOffset = scrollOffset
+        self._isFocused = isFocused
+        self.isFindPresented = isFindPresented
+        self.findRevealToken = findRevealToken
         self.mimeType = mimeType
         self.theme = theme
+        self.keymapMode = keymapMode
+        self.keymapOverridesJson = keymapOverridesJson
+        self.onCommand = onCommand
     }
 
     private var availableModes: [XmlViewerMode] {
@@ -28,9 +63,23 @@ public struct XmlViewerView: View {
         .background(Color(viewerHex: theme.tokens.bgPrimary))
         .onAppear {
             viewModel.load(text: sourceText, mimeType: mimeType)
+            if isFindPresented {
+                revealSourceForFind()
+            }
         }
         .onChange(of: sourceText) { _, newValue in
             viewModel.load(text: newValue, mimeType: mimeType)
+        }
+        .onChange(of: findRevealToken) { _, newValue in
+            if newValue > 0 {
+                revealSourceForFind()
+            }
+        }
+    }
+
+    private func revealSourceForFind() {
+        if viewModel.mode != .source {
+            viewModel.mode = .source
         }
     }
 
@@ -110,11 +159,26 @@ public struct XmlViewerView: View {
         case .tree:
             treePane
         case .source:
-            TextEditor(text: $sourceText)
-                .font(.system(size: CGFloat(theme.typography.fontSize), design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .background(Color(viewerHex: theme.tokens.bgPrimary))
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            TypicaTextKit2View(
+                itemId: itemId,
+                text: $sourceText,
+                selectionStart: $selectionStart,
+                selectionLength: $selectionLength,
+                scrollOffset: $scrollOffset,
+                isFocused: $isFocused,
+                theme: theme,
+                keymapMode: keymapMode,
+                keymapOverridesJson: keymapOverridesJson,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: false,
+                useMonospaceFont: true,
+                onCommand: onCommand
+            )
+            .background(Color(viewerHex: theme.tokens.bgPrimary))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .svgPreview:
             SandboxedWebView(
                 html: viewModel.svgPreviewDocument(for: sourceText),

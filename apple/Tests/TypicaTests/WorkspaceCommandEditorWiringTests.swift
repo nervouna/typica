@@ -5,6 +5,7 @@ import XCTest
 @testable import TypicaCore
 @testable import TypicaEditor
 @testable import TypicaUI
+@testable import TypicaViewers
 
 @MainActor
 final class WorkspaceCommandEditorWiringTests: XCTestCase {
@@ -410,5 +411,237 @@ final class WorkspaceCommandEditorWiringTests: XCTestCase {
         XCTAssertFalse(ctx.layout.isEditorReplacePresented)
         XCTAssertFalse(ctx.layout.isSearchFocused)
         XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+    }
+
+    func testNonMarkdownItemsSupportSelectionWiringAndBlobJsonlGuard() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let blobJsonl = WorkspaceItem(
+            id: "jsonl-blob-guard",
+            kind: .jsonl,
+            mimeType: "application/x-ndjson",
+            title: "events.jsonl",
+            contentInline: "",
+            blobSha256: "abc123"
+        )
+        XCTAssertFalse(WorkspaceCommandDispatcher.supportsInEditorFind(blobJsonl))
+
+        let cases: [(kind: ItemKind, content: String, query: String, firstRange: NSRange, secondRange: NSRange, replacement: String)] = [
+            (.plaintext, "first needle and second needle", "needle", NSRange(location: 6, length: 6), NSRange(location: 24, length: 6), "pin"),
+            (.html, "<p>alpha</p><p>alpha</p>", "alpha", NSRange(location: 3, length: 5), NSRange(location: 15, length: 5), "beta"),
+            (.json, "{\"a\":\"target\",\"b\":\"target\"}", "target", NSRange(location: 6, length: 6), NSRange(location: 19, length: 6), "value"),
+            (.xml, "<root><a>token</a><b>token</b></root>", "token", NSRange(location: 9, length: 5), NSRange(location: 21, length: 5), "node"),
+            (.jsonl, "{\"k\":\"row\"}\n{\"k\":\"row\"}", "row", NSRange(location: 6, length: 3), NSRange(location: 18, length: 3), "item"),
+        ]
+
+        for entry in cases {
+            let created = try ctx.store.createItem(
+                title: "Item \(entry.kind.rawValue)",
+                content: entry.content,
+                kind: entry.kind
+            )
+            XCTAssertTrue(WorkspaceCommandDispatcher.supportsInEditorFind(created.item))
+            XCTAssertTrue(ctx.dispatcher.selectItem(created.item.id))
+
+            let tokenBefore = ctx.layout.editorFindRevealToken
+            ctx.dispatcher.execute(commandId: "editor.find")
+            XCTAssertTrue(ctx.layout.isEditorFindPresented)
+            XCTAssertGreaterThan(ctx.layout.editorFindRevealToken, tokenBefore)
+
+            ctx.layout.updateEditorFindQuery(entry.query)
+            XCTAssertEqual(ctx.layout.editorFindMatchCount, 2)
+            XCTAssertEqual(ctx.layout.editorSelectionStart, entry.firstRange.location)
+            XCTAssertEqual(ctx.layout.editorSelectionLength, entry.firstRange.length)
+
+            let tokenBeforeNext = ctx.layout.editorFindRevealToken
+            ctx.dispatcher.execute(commandId: "editor.find_next")
+            XCTAssertGreaterThan(ctx.layout.editorFindRevealToken, tokenBeforeNext)
+            XCTAssertEqual(ctx.layout.editorSelectionStart, entry.secondRange.location)
+            XCTAssertEqual(ctx.layout.editorSelectionLength, entry.secondRange.length)
+
+            ctx.dispatcher.execute(commandId: "editor.find_prev")
+            XCTAssertEqual(ctx.layout.editorSelectionStart, entry.firstRange.location)
+            XCTAssertEqual(ctx.layout.editorSelectionLength, entry.firstRange.length)
+
+            #if canImport(AppKit)
+            let isPlain = entry.kind == .plaintext
+            let container = TypicaTextKit2View.makePlatformContainer(
+                initialText: ctx.layout.editorContentDraft,
+                theme: .fallbackLight,
+                keymapMode: .default
+            )
+            container.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+            let coordinator = MacTextViewRepresentable.Coordinator(
+                itemId: created.item.id,
+                initialText: ctx.layout.editorContentDraft,
+                theme: .fallbackLight,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: isPlain,
+                useMonospaceFont: !isPlain,
+                keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+                onTextChange: { _ in },
+                onSelectionChange: { _, _ in },
+                onScrollChange: { _ in },
+                onFocusChange: { _ in },
+                onCommand: { _ in }
+            )
+            coordinator.attach(container: container)
+            coordinator.update(
+                itemId: created.item.id,
+                text: ctx.layout.editorContentDraft,
+                selectionStart: ctx.layout.editorSelectionStart,
+                selectionLength: ctx.layout.editorSelectionLength,
+                scrollOffset: 0,
+                isFocused: false,
+                theme: .fallbackLight,
+                keymapMode: .default,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: isPlain,
+                useMonospaceFont: !isPlain
+            )
+            XCTAssertEqual(container.textView.selectedRange(), entry.firstRange)
+            XCTAssertNil(container.textView.textStorage?.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil))
+
+            ctx.dispatcher.execute(commandId: "editor.find_next")
+            coordinator.update(
+                itemId: created.item.id,
+                text: ctx.layout.editorContentDraft,
+                selectionStart: ctx.layout.editorSelectionStart,
+                selectionLength: ctx.layout.editorSelectionLength,
+                scrollOffset: 0,
+                isFocused: false,
+                theme: .fallbackLight,
+                keymapMode: .default,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: isPlain,
+                useMonospaceFont: !isPlain
+            )
+            XCTAssertEqual(container.textView.selectedRange(), entry.secondRange)
+            #endif
+
+            if entry.kind != .plaintext {
+                let router = TypicaViewerRouterView(
+                    detail: created,
+                    contentDraft: Binding(
+                        get: { ctx.layout.editorContentDraft },
+                        set: { ctx.layout.editorContentDraft = $0 }
+                    ),
+                    selectionStart: Binding(
+                        get: { ctx.layout.editorSelectionStart },
+                        set: { ctx.layout.editorSelectionStart = $0 }
+                    ),
+                    selectionLength: Binding(
+                        get: { ctx.layout.editorSelectionLength },
+                        set: { ctx.layout.editorSelectionLength = $0 }
+                    ),
+                    scrollOffset: Binding(
+                        get: { ctx.layout.editorScrollOffset },
+                        set: { ctx.layout.editorScrollOffset = $0 }
+                    ),
+                    isFocused: Binding(
+                        get: { ctx.layout.isEditorFocused },
+                        set: { ctx.layout.isEditorFocused = $0 }
+                    ),
+                    isFindPresented: ctx.layout.isEditorFindPresented,
+                    findRevealToken: ctx.layout.editorFindRevealToken,
+                    bridge: ctx.bridge,
+                    theme: .fallbackLight
+                )
+                _ = router.body
+            }
+
+            ctx.layout.editorReplaceQuery = entry.replacement
+            ctx.dispatcher.execute(commandId: "editor.replace")
+            XCTAssertTrue(ctx.layout.editorContentDraft.contains(entry.replacement))
+            XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+            XCTAssertTrue(ctx.dispatcher.saveCurrentDraft())
+        }
+    }
+
+    func testSplitPreviewPreservesScrollOffsetAcrossDraftEditsAndResetsOnItemSwitch() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let longMarkdown = (1...80).map { "Line \($0): **Markdown** paragraph with enough height to scroll." }.joined(separator: "\n\n")
+        let noteA = try ctx.store.createItem(title: "Long Note A", content: longMarkdown, kind: .markdown)
+        let noteB = try ctx.store.createItem(title: "Note B", content: "# Short", kind: .markdown)
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(noteA.item.id))
+        ctx.layout.editorPresentationMode = .split
+        ctx.layout.editorSplitPreviewScrollOffset = 180
+
+        #if canImport(AppKit)
+        let previewContainer = TypicaTextKit2View.makePlatformContainer(
+            initialText: ctx.layout.editorContentDraft,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        previewContainer.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 240)
+        let previewCoordinator = MacTextViewRepresentable.Coordinator(
+            itemId: "\(noteA.item.id)-preview",
+            initialText: ctx.layout.editorContentDraft,
+            theme: .fallbackLight,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { offset in
+                ctx.layout.editorSplitPreviewScrollOffset = offset
+            },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        previewCoordinator.attach(container: previewContainer)
+        previewCoordinator.update(
+            itemId: "\(noteA.item.id)-preview",
+            text: ctx.layout.editorContentDraft,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: ctx.layout.editorSplitPreviewScrollOffset,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false
+        )
+        let initialY = previewContainer.scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(initialY, 180, accuracy: 2)
+
+        ctx.layout.editorContentDraft = longMarkdown + "\n\nAppended **edit** line."
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 180, accuracy: 2)
+
+        previewCoordinator.update(
+            itemId: "\(noteA.item.id)-preview",
+            text: ctx.layout.editorContentDraft,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: ctx.layout.editorSplitPreviewScrollOffset,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false
+        )
+        let preservedY = previewContainer.scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(preservedY, 180, accuracy: 2)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 180, accuracy: 2)
+        #endif
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(noteB.item.id))
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 0)
     }
 }

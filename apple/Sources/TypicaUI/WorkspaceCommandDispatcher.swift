@@ -177,7 +177,7 @@ public struct WorkspaceCommandDispatcher {
         case .markdown, .plaintext, .html, .json, .xml:
             return true
         case .jsonl:
-            return item.blobSha256 == nil || item.contentInline != nil
+            return item.blobSha256 == nil
         case .link, .image, .audio, .video, .file:
             return false
         }

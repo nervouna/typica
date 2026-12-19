@@ -101,7 +101,8 @@ public final class MarkdownAttributeMapper {
         theme: WorkspaceTheme,
         activeSelection: NSRange,
         isLivePreviewEnabled: Bool = true,
-        revealActiveLineSyntax: Bool = true
+        revealActiveLineSyntax: Bool = true,
+        useMonospaceFont: Bool? = nil
     ) -> NSAttributedString {
         attributedStringWithWindow(
             for: source,
@@ -109,7 +110,8 @@ public final class MarkdownAttributeMapper {
             theme: theme,
             activeSelection: activeSelection,
             isLivePreviewEnabled: isLivePreviewEnabled,
-            revealActiveLineSyntax: revealActiveLineSyntax
+            revealActiveLineSyntax: revealActiveLineSyntax,
+            useMonospaceFont: useMonospaceFont
         ).attributed
     }
 
@@ -119,7 +121,8 @@ public final class MarkdownAttributeMapper {
         theme: WorkspaceTheme,
         activeSelection: NSRange,
         isLivePreviewEnabled: Bool = true,
-        revealActiveLineSyntax: Bool = true
+        revealActiveLineSyntax: Bool = true,
+        useMonospaceFont: Bool? = nil
     ) -> (attributed: NSAttributedString, window: MarkdownStyledSpanWindow?) {
         let result = NSMutableAttributedString(string: source)
         let totalLen = (source as NSString).length
@@ -139,8 +142,10 @@ public final class MarkdownAttributeMapper {
                 )
                 applyCjkLatinKerningIfNeeded(to: result, source: source, typography: theme.typography)
             }
-        } else {
+        } else if useMonospaceFont ?? true {
             applySourceAttributes(to: result, source: source, theme: theme)
+        } else {
+            applyBaseAttributes(to: result, source: source, theme: theme)
         }
         result.endEditing()
         return (result, spanWindow)
@@ -153,7 +158,8 @@ public final class MarkdownAttributeMapper {
         activeSelection: NSRange,
         preservingMarkedRange markedRange: NSRange? = nil,
         isLivePreviewEnabled: Bool = true,
-        revealActiveLineSyntax: Bool = true
+        revealActiveLineSyntax: Bool = true,
+        useMonospaceFont: Bool? = nil
     ) {
         _ = applyAttributesWithWindow(
             to: textStorage,
@@ -162,7 +168,8 @@ public final class MarkdownAttributeMapper {
             activeSelection: activeSelection,
             preservingMarkedRange: markedRange,
             isLivePreviewEnabled: isLivePreviewEnabled,
-            revealActiveLineSyntax: revealActiveLineSyntax
+            revealActiveLineSyntax: revealActiveLineSyntax,
+            useMonospaceFont: useMonospaceFont
         )
     }
 
@@ -173,7 +180,8 @@ public final class MarkdownAttributeMapper {
         activeSelection: NSRange,
         preservingMarkedRange markedRange: NSRange? = nil,
         isLivePreviewEnabled: Bool = true,
-        revealActiveLineSyntax: Bool = true
+        revealActiveLineSyntax: Bool = true,
+        useMonospaceFont: Bool? = nil
     ) -> MarkdownStyledSpanWindow? {
         let source = textStorage.string
         let length = (source as NSString).length
@@ -186,7 +194,11 @@ public final class MarkdownAttributeMapper {
         if !isLivePreviewEnabled {
             let sourceOnly = NSMutableAttributedString(string: source)
             sourceOnly.beginEditing()
-            applySourceAttributes(to: sourceOnly, source: source, theme: theme)
+            if useMonospaceFont ?? true {
+                applySourceAttributes(to: sourceOnly, source: source, theme: theme)
+            } else {
+                applyBaseAttributes(to: sourceOnly, source: source, theme: theme)
+            }
             sourceOnly.endEditing()
             targetAttr = sourceOnly
             spanWindow = nil
