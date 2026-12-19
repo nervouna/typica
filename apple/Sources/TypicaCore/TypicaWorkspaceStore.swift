@@ -203,6 +203,7 @@ public final class TypicaWorkspaceStore {
     private let remoteConfigFetchExecutor: @Sendable (String) async throws -> WorkspaceConfigEntry?
     private let remoteConfigPutExecutor: @Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry
     private let itemRevisionsExecutor: @Sendable (String) async throws -> [WorkspaceItemRevision]
+    private let exportItemExecutor: @Sendable (String, WorkspaceExportFormat) async throws -> WorkspaceExportedItem
     @ObservationIgnored private var observers: [WeakStoreObserver] = []
 
     private static let maxUnthrottledPinAttempts = 5
@@ -221,7 +222,8 @@ public final class TypicaWorkspaceStore {
         aiGlobalPolicyUpdateExecutor: (@Sendable (Bool, UInt64?) async throws -> WorkspaceAiGlobalPolicy)? = nil,
         remoteConfigFetchExecutor: (@Sendable (String) async throws -> WorkspaceConfigEntry?)? = nil,
         remoteConfigPutExecutor: (@Sendable (String, String, UInt64?) async throws -> WorkspaceConfigEntry)? = nil,
-        itemRevisionsExecutor: (@Sendable (String) async throws -> [WorkspaceItemRevision])? = nil
+        itemRevisionsExecutor: (@Sendable (String) async throws -> [WorkspaceItemRevision])? = nil,
+        exportItemExecutor: (@Sendable (String, WorkspaceExportFormat) async throws -> WorkspaceExportedItem)? = nil
     ) {
         self.bridge = bridge
         self.defaults = defaults
@@ -266,6 +268,9 @@ public final class TypicaWorkspaceStore {
         }
         self.itemRevisionsExecutor = itemRevisionsExecutor ?? { itemId in
             try await bridge.listItemRevisionsAsync(itemId: itemId)
+        }
+        self.exportItemExecutor = exportItemExecutor ?? { id, format in
+            try await bridge.exportItemAsync(id: id, format: format)
         }
         loadPersistedPinRateLimitState()
     }
@@ -652,10 +657,7 @@ public final class TypicaWorkspaceStore {
         }
     }
 
-    public func exportItem(
-        id: String,
-        format: WorkspaceExportFormat
-    ) throws -> WorkspaceExportedItem {
+    private func validateExportRequest(id: String) throws -> (trimmedId: String, vaultIsolated: Bool) {
         if isAppLocked {
             let error = WorkspaceError.auth("Workspace is locked")
             lastError = error.localizedDescription
@@ -667,26 +669,25 @@ public final class TypicaWorkspaceStore {
             lastError = error.localizedDescription
             throw error
         }
-        let knownDetail = (selectedItemDetail?.item.id == trimmedId ? selectedItemDetail : nil)
-            ?? (try? bridge.getItem(id: trimmedId))
-        if let knownDetail,
-           knownDetail.item.decryptionLocked
-            || (isItemVaultIsolated(knownDetail.item) && !(vaultUnlocked && bridge.isVaultUnlocked())) {
+        let knownItem: WorkspaceItem? = if selectedItemDetail?.item.id == trimmedId {
+            selectedItemDetail?.item
+        } else if let cached = items.first(where: { $0.id == trimmedId }) {
+            cached
+        } else {
+            (try? bridge.getItem(id: trimmedId))?.item
+        }
+        let vaultIsolated = knownItem.map { isItemVaultIsolated($0) } ?? false
+        if let knownItem,
+           knownItem.decryptionLocked
+            || (vaultIsolated && !(vaultUnlocked && bridge.isVaultUnlocked())) {
             let error = WorkspaceError.vaultLocked("Unlock Privacy Vault before exporting this item.")
             lastError = error.localizedDescription
             throw error
         }
-        do {
-            let exported = try bridge.exportItem(id: trimmedId, format: format)
-            lastError = nil
-            return exported
-        } catch {
-            lastError = error.localizedDescription
-            throw error
-        }
+        return (trimmedId, vaultIsolated)
     }
 
-    public func exportSelectedItem(format: WorkspaceExportFormat) throws -> WorkspaceExportedItem {
+    private func resolveSelectedExportItemId() throws -> String {
         if isAppLocked {
             let error = WorkspaceError.auth("Workspace is locked")
             lastError = error.localizedDescription
@@ -697,7 +698,60 @@ public final class TypicaWorkspaceStore {
             lastError = error.localizedDescription
             throw error
         }
+        return itemId
+    }
+
+    public func exportItem(
+        id: String,
+        format: WorkspaceExportFormat
+    ) throws -> WorkspaceExportedItem {
+        let (trimmedId, _) = try validateExportRequest(id: id)
+        do {
+            let exported = try bridge.exportItem(id: trimmedId, format: format)
+            lastError = nil
+            return exported
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func exportItemAsync(
+        id: String,
+        format: WorkspaceExportFormat
+    ) async throws -> WorkspaceExportedItem {
+        let (trimmedId, vaultIsolated) = try validateExportRequest(id: id)
+        do {
+            let exported = try await exportItemExecutor(trimmedId, format)
+            try Task.checkCancellation()
+            if isAppLocked {
+                let error = WorkspaceError.auth("Workspace is locked")
+                lastError = error.localizedDescription
+                throw error
+            }
+            if vaultIsolated && !(vaultUnlocked && bridge.isVaultUnlocked()) {
+                let error = WorkspaceError.vaultLocked("Unlock Privacy Vault before exporting this item.")
+                lastError = error.localizedDescription
+                throw error
+            }
+            lastError = nil
+            return exported
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
+
+    public func exportSelectedItem(format: WorkspaceExportFormat) throws -> WorkspaceExportedItem {
+        let itemId = try resolveSelectedExportItemId()
         return try exportItem(id: itemId, format: format)
+    }
+
+    public func exportSelectedItemAsync(format: WorkspaceExportFormat) async throws -> WorkspaceExportedItem {
+        let itemId = try resolveSelectedExportItemId()
+        return try await exportItemAsync(id: itemId, format: format)
     }
 
     @discardableResult

@@ -26,61 +26,159 @@ public struct ExportedItemFileDocument: FileDocument, Sendable {
 @MainActor
 @Observable
 public final class ItemExportSheetModel {
+    private struct PreparedKey: Equatable {
+        let itemId: String
+        let format: WorkspaceExportFormat
+        let vaultUnlocked: Bool
+    }
+
     public var selectedFormat: WorkspaceExportFormat = .markdown
     public private(set) var preparedExport: WorkspaceExportedItem?
     public private(set) var exportDocument: ExportedItemFileDocument?
     public private(set) var exportContentType: UTType = .plainText
+    public private(set) var isPreparing: Bool = false
     public var isPresentingFileExporter: Bool = false
     public var isVaultLockedError: Bool = false
     public var statusMessage: String?
     public var errorMessage: String?
+    private var preparedKey: PreparedKey?
+    private var prepareGeneration: UInt64 = 0
 
     public init() {}
 
     public func resetForItemChange() {
+        prepareGeneration &+= 1
+        preparedKey = nil
         preparedExport = nil
         exportDocument = nil
         exportContentType = .plainText
+        isPreparing = false
         isPresentingFileExporter = false
         isVaultLockedError = false
         statusMessage = nil
         errorMessage = nil
     }
 
+    private func canReusePreparedExport(
+        itemId: String,
+        store: TypicaWorkspaceStore
+    ) -> Bool {
+        let targetKey = PreparedKey(
+            itemId: itemId,
+            format: selectedFormat,
+            vaultUnlocked: store.vaultUnlocked
+        )
+        return preparedKey == targetKey
+            && preparedExport != nil
+            && exportDocument != nil
+            && !isVaultLockedError
+            && errorMessage == nil
+            && !store.isAppLocked
+    }
+
     @discardableResult
-    public func preparePreview(itemId: String, store: TypicaWorkspaceStore) -> WorkspaceExportedItem? {
+    public func preparePreviewAsync(
+        itemId: String,
+        store: TypicaWorkspaceStore
+    ) async -> WorkspaceExportedItem? {
+        prepareGeneration &+= 1
+        let generation = prepareGeneration
+        let targetFormat = selectedFormat
+        let targetVaultUnlocked = store.vaultUnlocked
+        let targetKey = PreparedKey(
+            itemId: itemId,
+            format: targetFormat,
+            vaultUnlocked: targetVaultUnlocked
+        )
+
+        isPreparing = true
         errorMessage = nil
         isVaultLockedError = false
-        do {
-            let exported = try store.exportItem(id: itemId, format: selectedFormat)
-            preparedExport = exported
-            exportDocument = ExportedItemFileDocument(data: exported.bytes)
-            exportContentType = Self.resolvedUTType(for: exported, format: selectedFormat)
-            return exported
-        } catch let error as WorkspaceError {
+        if preparedKey != targetKey {
+            preparedKey = nil
             preparedExport = nil
             exportDocument = nil
+        }
+
+        do {
+            let exported = try await store.exportItemAsync(id: itemId, format: targetFormat)
+            guard !Task.isCancelled,
+                  prepareGeneration == generation,
+                  selectedFormat == targetFormat,
+                  store.vaultUnlocked == targetVaultUnlocked else {
+                if prepareGeneration == generation {
+                    isPreparing = false
+                }
+                return nil
+            }
+            preparedKey = targetKey
+            preparedExport = exported
+            exportDocument = ExportedItemFileDocument(data: exported.bytes)
+            exportContentType = Self.resolvedUTType(for: exported, format: targetFormat)
+            isPreparing = false
+            return exported
+        } catch is CancellationError {
+            if prepareGeneration == generation {
+                isPreparing = false
+            }
+            return nil
+        } catch let error as WorkspaceError {
+            guard !Task.isCancelled, prepareGeneration == generation else {
+                return nil
+            }
+            preparedKey = nil
+            preparedExport = nil
+            exportDocument = nil
+            isPreparing = false
             if case .vaultLocked = error {
                 isVaultLockedError = true
             }
             errorMessage = error.localizedDescription
             return nil
         } catch {
+            guard !Task.isCancelled, prepareGeneration == generation else {
+                return nil
+            }
+            preparedKey = nil
             preparedExport = nil
             exportDocument = nil
+            isPreparing = false
             errorMessage = error.localizedDescription
             return nil
         }
     }
 
     @discardableResult
-    public func prepareExport(itemId: String, store: TypicaWorkspaceStore) -> WorkspaceExportedItem? {
+    public func prepareExportAsync(
+        itemId: String,
+        store: TypicaWorkspaceStore
+    ) async -> WorkspaceExportedItem? {
         statusMessage = nil
-        return preparePreview(itemId: itemId, store: store)
+        if canReusePreparedExport(itemId: itemId, store: store), let preparedExport {
+            return preparedExport
+        }
+        return await preparePreviewAsync(itemId: itemId, store: store)
     }
 
-    public func beginExport(itemId: String, store: TypicaWorkspaceStore) {
-        guard prepareExport(itemId: itemId, store: store) != nil else {
+    public func beginExportAsync(
+        itemId: String,
+        store: TypicaWorkspaceStore
+    ) async {
+        statusMessage = nil
+        if store.isAppLocked {
+            preparedKey = nil
+            preparedExport = nil
+            exportDocument = nil
+            isPresentingFileExporter = false
+            errorMessage = WorkspaceError.auth("Workspace is locked").localizedDescription
+            return
+        }
+        if canReusePreparedExport(itemId: itemId, store: store) {
+            isPresentingFileExporter = true
+            return
+        }
+        guard await preparePreviewAsync(itemId: itemId, store: store) != nil,
+              exportDocument != nil else {
             isPresentingFileExporter = false
             return
         }
@@ -88,16 +186,18 @@ public final class ItemExportSheetModel {
     }
 
     @discardableResult
-    public func exportToURL(
+    public func exportToURLAsync(
         _ destinationURL: URL,
         itemId: String,
         store: TypicaWorkspaceStore
-    ) -> Bool {
-        guard let exported = prepareExport(itemId: itemId, store: store) else {
+    ) async -> Bool {
+        guard let exported = await prepareExportAsync(itemId: itemId, store: store) else {
             return false
         }
         do {
-            try exported.bytes.write(to: destinationURL, options: .atomic)
+            try await Task.detached(priority: .userInitiated) {
+                try exported.bytes.write(to: destinationURL, options: .atomic)
+            }.value
             statusMessage = "Exported \(exported.filename) to \(destinationURL.lastPathComponent)."
             errorMessage = nil
             isVaultLockedError = false
@@ -180,6 +280,16 @@ public struct ItemExportSheetView: View {
                     }
                     .pickerStyle(.segmented)
 
+                    if model.isPreparing {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Preparing export...")
+                                .font(.caption)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        }
+                    }
+
                     if let errorMessage = model.errorMessage {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .top, spacing: 8) {
@@ -253,10 +363,12 @@ public struct ItemExportSheetView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Export...") {
-                        model.beginExport(itemId: item.id, store: store)
+                        Task {
+                            await model.beginExportAsync(itemId: item.id, store: store)
+                        }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(store.isAppLocked || model.isVaultLockedError || model.preparedExport == nil)
+                    .disabled(store.isAppLocked || model.isPreparing || model.isVaultLockedError || model.preparedExport == nil)
                 }
             }
         }
@@ -264,7 +376,7 @@ public struct ItemExportSheetView: View {
         .frame(minWidth: 460, idealWidth: 540, minHeight: 380, idealHeight: 500)
         #endif
         .task(id: "\(item.id)-\(model.selectedFormat.rawValue)-\(store.vaultUnlocked)") {
-            _ = model.preparePreview(itemId: item.id, store: store)
+            _ = await model.preparePreviewAsync(itemId: item.id, store: store)
         }
         .fileExporter(
             isPresented: $model.isPresentingFileExporter,
