@@ -9,19 +9,21 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
-use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials, unwrap_dek};
+use typica_crypto::{
+    KdfParams, encrypt_inline_item, encrypt_item_blob, setup_vault_credentials, unwrap_dek,
+};
 use typica_ffi::{
     FfiAiGlobalPolicy, FfiAiIndexStatus, FfiCommandInvocation, FfiCommandTarget, FfiConfigEntry,
-    FfiEncryptionMode, FfiError, FfiFolderAiPolicy, FfiFolderPatch, FfiItemCreate, FfiItemFilter,
-    FfiItemKind, FfiItemPatch, FfiKeyModifiers, FfiKeymapEngine, FfiKeymapMode, FfiLinkType,
-    FfiMarkdownDocument, FfiRemoteSearchMode, FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope,
-    FfiThemeAppearance, FfiVaultRotationResult, FfiVimMode, FfiVimMotion, FfiVimOperator,
-    FfiVimTextObject, FfiWatchReport, TypicaWorkspace, apply_json_patch_json,
-    builtin_theme_presets, evaluate_jsonpath_json, extract_links, format_json,
-    list_keymap_commands, list_sensitive_remote_keymap_commands, query_jsonl_text,
-    query_jsonl_viewport_from_file, query_xml_nodes, resolve_custom_theme_json, resolve_theme,
-    sniff_jsonl_schema_from_file, validate_json, validate_keymap_overrides_json,
-    validate_remote_keymap_overrides_json,
+    FfiEncryptionMode, FfiError, FfiExportFormat, FfiExportedItem, FfiFolderAiPolicy,
+    FfiFolderPatch, FfiItemCreate, FfiItemFilter, FfiItemKind, FfiItemPatch, FfiKeyModifiers,
+    FfiKeymapEngine, FfiKeymapMode, FfiLinkType, FfiMarkdownDocument, FfiRemoteSearchMode,
+    FfiSyncConfig, FfiTextObjectKind, FfiTextObjectScope, FfiThemeAppearance,
+    FfiVaultRotationResult, FfiVimMode, FfiVimMotion, FfiVimOperator, FfiVimTextObject,
+    FfiWatchReport, TypicaWorkspace, apply_json_patch_json, builtin_theme_presets,
+    evaluate_jsonpath_json, extract_links, format_json, list_keymap_commands,
+    list_sensitive_remote_keymap_commands, query_jsonl_text, query_jsonl_viewport_from_file,
+    query_xml_nodes, resolve_custom_theme_json, resolve_theme, sniff_jsonl_schema_from_file,
+    validate_json, validate_keymap_overrides_json, validate_remote_keymap_overrides_json,
 };
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, ItemCreate, ItemKind,
@@ -493,6 +495,9 @@ fn ffi_uniffi_swift_binding_generation_check() {
     assert!(swift_src.contains("enum FfiFolderAiPolicy"));
     assert!(swift_src.contains("struct FfiFolderPatch"));
     assert!(swift_src.contains("func updateFolder("));
+    assert!(swift_src.contains("enum FfiExportFormat"));
+    assert!(swift_src.contains("struct FfiExportedItem"));
+    assert!(swift_src.contains("func exportItem("));
     assert!(swift_src.contains("func deleteTag("));
     assert!(swift_src.contains("func validateKeymapOverridesJson("));
     assert!(out_dir.path().join("typica_ffiFFI.h").exists());
@@ -5913,6 +5918,9 @@ fn ffi_uniffi_kotlin_binding_generation_check() {
         kt_src.contains("fun `validateKeymapOverridesJson`(")
             || kt_src.contains("fun validateKeymapOverridesJson(")
     );
+    assert!(kt_src.contains("enum class FfiExportFormat"));
+    assert!(kt_src.contains("data class FfiExportedItem"));
+    assert!(kt_src.contains("fun `exportItem`(") || kt_src.contains("fun exportItem("));
 }
 
 #[test]
@@ -7077,4 +7085,535 @@ fn verify_local_revision_matches_item_checks_e2ee_decrypted_content_and_rejects_
         .verify_local_revision_matches_item(vault_plain.item.id, 1)
         .expect_err("vault folder item must require unlocked vault");
     assert!(matches!(vault_folder_err, FfiError::VaultLocked { .. }));
+}
+
+#[test]
+fn ffi_export_item_markdown_raw_json_and_sanitization() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("export.db").to_string_lossy().to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir.clone(), 8 * 1024 * 1024)
+        .expect("open workspace");
+
+    let folder = ws
+        .create_folder("Specs".to_string(), None, false)
+        .expect("create folder");
+
+    let note = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("exp-note-12345678".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Design: Doc / v1.2".to_string(),
+                content_inline: Some("# Heading\nBody line".to_string()),
+                folder_id: Some(folder.id.clone()),
+                tag_names: vec!["rust".to_string(), "ffi".to_string()],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create note");
+
+    let md_export: FfiExportedItem = ws
+        .export_item(note.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("export markdown");
+    assert_eq!(md_export.filename, "Design-Doc-v1.2.md");
+    assert_eq!(md_export.mime_type, "text/markdown");
+    let md_text = String::from_utf8(md_export.bytes.clone()).expect("utf8 markdown");
+    assert_eq!(md_export.text_preview.as_deref(), Some(md_text.as_str()));
+    assert!(md_text.starts_with("---\n"));
+    assert!(md_text.contains("id: \"exp-note-12345678\"\n"));
+    assert!(md_text.contains("title: \"Design: Doc / v1.2\"\n"));
+    assert!(md_text.contains("kind: \"markdown\"\n"));
+    assert!(md_text.contains("tags: [\"ffi\",\"rust\"]\n"));
+    assert!(md_text.contains(&format!("created_at: {}\n", note.item.created_at)));
+    assert!(md_text.contains(&format!("updated_at: {}\n", note.item.updated_at)));
+    assert!(md_text.contains("\n---\n\n# Heading\nBody line"));
+
+    let raw_text_export = ws
+        .export_item(note.item.id.clone(), FfiExportFormat::Raw)
+        .expect("export raw text");
+    assert_eq!(raw_text_export.filename, "Design-Doc-v1.2.md");
+    assert_eq!(raw_text_export.mime_type, "text/markdown");
+    assert_eq!(raw_text_export.bytes, b"# Heading\nBody line");
+    assert_eq!(
+        raw_text_export.text_preview.as_deref(),
+        Some("# Heading\nBody line")
+    );
+
+    let json_export = ws
+        .export_item(note.item.id.clone(), FfiExportFormat::Json)
+        .expect("export json");
+    assert_eq!(json_export.filename, "Design-Doc-v1.2.json");
+    assert_eq!(json_export.mime_type, "application/json");
+    let json_str = String::from_utf8(json_export.bytes.clone()).expect("utf8 json");
+    assert_eq!(json_export.text_preview.as_deref(), Some(json_str.as_str()));
+    let json_val: Value = serde_json::from_str(&json_str).expect("parse exported json");
+    assert_eq!(json_val["id"], "exp-note-12345678");
+    assert_eq!(json_val["kind"], "markdown");
+    assert_eq!(json_val["mime_type"], "text/markdown");
+    assert_eq!(json_val["title"], "Design: Doc / v1.2");
+    assert_eq!(json_val["content_inline"], "# Heading\nBody line");
+    assert!(json_val["blob_sha256"].is_null());
+    assert_eq!(json_val["folder_id"], folder.id);
+    assert_eq!(json_val["tags"], json!(["ffi", "rust"]));
+    assert_eq!(json_val["revision"], 1);
+    assert_eq!(json_val["created_at"], note.item.created_at);
+    assert_eq!(json_val["updated_at"], note.item.updated_at);
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe".to_vec();
+    let png_sha = ws
+        .register_local_blob("image/png".to_string(), png_bytes.clone(), false)
+        .expect("register png blob");
+    let img = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("exp-img-999".to_string()),
+                kind: FfiItemKind::Image,
+                title: "Diagram Shot".to_string(),
+                content_inline: None,
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(png_sha.clone()),
+            Some("image/png".to_string()),
+            "apple".to_string(),
+        )
+        .expect("create image item");
+
+    let raw_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Raw)
+        .expect("export raw image");
+    assert_eq!(raw_img.filename, "Diagram-Shot.png");
+    assert_eq!(raw_img.mime_type, "image/png");
+    assert_eq!(raw_img.bytes, png_bytes);
+    assert!(raw_img.text_preview.is_none());
+
+    let md_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("export markdown image");
+    assert_eq!(md_img.filename, "Diagram-Shot.md");
+    assert_eq!(md_img.mime_type, "text/markdown");
+    let md_img_text = String::from_utf8(md_img.bytes).expect("utf8 md img");
+    assert!(md_img_text.contains(&format!("blob://{png_sha}")));
+
+    let text_blob = "Cached UTF-8 log line 1\nline 2".to_string();
+    let text_sha = ws
+        .register_local_blob(
+            "text/plain".to_string(),
+            text_blob.as_bytes().to_vec(),
+            false,
+        )
+        .expect("register text blob");
+    let big_txt = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("exp-txt-blob".to_string()),
+                kind: FfiItemKind::Plaintext,
+                title: "Large Log".to_string(),
+                content_inline: None,
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(text_sha.clone()),
+            Some("text/plain".to_string()),
+            "apple".to_string(),
+        )
+        .expect("create text blob item");
+
+    let raw_txt_blob = ws
+        .export_item(big_txt.item.id.clone(), FfiExportFormat::Raw)
+        .expect("export raw cached text blob");
+    assert_eq!(raw_txt_blob.filename, "Large-Log.txt");
+    assert_eq!(raw_txt_blob.mime_type, "text/plain");
+    assert_eq!(raw_txt_blob.bytes, text_blob.as_bytes());
+    assert_eq!(
+        raw_txt_blob.text_preview.as_deref(),
+        Some(text_blob.as_str())
+    );
+
+    let md_txt_blob = ws
+        .export_item(big_txt.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("export markdown cached text blob");
+    let md_txt_str = String::from_utf8(md_txt_blob.bytes).expect("utf8");
+    assert!(md_txt_str.contains(&text_blob));
+
+    let json_txt_blob = ws
+        .export_item(big_txt.item.id.clone(), FfiExportFormat::Json)
+        .expect("export json cached text blob");
+    let json_txt_val: Value =
+        serde_json::from_slice(&json_txt_blob.bytes).expect("parse json text blob");
+    assert_eq!(json_txt_val["content_inline"], text_blob);
+    assert_eq!(json_txt_val["blob_sha256"], text_sha);
+
+    let traversal = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("abcdef123456".to_string()),
+                kind: FfiItemKind::Plaintext,
+                title: "../../etc/passwd".to_string(),
+                content_inline: Some("safe".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create traversal item");
+    let trav_exp = ws
+        .export_item(traversal.item.id, FfiExportFormat::Raw)
+        .expect("export traversal item");
+    assert!(!trav_exp.filename.contains('/'));
+    assert!(!trav_exp.filename.contains('\\'));
+    assert!(!trav_exp.filename.contains(".."));
+    assert!(trav_exp.filename.ends_with(".txt"));
+
+    let empty_title = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("1234567890abcd".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "../../..".to_string(),
+                content_inline: Some("fallback".to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            "apple".to_string(),
+        )
+        .expect("create empty-sanitized title item");
+    let fallback_exp = ws
+        .export_item(empty_title.item.id, FfiExportFormat::Markdown)
+        .expect("export fallback item");
+    assert_eq!(fallback_exp.filename, "item-12345678.md");
+
+    let missing_blob_bytes = b"not-cached-anywhere".to_vec();
+    let missing_blob_sha = ws
+        .register_local_blob("application/pdf".to_string(), missing_blob_bytes, false)
+        .expect("register blob meta");
+    let uncached = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("uncached-blob-item".to_string()),
+                kind: FfiItemKind::File,
+                title: "Uncached".to_string(),
+                content_inline: None,
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(missing_blob_sha.clone()),
+            Some("application/pdf".to_string()),
+            "apple".to_string(),
+        )
+        .expect("create uncached blob item");
+    std::fs::remove_dir_all(&blobs_dir).expect("clear blobs dir");
+    std::fs::create_dir_all(&blobs_dir).expect("recreate blobs dir");
+    let missing_blob_err = ws
+        .export_item(uncached.item.id, FfiExportFormat::Raw)
+        .expect_err("raw export without cached blob must fail");
+    assert!(matches!(missing_blob_err, FfiError::NotFound { .. }));
+
+    let missing_err = ws
+        .export_item("non-existent-item".to_string(), FfiExportFormat::Markdown)
+        .expect_err("missing item must return NotFound");
+    assert!(matches!(missing_err, FfiError::NotFound { .. }));
+
+    ws.delete_item(note.item.id.clone(), false, "apple".to_string())
+        .expect("soft delete");
+    let deleted_err = ws
+        .export_item(note.item.id, FfiExportFormat::Raw)
+        .expect_err("soft-deleted item must return NotFound");
+    assert!(matches!(deleted_err, FfiError::NotFound { .. }));
+}
+
+#[test]
+fn ffi_export_item_e2ee_vault_lock_and_unlocked_export() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("vault-export.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws = TypicaWorkspace::open(db_path.clone(), blobs_dir.clone(), 8 * 1024 * 1024)
+        .expect("open workspace");
+
+    ws.setup_vault("vault-pass-export".to_string())
+        .expect("setup vault");
+    let vault_folder = ws
+        .create_folder("Private".to_string(), None, true)
+        .expect("create vault folder");
+
+    let e2ee_note = ws
+        .create_item(
+            FfiItemCreate {
+                id: Some("e2ee-export-1".to_string()),
+                kind: FfiItemKind::Markdown,
+                title: "Secret Note".to_string(),
+                content_inline: Some("TopSecretBody99".to_string()),
+                folder_id: Some(vault_folder.id.clone()),
+                tag_names: vec!["secret".to_string()],
+                pinned: false,
+                encrypt: true,
+            },
+            "apple".to_string(),
+        )
+        .expect("create e2ee note");
+
+    drop(ws);
+
+    let storage = Storage::open(&db_path).expect("open storage");
+    let salt = storage
+        .get_sync_state("vault_kdf_salt")
+        .expect("get salt")
+        .expect("salt present");
+    let vmk = typica_crypto::derive_vault_master_key("vault-pass-export", &salt).expect("vmk");
+    let blob_plain = b"EncryptedBlobSecretPayload".to_vec();
+    let blob_id = "e2ee-blob-export-1";
+    let enc_title =
+        encrypt_inline_item(&vmk, "vk_1", blob_id, "Secret Binary", None).expect("encrypt title");
+    let enc_meta = enc_title.encryption_meta;
+    let dek = unwrap_dek(&vmk, &enc_meta.wrapped_dek, blob_id).expect("unwrap dek");
+    let enc_blob = encrypt_item_blob(&dek, blob_id, &blob_plain).expect("encrypt blob");
+    let enc_sha = hex::encode(Sha256::digest(&enc_blob));
+    let cache = BlobCache::new(&blobs_dir, 8 * 1024 * 1024).expect("cache");
+    cache
+        .put(&storage, Some(&enc_sha), &enc_blob, false, 1000)
+        .expect("cache enc blob");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: enc_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&enc_sha).expect("r2 key"),
+            mime_type: "application/octet-stream".to_string(),
+            byte_size: enc_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 1000,
+        })
+        .expect("upsert blob meta");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(blob_id.to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(enc_sha),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(vault_folder.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&enc_meta).expect("meta json")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "apple",
+            1000,
+        )
+        .expect("create e2ee blob item");
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("vault-folder-unencrypted-row".to_string()),
+                kind: ItemKind::Plaintext,
+                title: Some("Vault Folder Row".to_string()),
+                content_inline: Some("VaultFolderBody".to_string()),
+                blob_sha256: None,
+                mime_type: Some("text/plain".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(vault_folder.id),
+                encryption_mode: EncryptionMode::None,
+                encryption_meta: None,
+                ai_index_status: None,
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "apple",
+            1000,
+        )
+        .expect("create vault folder plain item");
+    drop(storage);
+
+    let ws_reopened =
+        TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("reopen workspace");
+    assert!(!ws_reopened.is_vault_unlocked());
+
+    for format in [
+        FfiExportFormat::Markdown,
+        FfiExportFormat::Raw,
+        FfiExportFormat::Json,
+    ] {
+        let locked_err = ws_reopened
+            .export_item(e2ee_note.item.id.clone(), format)
+            .expect_err("locked vault must reject E2EE export");
+        assert!(matches!(locked_err, FfiError::VaultLocked { .. }));
+    }
+
+    let vault_folder_locked = ws_reopened
+        .export_item(
+            "vault-folder-unencrypted-row".to_string(),
+            FfiExportFormat::Raw,
+        )
+        .expect_err("locked vault must reject vault folder item export");
+    assert!(matches!(vault_folder_locked, FfiError::VaultLocked { .. }));
+
+    assert!(
+        ws_reopened
+            .unlock_vault("vault-pass-export".to_string())
+            .expect("unlock vault")
+    );
+
+    let md_unlocked = ws_reopened
+        .export_item(e2ee_note.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("unlocked e2ee markdown export");
+    assert_eq!(md_unlocked.filename, "Secret-Note.md");
+    let md_str = String::from_utf8(md_unlocked.bytes).expect("utf8");
+    assert!(md_str.contains("title: \"Secret Note\"\n"));
+    assert!(md_str.contains("TopSecretBody99"));
+    assert!(!md_str.contains(ENCRYPTED_TITLE_PLACEHOLDER));
+
+    let raw_unlocked = ws_reopened
+        .export_item(e2ee_note.item.id.clone(), FfiExportFormat::Raw)
+        .expect("unlocked e2ee raw export");
+    assert_eq!(raw_unlocked.filename, "Secret-Note.md");
+    assert_eq!(raw_unlocked.bytes, b"TopSecretBody99");
+    assert_eq!(
+        raw_unlocked.text_preview.as_deref(),
+        Some("TopSecretBody99")
+    );
+
+    let json_unlocked = ws_reopened
+        .export_item(e2ee_note.item.id, FfiExportFormat::Json)
+        .expect("unlocked e2ee json export");
+    let json_val: Value = serde_json::from_slice(&json_unlocked.bytes).expect("parse json");
+    assert_eq!(json_val["title"], "Secret Note");
+    assert_eq!(json_val["content_inline"], "TopSecretBody99");
+    assert_eq!(json_val["tags"], json!(["secret"]));
+
+    let blob_unlocked = ws_reopened
+        .export_item(blob_id.to_string(), FfiExportFormat::Raw)
+        .expect("unlocked e2ee blob export");
+    assert_eq!(blob_unlocked.filename, "Secret-Binary.bin");
+    assert_eq!(blob_unlocked.bytes, blob_plain);
+    assert!(blob_unlocked.text_preview.is_none());
+}
+
+#[test]
+fn ffi_export_item_prefers_blob_over_attachment_sidecar_inline() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("sidecar-export.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws =
+        TypicaWorkspace::open(db_path, blobs_dir.clone(), 8 * 1024 * 1024).expect("open workspace");
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x10\x20\x30".to_vec();
+    let png_sha = ws
+        .register_local_blob("image/png".to_string(), png_bytes.clone(), false)
+        .expect("register png blob");
+    let img_sidecar = "{\"filename\":\"diagram.png\",\"mime_type\":\"image/png\"}";
+    let img = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("sidecar-img-1".to_string()),
+                kind: FfiItemKind::Image,
+                title: "Diagram Sidecar".to_string(),
+                content_inline: Some(img_sidecar.to_string()),
+                folder_id: None,
+                tag_names: vec!["media".to_string()],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(png_sha.clone()),
+            Some("image/png".to_string()),
+            "share_extension".to_string(),
+        )
+        .expect("create sidecar image");
+
+    let raw_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Raw)
+        .expect("raw export image with sidecar");
+    assert_eq!(raw_img.filename, "Diagram-Sidecar.png");
+    assert_eq!(raw_img.mime_type, "image/png");
+    assert_eq!(raw_img.bytes, png_bytes);
+    assert!(raw_img.text_preview.is_none());
+
+    let md_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("markdown export image with sidecar");
+    assert_eq!(md_img.filename, "Diagram-Sidecar.md");
+    assert_eq!(md_img.mime_type, "text/markdown");
+    let md_img_text = String::from_utf8(md_img.bytes).expect("utf8 md img");
+    assert!(md_img_text.contains(&format!("![Diagram Sidecar](blob://{png_sha})")));
+    assert!(!md_img_text.contains("diagram.png"));
+
+    let json_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Json)
+        .expect("json export image with sidecar");
+    let json_img_val: Value = serde_json::from_slice(&json_img.bytes).expect("parse json img");
+    assert_eq!(json_img_val["content_inline"], img_sidecar);
+    assert_eq!(json_img_val["blob_sha256"], png_sha);
+
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".to_vec();
+    let pdf_sha = ws
+        .register_local_blob("application/pdf".to_string(), pdf_bytes.clone(), false)
+        .expect("register pdf blob");
+    let pdf_sidecar = "{\"filename\":\"spec.pdf\"}";
+    let file_item = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("sidecar-file-1".to_string()),
+                kind: FfiItemKind::File,
+                title: "Spec PDF".to_string(),
+                content_inline: Some(pdf_sidecar.to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(pdf_sha.clone()),
+            Some("application/pdf".to_string()),
+            "share_extension".to_string(),
+        )
+        .expect("create sidecar file");
+
+    let raw_file = ws
+        .export_item(file_item.item.id.clone(), FfiExportFormat::Raw)
+        .expect("raw export file with sidecar");
+    assert_eq!(raw_file.filename, "Spec-PDF.pdf");
+    assert_eq!(raw_file.mime_type, "application/pdf");
+    assert_eq!(raw_file.bytes, pdf_bytes);
+    assert!(raw_file.text_preview.is_none());
+
+    let md_file = ws
+        .export_item(file_item.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("markdown export file with sidecar");
+    let md_file_text = String::from_utf8(md_file.bytes).expect("utf8 md file");
+    assert!(md_file_text.contains(&format!("[blob:{pdf_sha}](blob://{pdf_sha})")));
+    assert!(!md_file_text.contains("spec.pdf"));
+
+    std::fs::remove_dir_all(&blobs_dir).expect("clear blobs dir");
+    std::fs::create_dir_all(&blobs_dir).expect("recreate blobs dir");
+    let missing_err = ws
+        .export_item(img.item.id, FfiExportFormat::Raw)
+        .expect_err("missing cached blob must fail instead of exporting sidecar");
+    assert!(matches!(missing_err, FfiError::NotFound { .. }));
 }

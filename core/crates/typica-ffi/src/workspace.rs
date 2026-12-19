@@ -8,11 +8,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
-    DecryptedItemData, KdfParams, RecoveryKey, VaultMasterKey, derive_vault_master_key,
-    encrypt_inline_item, hash_pin, setup_vault_credentials, unwrap_vmk_with_recovery_key,
-    verify_pin, verify_vault_key_check,
+    DecryptedItemData, EncryptionMeta, KdfParams, RecoveryKey, VaultMasterKey, decrypt_item_blob,
+    derive_vault_master_key, encrypt_inline_item, hash_pin, setup_vault_credentials,
+    unwrap_conflict_copy_dek, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
+    verify_vault_key_check,
 };
-use typica_formats::extract_links_from_text;
+use typica_formats::{
+    build_export_json_value, extension_for_item, extract_links_from_text, is_text_item_kind,
+    is_text_preview_eligible, render_markdown_export, sanitize_export_filename,
+};
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate,
     FolderPatch, Item, ItemCreate, ItemDetail, ItemLink, ItemPatch, PushMutation, SyncEntityType,
@@ -34,10 +38,11 @@ use crate::keymap::FfiKeymapMode;
 use crate::theme::{FfiResolvedTheme, builtin_theme_presets, resolve_theme};
 use crate::types::{
     FfiAiGlobalPolicy, FfiAiIndexStatusResult, FfiAiReindexResult, FfiColdStartSnapshot,
-    FfiConfigEntry, FfiFolder, FfiFolderPatch, FfiGraphSnapshot, FfiItem, FfiItemCreate,
-    FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
-    FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag,
-    FfiVaultRotationResult, FfiVaultSetupResult, FfiWatchReport,
+    FfiConfigEntry, FfiExportFormat, FfiExportedItem, FfiFolder, FfiFolderPatch, FfiGraphSnapshot,
+    FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor,
+    FfiItemPatch, FfiItemRevision, FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit,
+    FfiSyncConfig, FfiSyncReport, FfiTag, FfiVaultRotationResult, FfiVaultSetupResult,
+    FfiWatchReport,
 };
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
@@ -761,6 +766,67 @@ impl TypicaWorkspace {
         let reloaded = self.storage.get_item_detail(&item_id)?.unwrap_or(detail);
         self.to_ffi_detail(reloaded)
     }
+
+    fn resolve_local_blob_bytes(
+        &self,
+        item: &Item,
+        sha256: &str,
+        vmk: Option<&VaultMasterKey>,
+    ) -> Result<Option<Vec<u8>>, FfiError> {
+        let raw_opt = {
+            let guard = self.blob_cache.lock().expect("blob cache lock");
+            guard.get(&self.storage, sha256, now_ms())?
+        };
+        let Some(raw_bytes) = raw_opt else {
+            return Ok(None);
+        };
+        if item.encryption_mode == EncryptionMode::E2eeV1 {
+            let blob_encrypted = self
+                .storage
+                .get_blob_meta(sha256)?
+                .is_none_or(|m| m.is_encrypted);
+            if blob_encrypted {
+                let master_key = vmk.ok_or_else(|| FfiError::VaultLocked {
+                    message: "vault must be unlocked before exporting an E2EE blob".to_string(),
+                })?;
+                let meta_val = item
+                    .encryption_meta
+                    .as_ref()
+                    .ok_or_else(|| FfiError::Crypto {
+                        message: "missing encryption_meta".to_string(),
+                    })?;
+                let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
+                let dek = if let Some(src) =
+                    meta.source_item_id.as_deref().filter(|src| *src != item.id)
+                {
+                    self.storage.authorize_e2ee_source_item(item, src, None)?;
+                    unwrap_conflict_copy_dek(master_key, &item.id, src, &meta)?
+                } else {
+                    unwrap_dek(master_key, &meta.wrapped_dek, &item.id)?
+                };
+                return Ok(Some(decrypt_item_blob(&dek, &item.id, &raw_bytes)?));
+            }
+        }
+        Ok(Some(raw_bytes))
+    }
+
+    fn resolve_text_body(
+        &self,
+        item: &Item,
+        inline_body: Option<String>,
+        vmk: Option<&VaultMasterKey>,
+    ) -> Result<Option<String>, FfiError> {
+        if let Some(text) = inline_body {
+            return Ok(Some(text));
+        }
+        if let Some(sha) = item.blob_sha256.as_deref()
+            && is_text_item_kind(item.kind)
+            && let Some(bytes) = self.resolve_local_blob_bytes(item, sha, vmk)?
+        {
+            return Ok(String::from_utf8(bytes).ok());
+        }
+        Ok(None)
+    }
 }
 
 #[uniffi::export]
@@ -1082,6 +1148,125 @@ impl TypicaWorkspace {
             return Ok(None);
         };
         Ok(Some(self.to_ffi_detail(detail)?))
+    }
+
+    pub fn export_item(
+        &self,
+        item_id: String,
+        format: FfiExportFormat,
+    ) -> Result<FfiExportedItem, FfiError> {
+        let detail = self
+            .storage
+            .get_item_detail(&item_id)?
+            .ok_or_else(|| FfiError::NotFound {
+                message: format!("item not found: {item_id}"),
+            })?;
+        if detail.item.deleted_at.is_some() {
+            return Err(FfiError::NotFound {
+                message: format!("item not found: {item_id}"),
+            });
+        }
+        let in_vault = self.is_vault_folder(detail.item.folder_id.as_deref())?;
+        let is_e2ee = detail.item.encryption_mode == EncryptionMode::E2eeV1;
+        let vmk = {
+            let guard = self.vault_vmk.lock().expect("vmk lock");
+            guard.clone()
+        };
+        if (is_e2ee || in_vault) && vmk.is_none() {
+            return Err(FfiError::VaultLocked {
+                message: "vault must be unlocked before exporting an E2EE or vault item"
+                    .to_string(),
+            });
+        }
+        let (title, inline_body) = if is_e2ee {
+            let master_key = vmk.as_ref().expect("vmk verified");
+            let dec = self
+                .storage
+                .decrypt_e2ee_inline_item(master_key, &detail.item, None)?;
+            (dec.title, dec.content_inline)
+        } else {
+            (
+                detail.item.title.clone(),
+                detail.item.content_inline.clone(),
+            )
+        };
+        let tags: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+        let effective_mime = if detail.item.mime_type.trim().is_empty() {
+            detail.item.kind.default_mime_type().to_string()
+        } else {
+            detail.item.mime_type.clone()
+        };
+
+        let can_use_inline_body = is_text_item_kind(detail.item.kind)
+            || (detail.item.blob_sha256.is_none()
+                && is_text_preview_eligible(detail.item.kind, &effective_mime));
+
+        match format {
+            FfiExportFormat::Markdown => {
+                let resolved_body = if can_use_inline_body {
+                    self.resolve_text_body(&detail.item, inline_body, vmk.as_ref())?
+                } else {
+                    None
+                };
+                let rendered =
+                    render_markdown_export(&detail.item, &title, resolved_body.as_deref(), &tags);
+                let filename = sanitize_export_filename(&title, &detail.item.id, "md");
+                Ok(FfiExportedItem {
+                    filename,
+                    mime_type: "text/markdown".to_string(),
+                    bytes: rendered.clone().into_bytes(),
+                    text_preview: Some(rendered),
+                })
+            }
+            FfiExportFormat::Raw => {
+                let ext = extension_for_item(detail.item.kind, &effective_mime);
+                let filename = sanitize_export_filename(&title, &detail.item.id, ext);
+                let (bytes, text_preview) = if let Some(text) =
+                    inline_body.filter(|_| can_use_inline_body)
+                {
+                    (text.clone().into_bytes(), Some(text))
+                } else if let Some(sha) = detail.item.blob_sha256.as_deref() {
+                    let blob_bytes = self
+                        .resolve_local_blob_bytes(&detail.item, sha, vmk.as_ref())?
+                        .ok_or_else(|| FfiError::NotFound {
+                            message: format!("blob not found in local cache: {sha}"),
+                        })?;
+                    let preview = if is_text_preview_eligible(detail.item.kind, &effective_mime) {
+                        String::from_utf8(blob_bytes.clone()).ok()
+                    } else {
+                        None
+                    };
+                    (blob_bytes, preview)
+                } else {
+                    let preview = if is_text_preview_eligible(detail.item.kind, &effective_mime) {
+                        Some(String::new())
+                    } else {
+                        None
+                    };
+                    (Vec::new(), preview)
+                };
+                Ok(FfiExportedItem {
+                    filename,
+                    mime_type: effective_mime,
+                    bytes,
+                    text_preview,
+                })
+            }
+            FfiExportFormat::Json => {
+                let resolved_body =
+                    self.resolve_text_body(&detail.item, inline_body, vmk.as_ref())?;
+                let payload =
+                    build_export_json_value(&detail.item, &title, resolved_body.as_deref(), &tags);
+                let json_text = serde_json::to_string_pretty(&payload)?;
+                let filename = sanitize_export_filename(&title, &detail.item.id, "json");
+                Ok(FfiExportedItem {
+                    filename,
+                    mime_type: "application/json".to_string(),
+                    bytes: json_text.clone().into_bytes(),
+                    text_preview: Some(json_text),
+                })
+            }
+        }
     }
 
     pub fn list_items(&self, filter: FfiItemFilter) -> Result<Vec<FfiItem>, FfiError> {

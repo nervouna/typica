@@ -12,6 +12,9 @@ use typica_crypto::{
     setup_vault_credentials, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
     verify_vault_key_check,
 };
+use typica_formats::{
+    build_export_json_value, extension_for_item, is_text_item_kind, sanitize_filename_stem,
+};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ConfigEntry, ENCRYPTED_TITLE_PLACEHOLDER,
     EncryptionMode, FolderCreate, FolderPatch, Item, ItemCreate, ItemKind, ItemPatch,
@@ -2281,63 +2284,6 @@ async fn cmd_push(
     Ok(val)
 }
 
-fn is_text_item_kind(kind: ItemKind) -> bool {
-    matches!(
-        kind,
-        ItemKind::Markdown
-            | ItemKind::Plaintext
-            | ItemKind::Link
-            | ItemKind::Html
-            | ItemKind::Json
-            | ItemKind::Jsonl
-            | ItemKind::Xml
-    )
-}
-
-fn extension_for_item(item: &Item) -> &'static str {
-    match item.kind {
-        ItemKind::Markdown => "md",
-        ItemKind::Plaintext => "txt",
-        ItemKind::Link => "url.txt",
-        ItemKind::Html => "html",
-        ItemKind::Json => "json",
-        ItemKind::Jsonl => "jsonl",
-        ItemKind::Xml => "xml",
-        ItemKind::Image => match item.mime_type.as_str() {
-            "image/jpeg" => "jpg",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
-            _ => "png",
-        },
-        ItemKind::Audio => match item.mime_type.as_str() {
-            "audio/wav" => "wav",
-            "audio/mp4" => "m4a",
-            _ => "mp3",
-        },
-        ItemKind::Video => match item.mime_type.as_str() {
-            "video/quicktime" => "mov",
-            _ => "mp4",
-        },
-        ItemKind::File => "bin",
-    }
-}
-
-fn sanitize_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-            out.push(ch);
-        } else if ch.is_whitespace() {
-            out.push('-');
-        }
-    }
-    if out.is_empty() {
-        "untitled".to_string()
-    } else {
-        out
-    }
-}
-
 struct ExportBlobContext<'a> {
     storage: &'a Arc<Storage>,
     blobs_dir: &'a Path,
@@ -2502,19 +2448,12 @@ async fn cmd_export(
                         })),
                     }
                 }
-                json_items.push(json!({
-                    "id": item.id,
-                    "kind": item.kind,
-                    "mime_type": item.mime_type,
-                    "title": title,
-                    "content_inline": body,
-                    "blob_sha256": item.blob_sha256,
-                    "folder_id": item.folder_id,
-                    "tags": tags,
-                    "revision": item.revision,
-                    "created_at": item.created_at,
-                    "updated_at": item.updated_at
-                }));
+                json_items.push(build_export_json_value(
+                    &item,
+                    &title,
+                    body.as_deref(),
+                    &tags,
+                ));
             }
             let bundle = json!({
                 "exported_at": ts,
@@ -2545,12 +2484,12 @@ async fn cmd_export(
             let mut written = Vec::new();
             for (item, title, body, _tags) in exported_items {
                 let short_id: String = item.id.chars().take(8).collect();
-                let slug = sanitize_filename(&title);
+                let slug = sanitize_filename_stem(&title, "untitled");
                 let (ext, bytes): (&str, Vec<u8>) = if let Some(text) = body {
                     let ext = if matches!(args.format, ExportFormat::Markdown) {
                         "md"
                     } else {
-                        extension_for_item(&item)
+                        extension_for_item(item.kind, &item.mime_type)
                     };
                     (ext, text.into_bytes())
                 } else if let Some(sha) = item.blob_sha256.as_deref() {
@@ -2562,7 +2501,7 @@ async fn cmd_export(
                             {
                                 "md"
                             } else {
-                                extension_for_item(&item)
+                                extension_for_item(item.kind, &item.mime_type)
                             };
                             (ext, raw)
                         }
@@ -2580,7 +2519,7 @@ async fn cmd_export(
                     let ext = if matches!(args.format, ExportFormat::Markdown) {
                         "md"
                     } else {
-                        extension_for_item(&item)
+                        extension_for_item(item.kind, &item.mime_type)
                     };
                     (ext, Vec::new())
                 };

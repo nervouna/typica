@@ -27,11 +27,11 @@ pub use theme::{
 };
 pub use types::{
     FfiAiGlobalPolicy, FfiAiIndexStatus, FfiAiIndexStatusResult, FfiAiReindexResult,
-    FfiColdStartSnapshot, FfiConfigEntry, FfiEncryptionMode, FfiFolder, FfiFolderAiPolicy,
-    FfiFolderPatch, FfiGraphEdge, FfiGraphNode, FfiGraphSnapshot, FfiItem, FfiItemCreate,
-    FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor, FfiItemPatch, FfiItemRevision,
-    FfiLinkType, FfiLinkedItemSummary, FfiRemoteSearchHit, FfiRemoteSearchMode,
-    FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag, FfiTagSummary,
-    FfiVaultRotationResult, FfiVaultSetupResult, FfiWatchReport,
+    FfiColdStartSnapshot, FfiConfigEntry, FfiEncryptionMode, FfiExportFormat, FfiExportedItem,
+    FfiFolder, FfiFolderAiPolicy, FfiFolderPatch, FfiGraphEdge, FfiGraphNode, FfiGraphSnapshot,
+    FfiItem, FfiItemCreate, FfiItemDetail, FfiItemFilter, FfiItemKind, FfiItemLinkNeighbor,
+    FfiItemPatch, FfiItemRevision, FfiLinkType, FfiLinkedItemSummary, FfiRemoteSearchHit,
+    FfiRemoteSearchMode, FfiRemoteSearchResult, FfiSearchHit, FfiSyncConfig, FfiSyncReport, FfiTag,
+    FfiTagSummary, FfiVaultRotationResult, FfiVaultSetupResult, FfiWatchReport,
 };
 pub use workspace::TypicaWorkspace;
