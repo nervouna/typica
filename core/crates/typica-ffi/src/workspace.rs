@@ -796,15 +796,21 @@ impl TypicaWorkspace {
                         message: "missing encryption_meta".to_string(),
                     })?;
                 let meta: EncryptionMeta = serde_json::from_value(meta_val.clone())?;
-                let dek = if let Some(src) =
+                let (dek, aad_item_id) = if let Some(src) =
                     meta.source_item_id.as_deref().filter(|src| *src != item.id)
                 {
                     self.storage.authorize_e2ee_source_item(item, src, None)?;
-                    unwrap_conflict_copy_dek(master_key, &item.id, src, &meta)?
+                    (
+                        unwrap_conflict_copy_dek(master_key, &item.id, src, &meta)?,
+                        src,
+                    )
                 } else {
-                    unwrap_dek(master_key, &meta.wrapped_dek, &item.id)?
+                    (
+                        unwrap_dek(master_key, &meta.wrapped_dek, &item.id)?,
+                        item.id.as_str(),
+                    )
                 };
-                return Ok(Some(decrypt_item_blob(&dek, &item.id, &raw_bytes)?));
+                return Ok(Some(decrypt_item_blob(&dek, aad_item_id, &raw_bytes)?));
             }
         }
         Ok(Some(raw_bytes))

@@ -5,15 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use typica_crypto::{KdfParams, encrypt_inline_item, setup_vault_credentials};
+use typica_crypto::{
+    KdfParams, encrypt_inline_item, encrypt_item_blob, setup_vault_credentials, unwrap_dek,
+};
 use typica_model::{
     AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, FolderCreate, ItemCreate,
     ItemKind, SyncOp,
 };
-use typica_storage::{LocalSearchQuery, Storage};
+use typica_storage::{BlobCache, LocalSearchQuery, Storage};
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_typica")
@@ -3240,6 +3243,428 @@ fn mcp_stdio_and_cli_reject_cross_folder_and_unauthenticated_conflict_aliases() 
     assert!(!ok, "cli export must reject cross-folder spoof");
     assert!(!export_raw.contains("ExfilTargetToken991"));
     assert!(!export_raw.contains("SecretTitleFromB"));
+}
+
+#[test]
+fn cli_export_and_get_decrypt_unlocked_e2ee_conflict_copy_blobs() {
+    let env = TestEnv::new();
+    let passphrase = "cli-conflict-blob-pass";
+    let bundle =
+        setup_vault_credentials(passphrase, KdfParams::interactive()).expect("vault setup");
+
+    let storage = Storage::open(env.db_path()).expect("open db");
+    let cache = BlobCache::new(env.blobs_dir(), 8 * 1024 * 1024).expect("blob cache");
+    storage
+        .set_sync_state("vault_kdf_salt", &bundle.vault_kdf_salt, 100)
+        .expect("salt");
+    storage
+        .set_sync_state("vault_key_check", &bundle.vault_key_check, 100)
+        .expect("check");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-a".to_string()),
+                parent_id: None,
+                name: "Vault A".to_string(),
+                icon: None,
+                sort_order: Some(0),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("folder a");
+    storage
+        .create_folder(
+            FolderCreate {
+                id: Some("folder-b".to_string()),
+                parent_id: None,
+                name: "Vault B".to_string(),
+                icon: None,
+                sort_order: Some(1),
+                is_vault: Some(true),
+                ai_index_policy: None,
+            },
+            100,
+        )
+        .expect("folder b");
+
+    let orig_bin_id = "orig-cli-bin-1";
+    let orig_bin_enc = encrypt_inline_item(&bundle.vmk, "vk_1", orig_bin_id, "Orig CLI Bin", None)
+        .expect("encrypt orig bin");
+    let orig_bin_dek = unwrap_dek(
+        &bundle.vmk,
+        &orig_bin_enc.encryption_meta.wrapped_dek,
+        orig_bin_id,
+    )
+    .expect("unwrap orig bin dek");
+    let orig_bin_blob =
+        encrypt_item_blob(&orig_bin_dek, orig_bin_id, b"orig-cli-bin-body").expect("enc orig bin");
+    let orig_bin_sha = hex::encode(Sha256::digest(&orig_bin_blob));
+    cache
+        .put(&storage, Some(&orig_bin_sha), &orig_bin_blob, false, 100)
+        .expect("cache orig bin");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: orig_bin_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&orig_bin_sha).expect("r2 key"),
+            mime_type: "application/octet-stream".to_string(),
+            byte_size: orig_bin_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 100,
+        })
+        .expect("upsert orig bin meta");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(orig_bin_id.to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(orig_bin_sha),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(
+                    serde_json::to_value(&orig_bin_enc.encryption_meta).expect("meta"),
+                ),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            100,
+        )
+        .expect("create orig bin");
+    storage
+        .delete_item(orig_bin_id, false, "sync", 101)
+        .expect("soft delete orig bin");
+
+    let conflict_bin_plain = b"\x00\x02CliConflictBinaryBlob88\xfe".to_vec();
+    let conflict_bin_enc =
+        encrypt_inline_item(&bundle.vmk, "vk_1", orig_bin_id, "Conflict CLI Bin", None)
+            .expect("encrypt conflict bin");
+    let conflict_bin_dek = unwrap_dek(
+        &bundle.vmk,
+        &conflict_bin_enc.encryption_meta.wrapped_dek,
+        orig_bin_id,
+    )
+    .expect("unwrap conflict bin dek");
+    let conflict_bin_blob = encrypt_item_blob(&conflict_bin_dek, orig_bin_id, &conflict_bin_plain)
+        .expect("enc conflict bin");
+    let conflict_bin_sha = hex::encode(Sha256::digest(&conflict_bin_blob));
+    cache
+        .put(
+            &storage,
+            Some(&conflict_bin_sha),
+            &conflict_bin_blob,
+            false,
+            102,
+        )
+        .expect("cache conflict bin");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: conflict_bin_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&conflict_bin_sha).expect("r2 key"),
+            mime_type: "application/octet-stream".to_string(),
+            byte_size: conflict_bin_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 102,
+        })
+        .expect("upsert conflict bin meta");
+    let mut conflict_bin_meta = conflict_bin_enc.encryption_meta;
+    conflict_bin_meta.source_item_id = Some(orig_bin_id.to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("cli-conflict-bin-1".to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(conflict_bin_sha.clone()),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: Some(json!({ "conflict_of": orig_bin_id })),
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_bin_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            102,
+        )
+        .expect("create conflict bin");
+
+    let orig_md_id = "orig-cli-md-1";
+    let orig_md_enc = encrypt_inline_item(&bundle.vmk, "vk_1", orig_md_id, "Orig CLI Md", None)
+        .expect("encrypt orig md");
+    let orig_md_dek = unwrap_dek(
+        &bundle.vmk,
+        &orig_md_enc.encryption_meta.wrapped_dek,
+        orig_md_id,
+    )
+    .expect("unwrap orig md dek");
+    let orig_md_blob =
+        encrypt_item_blob(&orig_md_dek, orig_md_id, b"orig-md-body").expect("enc orig md");
+    let orig_md_sha = hex::encode(Sha256::digest(&orig_md_blob));
+    cache
+        .put(&storage, Some(&orig_md_sha), &orig_md_blob, false, 103)
+        .expect("cache orig md");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: orig_md_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&orig_md_sha).expect("r2 key"),
+            mime_type: "text/markdown".to_string(),
+            byte_size: orig_md_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 103,
+        })
+        .expect("upsert orig md meta");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(orig_md_id.to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(orig_md_sha),
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(
+                    serde_json::to_value(&orig_md_enc.encryption_meta).expect("meta"),
+                ),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            103,
+        )
+        .expect("create orig md");
+
+    let conflict_md_plain = b"ConflictCliMarkdownBlobBody99\nSecondLine";
+    let conflict_md_enc =
+        encrypt_inline_item(&bundle.vmk, "vk_1", orig_md_id, "Conflict CLI Md", None)
+            .expect("encrypt conflict md");
+    let conflict_md_dek = unwrap_dek(
+        &bundle.vmk,
+        &conflict_md_enc.encryption_meta.wrapped_dek,
+        orig_md_id,
+    )
+    .expect("unwrap conflict md dek");
+    let conflict_md_blob = encrypt_item_blob(&conflict_md_dek, orig_md_id, conflict_md_plain)
+        .expect("enc conflict md");
+    let conflict_md_sha = hex::encode(Sha256::digest(&conflict_md_blob));
+    cache
+        .put(
+            &storage,
+            Some(&conflict_md_sha),
+            &conflict_md_blob,
+            false,
+            104,
+        )
+        .expect("cache conflict md");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: conflict_md_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&conflict_md_sha).expect("r2 key"),
+            mime_type: "text/markdown".to_string(),
+            byte_size: conflict_md_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 104,
+        })
+        .expect("upsert conflict md meta");
+    let mut conflict_md_meta = conflict_md_enc.encryption_meta;
+    conflict_md_meta.source_item_id = Some(orig_md_id.to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("cli-conflict-md-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(conflict_md_sha),
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": orig_md_id })),
+                extracted_text: None,
+                folder_id: Some("folder-a".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_md_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            104,
+        )
+        .expect("create conflict md");
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("cli-spoof-bin-1".to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(conflict_bin_sha),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: Some(json!({ "conflict_of": orig_bin_id })),
+                extracted_text: None,
+                folder_id: Some("folder-b".to_string()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_bin_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            105,
+        )
+        .expect("create spoof bin");
+    drop(storage);
+
+    let files_dir = env.dir.path().join("conflict-export-files");
+    let files_str = files_dir.to_string_lossy().to_string();
+    let (ok, files_res, err) = env.run_cli(&[
+        "export",
+        &files_str,
+        "--format",
+        "files",
+        "--folder",
+        "folder-a",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli export files failed: {err}");
+    assert_eq!(
+        files_res["unavailable_count"], 0,
+        "unavailable: {files_res}"
+    );
+    assert_eq!(files_res["exported_count"], 3);
+    assert_eq!(
+        std::fs::read(files_dir.join("cli-conf-Conflict-CLI-Bin.bin")).expect("read bin"),
+        conflict_bin_plain
+    );
+    assert_eq!(
+        std::fs::read(files_dir.join("cli-conf-Conflict-CLI-Md.md")).expect("read md"),
+        conflict_md_plain
+    );
+
+    let md_dir = env.dir.path().join("conflict-export-md");
+    let md_str = md_dir.to_string_lossy().to_string();
+    let (ok, md_res, err) = env.run_cli(&[
+        "export",
+        &md_str,
+        "--format",
+        "markdown",
+        "--folder",
+        "folder-a",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli export markdown failed: {err}");
+    assert_eq!(md_res["unavailable_count"], 0, "unavailable: {md_res}");
+    assert_eq!(
+        std::fs::read(md_dir.join("cli-conf-Conflict-CLI-Md.md")).expect("read md export"),
+        conflict_md_plain
+    );
+
+    let (ok, json_raw, err) = env.run_cli_raw(&[
+        "export",
+        "-",
+        "--format",
+        "json",
+        "--folder",
+        "folder-a",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli export json failed: {err}");
+    let json_bundle: Value = serde_json::from_str(&json_raw).expect("json bundle");
+    assert_eq!(json_bundle["unavailable_count"], 0, "bundle: {json_bundle}");
+    let conflict_md_json = json_bundle["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|v| v["id"] == "cli-conflict-md-1")
+        .expect("conflict md item");
+    assert_eq!(conflict_md_json["title"], "Conflict CLI Md");
+    assert_eq!(
+        conflict_md_json["content_inline"],
+        "ConflictCliMarkdownBlobBody99\nSecondLine"
+    );
+
+    let out_bin = env.dir.path().join("cli-get-conflict-bin.bin");
+    let out_bin_str = out_bin.to_string_lossy().to_string();
+    let (ok, get_bin_res, err) = env.run_cli(&[
+        "get",
+        "cli-conflict-bin-1",
+        "--output",
+        &out_bin_str,
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli get --output failed: {err}");
+    assert_eq!(get_bin_res["title"], "Conflict CLI Bin");
+    assert_eq!(
+        std::fs::read(&out_bin).expect("read out"),
+        conflict_bin_plain
+    );
+
+    let (ok, get_slice_res, err) = env.run_cli(&[
+        "get",
+        "cli-conflict-md-1",
+        "--lines",
+        "1-1",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(ok, "cli get --lines failed: {err}");
+    assert_eq!(get_slice_res["content"], "ConflictCliMarkdownBlobBody99");
+
+    let (ok, _, _) = env.run_cli(&[
+        "get",
+        "cli-spoof-bin-1",
+        "--output",
+        &out_bin_str,
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(!ok, "cli get must reject cross-folder spoofed blob");
+
+    let spoof_dir = env.dir.path().join("conflict-export-spoof");
+    let spoof_str = spoof_dir.to_string_lossy().to_string();
+    let (ok, _, _) = env.run_cli(&[
+        "export",
+        &spoof_str,
+        "--format",
+        "files",
+        "--folder",
+        "folder-b",
+        "--unlock-vault",
+        "--vault-passphrase",
+        passphrase,
+    ]);
+    assert!(!ok, "cli export must reject cross-folder spoofed blob");
 }
 
 #[test]

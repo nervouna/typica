@@ -7617,3 +7617,331 @@ fn ffi_export_item_prefers_blob_over_attachment_sidecar_inline() {
         .expect_err("missing cached blob must fail instead of exporting sidecar");
     assert!(matches!(missing_err, FfiError::NotFound { .. }));
 }
+
+#[test]
+fn ffi_export_item_decrypts_unlocked_e2ee_conflict_copy_blobs() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("conflict-blob-export.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let passphrase = "vault-conflict-blob-pass";
+
+    let ws =
+        TypicaWorkspace::open(db_path.clone(), blobs_dir.clone(), 8 * 1024 * 1024).expect("open");
+    let setup = ws.setup_vault(passphrase.to_string()).expect("setup vault");
+    let vault_folder = ws
+        .create_folder("Private".to_string(), None, true)
+        .expect("create vault folder");
+    let other_folder = ws
+        .create_folder("Other".to_string(), None, true)
+        .expect("create other vault folder");
+    drop(ws);
+
+    let vmk = typica_crypto::derive_vault_master_key(passphrase, &setup.vault_kdf_salt)
+        .expect("derive vmk");
+    let storage = Storage::open(&db_path).expect("open storage");
+    let cache = BlobCache::new(&blobs_dir, 8 * 1024 * 1024).expect("cache");
+
+    let bin_plain = b"\x00\x01ConflictBinaryPayload99\xff".to_vec();
+    let orig_bin_id = "orig-e2ee-blob-1";
+    let orig_bin_enc = encrypt_inline_item(&vmk, "vk_1", orig_bin_id, "Original Binary", None)
+        .expect("encrypt orig bin");
+    let orig_bin_dek = unwrap_dek(&vmk, &orig_bin_enc.encryption_meta.wrapped_dek, orig_bin_id)
+        .expect("unwrap orig bin dek");
+    let orig_bin_blob =
+        encrypt_item_blob(&orig_bin_dek, orig_bin_id, b"original-bin").expect("enc orig bin blob");
+    let orig_bin_sha = hex::encode(Sha256::digest(&orig_bin_blob));
+    cache
+        .put(&storage, Some(&orig_bin_sha), &orig_bin_blob, false, 1000)
+        .expect("cache orig bin");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: orig_bin_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&orig_bin_sha).expect("r2 key"),
+            mime_type: "application/octet-stream".to_string(),
+            byte_size: orig_bin_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 1000,
+        })
+        .expect("upsert orig bin meta");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(orig_bin_id.to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(orig_bin_sha),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(vault_folder.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(
+                    serde_json::to_value(&orig_bin_enc.encryption_meta).expect("meta"),
+                ),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1000,
+        )
+        .expect("create orig bin item");
+
+    let conflict_bin_enc = encrypt_inline_item(&vmk, "vk_1", orig_bin_id, "Conflict Binary", None)
+        .expect("encrypt conflict bin");
+    let conflict_bin_dek = unwrap_dek(
+        &vmk,
+        &conflict_bin_enc.encryption_meta.wrapped_dek,
+        orig_bin_id,
+    )
+    .expect("unwrap conflict bin dek");
+    let conflict_bin_blob =
+        encrypt_item_blob(&conflict_bin_dek, orig_bin_id, &bin_plain).expect("enc conflict bin");
+    let conflict_bin_sha = hex::encode(Sha256::digest(&conflict_bin_blob));
+    cache
+        .put(
+            &storage,
+            Some(&conflict_bin_sha),
+            &conflict_bin_blob,
+            false,
+            1001,
+        )
+        .expect("cache conflict bin");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: conflict_bin_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&conflict_bin_sha).expect("r2 key"),
+            mime_type: "application/octet-stream".to_string(),
+            byte_size: conflict_bin_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 1001,
+        })
+        .expect("upsert conflict bin meta");
+    let mut conflict_bin_meta = conflict_bin_enc.encryption_meta.clone();
+    conflict_bin_meta.source_item_id = Some(orig_bin_id.to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("conflict-e2ee-blob-1".to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(conflict_bin_sha.clone()),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: Some(json!({ "conflict_of": orig_bin_id })),
+                extracted_text: None,
+                folder_id: Some(vault_folder.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_bin_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1001,
+        )
+        .expect("create conflict bin item");
+
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("conflict-spoof-blob-1".to_string()),
+                kind: ItemKind::File,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(conflict_bin_sha),
+                mime_type: Some("application/octet-stream".to_string()),
+                metadata: Some(json!({ "conflict_of": orig_bin_id })),
+                extracted_text: None,
+                folder_id: Some(other_folder.id),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_bin_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1002,
+        )
+        .expect("create spoof conflict bin item");
+
+    let text_plain = b"ConflictMarkdownBlobBody42";
+    let orig_text_id = "orig-e2ee-text-blob-1";
+    let orig_text_enc = encrypt_inline_item(&vmk, "vk_1", orig_text_id, "Original Markdown", None)
+        .expect("encrypt orig text");
+    let orig_text_dek = unwrap_dek(
+        &vmk,
+        &orig_text_enc.encryption_meta.wrapped_dek,
+        orig_text_id,
+    )
+    .expect("unwrap orig text dek");
+    let orig_text_blob =
+        encrypt_item_blob(&orig_text_dek, orig_text_id, b"original-md").expect("enc orig text");
+    let orig_text_sha = hex::encode(Sha256::digest(&orig_text_blob));
+    cache
+        .put(&storage, Some(&orig_text_sha), &orig_text_blob, false, 1003)
+        .expect("cache orig text");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: orig_text_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&orig_text_sha).expect("r2 key"),
+            mime_type: "text/markdown".to_string(),
+            byte_size: orig_text_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 1003,
+        })
+        .expect("upsert orig text meta");
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some(orig_text_id.to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(orig_text_sha),
+                mime_type: Some("text/markdown".to_string()),
+                metadata: None,
+                extracted_text: None,
+                folder_id: Some(vault_folder.id.clone()),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(
+                    serde_json::to_value(&orig_text_enc.encryption_meta).expect("meta"),
+                ),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1003,
+        )
+        .expect("create orig text item");
+
+    let conflict_text_enc =
+        encrypt_inline_item(&vmk, "vk_1", orig_text_id, "Conflict Markdown", None)
+            .expect("encrypt conflict text");
+    let conflict_text_dek = unwrap_dek(
+        &vmk,
+        &conflict_text_enc.encryption_meta.wrapped_dek,
+        orig_text_id,
+    )
+    .expect("unwrap conflict text dek");
+    let conflict_text_blob =
+        encrypt_item_blob(&conflict_text_dek, orig_text_id, text_plain).expect("enc conflict text");
+    let conflict_text_sha = hex::encode(Sha256::digest(&conflict_text_blob));
+    cache
+        .put(
+            &storage,
+            Some(&conflict_text_sha),
+            &conflict_text_blob,
+            false,
+            1004,
+        )
+        .expect("cache conflict text");
+    storage
+        .upsert_blob_meta(&BlobMeta {
+            sha256: conflict_text_sha.clone(),
+            r2_key: BlobMeta::r2_key_for_sha256(&conflict_text_sha).expect("r2 key"),
+            mime_type: "text/markdown".to_string(),
+            byte_size: conflict_text_blob.len() as u64,
+            is_encrypted: true,
+            thumb_r2_key: None,
+            created_at: 1004,
+        })
+        .expect("upsert conflict text meta");
+    let mut conflict_text_meta = conflict_text_enc.encryption_meta;
+    conflict_text_meta.source_item_id = Some(orig_text_id.to_string());
+    storage
+        .create_item(
+            ItemCreate {
+                id: Some("conflict-e2ee-text-blob-1".to_string()),
+                kind: ItemKind::Markdown,
+                title: Some(ENCRYPTED_TITLE_PLACEHOLDER.to_string()),
+                content_inline: None,
+                blob_sha256: Some(conflict_text_sha),
+                mime_type: Some("text/markdown".to_string()),
+                metadata: Some(json!({ "conflict_of": orig_text_id })),
+                extracted_text: None,
+                folder_id: Some(vault_folder.id),
+                encryption_mode: EncryptionMode::E2eeV1,
+                encryption_meta: Some(serde_json::to_value(&conflict_text_meta).expect("meta")),
+                ai_index_status: Some(AiIndexStatus::Disabled),
+                pinned: Some(false),
+                tags: None,
+                tag_ids: None,
+            },
+            "sync",
+            1004,
+        )
+        .expect("create conflict text item");
+    drop(storage);
+
+    let ws_reopened =
+        TypicaWorkspace::open(db_path, blobs_dir, 8 * 1024 * 1024).expect("reopen workspace");
+    let locked_err = ws_reopened
+        .export_item("conflict-e2ee-blob-1".to_string(), FfiExportFormat::Raw)
+        .expect_err("locked vault must reject E2EE conflict-copy blob export");
+    assert!(matches!(locked_err, FfiError::VaultLocked { .. }));
+
+    assert!(
+        ws_reopened
+            .unlock_vault(passphrase.to_string())
+            .expect("unlock vault")
+    );
+
+    let exported_bin = ws_reopened
+        .export_item("conflict-e2ee-blob-1".to_string(), FfiExportFormat::Raw)
+        .expect("unlocked e2ee conflict-copy binary blob export");
+    assert_eq!(exported_bin.filename, "Conflict-Binary.bin");
+    assert_eq!(exported_bin.bytes, bin_plain);
+    assert!(exported_bin.text_preview.is_none());
+
+    let exported_text_raw = ws_reopened
+        .export_item(
+            "conflict-e2ee-text-blob-1".to_string(),
+            FfiExportFormat::Raw,
+        )
+        .expect("unlocked e2ee conflict-copy text blob raw export");
+    assert_eq!(exported_text_raw.filename, "Conflict-Markdown.md");
+    assert_eq!(exported_text_raw.bytes, text_plain);
+    assert_eq!(
+        exported_text_raw.text_preview.as_deref(),
+        Some("ConflictMarkdownBlobBody42")
+    );
+
+    let exported_text_md = ws_reopened
+        .export_item(
+            "conflict-e2ee-text-blob-1".to_string(),
+            FfiExportFormat::Markdown,
+        )
+        .expect("unlocked e2ee conflict-copy text blob markdown export");
+    let md_str = String::from_utf8(exported_text_md.bytes).expect("utf8 md");
+    assert!(md_str.contains("title: \"Conflict Markdown\"\n"));
+    assert!(md_str.contains("ConflictMarkdownBlobBody42"));
+
+    let exported_text_json = ws_reopened
+        .export_item(
+            "conflict-e2ee-text-blob-1".to_string(),
+            FfiExportFormat::Json,
+        )
+        .expect("unlocked e2ee conflict-copy text blob json export");
+    let json_val: Value = serde_json::from_slice(&exported_text_json.bytes).expect("parse json");
+    assert_eq!(json_val["title"], "Conflict Markdown");
+    assert_eq!(json_val["content_inline"], "ConflictMarkdownBlobBody42");
+
+    let spoof_err = ws_reopened
+        .export_item("conflict-spoof-blob-1".to_string(), FfiExportFormat::Raw)
+        .expect_err("cross-folder spoofed conflict-copy blob export must fail");
+    assert!(matches!(spoof_err, FfiError::Auth { .. }));
+}
