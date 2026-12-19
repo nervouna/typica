@@ -234,6 +234,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         StartupGate = new StartupLockGate();
         if (_workspaceStore is not null)
         {
+            _workspaceStore.SetAppLockedProvider(() => IsAppLocked);
             _workspaceStore.PropertyChanged += (_, e) =>
             {
                 if (e.PropertyName is nameof(WorkspaceStore.HasUnsavedChanges) or nameof(WorkspaceStore.ActiveConflict)

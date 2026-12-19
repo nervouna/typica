@@ -244,6 +244,27 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         _workspace.DeleteItem(id, permanent, actor);
     }
 
+    public WorkspaceExportedItem ExportItem(string itemId, WorkspaceExportFormat format)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
+        return WorkspaceExportedItem.FromFfi(_workspace.ExportItem(itemId, format.ToFfi()));
+    }
+
+    public Task<WorkspaceExportedItem> ExportItemAsync(
+        string itemId,
+        WorkspaceExportFormat format,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ExportItem(itemId, format);
+        }, cancellationToken);
+    }
+
     public IReadOnlyList<FfiItemRevision> ListItemRevisions(string itemId)
     {
         ThrowIfDisposed();

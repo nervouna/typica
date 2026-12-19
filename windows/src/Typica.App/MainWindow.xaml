@@ -369,6 +369,7 @@
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <TextBox
@@ -381,7 +382,8 @@
                     <Button x:Name="SaveButton" Grid.Column="1" Content="Save" Click="OnSaveClick" />
                     <Button x:Name="PinButton" Grid.Column="2" Content="Pin" Click="OnPinClick" />
                     <Button x:Name="ShareButton" Grid.Column="3" Content="Share" Click="OnShareClick" />
-                    <Button x:Name="DeleteButton" Grid.Column="4" Content="Delete" Click="OnDeleteClick" />
+                    <Button x:Name="ExportButton" Grid.Column="4" Content="Export" Click="OnExportClick" />
+                    <Button x:Name="DeleteButton" Grid.Column="5" Content="Delete" Click="OnDeleteClick" />
                 </Grid>
 
                 <viewers:ViewerHostControl

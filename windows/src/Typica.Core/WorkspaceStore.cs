@@ -30,6 +30,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     private readonly object _keymapApprovalLock = new();
     private SyncHubCoordinator? _syncCoordinator;
     private Action<Action>? _uiDispatcher;
+    private Func<bool>? _isAppLocked;
 
     private FfiItemDetail? _selectedItemDetail;
     private FfiResolvedTheme? _activeTheme;
@@ -129,10 +130,12 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         SyncHubCoordinator? syncCoordinator = null,
         Action<Action>? uiDispatcher = null,
         Func<string?, bool, CancellationToken, Task<FfiGraphSnapshot>>? localGraphExecutor = null,
-        IKeymapApprovalStore? keymapApprovalStore = null)
+        IKeymapApprovalStore? keymapApprovalStore = null,
+        Func<bool>? isAppLocked = null)
     {
         _bridge = bridge ?? throw new ArgumentNullException(nameof(bridge));
         _uiDispatcher = uiDispatcher;
+        _isAppLocked = isAppLocked;
         _localGraphExecutor = localGraphExecutor ?? ((folderId, includeVault, ct) =>
             _bridge.QueryGraphAsync(folderId, includeVault, ct));
         _keymapApprovalStore = keymapApprovalStore ?? new FileKeymapApprovalStore(
@@ -172,6 +175,20 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
     public void SetUiDispatcher(Action<Action>? uiDispatcher)
     {
         _uiDispatcher = uiDispatcher;
+    }
+
+    public void SetAppLockedProvider(Func<bool>? isAppLocked)
+    {
+        _isAppLocked = isAppLocked;
+    }
+
+    public bool IsAppLocked => _isAppLocked?.Invoke() == true;
+
+    public bool IsVaultCurrentlyUnlocked => VaultUnlocked && _bridge.IsVaultUnlocked();
+
+    public void SetLastError(string? message)
+    {
+        LastError = message;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -1333,6 +1350,154 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         }
 
         return DeleteItem(SelectedItemDetail.Item.Id, permanent);
+    }
+
+    public WorkspaceExportedItem ExportItem(string itemId, WorkspaceExportFormat format)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var (trimmedId, _) = ValidateExportRequest(itemId);
+        try
+        {
+            var exported = _bridge.ExportItem(trimmedId, format);
+            LastError = null;
+            return exported;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            throw;
+        }
+    }
+
+    public async Task<WorkspaceExportedItem> ExportItemAsync(
+        string itemId,
+        WorkspaceExportFormat format,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var (trimmedId, vaultIsolated) = ValidateExportRequest(itemId);
+        try
+        {
+            var exported = await _bridge.ExportItemAsync(trimmedId, format, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsAppLocked)
+            {
+                var err = new FfiException.Auth("Workspace is locked.");
+                LastError = err.Message;
+                throw err;
+            }
+            if (IsVaultLockedScreenActive || (vaultIsolated && !IsVaultCurrentlyUnlocked))
+            {
+                var err = new FfiException.VaultLocked("Unlock Privacy Vault before exporting this item.");
+                LastError = err.Message;
+                throw err;
+            }
+            LastError = null;
+            return exported;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            throw;
+        }
+    }
+
+    public WorkspaceExportedItem ExportSelectedItem(WorkspaceExportFormat format)
+    {
+        var itemId = ResolveSelectedExportItemId();
+        return ExportItem(itemId, format);
+    }
+
+    public Task<WorkspaceExportedItem> ExportSelectedItemAsync(
+        WorkspaceExportFormat format,
+        CancellationToken cancellationToken = default)
+    {
+        var itemId = ResolveSelectedExportItemId();
+        return ExportItemAsync(itemId, format, cancellationToken);
+    }
+
+    private (string TrimmedId, bool VaultIsolated) ValidateExportRequest(string itemId)
+    {
+        if (IsAppLocked)
+        {
+            var err = new FfiException.Auth("Workspace is locked.");
+            LastError = err.Message;
+            throw err;
+        }
+        if (IsVaultLockedScreenActive)
+        {
+            var err = new FfiException.VaultLocked("Unlock Privacy Vault before exporting items.");
+            LastError = err.Message;
+            throw err;
+        }
+        var trimmedId = itemId?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(trimmedId))
+        {
+            var err = new FfiException.InvalidInput("Item id must not be empty.");
+            LastError = err.Message;
+            throw err;
+        }
+
+        FfiItem? knownItem = null;
+        if (SelectedItemDetail is { } selected && string.Equals(selected.Item.Id, trimmedId, StringComparison.Ordinal))
+        {
+            knownItem = selected.Item;
+        }
+        else
+        {
+            knownItem = Items.FirstOrDefault(i => string.Equals(i.Id, trimmedId, StringComparison.Ordinal));
+            if (knownItem is null)
+            {
+                try
+                {
+                    knownItem = _bridge.GetItem(trimmedId)?.Item;
+                }
+                catch (FfiException.VaultLocked ex)
+                {
+                    LastError = ex.Message;
+                    throw;
+                }
+            }
+        }
+
+        var vaultIsolated = knownItem is not null
+            ? IsVaultProtectedItem(knownItem)
+            : IsItemIdVaultIsolated(trimmedId);
+        if ((knownItem is not null && knownItem.DecryptionLocked)
+            || (vaultIsolated && !IsVaultCurrentlyUnlocked))
+        {
+            var err = new FfiException.VaultLocked("Unlock Privacy Vault before exporting this item.");
+            LastError = err.Message;
+            throw err;
+        }
+        return (trimmedId, vaultIsolated);
+    }
+
+    private string ResolveSelectedExportItemId()
+    {
+        if (IsAppLocked)
+        {
+            var err = new FfiException.Auth("Workspace is locked.");
+            LastError = err.Message;
+            throw err;
+        }
+        if (IsVaultLockedScreenActive)
+        {
+            var err = new FfiException.VaultLocked("Unlock Privacy Vault before exporting items.");
+            LastError = err.Message;
+            throw err;
+        }
+        if (SelectedItemDetail is null)
+        {
+            var err = new FfiException.NotFound("No item selected.");
+            LastError = err.Message;
+            throw err;
+        }
+        return SelectedItemDetail.Item.Id;
     }
 
     public bool DeleteItem(string id, bool permanent = false)

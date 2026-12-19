@@ -23,6 +23,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private bool _isQuickCaptureOpen;
     private bool _isNewFolderDialogOpen;
     private bool _isShareDialogOpen;
+    private bool _isExportDialogOpen;
     private bool _isGraphDialogOpen;
     private bool _isOrganizationDialogOpen;
     private bool _isKeymapStudioDialogOpen;
@@ -82,6 +83,12 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     {
         get => _isShareDialogOpen;
         set => SetField(ref _isShareDialogOpen, value);
+    }
+
+    public bool IsExportDialogOpen
+    {
+        get => _isExportDialogOpen;
+        set => SetField(ref _isExportDialogOpen, value);
     }
 
     public bool IsGraphDialogOpen
@@ -190,6 +197,16 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     public void CloseShareDialog()
     {
         IsShareDialogOpen = false;
+    }
+
+    public void OpenExportDialog()
+    {
+        IsExportDialogOpen = true;
+    }
+
+    public void CloseExportDialog()
+    {
+        IsExportDialogOpen = false;
     }
 
     public void OpenGraphDialog()

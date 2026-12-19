@@ -36,9 +36,11 @@ public sealed class WorkspaceCommandDispatcher
         SyncLayoutFromStore();
     }
 
+    public event Action<string>? ExportRequested;
+
     public bool Execute(string commandId)
     {
-        if (string.IsNullOrWhiteSpace(commandId) || _isAppLocked?.Invoke() == true)
+        if (string.IsNullOrWhiteSpace(commandId) || _isAppLocked?.Invoke() == true || _store.IsAppLocked)
         {
             return false;
         }
@@ -99,6 +101,38 @@ public sealed class WorkspaceCommandDispatcher
                     return false;
                 }
                 _layout.OpenShareDialog();
+                return true;
+
+            case "item.export":
+                if (_store.IsVaultLockedScreenActive)
+                {
+                    return false;
+                }
+                if (_store.PendingRemoteKeymapOverrides is { } pendingKeymap)
+                {
+                    var commandsText = pendingKeymap.SensitiveCommands.Count == 0
+                        ? "sensitive commands"
+                        : string.Join(", ", pendingKeymap.SensitiveCommands);
+                    _store.SetLastError($"Remote keymap overrides pending approval ({commandsText}) block item.export.");
+                    return false;
+                }
+                if (_store.SelectedItemDetail is not { } exportDetail
+                    || exportDetail.Item.DeletedAt is not null
+                    || exportDetail.Item.DecryptionLocked)
+                {
+                    return false;
+                }
+                if (_store.IsVaultProtectedItem(exportDetail.Item) && !_store.IsVaultCurrentlyUnlocked)
+                {
+                    _store.SetLastError("Unlock Privacy Vault before exporting this item.");
+                    return false;
+                }
+                if (_store.HasUnsavedChanges && !_store.SaveDraft())
+                {
+                    return false;
+                }
+                _layout.OpenExportDialog();
+                ExportRequested?.Invoke(exportDetail.Item.Id);
                 return true;
 
             case "item.delete":

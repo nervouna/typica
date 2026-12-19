@@ -2161,4 +2161,78 @@ interface FfiKeymapEngine {
             "EntryPoint = \"uniffi_typica_ffi_fn_func_list_sensitive_remote_keymap_commands\""
         ));
     }
+
+    #[test]
+    fn generates_m22_item_export_bindings_from_udl() {
+        let udl = r#"
+namespace typica_ffi {};
+
+[Error]
+enum FfiError {
+    "NotFound",
+    "VaultLocked",
+    "InvalidInput",
+};
+
+enum FfiExportFormat {
+    "Markdown",
+    "Raw",
+    "Json",
+};
+
+dictionary FfiExportedItem {
+    string filename;
+    string mime_type;
+    bytes bytes;
+    string? text_preview;
+};
+
+interface TypicaWorkspace {
+    [Throws=FfiError]
+    FfiExportedItem export_item(string item_id, FfiExportFormat format);
+};
+"#;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let crate_dir = std::env::temp_dir().join(format!("typica_cs_bindgen_m22_{nanos}"));
+        let src_dir = crate_dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"typica_ffi\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        let udl_path = src_dir.join("typica_ffi.udl");
+        fs::write(&udl_path, udl).unwrap();
+        let utf8_path = Utf8PathBuf::from_path_buf(udl_path).unwrap();
+
+        let loader = BindgenLoader::new(BindgenPaths::default(), GlobalConfig::default());
+        let metadata = loader.load_metadata(&utf8_path).unwrap();
+        let initial_root = loader
+            .load_pipeline_initial_root(&utf8_path, metadata)
+            .unwrap();
+        let root = general::pipeline("cs").execute(initial_root).unwrap();
+        let _ = fs::remove_dir_all(&crate_dir);
+
+        let cs = generate_cs(&root, Some("typica_ffi"));
+        assert!(cs.contains("public enum FfiExportFormat"));
+        assert!(cs.contains("Markdown = 1,"));
+        assert!(cs.contains("Raw = 2,"));
+        assert!(cs.contains("Json = 3,"));
+        assert!(cs.contains(
+            "public sealed record FfiExportedItem(string Filename, string MimeType, byte[] Bytes, string? TextPreview);"
+        ));
+        assert!(
+            cs.contains("public FfiExportedItem ExportItem(string itemId, FfiExportFormat format)")
+        );
+        assert!(cs.contains("internal static class FfiConverterTypeFfiExportFormat"));
+        assert!(cs.contains("internal static class FfiConverterTypeFfiExportedItem"));
+        assert!(cs.contains("internal static class FfiConverterBytes"));
+        assert!(cs.contains("internal static class FfiConverterOptionalString"));
+        assert!(
+            cs.contains("EntryPoint = \"uniffi_typica_ffi_fn_method_typicaworkspace_export_item\"")
+        );
+    }
 }

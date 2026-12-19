@@ -360,6 +360,7 @@ public sealed partial class MainWindow : Window
         if (propertyName == nameof(WorkspaceStore.PendingRemoteKeymapOverrides))
         {
             RefreshRemoteKeymapApprovalBanner();
+            RefreshExportButtonState();
             return;
         }
 
@@ -401,6 +402,12 @@ public sealed partial class MainWindow : Window
         if (e.PropertyName == nameof(WorkspaceLayoutState.IsShareDialogOpen) && _layout.IsShareDialogOpen)
         {
             await ShowPublicShareDialogAsync();
+            return;
+        }
+
+        if (e.PropertyName == nameof(WorkspaceLayoutState.IsExportDialogOpen) && _layout.IsExportDialogOpen)
+        {
+            await ShowItemExportDialogAsync();
             return;
         }
 
@@ -645,6 +652,7 @@ public sealed partial class MainWindow : Window
             PinButton.IsEnabled = false;
             PinButton.Content = "Pin";
             ShareButton.IsEnabled = false;
+            ExportButton.IsEnabled = false;
             DeleteButton.IsEnabled = false;
             DeleteButton.Content = "Delete";
             InspectorKindText.Text = "Kind: --";
@@ -681,6 +689,7 @@ public sealed partial class MainWindow : Window
         SaveButton.Content = _store.HasUnsavedChanges ? "Save*" : "Save";
         PinButton.IsEnabled = hasItem && !isTrashedItem;
         ShareButton.IsEnabled = hasItem && !isTrashedItem && _store.SelectedItemDetail?.Item.DecryptionLocked != true;
+        RefreshExportButtonState();
         DeleteButton.IsEnabled = hasItem;
         DeleteButton.Content = isTrashedItem ? "Purge" : "Delete";
 
@@ -913,6 +922,19 @@ public sealed partial class MainWindow : Window
 
     private void OnShareClick(object sender, RoutedEventArgs e) =>
         _dispatcher.Execute("item.share");
+
+    private void OnExportClick(object sender, RoutedEventArgs e) =>
+        _dispatcher.Execute("item.export");
+
+    private void RefreshExportButtonState()
+    {
+        var detail = _store.SelectedItemDetail;
+        ExportButton.IsEnabled = !IsContentProtected
+            && detail is not null
+            && detail.Item.DeletedAt is null
+            && !detail.Item.DecryptionLocked
+            && _store.PendingRemoteKeymapOverrides is null;
+    }
 
     private void OnDeleteClick(object sender, RoutedEventArgs e)
     {
