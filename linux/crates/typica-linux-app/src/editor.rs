@@ -1,8 +1,102 @@
 use gtk4::gdk;
 use gtk4::pango;
 use gtk4::prelude::*;
-use typica_linux_core::{MarkdownDecoratorPlan, MarkdownTagKind};
+use typica_linux_core::{
+    EditorFindReplaceState, EditorMatchRange, MarkdownDecoratorPlan, MarkdownTagKind,
+};
 use typica_theme::ResolvedTheme;
+
+const MARKDOWN_TAG_NAMES: [&str; 20] = [
+    "typica-h1",
+    "typica-h2",
+    "typica-h3",
+    "typica-h4",
+    "typica-h5",
+    "typica-h6",
+    "typica-bold",
+    "typica-italic",
+    "typica-strike",
+    "typica-inline-code",
+    "typica-code-block",
+    "typica-link",
+    "typica-blockquote",
+    "typica-callout",
+    "typica-math",
+    "typica-thematic-break",
+    "typica-table",
+    "typica-list-marker",
+    "typica-syntax-muted",
+    "typica-syntax-revealed",
+];
+
+fn clear_markdown_tags(buffer: &gtk4::TextBuffer) {
+    let table = buffer.tag_table();
+    let start = buffer.start_iter();
+    let end = buffer.end_iter();
+    for name in MARKDOWN_TAG_NAMES {
+        if let Some(tag) = table.lookup(name) {
+            buffer.remove_tag(&tag, &start, &end);
+        }
+    }
+    if let Some(tag) = table.lookup("typica-cjk-latin-space") {
+        buffer.remove_tag(&tag, &start, &end);
+    }
+}
+
+pub fn apply_find_highlights(
+    buffer: &gtk4::TextBuffer,
+    find_replace: &EditorFindReplaceState,
+    theme: &ResolvedTheme,
+) {
+    let table = buffer.tag_table();
+    let start = buffer.start_iter();
+    let end = buffer.end_iter();
+    if let Some(tag) = table.lookup("typica-find-match") {
+        buffer.remove_tag(&tag, &start, &end);
+    }
+    if let Some(tag) = table.lookup("typica-find-active") {
+        buffer.remove_tag(&tag, &start, &end);
+    }
+    if !find_replace.visible || find_replace.matches.is_empty() {
+        return;
+    }
+    let match_tag = ensure_tag(&table, "typica-find-match");
+    if let Some(rgba) = parse_rgba(&theme.colors.semantic.warning, Some(0.24)) {
+        match_tag.set_background_rgba(Some(&rgba));
+    }
+    let active_tag = ensure_tag(&table, "typica-find-active");
+    if let Some(rgba) = parse_rgba(&theme.colors.semantic.accent, Some(0.38)) {
+        active_tag.set_background_rgba(Some(&rgba));
+    }
+    let total_chars = end.offset().max(0) as usize;
+    for (idx, m) in find_replace.matches.iter().enumerate() {
+        let c_start = m.char_start.min(total_chars) as i32;
+        let c_end = m.char_end.min(total_chars) as i32;
+        if c_start >= c_end {
+            continue;
+        }
+        let s_iter = buffer.iter_at_offset(c_start);
+        let e_iter = buffer.iter_at_offset(c_end);
+        buffer.apply_tag(&match_tag, &s_iter, &e_iter);
+        if find_replace.active_match_index == Some(idx) {
+            buffer.apply_tag(&active_tag, &s_iter, &e_iter);
+        }
+    }
+}
+
+pub fn select_and_scroll_find_match(
+    view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    range: EditorMatchRange,
+) {
+    let total_chars = buffer.end_iter().offset().max(0) as usize;
+    let c_start = range.char_start.min(total_chars) as i32;
+    let c_end = range.char_end.min(total_chars) as i32;
+    let mut s_iter = buffer.iter_at_offset(c_start);
+    let e_iter = buffer.iter_at_offset(c_end);
+    buffer.select_range(&s_iter, &e_iter);
+    view.scroll_to_iter(&mut s_iter, 0.15, false, 0.0, 0.5);
+}
 
 pub fn tag_name_for_kind(kind: MarkdownTagKind) -> &'static str {
     match kind {
@@ -268,7 +362,7 @@ impl MarkdownLiveDecorator {
         }
 
         self.sync_tags_for_theme(buffer, theme);
-        buffer.remove_all_tags(&start, &end);
+        clear_markdown_tags(buffer);
 
         let (sel_start_char, sel_end_char) = if let Some((s, e)) = buffer.selection_bounds() {
             (s.offset().max(0) as usize, e.offset().max(0) as usize)
@@ -292,6 +386,28 @@ impl MarkdownLiveDecorator {
 
         self.last_decorated_text = source;
         self.last_cursor_line = cursor_line;
+    }
+
+    pub fn clear_markdown_decoration(&mut self, buffer: &gtk4::TextBuffer) {
+        clear_markdown_tags(buffer);
+        self.invalidate();
+    }
+
+    pub fn decorate_preview(&self, buffer: &gtk4::TextBuffer, theme: &ResolvedTheme) {
+        let start = buffer.start_iter();
+        let end = buffer.end_iter();
+        let source = buffer.text(&start, &end, false).to_string();
+        self.sync_tags_for_theme(buffer, theme);
+        clear_markdown_tags(buffer);
+        let plan = MarkdownDecoratorPlan::build_preview(&source, theme);
+        let table = buffer.tag_table();
+        for run in plan.tags {
+            if let Some(tag) = table.lookup(tag_name_for_kind(run.kind)) {
+                let s_iter = buffer.iter_at_offset(run.char_start as i32);
+                let e_iter = buffer.iter_at_offset(run.char_end as i32);
+                buffer.apply_tag(&tag, &s_iter, &e_iter);
+            }
+        }
     }
 }
 

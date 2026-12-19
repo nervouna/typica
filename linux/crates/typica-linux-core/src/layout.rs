@@ -181,6 +181,160 @@ impl DraftState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorPresentationMode {
+    #[default]
+    LivePreview,
+    Source,
+    Split,
+}
+
+impl EditorPresentationMode {
+    pub fn display_title(self) -> &'static str {
+        match self {
+            Self::LivePreview => "Live",
+            Self::Source => "Source",
+            Self::Split => "Split",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorMatchRange {
+    pub utf8_start: usize,
+    pub utf8_end: usize,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditorFindReplaceState {
+    pub visible: bool,
+    pub replace_visible: bool,
+    pub query: String,
+    pub replacement: String,
+    pub case_sensitive: bool,
+    pub matches: Vec<EditorMatchRange>,
+    pub active_match_index: Option<usize>,
+    pub active_match_range: Option<EditorMatchRange>,
+    pub reveal_token: u64,
+}
+
+impl EditorFindReplaceState {
+    pub fn clear(&mut self, close_bar: bool, clear_queries: bool) {
+        if close_bar {
+            self.visible = false;
+            self.replace_visible = false;
+        }
+        if clear_queries {
+            self.query.zeroize();
+            self.replacement.zeroize();
+        }
+        self.matches.clear();
+        self.active_match_index = None;
+        self.active_match_range = None;
+    }
+
+    pub fn badge_text(&self) -> String {
+        if self.query.is_empty() {
+            return "0".to_string();
+        }
+        if let Some(active) = self.active_match_index {
+            format!("{}/{}", active + 1, self.matches.len())
+        } else {
+            format!("0/{}", self.matches.len())
+        }
+    }
+}
+
+pub fn compute_editor_find_matches(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<EditorMatchRange> {
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        let query_chars = query.chars().count();
+        let mut byte_to_char = vec![0usize; text.len() + 1];
+        let mut c_idx = 0usize;
+        for (b_idx, ch) in text.char_indices() {
+            for slot in &mut byte_to_char[b_idx..b_idx + ch.len_utf8()] {
+                *slot = c_idx;
+            }
+            c_idx += 1;
+        }
+        byte_to_char[text.len()] = c_idx;
+
+        return text
+            .match_indices(query)
+            .map(|(utf8_start, matched)| {
+                let utf8_end = utf8_start + matched.len();
+                let char_start = byte_to_char[utf8_start];
+                EditorMatchRange {
+                    utf8_start,
+                    utf8_end,
+                    char_start,
+                    char_end: char_start + query_chars,
+                }
+            })
+            .collect();
+    }
+
+    let q_folded: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if q_folded.is_empty() {
+        return Vec::new();
+    }
+    let chars_with_offsets: Vec<(usize, char)> = text.char_indices().collect();
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    while i < chars_with_offsets.len() {
+        let (start_byte, _) = chars_with_offsets[i];
+        let mut qi = 0usize;
+        let mut j = i;
+        let mut matched = false;
+        while j < chars_with_offsets.len() {
+            let (_, ch) = chars_with_offsets[j];
+            let mut fits = true;
+            for folded in ch.to_lowercase() {
+                if qi < q_folded.len() && q_folded[qi] == folded {
+                    qi += 1;
+                } else {
+                    fits = false;
+                    break;
+                }
+            }
+            if !fits {
+                break;
+            }
+            j += 1;
+            if qi == q_folded.len() {
+                matched = true;
+                break;
+            }
+        }
+        if matched && j > i {
+            let end_byte = if j < chars_with_offsets.len() {
+                chars_with_offsets[j].0
+            } else {
+                text.len()
+            };
+            matches.push(EditorMatchRange {
+                utf8_start: start_byte,
+                utf8_end: end_byte,
+                char_start: i,
+                char_end: j,
+            });
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
 #[derive(Debug, Clone)]
 pub struct AdaptiveLayoutState {
     pub mode: LayoutMode,
@@ -193,12 +347,16 @@ pub struct AdaptiveLayoutState {
     pub is_export_sheet_open: bool,
     pub is_graph_open: bool,
     pub command_palette_query: String,
+    pub is_search_focused: bool,
     pub editor_scroll_offset: f64,
     pub editor_cursor_offset: usize,
     pub editor_selection_len: usize,
     pub is_editor_focused: bool,
+    pub editor_presentation_mode: EditorPresentationMode,
+    pub find_replace: EditorFindReplaceState,
     pub draft: DraftState,
     user_hid_sidebar: bool,
+    last_non_split_editor_mode: EditorPresentationMode,
 }
 
 impl Default for AdaptiveLayoutState {
@@ -222,12 +380,16 @@ impl AdaptiveLayoutState {
             is_export_sheet_open: false,
             is_graph_open: false,
             command_palette_query: String::new(),
+            is_search_focused: false,
             editor_scroll_offset: 0.0,
             editor_cursor_offset: 0,
             editor_selection_len: 0,
             is_editor_focused: false,
+            editor_presentation_mode: EditorPresentationMode::LivePreview,
+            find_replace: EditorFindReplaceState::default(),
             draft: DraftState::default(),
             user_hid_sidebar: false,
+            last_non_split_editor_mode: EditorPresentationMode::LivePreview,
         }
     }
 
@@ -299,6 +461,337 @@ impl AdaptiveLayoutState {
         self.editor_scroll_offset = 0.0;
         self.editor_cursor_offset = 0;
         self.editor_selection_len = 0;
+    }
+
+    pub fn set_editor_presentation_mode(&mut self, mode: EditorPresentationMode) {
+        self.editor_presentation_mode = mode;
+        if mode != EditorPresentationMode::Split {
+            self.last_non_split_editor_mode = mode;
+        }
+    }
+
+    pub fn toggle_editor_preview(&mut self) {
+        match self.editor_presentation_mode {
+            EditorPresentationMode::LivePreview => {
+                self.editor_presentation_mode = EditorPresentationMode::Source;
+                self.last_non_split_editor_mode = EditorPresentationMode::Source;
+            }
+            EditorPresentationMode::Source | EditorPresentationMode::Split => {
+                self.editor_presentation_mode = EditorPresentationMode::LivePreview;
+                self.last_non_split_editor_mode = EditorPresentationMode::LivePreview;
+            }
+        }
+    }
+
+    pub fn toggle_editor_split(&mut self) {
+        if self.editor_presentation_mode == EditorPresentationMode::Split {
+            self.editor_presentation_mode = self.last_non_split_editor_mode;
+        } else {
+            self.last_non_split_editor_mode = self.editor_presentation_mode;
+            self.editor_presentation_mode = EditorPresentationMode::Split;
+        }
+    }
+
+    pub fn open_editor_find(&mut self, include_replace: bool) -> bool {
+        if self.draft.selected_item_id.is_none() || self.draft.locked {
+            return false;
+        }
+        self.is_search_focused = false;
+        self.find_replace.visible = true;
+        if include_replace {
+            self.find_replace.replace_visible = true;
+        }
+        self.find_replace.reveal_token = self.find_replace.reveal_token.wrapping_add(1);
+        let sync_selection = !self.find_replace.query.is_empty();
+        self.refresh_editor_find_matches(sync_selection);
+        true
+    }
+
+    pub fn close_editor_find(&mut self) {
+        self.find_replace.visible = false;
+        self.find_replace.replace_visible = false;
+    }
+
+    pub fn update_editor_find_query(&mut self, query: &str) {
+        self.find_replace.query = query.to_string();
+        self.refresh_editor_find_matches(true);
+    }
+
+    pub fn set_editor_find_case_sensitive(&mut self, case_sensitive: bool) {
+        self.find_replace.case_sensitive = case_sensitive;
+        self.refresh_editor_find_matches(true);
+    }
+
+    pub fn refresh_editor_find_matches(&mut self, sync_selection: bool) {
+        if self.draft.selected_item_id.is_none()
+            || self.draft.locked
+            || self.find_replace.query.is_empty()
+        {
+            self.find_replace.matches.clear();
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            return;
+        }
+        let matches = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = matches;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            return;
+        }
+        let chosen = Self::resolve_active_match_index(
+            &self.find_replace.matches,
+            self.editor_cursor_offset,
+            self.editor_selection_len,
+        );
+        let range = self.find_replace.matches[chosen];
+        self.find_replace.active_match_index = Some(chosen);
+        self.find_replace.active_match_range = Some(range);
+        if sync_selection {
+            self.editor_cursor_offset = range.char_start;
+            self.editor_selection_len = range.char_end - range.char_start;
+        }
+    }
+
+    pub fn find_next_editor_match(&mut self) -> bool {
+        if self.draft.selected_item_id.is_none()
+            || self.draft.locked
+            || self.find_replace.query.is_empty()
+        {
+            self.refresh_editor_find_matches(false);
+            return false;
+        }
+        let matches = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = matches;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            return false;
+        }
+        let next_idx = if let Some(active_idx) = self.find_replace.active_match_index
+            && active_idx < self.find_replace.matches.len()
+            && self.find_replace.matches[active_idx].char_start == self.editor_cursor_offset
+            && (self.find_replace.matches[active_idx].char_end
+                - self.find_replace.matches[active_idx].char_start)
+                == self.editor_selection_len
+        {
+            (active_idx + 1) % self.find_replace.matches.len()
+        } else {
+            self.find_replace
+                .matches
+                .iter()
+                .position(|m| m.char_start >= self.editor_cursor_offset)
+                .unwrap_or_default()
+        };
+        let range = self.find_replace.matches[next_idx];
+        self.find_replace.active_match_index = Some(next_idx);
+        self.find_replace.active_match_range = Some(range);
+        self.editor_cursor_offset = range.char_start;
+        self.editor_selection_len = range.char_end - range.char_start;
+        self.find_replace.reveal_token = self.find_replace.reveal_token.wrapping_add(1);
+        true
+    }
+
+    pub fn find_prev_editor_match(&mut self) -> bool {
+        if self.draft.selected_item_id.is_none()
+            || self.draft.locked
+            || self.find_replace.query.is_empty()
+        {
+            self.refresh_editor_find_matches(false);
+            return false;
+        }
+        let matches = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = matches;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            return false;
+        }
+        let len = self.find_replace.matches.len();
+        let prev_idx = if let Some(active_idx) = self.find_replace.active_match_index
+            && active_idx < len
+            && self.find_replace.matches[active_idx].char_start == self.editor_cursor_offset
+            && (self.find_replace.matches[active_idx].char_end
+                - self.find_replace.matches[active_idx].char_start)
+                == self.editor_selection_len
+        {
+            (active_idx + len - 1) % len
+        } else if let Some(idx) = self
+            .find_replace
+            .matches
+            .iter()
+            .rposition(|m| m.char_start < self.editor_cursor_offset)
+        {
+            idx
+        } else {
+            len - 1
+        };
+        let range = self.find_replace.matches[prev_idx];
+        self.find_replace.active_match_index = Some(prev_idx);
+        self.find_replace.active_match_range = Some(range);
+        self.editor_cursor_offset = range.char_start;
+        self.editor_selection_len = range.char_end - range.char_start;
+        self.find_replace.reveal_token = self.find_replace.reveal_token.wrapping_add(1);
+        true
+    }
+
+    pub fn replace_current_editor_match(&mut self) -> bool {
+        if self.draft.selected_item_id.is_none()
+            || self.draft.locked
+            || self.find_replace.query.is_empty()
+        {
+            self.refresh_editor_find_matches(false);
+            return false;
+        }
+        let matches = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = matches;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            return false;
+        }
+        let target_idx = if let Some(active_idx) = self.find_replace.active_match_index
+            && active_idx < self.find_replace.matches.len()
+            && self.find_replace.matches[active_idx].char_start == self.editor_cursor_offset
+            && (self.find_replace.matches[active_idx].char_end
+                - self.find_replace.matches[active_idx].char_start)
+                == self.editor_selection_len
+        {
+            active_idx
+        } else {
+            Self::resolve_active_match_index(
+                &self.find_replace.matches,
+                self.editor_cursor_offset,
+                self.editor_selection_len,
+            )
+        };
+        let target = self.find_replace.matches[target_idx];
+        let mut updated = String::with_capacity(
+            self.draft.content_draft.len() + self.find_replace.replacement.len(),
+        );
+        updated.push_str(&self.draft.content_draft[..target.utf8_start]);
+        updated.push_str(&self.find_replace.replacement);
+        updated.push_str(&self.draft.content_draft[target.utf8_end..]);
+        let post_cursor_char = target.char_start + self.find_replace.replacement.chars().count();
+        self.find_replace.reveal_token = self.find_replace.reveal_token.wrapping_add(1);
+        self.draft.content_draft = updated;
+
+        let next_matches = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = next_matches;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            self.editor_cursor_offset =
+                post_cursor_char.min(self.draft.content_draft.chars().count());
+            self.editor_selection_len = 0;
+        } else {
+            let next_idx = self
+                .find_replace
+                .matches
+                .iter()
+                .position(|m| m.char_start >= post_cursor_char)
+                .unwrap_or(0);
+            let next_range = self.find_replace.matches[next_idx];
+            self.find_replace.active_match_index = Some(next_idx);
+            self.find_replace.active_match_range = Some(next_range);
+            self.editor_cursor_offset = next_range.char_start;
+            self.editor_selection_len = next_range.char_end - next_range.char_start;
+        }
+        true
+    }
+
+    pub fn replace_all_editor_matches(&mut self) -> usize {
+        if self.draft.selected_item_id.is_none()
+            || self.draft.locked
+            || self.find_replace.query.is_empty()
+        {
+            self.refresh_editor_find_matches(false);
+            return 0;
+        }
+        let matches = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = matches;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            return 0;
+        }
+        let replaced_count = self.find_replace.matches.len();
+        let mut updated = String::with_capacity(self.draft.content_draft.len());
+        let mut cursor_utf8 = 0usize;
+        for m in &self.find_replace.matches {
+            if m.utf8_start > cursor_utf8 {
+                updated.push_str(&self.draft.content_draft[cursor_utf8..m.utf8_start]);
+            }
+            updated.push_str(&self.find_replace.replacement);
+            cursor_utf8 = m.utf8_end;
+        }
+        if cursor_utf8 < self.draft.content_draft.len() {
+            updated.push_str(&self.draft.content_draft[cursor_utf8..]);
+        }
+        self.find_replace.reveal_token = self.find_replace.reveal_token.wrapping_add(1);
+        self.draft.content_draft = updated;
+
+        let remaining = compute_editor_find_matches(
+            &self.draft.content_draft,
+            &self.find_replace.query,
+            self.find_replace.case_sensitive,
+        );
+        self.find_replace.matches = remaining;
+        if self.find_replace.matches.is_empty() {
+            self.find_replace.active_match_index = None;
+            self.find_replace.active_match_range = None;
+            self.editor_cursor_offset = self
+                .editor_cursor_offset
+                .min(self.draft.content_draft.chars().count());
+            self.editor_selection_len = 0;
+        } else {
+            let first = self.find_replace.matches[0];
+            self.find_replace.active_match_index = Some(0);
+            self.find_replace.active_match_range = Some(first);
+            self.editor_cursor_offset = first.char_start;
+            self.editor_selection_len = first.char_end - first.char_start;
+        }
+        replaced_count
+    }
+
+    fn resolve_active_match_index(
+        matches: &[EditorMatchRange],
+        cursor_char: usize,
+        selection_len: usize,
+    ) -> usize {
+        if let Some(exact) = matches.iter().position(|m| {
+            m.char_start == cursor_char && (m.char_end - m.char_start) == selection_len
+        }) {
+            return exact;
+        }
+        if let Some(forward) = matches.iter().position(|m| m.char_start >= cursor_char) {
+            return forward;
+        }
+        0
     }
 
     pub fn resolve_mode(width: f64) -> LayoutMode {

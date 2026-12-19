@@ -1,0 +1,559 @@
+use std::sync::Arc;
+use tempfile::TempDir;
+use typica_keymap::CommandId;
+use typica_linux_core::{
+    EditorMatchRange, EditorPresentationMode, InMemoryKeyring, LinuxCoreError, LinuxItemCreate,
+    LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring,
+};
+use typica_model::ItemKind;
+
+fn make_workspace() -> (TempDir, LinuxWorkspaceState) {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+    let ws = LinuxWorkspaceState::open(db_path, blobs_dir, 64 * 1024 * 1024, keyring)
+        .expect("open workspace");
+    (dir, ws)
+}
+
+#[test]
+fn item_revisions_command_opens_inspector_refreshes_revisions_and_guards_locks() {
+    let (_dir, mut ws) = make_workspace();
+
+    ws.layout_mut().open_command_palette();
+    assert!(ws.layout().is_command_palette_open);
+    assert!(!ws.layout().is_inspector_open);
+    assert!(
+        ws.dispatch_command(CommandId::ItemRevisions)
+            .expect("no item revisions")
+    );
+    assert!(ws.layout().is_inspector_open);
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(ws.selected_revisions().is_empty());
+
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "Rev Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("V1".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create");
+    ws.select_item(Some(&note.item.id)).expect("select");
+    ws.layout_mut().draft.title_draft = "Rev Note V2".to_string();
+    ws.layout_mut().draft.content_draft = "V2".to_string();
+    assert!(matches!(
+        ws.save_dirty_draft("owner").expect("save v2"),
+        SaveDraftOutcome::Saved(_)
+    ));
+
+    ws.layout_mut().is_inspector_open = false;
+    ws.layout_mut().open_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::ItemRevisions)
+            .expect("item revisions")
+    );
+    assert!(ws.layout().is_inspector_open);
+    assert!(!ws.layout().is_command_palette_open);
+    let revs: Vec<u64> = ws.selected_revisions().iter().map(|r| r.revision).collect();
+    assert_eq!(revs, vec![2, 1]);
+
+    assert!(
+        ws.dispatch_command(CommandId::ItemRevisions)
+            .expect("keep open")
+    );
+    assert!(ws.layout().is_inspector_open);
+
+    ws.setup_vault("vault-pass-revs").expect("setup vault");
+    let vault_folder = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Secret Rev".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("Secret V1".to_string()),
+            folder_id: Some(vault_folder.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create secret");
+    ws.select_item(Some(&secret.item.id))
+        .expect("select secret");
+    ws.lock_vault().expect("lock vault");
+    assert!(ws.layout().draft.locked);
+
+    ws.layout_mut().is_inspector_open = false;
+    assert!(
+        ws.dispatch_command(CommandId::ItemRevisions)
+            .expect("locked vault revisions")
+    );
+    assert!(ws.layout().is_inspector_open);
+    assert!(ws.is_selected_revisions_vault_locked());
+    assert!(ws.selected_revisions().is_empty());
+
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(matches!(
+        ws.dispatch_command(CommandId::ItemRevisions),
+        Err(LinuxCoreError::Auth(_))
+    ));
+}
+
+#[test]
+fn preview_and_split_toggle_commands_preserve_draft_and_cursor() {
+    let (_dir, mut ws) = make_workspace();
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "Markdown Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("# Heading\n\nSome **bold** text".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+    ws.select_item(Some(&note.item.id)).expect("select");
+
+    ws.layout_mut().draft.content_draft = "# Heading\n\nSome **edited** text".to_string();
+    ws.layout_mut().editor_cursor_offset = 18;
+    ws.layout_mut().editor_selection_len = 6;
+    assert!(ws.layout().draft.is_dirty());
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::LivePreview
+    );
+
+    ws.layout_mut().open_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::EditorTogglePreview)
+            .expect("toggle preview")
+    );
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::Source
+    );
+    assert!(!ws.layout().is_command_palette_open);
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "# Heading\n\nSome **edited** text"
+    );
+    assert_eq!(ws.layout().editor_cursor_offset, 18);
+    assert_eq!(ws.layout().editor_selection_len, 6);
+    assert!(ws.layout().draft.is_dirty());
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorToggleSplit)
+            .expect("toggle split")
+    );
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::Split
+    );
+    assert_eq!(ws.layout().editor_cursor_offset, 18);
+    assert_eq!(ws.layout().editor_selection_len, 6);
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorToggleSplit)
+            .expect("exit split")
+    );
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::Source
+    );
+    assert_eq!(ws.layout().editor_cursor_offset, 18);
+    assert_eq!(ws.layout().editor_selection_len, 6);
+
+    assert!(
+        ws.dispatch_command(CommandId::EmacsTogglePreview)
+            .expect("emacs toggle preview")
+    );
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::LivePreview
+    );
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorToggleSplit)
+            .expect("enter split")
+    );
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::Split
+    );
+    assert!(
+        ws.dispatch_command(CommandId::EditorTogglePreview)
+            .expect("preview from split")
+    );
+    assert_eq!(
+        ws.layout().editor_presentation_mode,
+        EditorPresentationMode::LivePreview
+    );
+
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EditorTogglePreview),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EmacsTogglePreview),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EditorToggleSplit),
+        Err(LinuxCoreError::Auth(_))
+    ));
+}
+
+#[test]
+fn editor_find_falls_back_to_workspace_search_for_unfindable_or_no_selection() {
+    let (_dir, mut ws) = make_workspace();
+
+    ws.layout_mut().open_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("find no selection")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(!ws.layout().is_command_palette_open);
+
+    let image_item = ws
+        .create_item(LinuxItemCreate {
+            title: "Photo".to_string(),
+            kind: ItemKind::Image,
+            content_inline: Some("caption".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create image");
+    ws.select_item(Some(&image_item.item.id))
+        .expect("select image");
+    ws.layout_mut().is_search_focused = false;
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("find image")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(
+        !ws.dispatch_command(CommandId::EditorFindNext)
+            .expect("find next image")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::EditorFindPrev)
+            .expect("find prev image")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::EditorReplace)
+            .expect("replace image")
+    );
+}
+
+#[test]
+fn editor_find_next_prev_and_replace_cjk_utf8_and_char_offsets_are_exact() {
+    let (_dir, mut ws) = make_workspace();
+    let content = "你好😀Typica世界typica结束";
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "CJK Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some(content.to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+    ws.select_item(Some(&note.item.id)).expect("select");
+    assert!(!ws.layout().draft.is_dirty());
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("open find")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(!ws.layout().is_search_focused);
+    assert!(!ws.layout().draft.is_dirty());
+
+    ws.layout_mut().update_editor_find_query("Typica");
+    assert_eq!(ws.layout().find_replace.matches.len(), 2);
+    let first = ws
+        .layout()
+        .find_replace
+        .active_match_range
+        .expect("first match");
+    assert_eq!(
+        first,
+        EditorMatchRange {
+            utf8_start: "你好😀".len(),
+            utf8_end: "你好😀Typica".len(),
+            char_start: 3,
+            char_end: 9,
+        }
+    );
+    assert_eq!(
+        &ws.layout().draft.content_draft[first.utf8_start..first.utf8_end],
+        "Typica"
+    );
+    assert_eq!(
+        ws.layout()
+            .draft
+            .content_draft
+            .chars()
+            .skip(first.char_start)
+            .take(first.char_end - first.char_start)
+            .collect::<String>(),
+        "Typica"
+    );
+    assert_eq!(ws.layout().editor_cursor_offset, 3);
+    assert_eq!(ws.layout().editor_selection_len, 6);
+    assert!(!ws.layout().draft.is_dirty());
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFindNext)
+            .expect("find next")
+    );
+    let second = ws
+        .layout()
+        .find_replace
+        .active_match_range
+        .expect("second match");
+    assert_eq!(
+        second,
+        EditorMatchRange {
+            utf8_start: "你好😀Typica世界".len(),
+            utf8_end: "你好😀Typica世界typica".len(),
+            char_start: 11,
+            char_end: 17,
+        }
+    );
+    assert_eq!(ws.layout().editor_cursor_offset, 11);
+    assert_eq!(ws.layout().editor_selection_len, 6);
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFindNext)
+            .expect("wrap next")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_range, Some(first));
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFindPrev)
+            .expect("wrap prev")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_range, Some(second));
+
+    ws.layout_mut().set_editor_find_case_sensitive(true);
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+    assert_eq!(ws.layout().find_replace.active_match_range, Some(first));
+
+    ws.layout_mut().update_editor_find_query("不存在");
+    assert!(ws.layout().find_replace.matches.is_empty());
+    assert!(ws.layout().find_replace.active_match_range.is_none());
+    assert!(!ws.layout_mut().replace_current_editor_match());
+    assert_eq!(ws.layout_mut().replace_all_editor_matches(), 0);
+    assert!(!ws.layout().draft.is_dirty());
+
+    ws.layout_mut().update_editor_find_query("世界");
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+    assert_eq!(
+        ws.layout().find_replace.active_match_range,
+        Some(EditorMatchRange {
+            utf8_start: "你好😀Typica".len(),
+            utf8_end: "你好😀Typica世界".len(),
+            char_start: 9,
+            char_end: 11,
+        })
+    );
+
+    ws.layout_mut().find_replace.replacement = "地球🌏".to_string();
+    assert!(
+        ws.dispatch_command(CommandId::EditorReplace)
+            .expect("replace current")
+    );
+    assert!(ws.layout().find_replace.replace_visible);
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "你好😀Typica地球🌏typica结束"
+    );
+    assert!(ws.layout().draft.is_dirty());
+
+    ws.layout_mut().set_editor_find_case_sensitive(false);
+    ws.layout_mut().update_editor_find_query("typica");
+    ws.layout_mut().find_replace.replacement = "TypicaPro".to_string();
+    assert_eq!(ws.layout().find_replace.matches.len(), 2);
+    let replaced = ws.layout_mut().replace_all_editor_matches();
+    assert_eq!(replaced, 2);
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "你好😀TypicaPro地球🌏TypicaPro结束"
+    );
+    assert!(ws.layout().draft.is_dirty());
+}
+
+#[test]
+fn editor_replace_opens_bar_when_closed_without_mutating_clean_draft_and_supports_code_items() {
+    let (_dir, mut ws) = make_workspace();
+    let plain = ws
+        .create_item(LinuxItemCreate {
+            title: "Plain".to_string(),
+            kind: ItemKind::Plaintext,
+            content_inline: Some("alpha beta alpha".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create plain");
+    ws.select_item(Some(&plain.item.id)).expect("select plain");
+
+    ws.layout_mut().find_replace.query = "alpha".to_string();
+    ws.layout_mut().find_replace.replacement = "gamma".to_string();
+    ws.layout_mut().close_editor_find();
+    assert!(!ws.layout().find_replace.visible);
+    assert!(!ws.layout().draft.is_dirty());
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorReplace)
+            .expect("open replace bar")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(ws.layout().find_replace.replace_visible);
+    assert_eq!(ws.layout().draft.content_draft, "alpha beta alpha");
+    assert!(!ws.layout().draft.is_dirty());
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorReplace)
+            .expect("replace once")
+    );
+    assert_eq!(ws.layout().draft.content_draft, "gamma beta alpha");
+    assert!(ws.layout().draft.is_dirty());
+    assert!(matches!(
+        ws.save_dirty_draft("owner").expect("save"),
+        SaveDraftOutcome::Saved(_)
+    ));
+
+    let json_item = ws
+        .create_item(LinuxItemCreate {
+            title: "Config".to_string(),
+            kind: ItemKind::Json,
+            content_inline: Some("{\"key\":\"alpha\",\"next\":\"alpha\"}".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create json");
+    ws.select_item(Some(&json_item.item.id))
+        .expect("select json");
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("find json")
+    );
+    assert!(ws.layout().find_replace.visible);
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.matches.len(), 2);
+
+    ws.delete_item(&plain.item.id, false, "owner")
+        .expect("soft delete");
+    ws.select_item(Some(&plain.item.id))
+        .expect("select trashed");
+    assert!(
+        !ws.dispatch_command(CommandId::EditorReplace)
+            .expect("trashed item replace blocked")
+    );
+    assert!(!ws.layout().draft.is_dirty());
+}
+
+#[test]
+fn locked_vault_and_app_lock_guard_find_and_replace() {
+    let (_dir, mut ws) = make_workspace();
+    ws.setup_vault("correct horse battery staple")
+        .expect("setup vault");
+    let vault_folder = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Secret".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("secret needle secret".to_string()),
+            folder_id: Some(vault_folder.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create secret");
+    ws.select_item(Some(&secret.item.id))
+        .expect("select secret");
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("find unlocked")
+    );
+    ws.layout_mut().update_editor_find_query("needle");
+    assert!(ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+
+    assert!(
+        ws.dispatch_command(CommandId::AppLockVault)
+            .expect("lock vault")
+    );
+    assert!(ws.layout().draft.locked);
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().find_replace.matches.is_empty());
+    assert!(ws.layout().find_replace.active_match_range.is_none());
+
+    ws.layout_mut().find_replace.replacement = "pin".to_string();
+    assert!(!ws.layout_mut().replace_current_editor_match());
+    assert_eq!(ws.layout_mut().replace_all_editor_matches(), 0);
+    assert!(!ws.layout().draft.is_dirty());
+    assert_eq!(ws.layout().draft.content_draft, "");
+
+    assert!(
+        ws.dispatch_command(CommandId::EditorFind)
+            .expect("find locked draft")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(
+        !ws.dispatch_command(CommandId::EditorFindNext)
+            .expect("find next locked draft")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::EditorFindPrev)
+            .expect("find prev locked draft")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::EditorReplace)
+            .expect("replace locked draft")
+    );
+    assert!(!ws.layout().draft.is_dirty());
+
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().find_replace.query.is_empty());
+    assert!(ws.layout().find_replace.replacement.is_empty());
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EditorFind),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EditorFindNext),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EditorFindPrev),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EditorReplace),
+        Err(LinuxCoreError::Auth(_))
+    ));
+}

@@ -300,14 +300,17 @@ pub struct MultiFormatViewerPane {
 struct JsonPaneWidgets {
     model: Rc<RefCell<JsonTreeModel>>,
     tree_view: gtk4::ColumnView,
+    source_view: gtk4::TextView,
     source_buffer: gtk4::TextBuffer,
     query_result_label: gtk4::Label,
     status_label: gtk4::Label,
+    mode_stack: gtk4::Stack,
 }
 
 struct XmlPaneWidgets {
     model: Rc<RefCell<XmlTreeModel>>,
     tree_view: gtk4::ColumnView,
+    source_view: gtk4::TextView,
     source_buffer: gtk4::TextBuffer,
     xpath_result_label: gtk4::Label,
     status_label: gtk4::Label,
@@ -318,18 +321,23 @@ struct XmlPaneWidgets {
 struct JsonlPaneWidgets {
     model: Rc<RefCell<JsonlTableModel>>,
     table_view: gtk4::ColumnView,
+    source_view: gtk4::TextView,
     source_buffer: gtk4::TextBuffer,
     filter_field_entry: gtk4::Entry,
     filter_val_entry: gtk4::Entry,
     page_label: gtk4::Label,
     stats_label: gtk4::Label,
+    mode_stack: gtk4::Stack,
 }
 
 struct HtmlPaneWidgets {
     model: Rc<RefCell<HtmlViewerModel>>,
     preview_buffer: gtk4::TextBuffer,
+    source_view: gtk4::TextView,
+    split_source_view: gtk4::TextView,
     source_buffer: gtk4::TextBuffer,
     safety_label: gtk4::Label,
+    mode_stack: gtk4::Stack,
 }
 
 struct LinkPaneWidgets {
@@ -568,6 +576,63 @@ impl MultiFormatViewerPane {
 
     pub fn widget(&self) -> &gtk4::Stack {
         &self.root
+    }
+
+    pub fn active_source_view_and_buffer(
+        &self,
+        kind: ItemKind,
+    ) -> Option<(gtk4::TextView, gtk4::TextBuffer)> {
+        match kind {
+            ItemKind::Json => Some((
+                self.json_pane.source_view.clone(),
+                self.json_pane.source_buffer.clone(),
+            )),
+            ItemKind::Xml => Some((
+                self.xml_pane.source_view.clone(),
+                self.xml_pane.source_buffer.clone(),
+            )),
+            ItemKind::Jsonl => Some((
+                self.jsonl_pane.source_view.clone(),
+                self.jsonl_pane.source_buffer.clone(),
+            )),
+            ItemKind::Html => {
+                let view =
+                    if self.html_pane.mode_stack.visible_child_name().as_deref() == Some("split") {
+                        self.html_pane.split_source_view.clone()
+                    } else {
+                        self.html_pane.source_view.clone()
+                    };
+                Some((view, self.html_pane.source_buffer.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn reveal_source_for_find(&self, kind: ItemKind) {
+        match kind {
+            ItemKind::Json => self.json_pane.mode_stack.set_visible_child_name("source"),
+            ItemKind::Xml => self.xml_pane.mode_stack.set_visible_child_name("source"),
+            ItemKind::Jsonl => self.jsonl_pane.mode_stack.set_visible_child_name("source"),
+            ItemKind::Html => {
+                let current = self.html_pane.mode_stack.visible_child_name();
+                if current.as_deref() != Some("source") && current.as_deref() != Some("split") {
+                    self.html_pane.mode_stack.set_visible_child_name("source");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn update_source_text(&self, kind: ItemKind, text: &str, mime_type: &str) {
+        self.sync_guard.set(true);
+        match kind {
+            ItemKind::Json => self.load_json(text),
+            ItemKind::Xml => self.load_xml(text, mime_type),
+            ItemKind::Jsonl => self.load_jsonl(text),
+            ItemKind::Html => self.load_html(text),
+            _ => {}
+        }
+        self.sync_guard.set(false);
     }
 
     pub fn load_item(
@@ -1295,9 +1360,11 @@ impl MultiFormatViewerPane {
         let pane = JsonPaneWidgets {
             model,
             tree_view,
+            source_view,
             source_buffer,
             query_result_label,
             status_label,
+            mode_stack,
         };
         (root, pane)
     }
@@ -1444,6 +1511,7 @@ impl MultiFormatViewerPane {
         let pane = XmlPaneWidgets {
             model,
             tree_view,
+            source_view,
             source_buffer,
             xpath_result_label,
             status_label,
@@ -1525,11 +1593,13 @@ impl MultiFormatViewerPane {
         let pane_widgets = JsonlPaneWidgets {
             model: model.clone(),
             table_view: table_view.clone(),
+            source_view,
             source_buffer: source_buffer.clone(),
             filter_field_entry: filter_field_entry.clone(),
             filter_val_entry: filter_val_entry.clone(),
             page_label: page_label.clone(),
             stats_label: stats_label.clone(),
+            mode_stack: mode_stack.clone(),
         };
 
         {
@@ -1753,8 +1823,11 @@ impl MultiFormatViewerPane {
         let pane = HtmlPaneWidgets {
             model,
             preview_buffer,
+            source_view,
+            split_source_view,
             source_buffer,
             safety_label,
+            mode_stack,
         };
         (root, pane)
     }
