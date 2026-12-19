@@ -51,7 +51,7 @@ pub use keyring::{
 };
 pub use layout::{
     AdaptiveLayoutState, DraftConflict, DraftResolution, DraftState, EditorFindReplaceState,
-    EditorMatchRange, EditorPresentationMode, LayoutMode, SplitVisibility,
+    EditorMatchRange, EditorPresentationMode, LayoutMode, SplitVisibility, TextBufferEdit,
     compute_editor_find_matches,
 };
 pub use markdown_tags::{

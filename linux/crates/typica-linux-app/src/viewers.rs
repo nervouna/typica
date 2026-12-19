@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use crate::editor::{apply_buffer_edits_undoable, buffer_selection_char_range};
 use gtk4::gdk;
 use gtk4::gdk_pixbuf;
 use gtk4::gio;
@@ -10,8 +11,8 @@ use gtk4::prelude::*;
 use typica_linux_core::{
     FilePreviewKind, FileViewerModel, HtmlBlockKind, HtmlViewerModel, ImageViewerModel,
     ItemViewDetail, JsonTreeModel, JsonTreeNode, JsonValueKind, JsonlFilterOperator,
-    JsonlTableModel, JsonlViewportRow, LinkViewerModel, MediaViewerModel, XmlTreeModel,
-    XmlTreeNode,
+    JsonlTableModel, JsonlViewportRow, LinkViewerModel, MediaViewerModel, TextBufferEdit,
+    XmlTreeModel, XmlTreeNode,
 };
 use typica_model::{EncryptionMode, ItemKind};
 
@@ -287,6 +288,7 @@ pub struct MultiFormatViewerPane {
     root: gtk4::Stack,
     sync_guard: Rc<Cell<bool>>,
     blob_callbacks: Rc<RefCell<Option<ViewerBlobCallbacks>>>,
+    on_selection_changed: Rc<RefCell<Option<Rc<dyn Fn(usize, usize)>>>>,
     json_pane: JsonPaneWidgets,
     xml_pane: XmlPaneWidgets,
     jsonl_pane: JsonlPaneWidgets,
@@ -416,12 +418,34 @@ impl MultiFormatViewerPane {
 
         let sync_guard = Rc::new(Cell::new(false));
         let blob_callbacks: Rc<RefCell<Option<ViewerBlobCallbacks>>> = Rc::new(RefCell::new(None));
+        let on_selection_changed: Rc<RefCell<Option<Rc<dyn Fn(usize, usize)>>>> =
+            Rc::new(RefCell::new(None));
         let on_content_changed: Rc<dyn Fn(String)> = Rc::new(on_content_changed);
 
         let (json_root, json_pane) = Self::build_json_pane(&sync_guard, &on_content_changed);
         let (xml_root, xml_pane) = Self::build_xml_pane(&sync_guard, &on_content_changed);
         let (jsonl_root, jsonl_pane) = Self::build_jsonl_pane(&sync_guard, &on_content_changed);
         let (html_root, html_pane) = Self::build_html_pane(&sync_guard, &on_content_changed);
+        Self::attach_source_selection_tracking(
+            &json_pane.source_buffer,
+            &sync_guard,
+            &on_selection_changed,
+        );
+        Self::attach_source_selection_tracking(
+            &xml_pane.source_buffer,
+            &sync_guard,
+            &on_selection_changed,
+        );
+        Self::attach_source_selection_tracking(
+            &jsonl_pane.source_buffer,
+            &sync_guard,
+            &on_selection_changed,
+        );
+        Self::attach_source_selection_tracking(
+            &html_pane.source_buffer,
+            &sync_guard,
+            &on_selection_changed,
+        );
         let (link_root, link_pane) = Self::build_link_pane(&sync_guard, &on_content_changed);
         let (image_root, image_pane) =
             Self::build_image_pane(&sync_guard, &on_content_changed, &blob_callbacks);
@@ -443,6 +467,7 @@ impl MultiFormatViewerPane {
             root,
             sync_guard,
             blob_callbacks,
+            on_selection_changed,
             json_pane,
             xml_pane,
             jsonl_pane,
@@ -456,6 +481,30 @@ impl MultiFormatViewerPane {
 
     pub fn set_blob_callbacks(&self, callbacks: ViewerBlobCallbacks) {
         *self.blob_callbacks.borrow_mut() = Some(callbacks);
+    }
+
+    pub fn connect_source_selection_changed<F: Fn(usize, usize) + 'static>(&self, callback: F) {
+        *self.on_selection_changed.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    fn attach_source_selection_tracking(
+        buffer: &gtk4::TextBuffer,
+        sync_guard: &Rc<Cell<bool>>,
+        on_selection_changed: &Rc<RefCell<Option<Rc<dyn Fn(usize, usize)>>>>,
+    ) {
+        let guard_flag = sync_guard.clone();
+        let cb_slot = on_selection_changed.clone();
+        buffer.connect_mark_set(move |buf, _iter, mark| {
+            if guard_flag.get() {
+                return;
+            }
+            if matches!(mark.name().as_deref(), Some("insert" | "selection_bound"))
+                && let Some(cb) = cb_slot.borrow().as_ref().cloned()
+            {
+                let (cursor_char, sel_len) = buffer_selection_char_range(buf);
+                cb(cursor_char, sel_len);
+            }
+        });
     }
 
     pub fn apply_fetched_thumbnail(&self, sha256: &str, bytes: Option<&[u8]>) {
@@ -623,13 +672,31 @@ impl MultiFormatViewerPane {
         }
     }
 
-    pub fn update_source_text(&self, kind: ItemKind, text: &str, mime_type: &str) {
+    pub fn update_source_text(
+        &self,
+        kind: ItemKind,
+        text: &str,
+        mime_type: &str,
+        edits: &[TextBufferEdit],
+    ) {
         self.sync_guard.set(true);
         match kind {
-            ItemKind::Json => self.load_json(text),
-            ItemKind::Xml => self.load_xml(text, mime_type),
-            ItemKind::Jsonl => self.load_jsonl(text),
-            ItemKind::Html => self.load_html(text),
+            ItemKind::Json => {
+                apply_buffer_edits_undoable(&self.json_pane.source_buffer, edits, text);
+                self.refresh_json_derived(text);
+            }
+            ItemKind::Xml => {
+                apply_buffer_edits_undoable(&self.xml_pane.source_buffer, edits, text);
+                self.refresh_xml_derived(text, mime_type);
+            }
+            ItemKind::Jsonl => {
+                apply_buffer_edits_undoable(&self.jsonl_pane.source_buffer, edits, text);
+                self.refresh_jsonl_derived(text);
+            }
+            ItemKind::Html => {
+                apply_buffer_edits_undoable(&self.html_pane.source_buffer, edits, text);
+                self.refresh_html_derived(text);
+            }
             _ => {}
         }
         self.sync_guard.set(false);
@@ -699,6 +766,10 @@ impl MultiFormatViewerPane {
 
     fn load_json(&self, text: &str) {
         self.json_pane.source_buffer.set_text(text);
+        self.refresh_json_derived(text);
+    }
+
+    fn refresh_json_derived(&self, text: &str) {
         let mut model = self.json_pane.model.borrow_mut();
         model.load(text);
         let roots: Vec<TreeRowData> = model
@@ -724,6 +795,10 @@ impl MultiFormatViewerPane {
 
     fn load_xml(&self, text: &str, mime_type: &str) {
         self.xml_pane.source_buffer.set_text(text);
+        self.refresh_xml_derived(text, mime_type);
+    }
+
+    fn refresh_xml_derived(&self, text: &str, mime_type: &str) {
         let mut model = self.xml_pane.model.borrow_mut();
         model.load(text, mime_type);
         let roots = model
@@ -766,6 +841,10 @@ impl MultiFormatViewerPane {
         self.jsonl_pane.filter_field_entry.set_text("");
         self.jsonl_pane.filter_val_entry.set_text("");
         self.jsonl_pane.source_buffer.set_text(text);
+        self.refresh_jsonl_derived(text);
+    }
+
+    fn refresh_jsonl_derived(&self, text: &str) {
         let mut model = self.jsonl_pane.model.borrow_mut();
         model.load_inline(text);
         Self::refresh_jsonl_widgets(&model, &self.jsonl_pane);
@@ -789,6 +868,10 @@ impl MultiFormatViewerPane {
 
     fn load_html(&self, text: &str) {
         self.html_pane.source_buffer.set_text(text);
+        self.refresh_html_derived(text);
+    }
+
+    fn refresh_html_derived(&self, text: &str) {
         let mut model = self.html_pane.model.borrow_mut();
         model.load(text);
         self.html_pane.safety_label.set_text(&format!(

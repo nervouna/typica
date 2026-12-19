@@ -28,9 +28,9 @@ use typica_linux_core::{
     PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
     RevokeAuthTokenResponse, RevokePasskeyResponse, RevokePublicShareResponse, SaveDraftOutcome,
     SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
-    ShareRevokeTicket, SyncReport, SyncRunOutcome, ThemeStudioDraft, TokenCreateTicket,
-    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, VaultRotationExecution,
-    VaultRotationOutcome, WorkspaceSearchHit,
+    ShareRevokeTicket, SyncReport, SyncRunOutcome, TextBufferEdit, ThemeStudioDraft,
+    TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
+    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
@@ -45,7 +45,10 @@ use crate::config_dialog::{
     WorkspaceConfigDialogHandle, WorkspaceConfigDialogSnapshot, WorkspaceConfigUiContext,
     present_workspace_config_dialog,
 };
-use crate::editor::{MarkdownLiveDecorator, apply_find_highlights, select_and_scroll_find_match};
+use crate::editor::{
+    MarkdownLiveDecorator, apply_buffer_edits_undoable, apply_find_highlights,
+    buffer_selection_char_range, select_and_scroll_find_match,
+};
 use crate::knowledge_graph::{
     GraphDialogSnapshot, GraphFolderChoice, GraphUiContext, KnowledgeGraphHandle,
     present_knowledge_graph_dialog,
@@ -417,16 +420,16 @@ fn can_replace_in_editor(has_item: bool, locked: bool, in_trash: bool, match_cou
     has_item && !locked && !in_trash && match_count > 0
 }
 
-fn buffer_selection_char_range(buf: &gtk4::TextBuffer) -> (usize, usize) {
-    if let Some((s, e)) = buf.selection_bounds() {
-        let lo = s.offset().max(0) as usize;
-        let hi = e.offset().max(0) as usize;
-        (lo.min(hi), hi.saturating_sub(lo.min(hi)))
-    } else {
-        let insert_mark = buf.get_insert();
-        let off = buf.iter_at_mark(&insert_mark).offset().max(0) as usize;
-        (off, 0)
-    }
+fn should_reveal_source_for_find(
+    find_visible: bool,
+    select_active: bool,
+    has_active_match: bool,
+) -> bool {
+    find_visible || (select_active && has_active_match)
+}
+
+fn should_select_active_find_match(select_active: bool, has_active_match: bool) -> bool {
+    select_active && has_active_match
 }
 
 impl WorkspaceConfigUiContext for AppContext {
@@ -1562,6 +1565,15 @@ impl AppContext {
         }
     }
 
+    fn sync_cursor_selection_from_active_buffer(&mut self) {
+        if let Some((_, buf, _)) = self.active_find_target() {
+            let (cursor_char, sel_len) = buffer_selection_char_range(&buf);
+            let layout = self.workspace.layout_mut();
+            layout.editor_cursor_offset = cursor_char;
+            layout.editor_selection_len = sel_len;
+        }
+    }
+
     fn active_find_target(&self) -> Option<(gtk4::TextView, gtk4::TextBuffer, Option<ItemKind>)> {
         if self.workspace.is_app_locked() || self.workspace.layout().draft.locked {
             return None;
@@ -1815,14 +1827,17 @@ impl AppContext {
             replace_all_btn.set_sensitive(can_replace);
 
             if let Some((ref view, ref buf, viewer_kind)) = target {
-                if find_replace.visible
-                    && let Some(kind) = viewer_kind
+                let has_active_match = find_replace.active_match_range.is_some();
+                if should_reveal_source_for_find(
+                    find_replace.visible,
+                    select_active,
+                    has_active_match,
+                ) && let Some(kind) = viewer_kind
                 {
                     viewer_pane.reveal_source_for_find(kind);
                 }
                 apply_find_highlights(buf, &find_replace, &active_theme);
-                if select_active
-                    && find_replace.visible
+                if should_select_active_find_match(select_active, has_active_match)
                     && let Some(range) = find_replace.active_match_range
                 {
                     select_and_scroll_find_match(view, buf, range);
@@ -1835,20 +1850,22 @@ impl AppContext {
     }
 
     fn trigger_replace_current(ctx: &Rc<RefCell<Self>>) {
-        let replaced = {
+        let edits = {
             let mut guard = ctx.borrow_mut();
+            guard.sync_cursor_selection_from_active_buffer();
             if guard
                 .workspace
                 .is_active_item_replaceable()
                 .unwrap_or(false)
+                && guard.workspace.layout_mut().replace_current_editor_match()
             {
-                guard.workspace.layout_mut().replace_current_editor_match()
+                guard.workspace.layout_mut().take_last_replace_edits()
             } else {
-                false
+                Vec::new()
             }
         };
-        if replaced {
-            Self::apply_draft_content_to_active_buffer_after_replace(ctx);
+        if !edits.is_empty() {
+            Self::apply_draft_content_to_active_buffer_after_replace(ctx, &edits);
         }
     }
 
@@ -1897,12 +1914,17 @@ impl AppContext {
         widget.add_controller(key_ctrl);
     }
 
-    fn apply_draft_content_to_active_buffer_after_replace(ctx: &Rc<RefCell<Self>>) {
+    fn apply_draft_content_to_active_buffer_after_replace(
+        ctx: &Rc<RefCell<Self>>,
+        edits: &[TextBufferEdit],
+    ) {
         let (
             content,
             kind,
             mime_type,
             mode,
+            cursor_offset,
+            active_match_range,
             active_theme,
             sync_flag,
             decorator,
@@ -1926,6 +1948,8 @@ impl AppContext {
                     .map(|d| d.item.mime_type.clone())
                     .unwrap_or_default(),
                 guard.workspace.layout().editor_presentation_mode,
+                guard.workspace.layout().editor_cursor_offset,
+                guard.workspace.layout().find_replace.active_match_range,
                 guard.workspace.active_theme().clone(),
                 guard.sync_programmatic_edit.clone(),
                 guard.decorator.clone(),
@@ -1938,7 +1962,13 @@ impl AppContext {
             let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
             match kind {
                 None | Some(ItemKind::Markdown) | Some(ItemKind::Plaintext) => {
-                    editor_buffer.set_text(&content);
+                    apply_buffer_edits_undoable(&editor_buffer, edits, &content);
+                    if active_match_range.is_none() {
+                        let total_chars = editor_buffer.end_iter().offset().max(0) as usize;
+                        let clamped = cursor_offset.min(total_chars) as i32;
+                        let iter = editor_buffer.iter_at_offset(clamped);
+                        editor_buffer.place_cursor(&iter);
+                    }
                     let is_md = kind == Some(ItemKind::Markdown);
                     let mut dec = decorator.borrow_mut();
                     dec.invalidate();
@@ -1953,7 +1983,15 @@ impl AppContext {
                     }
                 }
                 Some(k) => {
-                    viewer_pane.update_source_text(k, &content, &mime_type);
+                    viewer_pane.update_source_text(k, &content, &mime_type, edits);
+                    if active_match_range.is_none()
+                        && let Some((_, buf)) = viewer_pane.active_source_view_and_buffer(k)
+                    {
+                        let total_chars = buf.end_iter().offset().max(0) as usize;
+                        let clamped = cursor_offset.min(total_chars) as i32;
+                        let iter = buf.iter_at_offset(clamped);
+                        buf.place_cursor(&iter);
+                    }
                 }
             }
         }
@@ -3440,6 +3478,7 @@ impl AppContext {
             CommandId::EditorFind => {
                 let (res, focus_search, find_visible) = {
                     let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
                     let res = guard.workspace.dispatch_command(CommandId::EditorFind);
                     let focus_search = guard.workspace.layout().is_search_focused;
                     let find_visible = guard.workspace.layout().find_replace.visible;
@@ -3461,6 +3500,7 @@ impl AppContext {
             CommandId::EditorFindNext | CommandId::EditorFindPrev => {
                 let (res, find_visible) = {
                     let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
                     let res = guard.workspace.dispatch_command(inv.command);
                     let find_visible = guard.workspace.layout().find_replace.visible;
                     (res, find_visible)
@@ -3486,20 +3526,24 @@ impl AppContext {
                 }
             }
             CommandId::EditorReplace => {
-                let (was_visible, had_query, res) = {
+                let (was_visible, had_query, res, edits) = {
                     let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
                     let was_visible = guard.workspace.layout().find_replace.visible;
                     let had_query = !guard.workspace.layout().find_replace.query.is_empty();
                     let res = guard.workspace.dispatch_command(CommandId::EditorReplace);
-                    (was_visible, had_query, res)
+                    let edits = guard.workspace.layout_mut().take_last_replace_edits();
+                    (was_visible, had_query, res, edits)
                 };
                 match res {
                     Ok(handled) => {
                         if handled {
-                            if was_visible && had_query {
-                                Self::apply_draft_content_to_active_buffer_after_replace(ctx);
+                            if was_visible && had_query && !edits.is_empty() {
+                                Self::apply_draft_content_to_active_buffer_after_replace(
+                                    ctx, &edits,
+                                );
                             } else {
-                                Self::sync_find_replace_ui(ctx, true, true);
+                                Self::sync_find_replace_ui(ctx, true, !was_visible || !had_query);
                             }
                         }
                         handled
@@ -4388,6 +4432,7 @@ pub fn build_application() -> adw::Application {
                 let should_sync_find = {
                     let mut guard = ctx_rc.borrow_mut();
                     guard.workspace.layout_mut().draft.content_draft = updated_content;
+                    guard.sync_cursor_selection_from_active_buffer();
                     let active_find = guard.workspace.layout().find_replace.visible
                         || !guard.workspace.layout().find_replace.query.is_empty();
                     if active_find {
@@ -4673,6 +4718,23 @@ pub fn build_application() -> adw::Application {
         }));
         ctx.borrow_mut().self_weak = Some(Rc::downgrade(&ctx));
         *draft_content_sink.borrow_mut() = Some(ctx.clone());
+
+        {
+            let ctx_weak = Rc::downgrade(&ctx);
+            let sync_flag = sync_programmatic_edit.clone();
+            let viewer_ref = ctx.borrow().viewer_pane.clone();
+            viewer_ref.connect_source_selection_changed(move |cursor_char, sel_len| {
+                if sync_flag.get() {
+                    return;
+                }
+                if let Some(ctx_rc) = ctx_weak.upgrade() {
+                    let mut guard = ctx_rc.borrow_mut();
+                    let layout = guard.workspace.layout_mut();
+                    layout.editor_cursor_offset = cursor_char;
+                    layout.editor_selection_len = sel_len;
+                }
+            });
+        }
 
         {
             let ctx_weak_fetch = Rc::downgrade(&ctx);
@@ -5139,7 +5201,10 @@ pub fn build_application() -> adw::Application {
                 if sync_flag.get() {
                     return;
                 }
-                if mark.name().as_deref() == Some("insert") {
+                if matches!(
+                    mark.name().as_deref(),
+                    Some("insert" | "selection_bound")
+                ) {
                     let (cursor_char, sel_len) = buffer_selection_char_range(buf);
                     let (theme, is_md, mode, find_replace) = {
                         let mut guard = ctx_ref.borrow_mut();
@@ -5151,7 +5216,9 @@ pub fn build_application() -> adw::Application {
                         let find_replace = guard.workspace.layout().find_replace.clone();
                         (guard.workspace.active_theme().clone(), is_md, mode, find_replace)
                     };
-                    if should_decorate_markdown_editor(is_md, mode) {
+                    if mark.name().as_deref() == Some("insert")
+                        && should_decorate_markdown_editor(is_md, mode)
+                    {
                         dec_ref.borrow_mut().decorate_if_safe(buf, &theme, false);
                         if find_replace.visible {
                             apply_find_highlights(buf, &find_replace, &theme);
@@ -5378,6 +5445,7 @@ pub fn build_application() -> adw::Application {
                     if guard.workspace.is_app_locked() {
                         return;
                     }
+                    guard.sync_cursor_selection_from_active_buffer();
                     guard.workspace.layout_mut().update_editor_find_query(&q);
                 }
                 AppContext::sync_find_replace_ui(&ctx_ref, true, false);
@@ -5405,6 +5473,7 @@ pub fn build_application() -> adw::Application {
                     if guard.workspace.is_app_locked() {
                         return;
                     }
+                    guard.sync_cursor_selection_from_active_buffer();
                     guard
                         .workspace
                         .layout_mut()
@@ -5484,16 +5553,24 @@ pub fn build_application() -> adw::Application {
         {
             let ctx_ref = ctx.clone();
             replace_all_btn.connect_clicked(move |_| {
-                let count = {
+                let edits = {
                     let mut guard = ctx_ref.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
                     if guard.workspace.is_active_item_replaceable().unwrap_or(false) {
-                        guard.workspace.layout_mut().replace_all_editor_matches()
+                        let count = guard.workspace.layout_mut().replace_all_editor_matches();
+                        if count > 0 {
+                            guard.workspace.layout_mut().take_last_replace_edits()
+                        } else {
+                            Vec::new()
+                        }
                     } else {
-                        0
+                        Vec::new()
                     }
                 };
-                if count > 0 {
-                    AppContext::apply_draft_content_to_active_buffer_after_replace(&ctx_ref);
+                if !edits.is_empty() {
+                    AppContext::apply_draft_content_to_active_buffer_after_replace(
+                        &ctx_ref, &edits,
+                    );
                 }
             });
         }
@@ -6136,5 +6213,14 @@ mod tests {
         assert!(!can_replace_in_editor(true, true, false, 1));
         assert!(!can_replace_in_editor(true, false, true, 1));
         assert!(!can_replace_in_editor(true, false, false, 0));
+
+        assert!(should_reveal_source_for_find(true, false, false));
+        assert!(should_reveal_source_for_find(false, true, true));
+        assert!(!should_reveal_source_for_find(false, true, false));
+        assert!(!should_reveal_source_for_find(false, false, true));
+
+        assert!(should_select_active_find_match(true, true));
+        assert!(!should_select_active_find_match(false, true));
+        assert!(!should_select_active_find_match(true, false));
     }
 }

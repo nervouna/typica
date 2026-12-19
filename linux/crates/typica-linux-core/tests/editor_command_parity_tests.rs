@@ -3,7 +3,7 @@ use tempfile::TempDir;
 use typica_keymap::CommandId;
 use typica_linux_core::{
     EditorMatchRange, EditorPresentationMode, InMemoryKeyring, LinuxCoreError, LinuxItemCreate,
-    LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring,
+    LinuxWorkspaceState, SaveDraftOutcome, SecretKeyring, TextBufferEdit,
 };
 use typica_model::ItemKind;
 
@@ -556,4 +556,88 @@ fn locked_vault_and_app_lock_guard_find_and_replace() {
         ws.dispatch_command(CommandId::EditorReplace),
         Err(LinuxCoreError::Auth(_))
     ));
+}
+
+#[test]
+fn replace_records_undoable_char_edits_and_closed_find_navigates_matches() {
+    let (_dir, mut ws) = make_workspace();
+    let json_item = ws
+        .create_item(LinuxItemCreate {
+            title: "JsonItem".to_string(),
+            kind: ItemKind::Json,
+            content_inline: Some("{\"a\":\"你好foo\",\"b\":\"foo\",\"c\":\"foo\"}".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create json");
+    ws.select_item(Some(&json_item.item.id))
+        .expect("select json");
+
+    ws.layout_mut().open_editor_find(true);
+    ws.layout_mut().update_editor_find_query("foo");
+    ws.layout_mut().find_replace.replacement = "bar".to_string();
+    assert_eq!(ws.layout().find_replace.matches.len(), 3);
+
+    ws.layout_mut().close_editor_find();
+    assert!(!ws.layout().find_replace.visible);
+    assert!(
+        ws.dispatch_command(CommandId::EditorFindNext)
+            .expect("find next while closed")
+    );
+    let second = ws
+        .layout()
+        .find_replace
+        .active_match_range
+        .expect("second match active");
+    assert_eq!(ws.layout().editor_cursor_offset, second.char_start);
+    assert_eq!(
+        ws.layout().editor_selection_len,
+        second.char_end - second.char_start
+    );
+
+    ws.layout_mut().open_editor_find(true);
+    ws.layout_mut().editor_cursor_offset = second.char_start;
+    ws.layout_mut().editor_selection_len = second.char_end - second.char_start;
+    assert!(
+        ws.dispatch_command(CommandId::EditorReplace)
+            .expect("replace synced selection")
+    );
+    assert_eq!(
+        ws.layout_mut().take_last_replace_edits(),
+        vec![TextBufferEdit {
+            char_start: second.char_start,
+            char_end: second.char_end,
+            replacement: "bar".to_string(),
+        }]
+    );
+    assert!(ws.layout_mut().take_last_replace_edits().is_empty());
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "{\"a\":\"你好foo\",\"b\":\"bar\",\"c\":\"foo\"}"
+    );
+
+    let remaining = ws.layout().find_replace.matches.clone();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(ws.layout_mut().replace_all_editor_matches(), 2);
+    assert_eq!(
+        ws.layout_mut().take_last_replace_edits(),
+        vec![
+            TextBufferEdit {
+                char_start: remaining[0].char_start,
+                char_end: remaining[0].char_end,
+                replacement: "bar".to_string(),
+            },
+            TextBufferEdit {
+                char_start: remaining[1].char_start,
+                char_end: remaining[1].char_end,
+                replacement: "bar".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        ws.layout().draft.content_draft,
+        "{\"a\":\"你好bar\",\"b\":\"bar\",\"c\":\"bar\"}"
+    );
 }

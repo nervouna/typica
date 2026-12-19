@@ -208,6 +208,13 @@ pub struct EditorMatchRange {
     pub char_end: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBufferEdit {
+    pub char_start: usize,
+    pub char_end: usize,
+    pub replacement: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditorFindReplaceState {
     pub visible: bool,
@@ -357,6 +364,7 @@ pub struct AdaptiveLayoutState {
     pub draft: DraftState,
     user_hid_sidebar: bool,
     last_non_split_editor_mode: EditorPresentationMode,
+    last_replace_edits: Vec<TextBufferEdit>,
 }
 
 impl Default for AdaptiveLayoutState {
@@ -390,6 +398,7 @@ impl AdaptiveLayoutState {
             draft: DraftState::default(),
             user_hid_sidebar: false,
             last_non_split_editor_mode: EditorPresentationMode::LivePreview,
+            last_replace_edits: Vec::new(),
         }
     }
 
@@ -647,7 +656,12 @@ impl AdaptiveLayoutState {
         true
     }
 
+    pub fn take_last_replace_edits(&mut self) -> Vec<TextBufferEdit> {
+        std::mem::take(&mut self.last_replace_edits)
+    }
+
     pub fn replace_current_editor_match(&mut self) -> bool {
+        self.last_replace_edits.clear();
         if self.draft.selected_item_id.is_none()
             || self.draft.locked
             || self.find_replace.query.is_empty()
@@ -682,6 +696,11 @@ impl AdaptiveLayoutState {
             )
         };
         let target = self.find_replace.matches[target_idx];
+        self.last_replace_edits.push(TextBufferEdit {
+            char_start: target.char_start,
+            char_end: target.char_end,
+            replacement: self.find_replace.replacement.clone(),
+        });
         let mut updated = String::with_capacity(
             self.draft.content_draft.len() + self.find_replace.replacement.len(),
         );
@@ -721,6 +740,7 @@ impl AdaptiveLayoutState {
     }
 
     pub fn replace_all_editor_matches(&mut self) -> usize {
+        self.last_replace_edits.clear();
         if self.draft.selected_item_id.is_none()
             || self.draft.locked
             || self.find_replace.query.is_empty()
@@ -740,6 +760,16 @@ impl AdaptiveLayoutState {
             return 0;
         }
         let replaced_count = self.find_replace.matches.len();
+        self.last_replace_edits = self
+            .find_replace
+            .matches
+            .iter()
+            .map(|m| TextBufferEdit {
+                char_start: m.char_start,
+                char_end: m.char_end,
+                replacement: self.find_replace.replacement.clone(),
+            })
+            .collect();
         let mut updated = String::with_capacity(self.draft.content_draft.len());
         let mut cursor_utf8 = 0usize;
         for m in &self.find_replace.matches {

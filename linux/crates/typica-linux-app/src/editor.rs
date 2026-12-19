@@ -3,6 +3,7 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use typica_linux_core::{
     EditorFindReplaceState, EditorMatchRange, MarkdownDecoratorPlan, MarkdownTagKind,
+    TextBufferEdit,
 };
 use typica_theme::ResolvedTheme;
 
@@ -96,6 +97,62 @@ pub fn select_and_scroll_find_match(
     let e_iter = buffer.iter_at_offset(c_end);
     buffer.select_range(&s_iter, &e_iter);
     view.scroll_to_iter(&mut s_iter, 0.15, false, 0.0, 0.5);
+}
+
+pub fn buffer_selection_char_range(buf: &gtk4::TextBuffer) -> (usize, usize) {
+    if let Some((s, e)) = buf.selection_bounds() {
+        let lo = s.offset().max(0) as usize;
+        let hi = e.offset().max(0) as usize;
+        (lo.min(hi), hi.saturating_sub(lo.min(hi)))
+    } else {
+        let insert_mark = buf.get_insert();
+        let off = buf.iter_at_mark(&insert_mark).offset().max(0) as usize;
+        (off, 0)
+    }
+}
+
+pub fn apply_buffer_edits_undoable(
+    buffer: &gtk4::TextBuffer,
+    edits: &[TextBufferEdit],
+    expected_final_content: &str,
+) {
+    let before = buffer
+        .text(&buffer.start_iter(), &buffer.end_iter(), false)
+        .to_string();
+    if before == expected_final_content {
+        return;
+    }
+    buffer.begin_user_action();
+    if !edits.is_empty() {
+        for edit in edits.iter().rev() {
+            let total_chars = buffer.end_iter().offset().max(0) as usize;
+            let c_start = edit.char_start.min(total_chars) as i32;
+            let c_end = edit
+                .char_end
+                .min(total_chars)
+                .max(edit.char_start.min(total_chars)) as i32;
+            let mut s_iter = buffer.iter_at_offset(c_start);
+            let mut e_iter = buffer.iter_at_offset(c_end);
+            if c_start < c_end {
+                buffer.delete(&mut s_iter, &mut e_iter);
+            }
+            if !edit.replacement.is_empty() {
+                buffer.insert(&mut s_iter, &edit.replacement);
+            }
+        }
+    }
+    let after = buffer
+        .text(&buffer.start_iter(), &buffer.end_iter(), false)
+        .to_string();
+    if after != expected_final_content {
+        let mut s_iter = buffer.start_iter();
+        let mut e_iter = buffer.end_iter();
+        buffer.delete(&mut s_iter, &mut e_iter);
+        if !expected_final_content.is_empty() {
+            buffer.insert(&mut s_iter, expected_final_content);
+        }
+    }
+    buffer.end_user_action();
 }
 
 pub fn tag_name_for_kind(kind: MarkdownTagKind) -> &'static str {
