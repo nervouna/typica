@@ -184,7 +184,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public bool IsAppLocked => _isAppLocked?.Invoke() == true;
 
-    public bool IsVaultCurrentlyUnlocked => VaultUnlocked && _bridge.IsVaultUnlocked();
+    public bool IsVaultCurrentlyUnlocked => !IsVaultLockedScreenActive && _bridge.IsVaultUnlocked();
 
     public void SetLastError(string? message)
     {
@@ -1215,6 +1215,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
             var detail = _bridge.CreateItem(input);
             _bridge.SetLastOpenItemId(detail.Item.Id);
+            SyncVaultStateFromBridgeIfUnlocked();
             ReloadMetadataAndItems();
             ApplySelectedDetail(detail, forceResetDraft: true);
             LastError = null;
@@ -1698,6 +1699,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         try
         {
             var folder = _bridge.CreateFolder(name.Trim(), parentId, isVault);
+            SyncVaultStateFromBridgeIfUnlocked();
             ReloadFolders();
             OutboxPendingCount = _bridge.OutboxPendingCount();
             LastError = null;
@@ -3856,6 +3858,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
                 return;
             }
 
+            SyncVaultStateFromBridgeIfUnlocked();
             ReloadMetadataAndItems();
             ReloadCachedAiGlobalPolicyFromStorageRefresh();
             ReloadCachedKeymapConfigFromStorageRefresh();
@@ -4096,6 +4099,24 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         else
         {
             ApplySelectedDetail(null, forceResetDraft: true);
+        }
+    }
+
+    private void SyncVaultStateFromBridgeIfUnlocked()
+    {
+        if (_disposed || IsVaultLockedScreenActive)
+        {
+            return;
+        }
+
+        if (_bridge.IsVaultUnlocked())
+        {
+            VaultConfigured = true;
+            VaultUnlocked = true;
+        }
+        else if (VaultUnlocked)
+        {
+            VaultUnlocked = false;
         }
     }
 

@@ -154,8 +154,12 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         {
             IsReplaceVisible = true;
         }
+        var revealBefore = _revealToken;
         RefreshMatches(syncSelection: !string.IsNullOrEmpty(_findText));
-        RevealToken = unchecked(_revealToken + 1);
+        if (_revealToken == revealBefore)
+        {
+            RevealToken = unchecked(_revealToken + 1);
+        }
         return true;
     }
 
@@ -208,6 +212,7 @@ public sealed class EditorFindReplaceState : INotifyPropertyChanged
         if (syncSelection)
         {
             _layout.SetEditorSelection(chosenRange.Start, chosenRange.Length);
+            RevealToken = unchecked(_revealToken + 1);
         }
     }
 
@@ -563,6 +568,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
     private int _editorSelectionLength;
     private WorkspaceStore? _attachedStore;
     private Func<bool>? _isAppLocked;
+    private string? _lastSelectedItemId;
     private bool _suppressStoreFindRefresh;
 
     public WorkspaceLayoutState(double initialWidth = 1280.0)
@@ -942,6 +948,13 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
         if (_attachedStore is null)
         {
             return;
+        }
+
+        var currentItemId = _attachedStore.SelectedItemDetail?.Item.Id;
+        if (!string.Equals(_lastSelectedItemId, currentItemId, StringComparison.Ordinal))
+        {
+            _lastSelectedItemId = currentItemId;
+            SetEditorSelection(0, 0);
         }
 
         if (_isAppLocked?.Invoke() == true || _attachedStore.IsAppLocked)

@@ -44,6 +44,7 @@ public sealed partial class MainWindow : Window
     private bool _wasInspectorVisibleForAiPolicy;
     private bool _isSyncingUi;
     private bool _isUpdatingDraftFromUi;
+    private bool _isRevealingSelection;
     private bool _dialogOpen;
     private bool _isClosed;
 
@@ -75,7 +76,8 @@ public sealed partial class MainWindow : Window
         AppWindow.Resize(new SizeInt32(1320, 840));
         ContentViewerHost.ConfigureEditorHost(
             onWorkspaceCommand: commandId => _ = _dispatcher.Execute(commandId),
-            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this));
+            hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
+            onSelectionChanged: OnViewerSelectionChanged);
         BacklinksRevisionsPanel.AttachCoordinator(_editorCoordinator);
 
         PopulateKindFilters();
@@ -99,7 +101,8 @@ public sealed partial class MainWindow : Window
             keymapOverridesJson: _store.KeymapOverridesJson,
             keymapOverridesLocallyApproved: _store.IsActiveKeymapOverridesLocallyApproved,
             presentationMode: _layout.EditorPresentationMode,
-            onPresentationModeChanged: mode => _layout.EditorPresentationMode = mode);
+            onPresentationModeChanged: mode => _layout.EditorPresentationMode = mode,
+            onSelectionChanged: OnViewerSelectionChanged);
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -847,9 +850,26 @@ public sealed partial class MainWindow : Window
             }
             if (e.PropertyName == nameof(EditorFindReplaceState.RevealToken) && _layout.FindReplace.IsVisible)
             {
-                ContentViewerHost.RevealSelection(_layout.EditorSelectionStart, _layout.EditorSelectionLength);
+                _isRevealingSelection = true;
+                try
+                {
+                    ContentViewerHost.RevealSelection(_layout.EditorSelectionStart, _layout.EditorSelectionLength);
+                }
+                finally
+                {
+                    _isRevealingSelection = false;
+                }
             }
         });
+    }
+
+    private void OnViewerSelectionChanged(int start, int length)
+    {
+        if (_isSyncingUi || _isRevealingSelection)
+        {
+            return;
+        }
+        _layout.SetEditorSelection(start, length);
     }
 
     private void RefreshMarkdownModeBar()

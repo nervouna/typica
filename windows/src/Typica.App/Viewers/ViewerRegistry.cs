@@ -19,7 +19,8 @@ public interface ITypicaItemViewerControl
         string? keymapOverridesJson = null,
         bool keymapOverridesLocallyApproved = true,
         EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
-        Action<EditorPresentationMode>? onPresentationModeChanged = null)
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
     {
     }
 
@@ -88,6 +89,7 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
     private bool _keymapOverridesLocallyApproved = true;
     private EditorPresentationMode _presentationMode = EditorPresentationMode.LivePreview;
     private Action<EditorPresentationMode>? _onPresentationModeChanged;
+    private Action<int, int>? _onSelectionChanged;
     private Action<string>? _onDraftChanged;
 
     public MarkdownViewerAdapterControl()
@@ -103,7 +105,8 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         string? keymapOverridesJson = null,
         bool keymapOverridesLocallyApproved = true,
         EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
-        Action<EditorPresentationMode>? onPresentationModeChanged = null)
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
     {
         if (theme is not null)
         {
@@ -116,6 +119,7 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         _keymapOverridesLocallyApproved = keymapOverridesLocallyApproved;
         _presentationMode = presentationMode;
         _onPresentationModeChanged = onPresentationModeChanged;
+        _onSelectionChanged = onSelectionChanged;
 
         if (_attached)
         {
@@ -181,7 +185,8 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
                 {
                     _presentationMode = mode;
                     _onPresentationModeChanged?.Invoke(mode);
-                });
+                },
+                (start, length) => _onSelectionChanged?.Invoke(start, length));
             _attached = true;
         }
         else if (_editor.HasActivePreedit)
@@ -342,6 +347,7 @@ public sealed class ViewerHostControl : UserControl
     private bool _keymapOverridesLocallyApproved = true;
     private EditorPresentationMode _presentationMode = EditorPresentationMode.LivePreview;
     private Action<EditorPresentationMode>? _onPresentationModeChanged;
+    private Action<int, int>? _onSelectionChanged;
     private Action<string>? _onDraftChanged;
 
     public ViewerHostControl()
@@ -370,7 +376,8 @@ public sealed class ViewerHostControl : UserControl
         string? keymapOverridesJson = null,
         bool keymapOverridesLocallyApproved = true,
         EditorPresentationMode? presentationMode = null,
-        Action<EditorPresentationMode>? onPresentationModeChanged = null)
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
     {
         if (theme is not null)
         {
@@ -389,6 +396,10 @@ public sealed class ViewerHostControl : UserControl
         {
             _onPresentationModeChanged = onPresentationModeChanged;
         }
+        if (onSelectionChanged is not null)
+        {
+            _onSelectionChanged = onSelectionChanged;
+        }
         _activeViewer?.ConfigureEditorHost(
             _activeTheme,
             _onWorkspaceCommand,
@@ -397,7 +408,8 @@ public sealed class ViewerHostControl : UserControl
             _keymapOverridesJson,
             _keymapOverridesLocallyApproved,
             _presentationMode,
-            _onPresentationModeChanged);
+            _onPresentationModeChanged,
+            _onSelectionChanged);
     }
 
     public void SetTheme(FfiResolvedTheme theme)
@@ -459,7 +471,8 @@ public sealed class ViewerHostControl : UserControl
             _keymapOverridesJson,
             _keymapOverridesLocallyApproved,
             _presentationMode,
-            _onPresentationModeChanged);
+            _onPresentationModeChanged,
+            _onSelectionChanged);
         _activeViewer = viewer;
         _activeItemId = detail.Item.Id;
         _activeItemKind = detail.Item.Kind;

@@ -206,10 +206,12 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.NotNull(note);
         Assert.False(store.HasUnsavedChanges);
 
+        var revealBeforeOpen = layout.FindReplace.RevealToken;
         Assert.True(dispatcher.Execute("editor.find"));
         Assert.True(layout.FindReplace.IsVisible);
         Assert.Empty(focusCalls);
         Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(revealBeforeOpen + 1, layout.FindReplace.RevealToken);
 
         layout.FindReplace.SetFindText("Typica");
         Assert.Equal(2, layout.FindReplace.MatchCount);
@@ -218,26 +220,32 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.Equal(6, layout.EditorSelectionLength);
         Assert.Equal("1/2", layout.FindReplace.MatchBadgeText);
         Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(revealBeforeOpen + 2, layout.FindReplace.RevealToken);
 
         Assert.True(dispatcher.Execute("editor.find_next"));
         Assert.Equal(new Utf16Range(12, 6), layout.FindReplace.ActiveMatchRange);
         Assert.Equal(12, layout.EditorSelectionStart);
         Assert.Equal(6, layout.EditorSelectionLength);
         Assert.Equal("2/2", layout.FindReplace.MatchBadgeText);
+        Assert.Equal(revealBeforeOpen + 3, layout.FindReplace.RevealToken);
 
         Assert.True(dispatcher.Execute("editor.find_next"));
         Assert.Equal(new Utf16Range(4, 6), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(revealBeforeOpen + 4, layout.FindReplace.RevealToken);
 
         Assert.True(dispatcher.Execute("editor.find_prev"));
         Assert.Equal(new Utf16Range(12, 6), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(revealBeforeOpen + 5, layout.FindReplace.RevealToken);
 
         layout.FindReplace.SetCaseSensitive(true);
         Assert.Equal(1, layout.FindReplace.MatchCount);
         Assert.Equal(new Utf16Range(4, 6), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(revealBeforeOpen + 6, layout.FindReplace.RevealToken);
 
         layout.FindReplace.SetFindText("不存在");
         Assert.Equal(0, layout.FindReplace.MatchCount);
         Assert.Null(layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(revealBeforeOpen + 6, layout.FindReplace.RevealToken);
         Assert.False(layout.FindReplace.ReplaceCurrent());
         Assert.Equal(0, layout.FindReplace.ReplaceAll());
         Assert.False(store.HasUnsavedChanges);
@@ -245,6 +253,7 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         layout.FindReplace.SetFindText("世界");
         Assert.Equal(1, layout.FindReplace.MatchCount);
         Assert.Equal(new Utf16Range(10, 2), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(revealBeforeOpen + 7, layout.FindReplace.RevealToken);
 
         layout.FindReplace.SetReplaceText("地球🌏");
         Assert.True(dispatcher.Execute("editor.replace"));
@@ -301,6 +310,8 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
             folderId: vaultFolder.Id,
             encrypt: true);
         Assert.NotNull(secret);
+        Assert.True(store.VaultConfigured);
+        Assert.True(store.IsVaultCurrentlyUnlocked);
 
         Assert.True(dispatcher.Execute("editor.find"));
         layout.FindReplace.SetFindText("needle");
@@ -375,5 +386,47 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.True(dispatcher.Execute("editor.find"));
         Assert.False(layout.FindReplace.IsVisible);
         Assert.Single(focusCalls);
+    }
+
+    [Fact]
+    public void FindAndReplaceUsesSynchronizedEditorSelectionAndResetsOnItemSwitch()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("selection-sync");
+        using var _ = bridge;
+
+        var first = store.CreateItem("First", "alpha one alpha two alpha three", FfiItemKind.Plaintext);
+        Assert.NotNull(first);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        var revealAfterOpen = layout.FindReplace.RevealToken;
+
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(3, layout.FindReplace.MatchCount);
+        Assert.Equal(new Utf16Range(0, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.True(layout.FindReplace.RevealToken > revealAfterOpen);
+
+        layout.SetEditorSelection(12, 0);
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(20, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(20, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+
+        layout.SetEditorSelection(16, 0);
+        Assert.True(dispatcher.Execute("editor.find_prev"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(10, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+
+        layout.SetEditorSelection(18, 0);
+        layout.FindReplace.SetReplaceText("beta");
+        Assert.True(layout.FindReplace.ReplaceCurrent());
+        Assert.Equal("alpha one alpha two beta three", store.DraftContent);
+
+        var second = store.CreateItem("Second", "unrelated body", FfiItemKind.Plaintext);
+        Assert.NotNull(second);
+        Assert.Equal(0, layout.EditorSelectionStart);
+        Assert.Equal(0, layout.EditorSelectionLength);
     }
 }

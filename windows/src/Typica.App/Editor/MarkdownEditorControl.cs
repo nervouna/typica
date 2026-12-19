@@ -145,7 +145,8 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
         string? keymapOverridesJson = null,
         bool keymapOverridesLocallyApproved = true,
         EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
-        Action<EditorPresentationMode>? onPresentationModeChanged = null)
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
     {
         _theme = theme ?? throw new ArgumentNullException(nameof(theme));
         _onPresentationModeChanged = onPresentationModeChanged;
@@ -165,7 +166,8 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
             },
             hwndProvider,
             keymapOverridesJson,
-            keymapOverridesLocallyApproved);
+            keymapOverridesLocallyApproved,
+            onSelectionChanged);
         _coordinator.StateChanged += RefreshBadges;
         _isSyncingKeymap = true;
         try
@@ -218,6 +220,11 @@ public sealed class MarkdownEditorControl : UserControl, IDisposable
 
     public void RevealSelection(int start, int length)
     {
+        if (_coordinator is not null)
+        {
+            _coordinator.RevealSelection(start, length);
+            return;
+        }
         var text = CurrentText;
         var safeStart = Math.Clamp(start, 0, text.Length);
         var safeEnd = Math.Clamp(safeStart + Math.Max(0, length), safeStart, text.Length);

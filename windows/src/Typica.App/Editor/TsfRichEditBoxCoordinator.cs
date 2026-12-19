@@ -243,6 +243,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
     private readonly RichEditBoxTextBufferAdapter _buffer;
     private readonly Action<string>? _onTextCommitted;
     private readonly Func<IntPtr>? _hwndProvider;
+    private readonly Action<int, int>? _onSelectionChanged;
 
     private MarkdownEditorDocumentSession? _markdownSession;
     private FfiResolvedTheme _theme;
@@ -260,12 +261,14 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         Action<string>? onTextCommitted = null,
         Func<IntPtr>? hwndProvider = null,
         string? keymapOverridesJson = null,
-        bool keymapOverridesLocallyApproved = true)
+        bool keymapOverridesLocallyApproved = true,
+        Action<int, int>? onSelectionChanged = null)
     {
         _richEditBox = richEditBox ?? throw new ArgumentNullException(nameof(richEditBox));
         _theme = theme ?? throw new ArgumentNullException(nameof(theme));
         _onTextCommitted = onTextCommitted;
         _hwndProvider = hwndProvider;
+        _onSelectionChanged = onSelectionChanged;
 
         _keymap = new TypicaKeymapController(
             keymapMode,
@@ -351,6 +354,24 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
             _isSyncingText = false;
         }
 
+        ApplyDecorationsIfIdle();
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = CurrentText;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeEnd = Math.Clamp(safeStart + Math.Max(0, length), safeStart, text.Length);
+        _isSyncingText = true;
+        try
+        {
+            _richEditBox.Document.Selection.SetRange(safeStart, safeEnd);
+            _richEditBox.Document.Selection.ScrollIntoView(PointOptions.Start);
+        }
+        finally
+        {
+            _isSyncingText = false;
+        }
         ApplyDecorationsIfIdle();
     }
 
@@ -494,6 +515,9 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         {
             _executor.InvalidateYankSequence();
         }
+
+        var sel = _buffer.SelectedUtf16Range;
+        _onSelectionChanged?.Invoke(sel.Start, sel.Length);
 
         ApplyDecorationsIfIdle();
     }
