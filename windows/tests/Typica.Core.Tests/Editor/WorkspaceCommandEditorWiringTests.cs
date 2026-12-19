@@ -429,4 +429,112 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
         Assert.Equal(0, layout.EditorSelectionStart);
         Assert.Equal(0, layout.EditorSelectionLength);
     }
+
+    [Fact]
+    public void ClosedBarFindNextAndFindPreviousUpdateSelectionAndIncrementRevealToken()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("closed-bar-reveal");
+        using var _ = bridge;
+
+        var note = store.CreateItem("Note", "alpha one alpha two alpha three", FfiItemKind.Markdown);
+        Assert.NotNull(note);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        layout.FindReplace.SetFindText("alpha");
+        var revealAfterQuery = layout.FindReplace.RevealToken;
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(0, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+
+        layout.FindReplace.Close();
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal("alpha", layout.FindReplace.FindText);
+
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(10, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+        Assert.Equal(revealAfterQuery + 1, layout.FindReplace.RevealToken);
+
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(2, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(20, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(20, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+        Assert.Equal(revealAfterQuery + 2, layout.FindReplace.RevealToken);
+
+        Assert.True(dispatcher.Execute("editor.find_prev"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(10, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(10, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+        Assert.Equal(revealAfterQuery + 3, layout.FindReplace.RevealToken);
+
+        layout.FindReplace.Clear(closeBar: true, clearQueries: true);
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.Equal(revealAfterQuery + 4, layout.FindReplace.RevealToken);
+    }
+
+    [Fact]
+    public void InlineJsonlSupportsFindNextPrevAndReplaceWhileBlobJsonlIsGatedOut()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("jsonl-find-replace");
+        using var _ = bridge;
+
+        var inlineJsonl = store.CreateItem(
+            "Events",
+            "{\"id\":1,\"msg\":\"alpha\"}\n{\"id\":2,\"msg\":\"beta\"}\n{\"id\":3,\"msg\":\"alpha\"}",
+            FfiItemKind.Jsonl);
+        Assert.NotNull(inlineJsonl);
+        Assert.True(WorkspaceLayoutState.SupportsInEditorFind(inlineJsonl.Item));
+        Assert.True(layout.CanUseInEditorFind);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        layout.FindReplace.SetFindText("alpha");
+        var revealAfterQuery = layout.FindReplace.RevealToken;
+        Assert.Equal(2, layout.FindReplace.MatchCount);
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(15, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(15, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+
+        layout.FindReplace.Close();
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(60, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(60, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+        Assert.Equal(revealAfterQuery + 1, layout.FindReplace.RevealToken);
+
+        Assert.True(dispatcher.Execute("editor.find_prev"));
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(15, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(revealAfterQuery + 2, layout.FindReplace.RevealToken);
+
+        layout.FindReplace.SetReplaceText("omega");
+        Assert.True(dispatcher.Execute("editor.replace"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.True(layout.FindReplace.IsReplaceVisible);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(layout.FindReplace.ReplaceCurrent());
+        Assert.Equal("{\"id\":1,\"msg\":\"omega\"}\n{\"id\":2,\"msg\":\"beta\"}\n{\"id\":3,\"msg\":\"alpha\"}", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+        Assert.Equal(new Utf16Range(60, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.Equal(1, layout.FindReplace.ReplaceAll());
+        Assert.Equal("{\"id\":1,\"msg\":\"omega\"}\n{\"id\":2,\"msg\":\"beta\"}\n{\"id\":3,\"msg\":\"omega\"}", store.DraftContent);
+        Assert.Equal(0, layout.FindReplace.MatchCount);
+
+        var blobBackedJsonl = inlineJsonl.Item with { BlobSha256 = "0123456789abcdef" };
+        Assert.False(WorkspaceLayoutState.SupportsInEditorFind(blobBackedJsonl));
+    }
 }

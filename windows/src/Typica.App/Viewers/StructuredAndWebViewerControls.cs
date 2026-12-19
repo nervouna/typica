@@ -467,15 +467,80 @@ public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
 public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
 {
     private readonly JsonlTableModel _model = new(pageSize: 50);
+    private readonly ComboBox _modeCombo = new();
+    private readonly TextBox _sourceBox = new() { AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap };
     private readonly TextBox _filterFieldBox = new() { PlaceholderText = "Field", MinWidth = 100 };
     private readonly TextBox _filterValueBox = new() { PlaceholderText = "Value", MinWidth = 120 };
     private readonly TextBlock _pageLabel = new() { VerticalAlignment = VerticalAlignment.Center };
     private readonly ListView _rowsList = new();
     private readonly Button _prevBtn = new() { Content = "Prev" };
     private readonly Button _nextBtn = new() { Content = "Next" };
+    private readonly ColumnDefinition _sourceColumn = new() { Width = new GridLength(0) };
+    private readonly ColumnDefinition _tableColumn = new() { Width = new GridLength(1, GridUnitType.Star) };
+    private Action<string>? _onDraftChanged;
+    private Action<int, int>? _onSelectionChanged;
+    private bool _syncing;
+    private bool _isFileBacked;
 
     public JsonlViewerControl()
     {
+        _modeCombo.Items.Add("Table");
+        _modeCombo.Items.Add("Source");
+        _modeCombo.Items.Add("Split");
+        _modeCombo.SelectedIndex = 0;
+
+        _modeCombo.SelectionChanged += (_, _) =>
+        {
+            _model.Mode = _modeCombo.SelectedIndex switch
+            {
+                1 => JsonlViewerMode.Source,
+                2 => JsonlViewerMode.Split,
+                _ => JsonlViewerMode.Table
+            };
+            ApplyModeVisibility();
+        };
+
+        _sourceBox.TextChanged += (_, _) =>
+        {
+            if (_syncing || _isFileBacked)
+            {
+                return;
+            }
+            _model.LoadInline(_sourceBox.Text);
+            RefreshRows();
+            _onDraftChanged?.Invoke(_sourceBox.Text);
+        };
+        _sourceBox.SelectionChanged += (_, _) =>
+        {
+            if (!_syncing && !_isFileBacked)
+            {
+                _onSelectionChanged?.Invoke(_sourceBox.SelectionStart, _sourceBox.SelectionLength);
+            }
+        };
+        _rowsList.SelectionChanged += (_, _) =>
+        {
+            if (_syncing || _isFileBacked)
+            {
+                return;
+            }
+            if (_rowsList.SelectedIndex >= 0
+                && _rowsList.SelectedIndex < _model.Rows.Count
+                && _model.TryGetSourceRangeForRow(_model.Rows[_rowsList.SelectedIndex].RowIndex, out var range))
+            {
+                _syncing = true;
+                try
+                {
+                    var textLength = (_sourceBox.Text ?? string.Empty).Length;
+                    _sourceBox.Select(Math.Clamp(range.Start, 0, textLength), 0);
+                }
+                finally
+                {
+                    _syncing = false;
+                }
+                _onSelectionChanged?.Invoke(range.Start, 0);
+            }
+        };
+
         var applyBtn = new Button { Content = "Filter" };
         applyBtn.Click += (_, _) =>
         {
@@ -505,6 +570,7 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
         };
 
         var bar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        bar.Children.Add(_modeCombo);
         bar.Children.Add(_filterFieldBox);
         bar.Children.Add(_filterValueBox);
         bar.Children.Add(applyBtn);
@@ -513,20 +579,116 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
         bar.Children.Add(_nextBtn);
         bar.Children.Add(_pageLabel);
 
+        var body = new Grid { ColumnSpacing = 8 };
+        body.ColumnDefinitions.Add(_sourceColumn);
+        body.ColumnDefinitions.Add(_tableColumn);
+        Grid.SetColumn(_sourceBox, 0);
+        Grid.SetColumn(_rowsList, 1);
+        body.Children.Add(_sourceBox);
+        body.Children.Add(_rowsList);
+
         var root = new Grid { RowSpacing = 8 };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         Grid.SetRow(bar, 0);
-        Grid.SetRow(_rowsList, 1);
+        Grid.SetRow(body, 1);
         root.Children.Add(bar);
-        root.Children.Add(_rowsList);
+        root.Children.Add(body);
         Content = root;
+        ApplyModeVisibility();
     }
 
     public void BindItem(FfiItemDetail detail, string draftContent, TypicaWorkspaceBridge bridge, Action<string>? onDraftChanged)
     {
-        _model.LoadInline(draftContent);
-        RefreshRows();
+        _onDraftChanged = onDraftChanged;
+        _isFileBacked = !string.IsNullOrEmpty(detail.Item.BlobSha256);
+        _syncing = true;
+        try
+        {
+            _sourceBox.IsReadOnly = _isFileBacked;
+            _modeCombo.IsEnabled = !_isFileBacked;
+            if (_isFileBacked && _modeCombo.SelectedIndex != 0)
+            {
+                _modeCombo.SelectedIndex = 0;
+            }
+            var text = draftContent ?? string.Empty;
+            if (!string.Equals(_sourceBox.Text, text, StringComparison.Ordinal))
+            {
+                _sourceBox.Text = text;
+            }
+            _model.LoadInline(text);
+            RefreshRows();
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
+    public void ConfigureEditorHost(
+        FfiResolvedTheme? theme,
+        Action<string>? onWorkspaceCommand,
+        Func<IntPtr>? hwndProvider,
+        FfiKeymapMode keymapMode = FfiKeymapMode.Default,
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null,
+        Action<int, int>? onSelectionChanged = null)
+    {
+        _onSelectionChanged = onSelectionChanged;
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        if (_isFileBacked)
+        {
+            return;
+        }
+        if (_modeCombo.SelectedIndex == 0)
+        {
+            _modeCombo.SelectedIndex = 2;
+        }
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        var matchedRow = _model.RevealSourceRange(safeStart, safeLength);
+        _syncing = true;
+        try
+        {
+            if (matchedRow is not null)
+            {
+                RefreshRows();
+                for (var i = 0; i < _model.Rows.Count; i++)
+                {
+                    if (_model.Rows[i].RowIndex == matchedRow.RowIndex)
+                    {
+                        _rowsList.SelectedIndex = i;
+                        if (_rowsList.SelectedItem is { } item)
+                        {
+                            _rowsList.ScrollIntoView(item);
+                        }
+                        break;
+                    }
+                }
+            }
+            _sourceBox.Select(safeStart, safeLength);
+        }
+        finally
+        {
+            _syncing = false;
+        }
+    }
+
+    private void ApplyModeVisibility()
+    {
+        var idx = _modeCombo.SelectedIndex;
+        var showSource = idx != 0;
+        var showTable = idx != 1;
+        _sourceBox.Visibility = showSource ? Visibility.Visible : Visibility.Collapsed;
+        _rowsList.Visibility = showTable ? Visibility.Visible : Visibility.Collapsed;
+        _sourceColumn.Width = showSource ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        _tableColumn.Width = showTable ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
     }
 
     private void RefreshRows()

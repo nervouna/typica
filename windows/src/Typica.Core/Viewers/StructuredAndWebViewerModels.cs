@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
+using Typica.Core.Editor;
 using Typica.Core.Ffi;
 
 namespace Typica.Core.Viewers;
@@ -819,7 +820,8 @@ public sealed class JsonTreeModel
 public enum JsonlViewerMode
 {
     Table,
-    Source
+    Source,
+    Split
 }
 
 public enum JsonlFilterOperator
@@ -869,6 +871,9 @@ public sealed record JsonlViewportRow(int RowIndex, string RawJson, IReadOnlyDic
 
 public sealed class JsonlTableModel
 {
+    private sealed record JsonlSourceRowSpan(int RowIndex, int Start, int Length);
+
+    private readonly List<JsonlSourceRowSpan> _inlineRowSpans = new();
     private string _inlineText = string.Empty;
     private string? _activeFilePath;
 
@@ -932,6 +937,7 @@ public sealed class JsonlTableModel
         _activeFilePath = null;
         Columns = Array.Empty<JsonlColumnDescriptor>();
         Offset = 0;
+        RebuildInlineRowSpans();
         ReloadViewport();
     }
 
@@ -939,6 +945,7 @@ public sealed class JsonlTableModel
     {
         _activeFilePath = path;
         _inlineText = string.Empty;
+        _inlineRowSpans.Clear();
         Offset = 0;
         try
         {
@@ -1005,6 +1012,85 @@ public sealed class JsonlTableModel
         ProjectedFields.Clear();
         Offset = 0;
         ReloadViewport();
+    }
+
+    public JsonlViewportRow? RevealSourceRange(int start, int length)
+    {
+        if (_activeFilePath is not null
+            || _inlineRowSpans.Count == 0
+            || !string.IsNullOrWhiteSpace(FilterField))
+        {
+            return null;
+        }
+
+        var safeStart = Math.Clamp(start, 0, _inlineText.Length);
+        JsonlSourceRowSpan? target = null;
+        foreach (var span in _inlineRowSpans)
+        {
+            if (safeStart <= span.Start + span.Length)
+            {
+                target = span;
+                break;
+            }
+        }
+        target ??= _inlineRowSpans[^1];
+
+        var targetPage = (int)(((ulong)(target.RowIndex - 1) / PageSize) + 1);
+        if (CurrentPage != targetPage)
+        {
+            GoToPage(targetPage);
+        }
+        return Rows.FirstOrDefault(r => r.RowIndex == target.RowIndex);
+    }
+
+    public bool TryGetSourceRangeForRow(int rowIndex, out Utf16Range range)
+    {
+        if (_activeFilePath is null
+            && string.IsNullOrWhiteSpace(FilterField)
+            && rowIndex >= 1
+            && rowIndex <= _inlineRowSpans.Count)
+        {
+            var span = _inlineRowSpans[rowIndex - 1];
+            range = new Utf16Range(span.Start, span.Length);
+            return true;
+        }
+        range = default;
+        return false;
+    }
+
+    private void RebuildInlineRowSpans()
+    {
+        _inlineRowSpans.Clear();
+        if (string.IsNullOrEmpty(_inlineText))
+        {
+            return;
+        }
+
+        var rowNumber = 0;
+        var lineStart = 0;
+        while (lineStart <= _inlineText.Length)
+        {
+            var newlineIdx = _inlineText.IndexOf('\n', lineStart);
+            var rawEnd = newlineIdx >= 0 ? newlineIdx : _inlineText.Length;
+            var contentEnd = rawEnd;
+            if (contentEnd > lineStart && _inlineText[contentEnd - 1] == '\r')
+            {
+                contentEnd--;
+            }
+
+            var length = contentEnd - lineStart;
+            if (length > 0 && !_inlineText.AsSpan(lineStart, length).IsWhiteSpace())
+            {
+                rowNumber++;
+                _inlineRowSpans.Add(new JsonlSourceRowSpan(rowNumber, lineStart, length));
+            }
+
+            if (newlineIdx < 0)
+            {
+                break;
+            }
+            lineStart = newlineIdx + 1;
+        }
     }
 
     public void ReloadViewport()

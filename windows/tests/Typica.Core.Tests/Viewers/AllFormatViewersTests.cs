@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Typica.Core;
+using Typica.Core.Editor;
 using Typica.Core.Ffi;
 using Typica.Core.Viewers;
 using Xunit;
@@ -249,5 +250,46 @@ public sealed class AllFormatViewersTests : IDisposable
         Assert.Contains("Updated note", updatedDraft);
         Assert.False(sync.ShouldReloadForSourceTextChange(updatedDraft));
         Assert.True(sync.ShouldReloadForSourceTextChange("{}"));
+    }
+
+    [Fact]
+    public void JsonlTableModelRevealSourceRangeAndRowSelectionSyncAcrossPages()
+    {
+        var jsonlText = string.Join(
+            "\r\n",
+            "{\"id\":1,\"msg\":\"alpha\"}",
+            "",
+            "{\"id\":2,\"msg\":\"beta\"}",
+            "{\"id\":3,\"msg\":\"gamma\"}",
+            "{\"id\":4,\"msg\":\"delta\"}",
+            "{\"id\":5,\"msg\":\"alpha\"}");
+
+        var model = new JsonlTableModel(pageSize: 2);
+        model.LoadInline(jsonlText);
+
+        Assert.Equal(5UL, model.TotalLines);
+        Assert.Equal(1, model.CurrentPage);
+        Assert.Equal(3, model.TotalPages);
+
+        var deltaOffset = jsonlText.IndexOf("delta", StringComparison.Ordinal);
+        var revealedRow = model.RevealSourceRange(deltaOffset, "delta".Length);
+        Assert.NotNull(revealedRow);
+        Assert.Equal(4, revealedRow.RowIndex);
+        Assert.Equal(2, model.CurrentPage);
+        Assert.Equal("4", revealedRow.Cells["id"]);
+
+        Assert.True(model.TryGetSourceRangeForRow(revealedRow.RowIndex, out var rowRange));
+        Assert.Equal("{\"id\":4,\"msg\":\"delta\"}", jsonlText.Substring(rowRange.Start, rowRange.Length));
+
+        var lastAlphaOffset = jsonlText.LastIndexOf("alpha", StringComparison.Ordinal);
+        var lastRow = model.RevealSourceRange(lastAlphaOffset, "alpha".Length);
+        Assert.NotNull(lastRow);
+        Assert.Equal(5, lastRow.RowIndex);
+        Assert.Equal(3, model.CurrentPage);
+
+        model.ApplyFilter("msg", JsonlFilterOperator.Eq, "alpha");
+        Assert.Equal(2UL, model.MatchedRows);
+        Assert.Null(model.RevealSourceRange(deltaOffset, "delta".Length));
+        Assert.False(model.TryGetSourceRangeForRow(1, out _));
     }
 }

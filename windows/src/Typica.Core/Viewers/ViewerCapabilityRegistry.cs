@@ -18,7 +18,7 @@ public static class ViewerCapabilityRegistry
         [FfiItemKind.Link] = new(FfiItemKind.Link, "Link Card & Snapshot", true, ["Card", "ReaderSnapshot", "Raw"]),
         [FfiItemKind.Html] = new(FfiItemKind.Html, "HTML Sandboxed Preview", true, ["Preview", "Source", "Split"]),
         [FfiItemKind.Json] = new(FfiItemKind.Json, "JSON Tree & JSONPath", true, ["Tree", "Source", "Split"]),
-        [FfiItemKind.Jsonl] = new(FfiItemKind.Jsonl, "JSONL Virtualized Table", true, ["Table", "Source"]),
+        [FfiItemKind.Jsonl] = new(FfiItemKind.Jsonl, "JSONL Virtualized Table", true, ["Table", "Source", "Split"]),
         [FfiItemKind.Xml] = new(FfiItemKind.Xml, "XML DOM & SVG Preview", true, ["Tree", "Source", "SvgPreview"]),
         [FfiItemKind.Image] = new(FfiItemKind.Image, "Image Zoom & Metadata", false, ["Viewer", "Metadata"]),
         [FfiItemKind.Audio] = new(FfiItemKind.Audio, "Audio Stream & Transcript", false, ["Player", "Transcript"]),
