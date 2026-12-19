@@ -732,7 +732,11 @@ class ItemExportTest {
                 awaitCondition {
                     !state.uiState.value.isPreparingExport && state.uiState.value.preparedExport != null
                 }
-                assertEquals("Second-Note.md", state.uiState.value.preparedExport?.filename)
+                assertEquals(ExportFormat.JSON, state.uiState.value.exportFormat)
+                val preparedB = requireNotNull(state.uiState.value.preparedExport)
+                assertEquals("Second-Note.json", preparedB.filename)
+                val parsedB = TypicaJsonCodec.parse(preparedB.bytes.toString(Charsets.UTF_8)) as JsonValue.Object
+                assertEquals(noteB.item.id, TypicaJsonCodec.asString(parsedB.entries["id"]))
                 state.closeExportSheet()
 
                 val failStarted = CompletableDeferred<Unit>()
