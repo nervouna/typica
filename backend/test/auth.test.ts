@@ -1905,3 +1905,431 @@ describe("E2EE Privacy Vault parameters", () => {
     expect(plainRevsAfter.revisions[0].encryption_meta).toBeNull();
   });
 });
+
+describe("Passkey list/revoke and owner password rotation", () => {
+  it("lists passkeys ordered by created_at DESC, credential_id ASC and restricts deletion to owner sessions", async () => {
+    const ownerSessionToken = await setupOwnerAndGetToken();
+
+    const unauthList = await exports.default.fetch("http://localhost:8787/v1/auth/passkeys");
+    expect(unauthList.status).toBe(401);
+
+    const unauthDelete = await exports.default.fetch("http://localhost:8787/v1/auth/passkeys/missing", {
+      method: "DELETE",
+    });
+    expect(unauthDelete.status).toBe(401);
+
+    const readPatRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerSessionToken}`,
+      },
+      body: JSON.stringify({
+        name: "Reader PAT",
+        token_type: "pat",
+        scopes: ["items:read"],
+      }),
+    });
+    const readPat = await readPatRes.json<{ token: string }>();
+
+    const ownerPatRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerSessionToken}`,
+      },
+      body: JSON.stringify({
+        name: "Owner PAT",
+        token_type: "pat",
+        scopes: ["owner"],
+      }),
+    });
+    const ownerPat = await ownerPatRes.json<{ token: string }>();
+
+    const ownerMcpRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${ownerSessionToken}`,
+      },
+      body: JSON.stringify({
+        name: "Owner MCP",
+        token_type: "mcp",
+        scopes: ["owner"],
+      }),
+    });
+    const ownerMcp = await ownerMcpRes.json<{ token: string }>();
+
+    const nonOwnerList = await exports.default.fetch("http://localhost:8787/v1/auth/passkeys", {
+      headers: { Authorization: `Bearer ${readPat.token}` },
+    });
+    expect(nonOwnerList.status).toBe(403);
+
+    const passkeyA = await createVirtualPasskey();
+    const regOptsARes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/passkey/register/options",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ownerSessionToken}`,
+          Origin: "http://localhost:8787",
+        },
+      },
+    );
+    const regOptsA = await regOptsARes.json<{ challenge_id: string; options: { challenge: string } }>();
+    const regAssertionA = await passkeyA.buildRegistrationResponse({
+      challenge: regOptsA.options.challenge,
+      origin: "http://localhost:8787",
+      rpId: "localhost",
+    });
+    const regVerifyARes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/passkey/register/verify",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ownerSessionToken}`,
+          Origin: "http://localhost:8787",
+        },
+        body: JSON.stringify({
+          challenge_id: regOptsA.challenge_id,
+          device_name: "Primary Passkey",
+          response: regAssertionA,
+        }),
+      },
+    );
+    expect(regVerifyARes.status).toBe(201);
+
+    await testEnv.DB.prepare(
+      "INSERT INTO auth_passkeys (credential_id, public_key_cose, sign_count, transports_json, device_name, created_at, last_used_at) VALUES (?, ?, 0, NULL, ?, ?, NULL)",
+    )
+      .bind("cred-null-b", "cose-placeholder-b", "Backup Key B", 1_700_000_000_000)
+      .run();
+    await testEnv.DB.prepare(
+      "INSERT INTO auth_passkeys (credential_id, public_key_cose, sign_count, transports_json, device_name, created_at, last_used_at) VALUES (?, ?, 0, ?, ?, ?, NULL)",
+    )
+      .bind(
+        "cred-null-a",
+        "cose-placeholder-a",
+        JSON.stringify(["usb", "nfc"]),
+        "Backup Key A",
+        1_700_000_000_000,
+      )
+      .run();
+
+    const listOwnerPatRes = await exports.default.fetch("http://localhost:8787/v1/auth/passkeys", {
+      headers: { Authorization: `Bearer ${ownerPat.token}` },
+    });
+    expect(listOwnerPatRes.status).toBe(200);
+
+    const listRes = await exports.default.fetch("http://localhost:8787/v1/auth/passkeys", {
+      headers: { Authorization: `Bearer ${ownerSessionToken}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json<{
+      passkeys: Array<{
+        credential_id: string;
+        device_name: string;
+        transports: string[];
+        created_at: number;
+        last_used_at: number | null;
+        public_key_cose?: unknown;
+        sign_count?: unknown;
+      }>;
+    }>();
+    expect(listBody.passkeys).toHaveLength(3);
+    expect(listBody.passkeys.map((p) => p.credential_id)).toEqual([
+      passkeyA.credentialId,
+      "cred-null-a",
+      "cred-null-b",
+    ]);
+    expect(listBody.passkeys[0]).toEqual({
+      credential_id: passkeyA.credentialId,
+      device_name: "Primary Passkey",
+      transports: ["internal"],
+      created_at: expect.any(Number),
+      last_used_at: null,
+    });
+    expect(listBody.passkeys[1].transports).toEqual(["usb", "nfc"]);
+    expect(listBody.passkeys[2].transports).toEqual([]);
+    for (const row of listBody.passkeys) {
+      expect(row.public_key_cose).toBeUndefined();
+      expect(row.sign_count).toBeUndefined();
+    }
+
+    for (const token of [ownerPat.token, ownerMcp.token]) {
+      const forbiddenDelete = await exports.default.fetch(
+        `http://localhost:8787/v1/auth/passkeys/${passkeyA.credentialId}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+      );
+      expect(forbiddenDelete.status).toBe(403);
+    }
+
+    const notFoundDelete = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/passkeys/non-existent-cred",
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerSessionToken}` },
+      },
+    );
+    expect(notFoundDelete.status).toBe(404);
+
+    const deleteRes = await exports.default.fetch(
+      `http://localhost:8787/v1/auth/passkeys/${passkeyA.credentialId}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${ownerSessionToken}` },
+      },
+    );
+    expect(deleteRes.status).toBe(200);
+    expect(await deleteRes.json()).toEqual({
+      ok: true,
+      credential_id: passkeyA.credentialId,
+      deleted: true,
+    });
+
+    const listAfterDeleteRes = await exports.default.fetch("http://localhost:8787/v1/auth/passkeys", {
+      headers: { Authorization: `Bearer ${ownerSessionToken}` },
+    });
+    expect(listAfterDeleteRes.status).toBe(200);
+    const listAfterDelete = await listAfterDeleteRes.json<{
+      passkeys: Array<{ credential_id: string }>;
+    }>();
+    expect(listAfterDelete.passkeys.map((p) => p.credential_id)).toEqual([
+      "cred-null-a",
+      "cred-null-b",
+    ]);
+  });
+
+  it("rotates owner password, enforces owner-session 403, rate limits failures, and manages session revocation", async () => {
+    const primarySession = await setupOwnerAndGetToken();
+
+    const unauthPut = await exports.default.fetch("http://localhost:8787/v1/auth/password", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        current_password: "correct-horse-battery-staple",
+        new_password: "new-strong-password-1234",
+      }),
+    });
+    expect(unauthPut.status).toBe(401);
+
+    const ownerPatRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primarySession}`,
+      },
+      body: JSON.stringify({
+        name: "Owner PAT",
+        token_type: "pat",
+        scopes: ["owner"],
+      }),
+    });
+    const ownerPat = await ownerPatRes.json<{ token: string }>();
+
+    const ownerMcpRes = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primarySession}`,
+      },
+      body: JSON.stringify({
+        name: "Owner MCP",
+        token_type: "mcp",
+        scopes: ["owner"],
+      }),
+    });
+    const ownerMcp = await ownerMcpRes.json<{ token: string }>();
+
+    for (const token of [ownerPat.token, ownerMcp.token]) {
+      const forbiddenPut = await exports.default.fetch("http://localhost:8787/v1/auth/password", {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          current_password: "correct-horse-battery-staple",
+          new_password: "new-strong-password-1234",
+        }),
+      });
+      expect(forbiddenPut.status).toBe(403);
+    }
+
+    const shortPasswordRes = await exports.default.fetch("http://localhost:8787/v1/auth/password", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primarySession}`,
+      },
+      body: JSON.stringify({
+        current_password: "correct-horse-battery-staple",
+        new_password: "short",
+      }),
+    });
+    expect(shortPasswordRes.status).toBe(400);
+
+    const tooLongPasswordRes = await exports.default.fetch("http://localhost:8787/v1/auth/password", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${primarySession}`,
+      },
+      body: JSON.stringify({
+        current_password: "correct-horse-battery-staple",
+        new_password: "a".repeat(1025),
+      }),
+    });
+    expect(tooLongPasswordRes.status).toBe(400);
+
+    const ipHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${primarySession}`,
+      "CF-Connecting-IP": "203.0.113.77",
+    };
+
+    for (let attempt = 1; attempt <= DEFAULT_PASSWORD_LOGIN_RATE_LIMIT.maxFailures; attempt += 1) {
+      const wrongCurrentRes = await exports.default.fetch("http://localhost:8787/v1/auth/password", {
+        method: "PUT",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          current_password: `wrong-current-${attempt}`,
+          new_password: "new-strong-password-1234",
+        }),
+      });
+      expect(wrongCurrentRes.status).toBe(401);
+    }
+
+    const rateLimitedRes = await exports.default.fetch("http://localhost:8787/v1/auth/password", {
+      method: "PUT",
+      headers: ipHeaders,
+      body: JSON.stringify({
+        current_password: "correct-horse-battery-staple",
+        new_password: "new-strong-password-1234",
+      }),
+    });
+    expect(rateLimitedRes.status).toBe(429);
+    expect(Number(rateLimitedRes.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+
+    await testEnv.DB.prepare("DELETE FROM auth_rate_limits").run();
+
+    const otherSessionLoginRes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/login/password",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "nervouna",
+          password: "correct-horse-battery-staple",
+          device_name: "Second Device",
+        }),
+      },
+    );
+    expect(otherSessionLoginRes.status).toBe(200);
+    const otherSession = await otherSessionLoginRes.json<{ token: string }>();
+
+    const keepSessionsRotateRes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/password",
+      {
+        method: "PUT",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          current_password: "correct-horse-battery-staple",
+          new_password: "rotated-password-phase-1",
+          revoke_other_sessions: false,
+        }),
+      },
+    );
+    expect(keepSessionsRotateRes.status).toBe(200);
+    expect(await keepSessionsRotateRes.json()).toEqual({
+      ok: true,
+      updated_at: expect.any(Number),
+      revoked_sessions: 0,
+    });
+
+    const otherStillValid = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      headers: { Authorization: `Bearer ${otherSession.token}` },
+    });
+    expect(otherStillValid.status).toBe(200);
+
+    const wrongAfterFirstRotate = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/password",
+      {
+        method: "PUT",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          current_password: "correct-horse-battery-staple",
+          new_password: "rotated-password-phase-2",
+        }),
+      },
+    );
+    expect(wrongAfterFirstRotate.status).toBe(401);
+
+    const defaultRevokeRotateRes = await exports.default.fetch(
+      "http://localhost:8787/v1/auth/password",
+      {
+        method: "PUT",
+        headers: ipHeaders,
+        body: JSON.stringify({
+          current_password: "rotated-password-phase-1",
+          new_password: "rotated-password-phase-2",
+        }),
+      },
+    );
+    expect(defaultRevokeRotateRes.status).toBe(200);
+    expect(await defaultRevokeRotateRes.json()).toEqual({
+      ok: true,
+      updated_at: expect.any(Number),
+      revoked_sessions: 1,
+    });
+
+    const clearedLimits = await testEnv.DB.prepare("SELECT key FROM auth_rate_limits").all<{
+      key: string;
+    }>();
+    expect(clearedLimits.results).toEqual([]);
+
+    const currentStillValid = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      headers: { Authorization: `Bearer ${primarySession}` },
+    });
+    expect(currentStillValid.status).toBe(200);
+
+    const otherRevoked = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      headers: { Authorization: `Bearer ${otherSession.token}` },
+    });
+    expect(otherRevoked.status).toBe(401);
+
+    const patStillValid = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      headers: { Authorization: `Bearer ${ownerPat.token}` },
+    });
+    expect(patStillValid.status).toBe(200);
+
+    const mcpStillValid = await exports.default.fetch("http://localhost:8787/v1/auth/tokens", {
+      headers: { Authorization: `Bearer ${ownerMcp.token}` },
+    });
+    expect(mcpStillValid.status).toBe(200);
+
+    const oldLoginRes = await exports.default.fetch("http://localhost:8787/v1/auth/login/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "rotated-password-phase-1",
+      }),
+    });
+    expect(oldLoginRes.status).toBe(401);
+
+    const newLoginRes = await exports.default.fetch("http://localhost:8787/v1/auth/login/password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "nervouna",
+        password: "rotated-password-phase-2",
+      }),
+    });
+    expect(newLoginRes.status).toBe(200);
+  });
+});
