@@ -470,8 +470,8 @@ class MultiFormatViewersTest {
 
     @Test
     fun structuredViewerFindSupportDefersRevealUntilLayoutMatchesCurrentSourceText() {
-        val oldText = "hit\nline two\nline three\ntarget match near end"
-        val insertedLinesText = "replacement\nwith extra\nlines\nline two\nline three\ntarget match near end"
+        val oldText = "hit\nline two\nline three\ntarget match near end and trailing context"
+        val insertedLinesText = "replacement\nwith extra\nlines\nline two\nline three\ntarget match near end and trailing context"
         val nextMatchOffset = insertedLinesText.indexOf("target")
         assertTrue(nextMatchOffset <= oldText.length)
 
