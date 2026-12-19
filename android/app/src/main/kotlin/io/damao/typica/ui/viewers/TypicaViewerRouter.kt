@@ -25,6 +25,7 @@ fun TypicaViewerRouter(
     thumbnailLoader: suspend (String) -> BlobThumbnailLoadResult? = { null },
     remoteBlobFetcher: (suspend (String, Boolean) -> ByteArray)? = null,
     onPresentationModeChange: (EditorPresentationMode) -> Unit = {},
+    editorFocusRequestToken: Long = 0L,
 ) {
     val detail = state.selectedItemDetail ?: return
     val item = detail.item
@@ -67,6 +68,7 @@ fun TypicaViewerRouter(
                 findMatches = state.editorFindMatchRanges,
                 activeFindMatchIndex = state.editorFindActiveMatchIndex,
                 findRevealToken = state.editorFindRevealToken,
+                editorFocusRequestToken = editorFocusRequestToken,
             )
         }
         FfiItemKind.JSON -> {

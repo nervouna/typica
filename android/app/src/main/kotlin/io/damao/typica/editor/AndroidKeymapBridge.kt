@@ -246,6 +246,7 @@ class AndroidKeymapBridge(
 data class TextBufferState(
     val text: String,
     val cursor: Int,
+    val selectionEnd: Int = cursor,
 )
 
 object TextBufferCommandApplier {

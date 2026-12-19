@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +57,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -86,6 +89,7 @@ import io.damao.typica.state.CompactRoute
 import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.PendingRemoteKeymapOverrides
 import io.damao.typica.state.TypicaWorkspaceState
+import io.damao.typica.state.WorkspacePaneFocus
 import io.damao.typica.ui.auth.DeviceLockGateScreen
 import io.damao.typica.ui.auth.TypicaAuthDialog
 import io.damao.typica.ui.settings.ThemeStudioDialog
@@ -345,6 +349,30 @@ fun TypicaWorkspaceScreen(
         }
 
         val colors = LocalTypicaColors.current
+        val sidebarFocusRequester = remember { FocusRequester() }
+        val listFocusRequester = remember { FocusRequester() }
+        val editorFocusRequester = remember { FocusRequester() }
+        val inspectorFocusRequester = remember { FocusRequester() }
+        val searchFocusRequester = remember { FocusRequester() }
+
+        LaunchedEffect(state.focusedPane, state.focusRequestToken, state.isCommandPaletteVisible) {
+            if (!state.isAppLocked && !state.isCommandPaletteVisible && state.focusRequestToken > 0L) {
+                when (state.focusedPane) {
+                    WorkspacePaneFocus.SIDEBAR -> runCatching { sidebarFocusRequester.requestFocus() }
+                    WorkspacePaneFocus.LIST -> runCatching { listFocusRequester.requestFocus() }
+                    WorkspacePaneFocus.EDITOR -> runCatching { editorFocusRequester.requestFocus() }
+                    WorkspacePaneFocus.INSPECTOR -> runCatching { inspectorFocusRequester.requestFocus() }
+                    null -> {}
+                }
+            }
+        }
+
+        LaunchedEffect(state.isSearchFocused, state.isCommandPaletteVisible) {
+            if (!state.isAppLocked && !state.isCommandPaletteVisible && state.isSearchFocused) {
+                runCatching { searchFocusRequester.requestFocus() }
+            }
+        }
+
         val editorContent = remember(workspaceState) {
             movableContentOf { currentState: io.damao.typica.state.WorkspaceUiState, modifier: Modifier ->
                 EditorPane(
@@ -385,6 +413,11 @@ fun TypicaWorkspaceScreen(
                     onToggleEditorReplaceVisible = workspaceState::toggleEditorReplaceVisible,
                     onReplaceCurrentMatch = { workspaceState.replaceCurrentEditorMatch() },
                     onReplaceAllMatches = { workspaceState.replaceAllEditorMatches() },
+                    editorFocusRequestToken = if (currentState.focusedPane == WorkspacePaneFocus.EDITOR && !currentState.isCommandPaletteVisible) {
+                        currentState.focusRequestToken
+                    } else {
+                        0L
+                    },
                 )
             }
         }
@@ -568,7 +601,10 @@ fun TypicaWorkspaceScreen(
                                 onOpenThemeStudio = workspaceState::openThemeStudio,
                                 onOpenConfigSheet = workspaceState::openConfigSheet,
                                 onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .focusRequester(sidebarFocusRequester)
+                                    .focusable(),
                                 onSelectTrash = workspaceState::selectTrash,
                                 onCreateFolderWithParent = { name, parentId, isVault ->
                                     workspaceState.createFolder(name, parentId = parentId, isVault = isVault)
@@ -586,14 +622,24 @@ fun TypicaWorkspaceScreen(
                                 onSelectItem = workspaceState::selectItem,
                                 onCreateNote = { workspaceState.createNote() },
                                 onListScrollChanged = workspaceState::updateListScroll,
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .focusRequester(listFocusRequester)
+                                    .focusable(),
                                 onRestoreTrashedItem = workspaceState::restoreTrashedItem,
                                 onDeleteItemPermanently = { workspaceState.deleteItem(it, permanent = true) },
                                 onDeleteFolderPermanently = { workspaceState.deleteFolder(it, permanent = true) },
                                 onDeleteTagPermanently = { workspaceState.deleteTag(it, permanent = true) },
                                 onPurgeTrash = workspaceState::purgeTrash,
+                                searchFocusRequester = searchFocusRequester,
                             )
-                            CompactRoute.EDITOR -> editorContent(state, Modifier.fillMaxSize())
+                            CompactRoute.EDITOR -> editorContent(
+                                state,
+                                Modifier
+                                    .fillMaxSize()
+                                    .focusRequester(editorFocusRequester)
+                                    .focusable(),
+                            )
                             CompactRoute.GRAPH -> graphContent(state, Modifier.fillMaxSize())
                         }
                     }
@@ -620,7 +666,10 @@ fun TypicaWorkspaceScreen(
                                     onOpenThemeStudio = workspaceState::openThemeStudio,
                                     onOpenConfigSheet = workspaceState::openConfigSheet,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
-                                    modifier = Modifier.weight(0.35f),
+                                    modifier = Modifier
+                                        .weight(0.35f)
+                                        .focusRequester(sidebarFocusRequester)
+                                        .focusable(),
                                     onSelectTrash = workspaceState::selectTrash,
                                     onCreateFolderWithParent = { name, parentId, isVault ->
                                         workspaceState.createFolder(name, parentId = parentId, isVault = isVault)
@@ -640,12 +689,16 @@ fun TypicaWorkspaceScreen(
                                 onSelectItem = workspaceState::selectItem,
                                 onCreateNote = { workspaceState.createNote() },
                                 onListScrollChanged = workspaceState::updateListScroll,
-                                modifier = Modifier.weight(leftWeight),
+                                modifier = Modifier
+                                    .weight(leftWeight)
+                                    .focusRequester(listFocusRequester)
+                                    .focusable(),
                                 onRestoreTrashedItem = workspaceState::restoreTrashedItem,
                                 onDeleteItemPermanently = { workspaceState.deleteItem(it, permanent = true) },
                                 onDeleteFolderPermanently = { workspaceState.deleteFolder(it, permanent = true) },
                                 onDeleteTagPermanently = { workspaceState.deleteTag(it, permanent = true) },
                                 onPurgeTrash = workspaceState::purgeTrash,
+                                searchFocusRequester = searchFocusRequester,
                             )
                             if (hingeGap > 0.dp) {
                                 Spacer(modifier = Modifier.width(hingeGap))
@@ -655,7 +708,13 @@ fun TypicaWorkspaceScreen(
                             if (state.isGraphVisible) {
                                 graphContent(state, Modifier.weight(rightWeight))
                             } else {
-                                editorContent(state, Modifier.weight(rightWeight))
+                                editorContent(
+                                    state,
+                                    Modifier
+                                        .weight(rightWeight)
+                                        .focusRequester(editorFocusRequester)
+                                        .focusable(),
+                                )
                             }
                         }
                     }
@@ -675,7 +734,10 @@ fun TypicaWorkspaceScreen(
                                     onOpenThemeStudio = workspaceState::openThemeStudio,
                                     onOpenConfigSheet = workspaceState::openConfigSheet,
                                     onOpenAuthSheet = { workspaceState.openAuthSheet(AuthSectionTab.ACCOUNT) },
-                                    modifier = Modifier.width(240.dp),
+                                    modifier = Modifier
+                                        .width(240.dp)
+                                        .focusRequester(sidebarFocusRequester)
+                                        .focusable(),
                                     onSelectTrash = workspaceState::selectTrash,
                                     onCreateFolderWithParent = { name, parentId, isVault ->
                                         workspaceState.createFolder(name, parentId = parentId, isVault = isVault)
@@ -695,18 +757,28 @@ fun TypicaWorkspaceScreen(
                                 onSelectItem = workspaceState::selectItem,
                                 onCreateNote = { workspaceState.createNote() },
                                 onListScrollChanged = workspaceState::updateListScroll,
-                                modifier = Modifier.width(300.dp),
+                                modifier = Modifier
+                                    .width(300.dp)
+                                    .focusRequester(listFocusRequester)
+                                    .focusable(),
                                 onRestoreTrashedItem = workspaceState::restoreTrashedItem,
                                 onDeleteItemPermanently = { workspaceState.deleteItem(it, permanent = true) },
                                 onDeleteFolderPermanently = { workspaceState.deleteFolder(it, permanent = true) },
                                 onDeleteTagPermanently = { workspaceState.deleteTag(it, permanent = true) },
                                 onPurgeTrash = workspaceState::purgeTrash,
+                                searchFocusRequester = searchFocusRequester,
                             )
                             VerticalDivider(color = colors.border)
                             if (state.isGraphVisible) {
                                 graphContent(state, Modifier.weight(1f))
                             } else {
-                                editorContent(state, Modifier.weight(1f))
+                                editorContent(
+                                    state,
+                                    Modifier
+                                        .weight(1f)
+                                        .focusRequester(editorFocusRequester)
+                                        .focusable(),
+                                )
                             }
                             if (state.isInspectorVisible) {
                                 VerticalDivider(color = colors.border)
@@ -725,7 +797,10 @@ fun TypicaWorkspaceScreen(
                                     onRestoreRevision = { revision -> workspaceState.restoreRevision(revision) },
                                     onRefreshRevisions = workspaceState::refreshRevisions,
                                     onOpenVaultUnlock = { workspaceState.openAuthSheet(AuthSectionTab.VAULT) },
-                                    modifier = Modifier.width(260.dp),
+                                    modifier = Modifier
+                                        .width(260.dp)
+                                        .focusRequester(inspectorFocusRequester)
+                                        .focusable(),
                                     onMoveToFolder = workspaceState::moveSelectedItemToFolder,
                                     onAddTag = workspaceState::addTagToSelectedItem,
                                     onRemoveTag = workspaceState::removeTagFromSelectedItem,

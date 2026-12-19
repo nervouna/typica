@@ -908,6 +908,7 @@ fun ItemListPane(
     onDeleteFolderPermanently: (String) -> Unit = {},
     onDeleteTagPermanently: (String) -> Unit = {},
     onPurgeTrash: () -> Unit = {},
+    searchFocusRequester: FocusRequester? = null,
 ) {
     val colors = LocalTypicaColors.current
     var confirmEmptyTrash by remember { mutableStateOf(false) }
@@ -960,7 +961,11 @@ fun ItemListPane(
                 },
                 placeholder = { Text(if (state.trashOnly) "Search Trash" else "Search notes & media") },
                 singleLine = true,
-                modifier = Modifier.weight(1f),
+                modifier = if (searchFocusRequester != null) {
+                    Modifier.weight(1f).focusRequester(searchFocusRequester)
+                } else {
+                    Modifier.weight(1f)
+                },
             )
             if (!state.trashOnly) {
                 IconButton(onClick = onCreateNote) {
@@ -1439,6 +1444,7 @@ fun EditorPane(
     onToggleEditorReplaceVisible: () -> Unit = {},
     onReplaceCurrentMatch: () -> Unit = {},
     onReplaceAllMatches: () -> Unit = {},
+    editorFocusRequestToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val draft = state.editorDraft
@@ -1764,6 +1770,7 @@ fun EditorPane(
             thumbnailLoader = thumbnailLoader,
             remoteBlobFetcher = remoteBlobFetcher,
             onPresentationModeChange = onPresentationModeChange,
+            editorFocusRequestToken = editorFocusRequestToken,
         )
     }
 
