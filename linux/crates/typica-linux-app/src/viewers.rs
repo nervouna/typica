@@ -284,11 +284,14 @@ fn infer_image_mime_from_path(path: &str) -> &'static str {
     }
 }
 
+type SelectionChangedCallback = Rc<dyn Fn(usize, usize)>;
+type SelectionChangedSlot = Rc<RefCell<Option<SelectionChangedCallback>>>;
+
 pub struct MultiFormatViewerPane {
     root: gtk4::Stack,
     sync_guard: Rc<Cell<bool>>,
     blob_callbacks: Rc<RefCell<Option<ViewerBlobCallbacks>>>,
-    on_selection_changed: Rc<RefCell<Option<Rc<dyn Fn(usize, usize)>>>>,
+    on_selection_changed: SelectionChangedSlot,
     json_pane: JsonPaneWidgets,
     xml_pane: XmlPaneWidgets,
     jsonl_pane: JsonlPaneWidgets,
@@ -418,8 +421,7 @@ impl MultiFormatViewerPane {
 
         let sync_guard = Rc::new(Cell::new(false));
         let blob_callbacks: Rc<RefCell<Option<ViewerBlobCallbacks>>> = Rc::new(RefCell::new(None));
-        let on_selection_changed: Rc<RefCell<Option<Rc<dyn Fn(usize, usize)>>>> =
-            Rc::new(RefCell::new(None));
+        let on_selection_changed: SelectionChangedSlot = Rc::new(RefCell::new(None));
         let on_content_changed: Rc<dyn Fn(String)> = Rc::new(on_content_changed);
 
         let (json_root, json_pane) = Self::build_json_pane(&sync_guard, &on_content_changed);
@@ -490,7 +492,7 @@ impl MultiFormatViewerPane {
     fn attach_source_selection_tracking(
         buffer: &gtk4::TextBuffer,
         sync_guard: &Rc<Cell<bool>>,
-        on_selection_changed: &Rc<RefCell<Option<Rc<dyn Fn(usize, usize)>>>>,
+        on_selection_changed: &SelectionChangedSlot,
     ) {
         let guard_flag = sync_guard.clone();
         let cb_slot = on_selection_changed.clone();
