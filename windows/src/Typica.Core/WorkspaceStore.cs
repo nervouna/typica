@@ -186,7 +186,7 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     public bool IsVaultCurrentlyUnlocked => VaultUnlocked && _bridge.IsVaultUnlocked();
 
-    internal void SetLastError(string? message)
+    public void SetLastError(string? message)
     {
         LastError = message;
     }
