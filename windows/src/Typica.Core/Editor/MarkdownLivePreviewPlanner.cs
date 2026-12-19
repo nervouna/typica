@@ -128,10 +128,15 @@ public static class MarkdownLivePreviewPlanner
         {
             var doc = document ?? ownedDoc!;
             var lineStarts = ComputeLineStarts(source);
-            var selLo = Math.Clamp(Math.Min(selectionStartUtf16, selectionEndUtf16), 0, source.Length);
-            var selHi = Math.Clamp(Math.Max(selectionStartUtf16, selectionEndUtf16), 0, source.Length);
-            var activeLineStart = LineIndexForOffset(selLo, lineStarts);
-            var activeLineEnd = LineIndexForOffset(selHi > selLo ? selHi - 1 : selLo, lineStarts);
+            var hasSelection = selectionStartUtf16 >= 0 && selectionEndUtf16 >= 0;
+            var selLo = hasSelection
+                ? Math.Clamp(Math.Min(selectionStartUtf16, selectionEndUtf16), 0, source.Length)
+                : 0;
+            var selHi = hasSelection
+                ? Math.Clamp(Math.Max(selectionStartUtf16, selectionEndUtf16), 0, source.Length)
+                : 0;
+            var activeLineStart = hasSelection ? LineIndexForOffset(selLo, lineStarts) : -1;
+            var activeLineEnd = hasSelection ? LineIndexForOffset(selHi > selLo ? selHi - 1 : selLo, lineStarts) : -1;
 
             var allSpans = doc.Spans();
             IReadOnlyList<FfiMarkdownSpan> spansToProcess;
@@ -159,7 +164,7 @@ public static class MarkdownLivePreviewPlanner
                 var role = MapRole(span);
                 var spanStartLine = LineIndexForOffset(start, lineStarts);
                 var spanEndLine = LineIndexForOffset(end - 1, lineStarts);
-                var isActive = spanStartLine <= activeLineEnd && spanEndLine >= activeLineStart;
+                var isActive = hasSelection && spanStartLine <= activeLineEnd && spanEndLine >= activeLineStart;
                 var syntaxRole = isActive ? MarkdownDecorationRole.SyntaxRevealed : MarkdownDecorationRole.SyntaxMuted;
 
                 runs.Add(new MarkdownDecorationRun(role, start, end - start, span.HeadingLevel, span.LinkUrl, span.CodeLanguage));

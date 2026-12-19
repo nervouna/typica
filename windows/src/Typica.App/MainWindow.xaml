@@ -264,6 +264,7 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
@@ -370,6 +371,7 @@
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <TextBox
@@ -379,16 +381,113 @@
                         FontWeight="SemiBold"
                         PlaceholderText="Item title"
                         TextChanged="OnDraftChanged" />
-                    <Button x:Name="SaveButton" Grid.Column="1" Content="Save" Click="OnSaveClick" />
-                    <Button x:Name="PinButton" Grid.Column="2" Content="Pin" Click="OnPinClick" />
-                    <Button x:Name="ShareButton" Grid.Column="3" Content="Share" Click="OnShareClick" />
-                    <Button x:Name="ExportButton" Grid.Column="4" Content="Export" Click="OnExportClick" />
-                    <Button x:Name="DeleteButton" Grid.Column="5" Content="Delete" Click="OnDeleteClick" />
+                    <StackPanel
+                        x:Name="MarkdownModeBar"
+                        Grid.Column="1"
+                        Orientation="Horizontal"
+                        Spacing="4"
+                        Visibility="Collapsed">
+                        <ToggleButton x:Name="MarkdownLiveModeButton" Content="Live" Click="OnMarkdownLiveModeClick" />
+                        <ToggleButton x:Name="MarkdownSourceModeButton" Content="Source" Click="OnMarkdownSourceModeClick" />
+                        <ToggleButton x:Name="MarkdownSplitModeButton" Content="Split" Click="OnMarkdownSplitModeClick" />
+                    </StackPanel>
+                    <Button x:Name="SaveButton" Grid.Column="2" Content="Save" Click="OnSaveClick" />
+                    <Button x:Name="PinButton" Grid.Column="3" Content="Pin" Click="OnPinClick" />
+                    <Button x:Name="ShareButton" Grid.Column="4" Content="Share" Click="OnShareClick" />
+                    <Button x:Name="ExportButton" Grid.Column="5" Content="Export" Click="OnExportClick" />
+                    <Button x:Name="DeleteButton" Grid.Column="6" Content="Delete" Click="OnDeleteClick" />
                 </Grid>
+
+                <Border
+                    x:Name="EditorFindReplaceBar"
+                    Grid.Row="5"
+                    Padding="10,8"
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    Background="{ThemeResource LayerFillColorDefaultBrush}"
+                    Visibility="Collapsed">
+                    <StackPanel Spacing="8">
+                        <Grid ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="EditorFindTextBox"
+                                Grid.Column="0"
+                                PlaceholderText="Find in item..."
+                                TextChanged="OnEditorFindTextChanged"
+                                KeyDown="OnEditorFindTextBoxKeyDown" />
+                            <TextBlock
+                                x:Name="EditorFindMatchCountText"
+                                Grid.Column="1"
+                                Text="0"
+                                VerticalAlignment="Center"
+                                Margin="4,0"
+                                FontFamily="Cascadia Mono, Consolas"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ToggleButton
+                                x:Name="EditorFindCaseButton"
+                                Grid.Column="2"
+                                Content="Aa"
+                                Click="OnEditorFindCaseClick" />
+                            <Button
+                                x:Name="EditorFindPrevButton"
+                                Grid.Column="3"
+                                Content="Prev"
+                                Click="OnEditorFindPrevClick" />
+                            <Button
+                                x:Name="EditorFindNextButton"
+                                Grid.Column="4"
+                                Content="Next"
+                                Click="OnEditorFindNextClick" />
+                            <ToggleButton
+                                x:Name="EditorToggleReplaceButton"
+                                Grid.Column="5"
+                                Content="Replace"
+                                Click="OnEditorToggleReplaceClick" />
+                            <Button
+                                x:Name="EditorFindCloseButton"
+                                Grid.Column="6"
+                                Content="Close"
+                                Click="OnEditorFindCloseClick" />
+                        </Grid>
+
+                        <Grid x:Name="EditorReplaceRow" ColumnSpacing="6" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="EditorReplaceTextBox"
+                                Grid.Column="0"
+                                PlaceholderText="Replace with..."
+                                TextChanged="OnEditorReplaceTextChanged"
+                                KeyDown="OnEditorReplaceTextBoxKeyDown" />
+                            <Button
+                                x:Name="EditorReplaceOneButton"
+                                Grid.Column="1"
+                                Content="Replace"
+                                Click="OnEditorReplaceOneClick" />
+                            <Button
+                                x:Name="EditorReplaceAllButton"
+                                Grid.Column="2"
+                                Content="Replace All"
+                                Click="OnEditorReplaceAllClick" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
 
                 <viewers:ViewerHostControl
                     x:Name="ContentViewerHost"
-                    Grid.Row="5" />
+                    Grid.Row="6" />
             </Grid>
 
             <Grid

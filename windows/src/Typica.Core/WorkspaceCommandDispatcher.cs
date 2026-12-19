@@ -32,11 +32,14 @@ public sealed class WorkspaceCommandDispatcher
         _onLockVault = onLockVault;
         _isAppLocked = isAppLocked;
 
+        _layout.AttachStore(_store, _isAppLocked);
         _store.FilterUpdated += SyncLayoutFromStore;
         SyncLayoutFromStore();
     }
 
     public event Action<string>? ExportRequested;
+
+    public static bool SupportsInEditorFind(FfiItem item) => WorkspaceLayoutState.SupportsInEditorFind(item);
 
     public bool Execute(string commandId)
     {
@@ -54,10 +57,12 @@ public sealed class WorkspaceCommandDispatcher
 
             case "nav.toggle_sidebar":
                 _layout.ToggleSidebar();
+                _layout.CloseCommandPalette();
                 return true;
 
             case "nav.toggle_inspector":
                 _layout.ToggleInspector();
+                _layout.CloseCommandPalette();
                 return true;
 
             case "nav.quick_open":
@@ -65,29 +70,116 @@ public sealed class WorkspaceCommandDispatcher
                 return true;
 
             case "nav.search":
-            case "editor.find":
+                _layout.CloseCommandPalette();
+                if (_store.IsVaultLockedScreenActive)
+                {
+                    return false;
+                }
                 _onFocusSearch?.Invoke();
                 return true;
 
+            case "editor.find":
+                _layout.CloseCommandPalette();
+                if (_store.IsVaultLockedScreenActive)
+                {
+                    _layout.FindReplace.Close();
+                    return false;
+                }
+                if (_layout.CanUseInEditorFind)
+                {
+                    return _layout.FindReplace.Open(includeReplace: false);
+                }
+                _layout.FindReplace.Close();
+                _onFocusSearch?.Invoke();
+                return true;
+
+            case "editor.find_next":
+                _layout.CloseCommandPalette();
+                if (!_layout.CanUseInEditorFind)
+                {
+                    return false;
+                }
+                if (string.IsNullOrEmpty(_layout.FindReplace.FindText))
+                {
+                    return _layout.FindReplace.Open(includeReplace: false);
+                }
+                return _layout.FindReplace.FindNext();
+
+            case "editor.find_prev":
+                _layout.CloseCommandPalette();
+                if (!_layout.CanUseInEditorFind)
+                {
+                    return false;
+                }
+                if (string.IsNullOrEmpty(_layout.FindReplace.FindText))
+                {
+                    return _layout.FindReplace.Open(includeReplace: false);
+                }
+                return _layout.FindReplace.FindPrevious();
+
+            case "editor.replace":
+                _layout.CloseCommandPalette();
+                if (!_layout.CanUseInEditorFind)
+                {
+                    return false;
+                }
+                if (!_layout.FindReplace.IsVisible)
+                {
+                    return _layout.FindReplace.Open(includeReplace: true);
+                }
+                _layout.FindReplace.IsReplaceVisible = true;
+                if (!string.IsNullOrEmpty(_layout.FindReplace.FindText))
+                {
+                    return _layout.FindReplace.ReplaceCurrent();
+                }
+                return true;
+
+            case "editor.toggle_preview":
+            case "emacs.toggle_preview":
+                _layout.ToggleEditorPreview();
+                _layout.CloseCommandPalette();
+                return true;
+
+            case "editor.toggle_split":
+                _layout.ToggleEditorSplit();
+                _layout.CloseCommandPalette();
+                return true;
+
             case "graph.open":
+                _layout.CloseCommandPalette();
                 _layout.OpenGraphDialog();
                 return true;
 
             case "item.new":
+                _layout.CloseCommandPalette();
                 return CreateEmptyItemInActiveScope() is not null;
 
             case "item.quick_capture":
+                _layout.CloseCommandPalette();
                 _layout.OpenQuickCapture();
                 return true;
 
             case "item.save":
             case "emacs.save_buffer":
+                _layout.CloseCommandPalette();
                 return _store.SaveDraft();
 
             case "item.pin_toggle":
+                _layout.CloseCommandPalette();
                 return _store.TogglePinSelectedItem();
 
+            case "item.revisions":
+                if (_store.IsVaultLockedScreenActive)
+                {
+                    return false;
+                }
+                _layout.IsInspectorVisible = true;
+                _store.RefreshSelectedItemRevisions();
+                _layout.CloseCommandPalette();
+                return true;
+
             case "item.share":
+                _layout.CloseCommandPalette();
                 if (_store.SelectedItemDetail is not { } selectedDetail
                     || _store.IsVaultLockedScreenActive
                     || selectedDetail.Item.DecryptionLocked)
@@ -104,6 +196,7 @@ public sealed class WorkspaceCommandDispatcher
                 return true;
 
             case "item.export":
+                _layout.CloseCommandPalette();
                 if (_store.IsVaultLockedScreenActive)
                 {
                     return false;
@@ -136,29 +229,36 @@ public sealed class WorkspaceCommandDispatcher
                 return true;
 
             case "item.delete":
+                _layout.CloseCommandPalette();
                 return _store.DeleteSelectedItem();
 
             case "folder.new":
+                _layout.CloseCommandPalette();
                 _layout.OpenNewFolderDialog();
                 return true;
 
             case "folder.manage":
+                _layout.CloseCommandPalette();
                 _layout.OpenOrganizationDialog();
                 return true;
 
             case "trash.open":
+                _layout.CloseCommandPalette();
                 _store.SelectTrashFilter();
                 return true;
 
             case "studio.keymap":
+                _layout.CloseCommandPalette();
                 _layout.OpenKeymapStudioDialog();
                 return true;
 
             case "sync.trigger":
+                _layout.CloseCommandPalette();
                 _ = _store.TriggerBackgroundSyncAsync();
                 return true;
 
             case "app.theme_studio":
+                _layout.CloseCommandPalette();
                 if (_onOpenThemeStudio is null)
                 {
                     return false;
@@ -168,6 +268,7 @@ public sealed class WorkspaceCommandDispatcher
 
             case "app.security_center":
             case "app.settings":
+                _layout.CloseCommandPalette();
                 if (_onOpenSecurityCenter is not null)
                 {
                     _onOpenSecurityCenter.Invoke();
@@ -181,6 +282,7 @@ public sealed class WorkspaceCommandDispatcher
                 return false;
 
             case "app.lock_workspace":
+                _layout.CloseCommandPalette();
                 if (_onLockWorkspace is not null)
                 {
                     _onLockWorkspace.Invoke();
@@ -193,9 +295,11 @@ public sealed class WorkspaceCommandDispatcher
                 {
                     _store.LockVault();
                 }
+                _layout.FindReplace.Clear(closeBar: true, clearQueries: false);
                 return true;
 
             case "app.lock_vault":
+                _layout.CloseCommandPalette();
                 if (_onLockVault is not null)
                 {
                     _onLockVault.Invoke();
@@ -204,6 +308,7 @@ public sealed class WorkspaceCommandDispatcher
                 {
                     _store.LockVault();
                 }
+                _layout.FindReplace.Clear(closeBar: true, clearQueries: false);
                 return true;
 
             default:
