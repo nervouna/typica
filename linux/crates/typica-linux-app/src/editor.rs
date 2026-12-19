@@ -3,7 +3,8 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use typica_linux_core::{
     EditorFindReplaceState, EditorMatchRange, MarkdownDecoratorPlan, MarkdownTagKind,
-    TextBufferEdit,
+    TextBufferEdit, TextBufferTransform, indent_text_lines, insert_markdown_link,
+    outdent_text_lines, toggle_markdown_bold, toggle_markdown_code, toggle_markdown_italic,
 };
 use typica_theme::ResolvedTheme;
 
@@ -153,6 +154,75 @@ pub fn apply_buffer_edits_undoable(
         }
     }
     buffer.end_user_action();
+}
+
+pub fn apply_buffer_selection_chars(
+    buffer: &gtk4::TextBuffer,
+    cursor_char: usize,
+    selection_len: usize,
+) {
+    let total_chars = buffer.end_iter().offset().max(0) as usize;
+    let start_c = cursor_char.min(total_chars);
+    let end_c = start_c.saturating_add(selection_len).min(total_chars);
+    let s_iter = buffer.iter_at_offset(start_c as i32);
+    if end_c > start_c {
+        let e_iter = buffer.iter_at_offset(end_c as i32);
+        buffer.select_range(&s_iter, &e_iter);
+    } else {
+        buffer.place_cursor(&s_iter);
+    }
+}
+
+pub fn apply_buffer_transform_undoable(
+    view: &gtk4::TextView,
+    buffer: &gtk4::TextBuffer,
+    edits: &[TextBufferEdit],
+    expected_final_content: &str,
+    cursor_char: usize,
+    selection_len: usize,
+) {
+    apply_buffer_edits_undoable(buffer, edits, expected_final_content);
+    apply_buffer_selection_chars(buffer, cursor_char, selection_len);
+    let insert_mark = buffer.get_insert();
+    view.scroll_mark_onscreen(&insert_mark);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorFormatAction {
+    ToggleBold,
+    ToggleItalic,
+    ToggleCode,
+    InsertLink,
+    Indent,
+    Outdent,
+}
+
+pub fn compute_editor_format_transform(
+    action: EditorFormatAction,
+    text: &str,
+    cursor_char: usize,
+    selection_len: usize,
+    link_text: Option<&str>,
+    link_url: Option<&str>,
+    spaces: usize,
+    count: usize,
+) -> TextBufferTransform {
+    match action {
+        EditorFormatAction::ToggleBold => toggle_markdown_bold(text, cursor_char, selection_len),
+        EditorFormatAction::ToggleItalic => {
+            toggle_markdown_italic(text, cursor_char, selection_len)
+        }
+        EditorFormatAction::ToggleCode => toggle_markdown_code(text, cursor_char, selection_len),
+        EditorFormatAction::InsertLink => {
+            insert_markdown_link(text, cursor_char, selection_len, link_text, link_url)
+        }
+        EditorFormatAction::Indent => {
+            indent_text_lines(text, cursor_char, selection_len, spaces, count)
+        }
+        EditorFormatAction::Outdent => {
+            outdent_text_lines(text, cursor_char, selection_len, spaces, count)
+        }
+    }
 }
 
 pub fn tag_name_for_kind(kind: MarkdownTagKind) -> &'static str {
@@ -517,5 +587,59 @@ mod tests {
         assert_eq!(narrow_margin, 16);
 
         assert_eq!(char_offset_to_utf8("你好GTK", 2), "你好".len());
+    }
+
+    #[test]
+    fn format_and_indent_transforms_compute_undo_edits_and_selections() {
+        let bold = compute_editor_format_transform(
+            EditorFormatAction::ToggleBold,
+            "hello world",
+            6,
+            5,
+            None,
+            None,
+            2,
+            1,
+        );
+        assert!(bold.changed);
+        assert_eq!(bold.content, "hello **world**");
+        assert_eq!(bold.cursor_offset, 8);
+        assert_eq!(bold.selection_len, 5);
+
+        let link = compute_editor_format_transform(
+            EditorFormatAction::InsertLink,
+            "see ",
+            4,
+            0,
+            Some("Typica"),
+            Some("https://typica.dev"),
+            2,
+            1,
+        );
+        assert_eq!(link.content, "see [Typica](https://typica.dev)");
+        assert_eq!(link.selection_len, 0);
+
+        let indented = compute_editor_format_transform(
+            EditorFormatAction::Indent,
+            "one\ntwo",
+            0,
+            7,
+            None,
+            None,
+            2,
+            1,
+        );
+        assert_eq!(indented.content, "  one\n  two");
+        let outdented = compute_editor_format_transform(
+            EditorFormatAction::Outdent,
+            &indented.content,
+            indented.cursor_offset,
+            indented.selection_len,
+            None,
+            None,
+            2,
+            1,
+        );
+        assert_eq!(outdented.content, "one\ntwo");
     }
 }

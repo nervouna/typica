@@ -18,7 +18,7 @@ use typica_formats::{
     MarkdownDocument, build_export_json_value, extension_for_item, extract_links_from_text,
     is_text_item_kind, is_text_preview_eligible, render_markdown_export, sanitize_export_filename,
 };
-use typica_keymap::{CommandId, KeymapMode};
+use typica_keymap::{CommandId, CommandInvocation, KeymapMode};
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, BlobMeta, ENCRYPTED_TITLE_PLACEHOLDER, EncryptionMode, Folder,
     FolderCreate, FolderPatch, Item, ItemCreate, ItemDetail, ItemKind, ItemLink, ItemLinkNeighbor,
@@ -59,7 +59,11 @@ use crate::keyring::{
     KEYRING_ACCOUNT_LOCAL_PIN, KEYRING_ACCOUNT_SYNC_TOKEN, KEYRING_ACCOUNT_VAULT_PASSPHRASE,
     SecretKeyring,
 };
-use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
+use crate::layout::{
+    AdaptiveLayoutState, DraftConflict, DraftResolution, FocusPane, indent_text_lines,
+    insert_markdown_link, outdent_text_lines, toggle_markdown_bold, toggle_markdown_code,
+    toggle_markdown_italic,
+};
 pub use crate::layout::{
     EditorFindReplaceState, EditorMatchRange, EditorPresentationMode, compute_editor_find_matches,
 };
@@ -1449,6 +1453,11 @@ impl LinuxWorkspaceState {
         self.last_synced_seq = last_synced_seq;
         self.cold_start_latency_ms = Some(elapsed_ms);
         self.layout.draft.reconcile(last_open_item.as_ref());
+        if let Some(ref detail) = last_open_item
+            && detail.item.deleted_at.is_none()
+        {
+            self.layout.ensure_tab_open(&detail.item.id);
+        }
         self.sync_find_replace_with_active_item(false);
         let ai_global_policy = if self.app_locked {
             self.ai_state.reset_for_lock_or_logout();
@@ -1686,15 +1695,40 @@ impl LinuxWorkspaceState {
         item_id: Option<&str>,
         actor: &str,
     ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
+        self.select_item_internal(item_id, actor, true)
+    }
+
+    fn select_item_internal(
+        &mut self,
+        item_id: Option<&str>,
+        actor: &str,
+        record_history: bool,
+    ) -> Result<Option<ItemViewDetail>, LinuxCoreError> {
         if self.layout.draft.selected_item_id.as_deref() == item_id {
             self.graph_state.cancel_resolve();
             self.refresh_selected_revisions()?;
             self.sync_find_replace_with_active_item(false);
             return match item_id {
-                Some(id) => self.get_item_snapshot(id),
+                Some(id) => {
+                    let detail = self.get_item_snapshot(id)?;
+                    if let Some(ref d) = detail
+                        && d.item.deleted_at.is_none()
+                    {
+                        self.layout.ensure_tab_open(id);
+                    }
+                    Ok(detail)
+                }
                 None => Ok(None),
             };
         }
+
+        let prev_non_trashed = self
+            .layout
+            .draft
+            .selected_item_id
+            .as_deref()
+            .filter(|prev| self.is_item_navigable(prev).unwrap_or(false))
+            .map(str::to_string);
 
         match self.save_dirty_draft(actor)? {
             SaveDraftOutcome::NoChanges | SaveDraftOutcome::Saved(_) => {}
@@ -1739,8 +1773,16 @@ impl LinuxWorkspaceState {
         if let Some(vmk) = vmk {
             let _ = self.restore_sealed_pending_draft(&vmk)?;
         }
-        if detail.is_some() {
+        if let Some(ref d) = detail {
             self.set_last_open_item_id(Some(id.to_string()))?;
+            if d.item.deleted_at.is_none() {
+                if record_history {
+                    self.layout
+                        .record_navigation_visit(prev_non_trashed.as_deref(), id);
+                } else {
+                    self.layout.ensure_tab_open(id);
+                }
+            }
         }
         self.refresh_selected_revisions()?;
         self.sync_find_replace_with_active_item(true);
@@ -2469,6 +2511,7 @@ impl LinuxWorkspaceState {
             self.layout.find_replace.clear(true, false);
             self.clear_selected_revisions();
         }
+        self.layout.remove_item_from_navigation(id);
         if self.share_state.active_item_id.as_deref() == Some(id) {
             self.layout.close_share_sheet();
             self.share_state.reset_for_item_change();
@@ -5204,6 +5247,157 @@ impl LinuxWorkspaceState {
             && supports_in_editor_find(&detail.item))
     }
 
+    pub fn is_active_item_markdown_editable(&self) -> Result<bool, LinuxCoreError> {
+        if self.app_locked || self.layout.draft.locked {
+            return Ok(false);
+        }
+        let Some(item_id) = self.layout.draft.selected_item_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(detail) = self.get_item_snapshot(item_id)? else {
+            return Ok(false);
+        };
+        Ok(!detail.decryption_locked
+            && detail.item.deleted_at.is_none()
+            && detail.item.kind == ItemKind::Markdown)
+    }
+
+    fn is_item_navigable(&self, item_id: &str) -> Result<bool, LinuxCoreError> {
+        Ok(self
+            .get_item_snapshot(item_id)?
+            .is_some_and(|d| d.item.deleted_at.is_none()))
+    }
+
+    fn prune_invalid_open_tabs(&mut self) -> Result<(), LinuxCoreError> {
+        let tabs = self.layout.open_tabs().to_vec();
+        for id in tabs {
+            if !self.is_item_navigable(&id)? {
+                self.layout.remove_item_from_navigation(&id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn navigate_back(&mut self) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let current_id = self
+            .layout
+            .draft
+            .selected_item_id
+            .as_deref()
+            .filter(|id| self.is_item_navigable(id).unwrap_or(false))
+            .map(str::to_string);
+        let candidates = self.layout.nav_back_candidates().to_vec();
+        let mut chosen: Option<(usize, String)> = None;
+        for (idx, id) in candidates.iter().enumerate().rev() {
+            if current_id.as_deref() != Some(id.as_str()) && self.is_item_navigable(id)? {
+                chosen = Some((idx, id.clone()));
+                break;
+            }
+        }
+        let Some((idx, target_id)) = chosen else {
+            self.layout.clear_nav_back();
+            return Ok(false);
+        };
+        self.select_item_internal(Some(&target_id), "owner", false)?;
+        self.layout.commit_nav_back_to(idx, current_id.as_deref());
+        Ok(true)
+    }
+
+    pub fn navigate_forward(&mut self) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let current_id = self
+            .layout
+            .draft
+            .selected_item_id
+            .as_deref()
+            .filter(|id| self.is_item_navigable(id).unwrap_or(false))
+            .map(str::to_string);
+        let candidates = self.layout.nav_forward_candidates().to_vec();
+        let mut chosen: Option<(usize, String)> = None;
+        for (idx, id) in candidates.iter().enumerate().rev() {
+            if current_id.as_deref() != Some(id.as_str()) && self.is_item_navigable(id)? {
+                chosen = Some((idx, id.clone()));
+                break;
+            }
+        }
+        let Some((idx, target_id)) = chosen else {
+            self.layout.clear_nav_forward();
+            return Ok(false);
+        };
+        self.select_item_internal(Some(&target_id), "owner", false)?;
+        self.layout
+            .commit_nav_forward_to(idx, current_id.as_deref());
+        Ok(true)
+    }
+
+    pub fn next_tab(&mut self) -> Result<bool, LinuxCoreError> {
+        self.cycle_tab(1)
+    }
+
+    pub fn prev_tab(&mut self) -> Result<bool, LinuxCoreError> {
+        self.cycle_tab(-1)
+    }
+
+    fn cycle_tab(&mut self, delta: isize) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        self.prune_invalid_open_tabs()?;
+        let tabs = self.layout.open_tabs().to_vec();
+        if tabs.is_empty() {
+            return Ok(false);
+        }
+        let current = self.layout.draft.selected_item_id.as_deref();
+        if tabs.len() == 1 {
+            if current == Some(tabs[0].as_str()) {
+                return Ok(false);
+            }
+            self.select_item_with_actor(Some(&tabs[0]), "owner")?;
+            return Ok(true);
+        }
+        let target_idx = match current.and_then(|id| tabs.iter().position(|t| t == id)) {
+            Some(pos) => ((pos as isize + delta).rem_euclid(tabs.len() as isize)) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    tabs.len() - 1
+                }
+            }
+        };
+        let target_id = tabs[target_idx].clone();
+        self.select_item_with_actor(Some(&target_id), "owner")?;
+        Ok(true)
+    }
+
+    pub fn close_active_tab(&mut self) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let target = self
+            .layout
+            .draft
+            .selected_item_id
+            .clone()
+            .or_else(|| self.layout.open_tabs().last().cloned());
+        let Some(id) = target else {
+            return Ok(false);
+        };
+        self.close_tab(&id)
+    }
+
+    pub fn close_tab(&mut self, item_id: &str) -> Result<bool, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let is_active = self.layout.draft.selected_item_id.as_deref() == Some(item_id);
+        let has_tab = self.layout.open_tabs().iter().any(|id| id == item_id);
+        if !has_tab && !is_active {
+            return Ok(false);
+        }
+        if is_active {
+            let next_id = self.layout.next_tab_after_close(item_id);
+            self.select_item_internal(next_id.as_deref(), "owner", false)?;
+        }
+        self.layout.remove_tab(item_id);
+        Ok(true)
+    }
+
     fn sync_find_replace_with_active_item(&mut self, item_changed: bool) {
         if !self.is_active_item_findable().unwrap_or(false) {
             self.layout.find_replace.clear(true, false);
@@ -5216,12 +5410,42 @@ impl LinuxWorkspaceState {
     }
 
     pub fn dispatch_command(&mut self, command: CommandId) -> Result<bool, LinuxCoreError> {
+        let inv = CommandInvocation::simple(command);
+        self.dispatch_command_invocation(&inv)
+    }
+
+    pub fn dispatch_command_invocation(
+        &mut self,
+        invocation: &CommandInvocation,
+    ) -> Result<bool, LinuxCoreError> {
         self.ensure_workspace_unlocked()?;
-        let handled = match command {
+        let handled = match invocation.command {
             CommandId::NavCommandPalette | CommandId::NavQuickOpen => {
                 self.layout.open_command_palette();
                 return Ok(true);
             }
+            CommandId::NavFocusSidebar => {
+                self.layout.focus_pane(FocusPane::Sidebar);
+                true
+            }
+            CommandId::NavFocusList => {
+                self.layout.focus_pane(FocusPane::List);
+                true
+            }
+            CommandId::NavFocusEditor => {
+                self.layout.focus_pane(FocusPane::Editor);
+                true
+            }
+            CommandId::NavFocusInspector => {
+                self.layout.focus_pane(FocusPane::Inspector);
+                self.refresh_selected_revisions()?;
+                true
+            }
+            CommandId::NavBack => self.navigate_back()?,
+            CommandId::NavForward => self.navigate_forward()?,
+            CommandId::NavNextTab | CommandId::EmacsSwitchBuffer => self.next_tab()?,
+            CommandId::NavPrevTab => self.prev_tab()?,
+            CommandId::NavCloseTab | CommandId::EmacsKillBuffer => self.close_active_tab()?,
             CommandId::NavToggleSidebar => {
                 self.layout.toggle_sidebar();
                 true
@@ -5242,6 +5466,113 @@ impl LinuxWorkspaceState {
             CommandId::EditorToggleSplit => {
                 self.layout.toggle_editor_split();
                 true
+            }
+            CommandId::EditorToggleBold => {
+                if self.is_active_item_markdown_editable()? {
+                    let transform = toggle_markdown_bold(
+                        &self.layout.draft.content_draft,
+                        self.layout.editor_cursor_offset,
+                        self.layout.editor_selection_len,
+                    );
+                    self.layout.apply_text_transform(transform);
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorToggleItalic => {
+                if self.is_active_item_markdown_editable()? {
+                    let transform = toggle_markdown_italic(
+                        &self.layout.draft.content_draft,
+                        self.layout.editor_cursor_offset,
+                        self.layout.editor_selection_len,
+                    );
+                    self.layout.apply_text_transform(transform);
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorToggleCode => {
+                if self.is_active_item_markdown_editable()? {
+                    let transform = toggle_markdown_code(
+                        &self.layout.draft.content_draft,
+                        self.layout.editor_cursor_offset,
+                        self.layout.editor_selection_len,
+                    );
+                    self.layout.apply_text_transform(transform);
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorInsertLink => {
+                if self.is_active_item_markdown_editable()? {
+                    let args_obj = invocation.args.as_ref().and_then(|v| v.as_object());
+                    let link_text = args_obj
+                        .and_then(|m| m.get("text"))
+                        .and_then(|v| v.as_str());
+                    let link_url = args_obj.and_then(|m| m.get("url")).and_then(|v| v.as_str());
+                    let transform = insert_markdown_link(
+                        &self.layout.draft.content_draft,
+                        self.layout.editor_cursor_offset,
+                        self.layout.editor_selection_len,
+                        link_text,
+                        link_url,
+                    );
+                    self.layout.apply_text_transform(transform);
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorIndent => {
+                if self.is_active_item_replaceable()? {
+                    let spaces = invocation
+                        .args
+                        .as_ref()
+                        .and_then(|v| v.as_object())
+                        .and_then(|m| m.get("spaces"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(2);
+                    let count = invocation.count.max(1) as usize;
+                    let transform = indent_text_lines(
+                        &self.layout.draft.content_draft,
+                        self.layout.editor_cursor_offset,
+                        self.layout.editor_selection_len,
+                        spaces,
+                        count,
+                    );
+                    self.layout.apply_text_transform(transform);
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorOutdent => {
+                if self.is_active_item_replaceable()? {
+                    let spaces = invocation
+                        .args
+                        .as_ref()
+                        .and_then(|v| v.as_object())
+                        .and_then(|m| m.get("spaces"))
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(2);
+                    let count = invocation.count.max(1) as usize;
+                    let transform = outdent_text_lines(
+                        &self.layout.draft.content_draft,
+                        self.layout.editor_cursor_offset,
+                        self.layout.editor_selection_len,
+                        spaces,
+                        count,
+                    );
+                    self.layout.apply_text_transform(transform);
+                    true
+                } else {
+                    false
+                }
             }
             CommandId::EditorFind => {
                 if self.is_active_item_findable()? {
