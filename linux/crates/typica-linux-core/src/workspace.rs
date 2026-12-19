@@ -34,7 +34,8 @@ use typica_theme::{ResolvedTheme, ThemeRegistry, builtin_presets, resolve_custom
 use zeroize::Zeroize;
 
 use crate::auth::{
-    AuthHttpClient, AuthSessionResponse, EndpointValidator, PinRateLimitState, VaultSetupOutput,
+    AuthHttpClient, AuthSessionResponse, ChangePasswordRequest, ChangePasswordResponse,
+    EndpointValidator, PasskeyRecord, PinRateLimitState, RevokePasskeyResponse, VaultSetupOutput,
 };
 use crate::config::{
     AI_GLOBAL_ENABLED_KEY, AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket,
@@ -69,8 +70,10 @@ use crate::shares::{
 };
 use crate::theme_css::{ThemeStudioDraft, generate_gtk_css};
 use crate::tokens::{
-    AuthTokenRecord, CreateAuthTokenRequest, CreatedAuthTokenResponse, RevokeAuthTokenResponse,
-    TokenCreateTicket, TokenLoadTicket, TokenManagementState, TokenRevokeTicket,
+    AuthTokenRecord, CreateAuthTokenRequest, CreatedAuthTokenResponse, PasskeyLoadTicket,
+    PasskeyManagementState, PasskeyRevokeTicket, PasswordChangeTicket, PasswordRotationState,
+    RevokeAuthTokenResponse, TokenCreateTicket, TokenLoadTicket, TokenManagementState,
+    TokenRevokeTicket,
 };
 
 const SYNC_STATE_LAST_OPEN_ITEM: &str = "last_open_item_id";
@@ -940,6 +943,8 @@ pub struct LinuxWorkspaceState {
     layout: AdaptiveLayoutState,
     share_state: PublicShareState,
     token_state: TokenManagementState,
+    passkey_state: PasskeyManagementState,
+    password_state: PasswordRotationState,
     search_state: SearchState,
     graph_state: GraphState,
     ai_state: AiIndexState,
@@ -1037,6 +1042,8 @@ impl LinuxWorkspaceState {
             layout: AdaptiveLayoutState::default(),
             share_state: PublicShareState::default(),
             token_state: TokenManagementState::default(),
+            passkey_state: PasskeyManagementState::default(),
+            password_state: PasswordRotationState::default(),
             search_state: SearchState::default(),
             graph_state: GraphState::default(),
             ai_state: AiIndexState::default(),
@@ -1181,6 +1188,22 @@ impl LinuxWorkspaceState {
 
     pub fn token_state_mut(&mut self) -> &mut TokenManagementState {
         &mut self.token_state
+    }
+
+    pub fn passkey_state(&self) -> &PasskeyManagementState {
+        &self.passkey_state
+    }
+
+    pub fn passkey_state_mut(&mut self) -> &mut PasskeyManagementState {
+        &mut self.passkey_state
+    }
+
+    pub fn password_state(&self) -> &PasswordRotationState {
+        &self.password_state
+    }
+
+    pub fn password_state_mut(&mut self) -> &mut PasswordRotationState {
+        &mut self.password_state
     }
 
     pub fn search_state(&self) -> &SearchState {
@@ -3436,6 +3459,8 @@ impl LinuxWorkspaceState {
         self.layout.close_graph_dialog();
         self.share_state.reset_for_item_change();
         self.token_state.reset_for_endpoint_or_logout();
+        self.passkey_state.reset_for_endpoint_or_logout();
+        self.password_state.reset_for_endpoint_or_logout();
         self.search_state.reset_for_lock_or_logout();
         self.graph_state.reset_for_lock_or_logout();
         self.ai_state.reset_for_lock_or_logout();
@@ -3605,6 +3630,8 @@ impl LinuxWorkspaceState {
         self.layout.close_graph_dialog();
         self.share_state.reset_for_item_change();
         self.token_state.reset_for_endpoint_or_logout();
+        self.passkey_state.reset_for_endpoint_or_logout();
+        self.password_state.reset_for_endpoint_or_logout();
         self.search_state.reset_for_lock_or_logout();
         self.graph_state.reset_for_lock_or_logout();
         self.ai_state.reset_for_lock_or_logout();
@@ -3635,6 +3662,14 @@ impl LinuxWorkspaceState {
             .and_then(|ep| EndpointValidator::normalize(ep).ok());
         let active_token_endpoint = self
             .token_state
+            .active_endpoint()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok());
+        let active_passkey_endpoint = self
+            .passkey_state
+            .active_endpoint()
+            .and_then(|ep| EndpointValidator::normalize(ep).ok());
+        let active_password_endpoint = self
+            .password_state
             .active_endpoint()
             .and_then(|ep| EndpointValidator::normalize(ep).ok());
         self.store_sync_token_in_keyring(token)?;
@@ -3678,6 +3713,24 @@ impl LinuxWorkspaceState {
             self.token_state.reset_for_endpoint_or_logout();
         } else {
             self.token_state.clear_revealed_token();
+        }
+        if endpoint_changed
+            || active_passkey_endpoint
+                .as_deref()
+                .is_some_and(|active| active != normalized_endpoint)
+        {
+            self.passkey_state.reset_for_endpoint_or_logout();
+        } else {
+            self.passkey_state.clear_messages();
+        }
+        if endpoint_changed
+            || active_password_endpoint
+                .as_deref()
+                .is_some_and(|active| active != normalized_endpoint)
+        {
+            self.password_state.reset_for_endpoint_or_logout();
+        } else {
+            self.password_state.clear_messages();
         }
         Ok(())
     }
@@ -5381,6 +5434,176 @@ impl LinuxWorkspaceState {
             Err(err) => {
                 let cloned = Self::clone_share_error(&err);
                 self.finish_revoke_token(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn begin_load_passkeys(&mut self) -> Result<PasskeyLoadTicket, LinuxCoreError> {
+        let (endpoint, token) = match self
+            .resolve_bearer_credentials("Sign in with an owner session to view or manage passkeys.")
+        {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.passkey_state.passkeys.clear();
+                self.passkey_state.is_loading = false;
+                self.passkey_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        Ok(self.passkey_state.begin_load(endpoint, token))
+    }
+
+    pub fn finish_load_passkeys(
+        &mut self,
+        ticket: PasskeyLoadTicket,
+        result: Result<Vec<PasskeyRecord>, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked || !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.passkey_state.invalidate_stale_load(&ticket);
+            return false;
+        }
+        self.passkey_state.finish_load(ticket, result)
+    }
+
+    pub fn load_passkeys(&mut self) -> Result<Vec<PasskeyRecord>, LinuxCoreError> {
+        let ticket = self.begin_load_passkeys()?;
+        let client = AuthHttpClient::new();
+        let res = self.runtime.block_on(client.execute_load_passkeys(&ticket));
+        match res {
+            Ok(passkeys) => {
+                self.finish_load_passkeys(ticket, Ok(passkeys));
+                Ok(self.passkey_state.passkeys.clone())
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_load_passkeys(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn begin_revoke_passkey(
+        &mut self,
+        credential_id: &str,
+    ) -> Result<PasskeyRevokeTicket, LinuxCoreError> {
+        let trimmed = credential_id.trim();
+        if trimmed.is_empty() {
+            let err = LinuxCoreError::InvalidInput(
+                "Passkey credential ID must not be empty.".to_string(),
+            );
+            self.passkey_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        let (endpoint, token) = match self
+            .resolve_bearer_credentials("Sign in with an owner session to revoke passkeys.")
+        {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.passkey_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        if let Some(active_ep) = self.passkey_state.active_endpoint() {
+            let normalized_active = EndpointValidator::normalize(active_ep)?;
+            if normalized_active != endpoint {
+                let err = LinuxCoreError::Conflict(
+                    "Cached passkeys belong to a different server endpoint; reload passkeys before revoking."
+                        .to_string(),
+                );
+                self.passkey_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        }
+        Ok(self.passkey_state.begin_revoke(trimmed, endpoint, token))
+    }
+
+    pub fn finish_revoke_passkey(
+        &mut self,
+        ticket: PasskeyRevokeTicket,
+        result: Result<RevokePasskeyResponse, LinuxCoreError>,
+    ) -> bool {
+        if self.app_locked || !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.passkey_state.invalidate_stale_revoke(&ticket);
+            return false;
+        }
+        self.passkey_state.finish_revoke(ticket, result)
+    }
+
+    pub fn revoke_passkey(
+        &mut self,
+        credential_id: &str,
+    ) -> Result<RevokePasskeyResponse, LinuxCoreError> {
+        let ticket = self.begin_revoke_passkey(credential_id)?;
+        let client = AuthHttpClient::new();
+        let res = self
+            .runtime
+            .block_on(client.execute_revoke_passkey(&ticket));
+        match res {
+            Ok(revoked) => {
+                self.finish_revoke_passkey(ticket, Ok(revoked.clone()));
+                Ok(revoked)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_revoke_passkey(ticket, Err(cloned));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn begin_change_password(
+        &mut self,
+        request: ChangePasswordRequest,
+    ) -> Result<PasswordChangeTicket, LinuxCoreError> {
+        if let Err(err) = request.validate() {
+            self.password_state.error_message = Some(err.to_string());
+            return Err(err);
+        }
+        let (endpoint, token) = match self.resolve_bearer_credentials(
+            "Sign in with an owner session to rotate your owner password.",
+        ) {
+            Ok(creds) => creds,
+            Err(err) => {
+                self.password_state.error_message = Some(err.to_string());
+                return Err(err);
+            }
+        };
+        Ok(self
+            .password_state
+            .begin_change_password(request, endpoint, token))
+    }
+
+    pub fn finish_change_password(
+        &mut self,
+        ticket: PasswordChangeTicket,
+        result: Result<ChangePasswordResponse, LinuxCoreError>,
+    ) -> Option<ChangePasswordResponse> {
+        if self.app_locked || !self.is_share_ticket_endpoint_current(&ticket.endpoint) {
+            self.password_state.invalidate_stale_change(&ticket);
+            return None;
+        }
+        self.password_state.finish_change_password(ticket, result)
+    }
+
+    pub fn change_password(
+        &mut self,
+        request: ChangePasswordRequest,
+    ) -> Result<ChangePasswordResponse, LinuxCoreError> {
+        let ticket = self.begin_change_password(request)?;
+        let client = AuthHttpClient::new();
+        let res = self
+            .runtime
+            .block_on(client.execute_change_password(&ticket));
+        match res {
+            Ok(resp) => {
+                let ret = resp.clone();
+                self.finish_change_password(ticket, Ok(resp));
+                Ok(ret)
+            }
+            Err(err) => {
+                let cloned = Self::clone_share_error(&err);
+                self.finish_change_password(ticket, Err(cloned));
                 Err(err)
             }
         }

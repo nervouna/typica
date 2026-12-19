@@ -13,24 +13,27 @@ use typica_keymap::{CommandId, CommandInvocation, KeymapMode, VimMode};
 use typica_linux_core::{
     AiGlobalPolicy, AiGlobalPolicyLoadRunner, AiGlobalPolicyLoadTicket, AiGlobalPolicyUpdateRunner,
     AiGlobalPolicyUpdateTicket, AiIndexState, AuthTokenRecord, AuthTokenScope, AuthTokenType,
-    ConfigFetchExecution, ConfigLoadRunner, ConfigLoadTicket, ConfigSaveExecution,
-    ConfigSaveRunner, ConfigSaveTicket, CreateAuthTokenRequest, CreatePublicShareRequest,
-    CreatedAuthTokenResponse, GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner,
-    GraphResolveTicket, ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers,
-    LayoutMode, LinuxCoreError, LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch,
-    LinuxKeymapController, LinuxSyncRunner, LinuxVaultRotationRunner, LinuxWorkspaceState,
-    PendingRemoteKeymapOverrides, PublicShareRecord, RevokeAuthTokenResponse,
-    RevokePublicShareResponse, SaveDraftOutcome, SearchMode, SecretKeyring, ShareCreateTicket,
-    ShareExpiryPreset, ShareLoadTicket, ShareRevokeTicket, SyncReport, SyncRunOutcome,
-    ThemeStudioDraft, TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
-    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
+    ChangePasswordRequest, ChangePasswordResponse, ConfigFetchExecution, ConfigLoadRunner,
+    ConfigLoadTicket, ConfigSaveExecution, ConfigSaveRunner, ConfigSaveTicket,
+    CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse, GraphLoadRunner,
+    GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction,
+    ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
+    LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
+    LinuxVaultRotationRunner, LinuxWorkspaceState, PasskeyLoadTicket, PasskeyRecord,
+    PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
+    RevokeAuthTokenResponse, RevokePasskeyResponse, RevokePublicShareResponse, SaveDraftOutcome,
+    SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
+    ShareRevokeTicket, SyncReport, SyncRunOutcome, ThemeStudioDraft, TokenCreateTicket,
+    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, VaultRotationExecution,
+    VaultRotationOutcome, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
 };
 
 use crate::auth_dialog::{
-    SecurityStatusSnapshot, SecurityUiContext, TokenDialogSnapshot, build_token_row_snapshots,
+    PasskeyDialogSnapshot, PasswordRotationSnapshot, SecurityStatusSnapshot, SecurityUiContext,
+    TokenDialogSnapshot, build_passkey_row_snapshots, build_token_row_snapshots,
     present_auth_security_dialog,
 };
 use crate::config_dialog::{
@@ -969,6 +972,75 @@ impl SecurityUiContext for AppContext {
 
     fn clear_revealed_token(&mut self) {
         self.workspace.clear_revealed_token();
+    }
+
+    fn snapshot_passkeys(&self) -> PasskeyDialogSnapshot {
+        let state = self.workspace.passkey_state();
+        PasskeyDialogSnapshot {
+            is_signed_in: self.workspace.is_signed_in() || self.workspace.is_sync_configured(),
+            is_loading: state.is_loading,
+            revoking_ids: state.revoking_ids.clone(),
+            status_message: state.status_message.clone(),
+            error_message: state.error_message.clone(),
+            passkeys: build_passkey_row_snapshots(&state.passkeys),
+        }
+    }
+
+    fn begin_load_passkeys(&mut self) -> Result<PasskeyLoadTicket, LinuxCoreError> {
+        self.workspace.begin_load_passkeys()
+    }
+
+    fn finish_load_passkeys(
+        &mut self,
+        ticket: PasskeyLoadTicket,
+        result: Result<Vec<PasskeyRecord>, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_load_passkeys(ticket, result)
+    }
+
+    fn begin_revoke_passkey(
+        &mut self,
+        credential_id: &str,
+    ) -> Result<PasskeyRevokeTicket, LinuxCoreError> {
+        self.workspace.begin_revoke_passkey(credential_id)
+    }
+
+    fn finish_revoke_passkey(
+        &mut self,
+        ticket: PasskeyRevokeTicket,
+        result: Result<RevokePasskeyResponse, LinuxCoreError>,
+    ) -> bool {
+        self.workspace.finish_revoke_passkey(ticket, result)
+    }
+
+    fn snapshot_password_rotation(&self) -> PasswordRotationSnapshot {
+        let state = self.workspace.password_state();
+        PasswordRotationSnapshot {
+            is_signed_in: self.workspace.is_signed_in() || self.workspace.is_sync_configured(),
+            is_rotating: state.is_rotating,
+            revoke_other_sessions: state.revoke_other_sessions,
+            status_message: state.status_message.clone(),
+            error_message: state.error_message.clone(),
+        }
+    }
+
+    fn set_revoke_other_sessions(&mut self, revoke_other_sessions: bool) {
+        self.workspace.password_state_mut().revoke_other_sessions = revoke_other_sessions;
+    }
+
+    fn begin_change_password(
+        &mut self,
+        request: ChangePasswordRequest,
+    ) -> Result<PasswordChangeTicket, LinuxCoreError> {
+        self.workspace.begin_change_password(request)
+    }
+
+    fn finish_change_password(
+        &mut self,
+        ticket: PasswordChangeTicket,
+        result: Result<ChangePasswordResponse, LinuxCoreError>,
+    ) -> Option<ChangePasswordResponse> {
+        self.workspace.finish_change_password(ticket, result)
     }
 }
 

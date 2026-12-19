@@ -8,7 +8,8 @@ use zeroize::Zeroize;
 use crate::error::LinuxCoreError;
 use crate::tokens::{
     AuthTokenListResponse, AuthTokenRecord, CreateAuthTokenRequest, CreatedAuthTokenResponse,
-    RevokeAuthTokenResponse, TokenCreateTicket, TokenLoadTicket, TokenRevokeTicket,
+    PasskeyLoadTicket, PasskeyRevokeTicket, PasswordChangeTicket, RevokeAuthTokenResponse,
+    TokenCreateTicket, TokenLoadTicket, TokenRevokeTicket,
 };
 
 pub(crate) fn redact_secret(raw: &str, secret: &str) -> String {
@@ -28,6 +29,24 @@ fn redact_opt_secret(raw: &str, secret: Option<&str>) -> String {
     match secret {
         Some(s) => redact_secret(raw, s),
         None => raw.to_string(),
+    }
+}
+
+fn redact_error_with_secret(err: LinuxCoreError, secret: &str) -> LinuxCoreError {
+    match err {
+        LinuxCoreError::Auth(msg) => LinuxCoreError::Auth(redact_secret(&msg, secret)),
+        LinuxCoreError::Http { status, message } => LinuxCoreError::Http {
+            status,
+            message: redact_secret(&message, secret),
+        },
+        other => other,
+    }
+}
+
+fn redact_error_with_opt_secret(err: LinuxCoreError, secret: Option<&str>) -> LinuxCoreError {
+    match secret {
+        Some(s) => redact_error_with_secret(err, s),
+        None => err,
     }
 }
 
@@ -191,15 +210,100 @@ pub struct VaultParamsResponse {
     pub updated_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyRecord {
+    pub credential_id: String,
+    pub device_name: String,
+    pub transports: Vec<String>,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyListResponse {
+    pub passkeys: Vec<PasskeyRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokePasskeyResponse {
+    pub ok: bool,
+    pub credential_id: String,
+    pub deleted: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+    pub revoke_other_sessions: bool,
+}
+
+impl ChangePasswordRequest {
+    pub fn new(
+        current_password: impl Into<String>,
+        new_password: impl Into<String>,
+        revoke_other_sessions: bool,
+    ) -> Self {
+        Self {
+            current_password: current_password.into(),
+            new_password: new_password.into(),
+            revoke_other_sessions,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), LinuxCoreError> {
+        let current_len = self.current_password.chars().count();
+        if current_len == 0 || current_len > 1024 {
+            return Err(LinuxCoreError::InvalidInput(
+                "Current password must be between 1 and 1024 characters.".to_string(),
+            ));
+        }
+        let new_len = self.new_password.chars().count();
+        if !(8..=1024).contains(&new_len) {
+            return Err(LinuxCoreError::InvalidInput(
+                "New password must be between 8 and 1024 characters.".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .field("revoke_other_sessions", &self.revoke_other_sessions)
+            .finish()
+    }
+}
+
+impl Drop for ChangePasswordRequest {
+    fn drop(&mut self) {
+        self.current_password.zeroize();
+        self.new_password.zeroize();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangePasswordResponse {
+    pub ok: bool,
+    pub updated_at: i64,
+    pub revoked_sessions: u64,
+}
+
 #[derive(Debug, Deserialize)]
 struct ErrorBody {
     error: Option<String>,
     message: Option<String>,
+    retry_after_seconds: Option<u64>,
 }
 
 pub struct AuthHttpClient {
     http: reqwest::Client,
 }
+
+pub type AuthClient = AuthHttpClient;
 
 impl Default for AuthHttpClient {
     fn default() -> Self {
@@ -235,10 +339,7 @@ impl AuthHttpClient {
         }
         self.send_json(Method::POST, &url, None, Some(body))
             .await
-            .map_err(|e| match e {
-                LinuxCoreError::Auth(msg) => LinuxCoreError::Auth(redact_secret(&msg, password)),
-                other => other,
-            })
+            .map_err(|e| redact_error_with_secret(e, password))
     }
 
     pub async fn setup_owner(
@@ -263,12 +364,9 @@ impl AuthHttpClient {
         }
         self.send_json(Method::POST, &url, None, Some(body))
             .await
-            .map_err(|e| match e {
-                LinuxCoreError::Auth(msg) => {
-                    let msg = redact_secret(&msg, password);
-                    LinuxCoreError::Auth(redact_opt_secret(&msg, bootstrap_secret))
-                }
-                other => other,
+            .map_err(|e| {
+                let err = redact_error_with_secret(e, password);
+                redact_error_with_opt_secret(err, bootstrap_secret)
             })
     }
 
@@ -379,6 +477,96 @@ impl AuthHttpClient {
             .await
     }
 
+    pub async fn list_passkeys(
+        &self,
+        endpoint: &str,
+        token: &str,
+    ) -> Result<Vec<PasskeyRecord>, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err(LinuxCoreError::Auth(
+                "Bearer token is required to list passkeys.".to_string(),
+            ));
+        }
+        let url = format!("{base}/v1/auth/passkeys");
+        let resp: PasskeyListResponse =
+            self.send_json(Method::GET, &url, Some(token), None).await?;
+        Ok(resp.passkeys)
+    }
+
+    pub async fn revoke_passkey(
+        &self,
+        endpoint: &str,
+        token: &str,
+        credential_id: &str,
+    ) -> Result<RevokePasskeyResponse, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed_token = token.trim();
+        if trimmed_token.is_empty() {
+            return Err(LinuxCoreError::Auth(
+                "Bearer token is required to revoke passkeys.".to_string(),
+            ));
+        }
+        let trimmed_id = credential_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(LinuxCoreError::InvalidInput(
+                "Passkey credential ID must not be empty.".to_string(),
+            ));
+        }
+        let id = encode_path_segment(trimmed_id);
+        let url = format!("{base}/v1/auth/passkeys/{id}");
+        self.send_json(Method::DELETE, &url, Some(token), None)
+            .await
+    }
+
+    pub async fn change_password(
+        &self,
+        endpoint: &str,
+        token: &str,
+        request: &ChangePasswordRequest,
+    ) -> Result<ChangePasswordResponse, LinuxCoreError> {
+        let base = EndpointValidator::normalize(endpoint)?;
+        let trimmed_token = token.trim();
+        if trimmed_token.is_empty() {
+            return Err(LinuxCoreError::Auth(
+                "Bearer token is required to rotate owner password.".to_string(),
+            ));
+        }
+        request.validate()?;
+        let body = serde_json::to_value(request)?;
+        let url = format!("{base}/v1/auth/password");
+        self.send_json(Method::PUT, &url, Some(token), Some(body))
+            .await
+            .map_err(|e| {
+                let err = redact_error_with_secret(e, &request.current_password);
+                redact_error_with_secret(err, &request.new_password)
+            })
+    }
+
+    pub async fn execute_load_passkeys(
+        &self,
+        ticket: &PasskeyLoadTicket,
+    ) -> Result<Vec<PasskeyRecord>, LinuxCoreError> {
+        self.list_passkeys(&ticket.endpoint, &ticket.token).await
+    }
+
+    pub async fn execute_revoke_passkey(
+        &self,
+        ticket: &PasskeyRevokeTicket,
+    ) -> Result<RevokePasskeyResponse, LinuxCoreError> {
+        self.revoke_passkey(&ticket.endpoint, &ticket.token, &ticket.credential_id)
+            .await
+    }
+
+    pub async fn execute_change_password(
+        &self,
+        ticket: &PasswordChangeTicket,
+    ) -> Result<ChangePasswordResponse, LinuxCoreError> {
+        self.change_password(&ticket.endpoint, &ticket.token, &ticket.request)
+            .await
+    }
+
     pub async fn fetch_vault_params(
         &self,
         endpoint: &str,
@@ -432,16 +620,42 @@ impl AuthHttpClient {
             LinuxCoreError::Auth(redact_opt_secret(&e.without_url().to_string(), token))
         })?;
         let status = resp.status();
+        let retry_after_header = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let text = resp.text().await.map_err(|e| {
             LinuxCoreError::Auth(redact_opt_secret(&e.without_url().to_string(), token))
         })?;
         if !status.is_success() {
-            let msg = serde_json::from_str::<ErrorBody>(&text)
-                .ok()
-                .and_then(|b| b.error.or(b.message))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("HTTP {status}: {text}"));
-            return Err(LinuxCoreError::Auth(redact_opt_secret(&msg, token)));
+            let parsed = serde_json::from_str::<ErrorBody>(&text).ok();
+            let retry_after = parsed
+                .as_ref()
+                .and_then(|b| b.retry_after_seconds)
+                .or(retry_after_header);
+            let base_msg = parsed
+                .and_then(|b| {
+                    b.message
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| b.error.filter(|s| !s.trim().is_empty()))
+                })
+                .unwrap_or_else(|| {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        format!("HTTP {}", status.as_u16())
+                    } else {
+                        format!("HTTP {status}: {trimmed}")
+                    }
+                });
+            let msg = match (status.as_u16(), retry_after) {
+                (429, Some(secs)) => format!("{base_msg} (retry after {secs}s)"),
+                _ => base_msg,
+            };
+            return Err(LinuxCoreError::Http {
+                status: status.as_u16(),
+                message: redact_opt_secret(&msg, token),
+            });
         }
         serde_json::from_str(&text)
             .map_err(|e| LinuxCoreError::Auth(redact_opt_secret(&e.to_string(), token)))
