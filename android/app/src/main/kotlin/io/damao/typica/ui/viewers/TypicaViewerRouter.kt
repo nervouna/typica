@@ -35,6 +35,11 @@ fun TypicaViewerRouter(
             onContentChange(updated, updated.length, updated.length, null, null)
         }
     }
+    val replaceContentWithSelection: (String, Int, Int) -> Unit = { updated, selStart, selEnd ->
+        if (!isReadOnly) {
+            onContentChange(updated, selStart, selEnd, null, null)
+        }
+    }
     val guardedUpdateTags: (List<String>) -> Unit = { tags ->
         if (!isReadOnly) {
             onUpdateTags(tags)
@@ -73,6 +78,13 @@ fun TypicaViewerRouter(
                 modifier = modifier,
                 presentationMode = state.editorPresentationMode,
                 presentationSyncToken = state.editorPresentationToken,
+                findMatches = state.editorFindMatchRanges,
+                activeFindMatchIndex = state.editorFindActiveMatchIndex,
+                findRevealToken = state.editorFindRevealToken,
+                draftSelectionStart = draft.selectionStart,
+                draftSelectionEnd = draft.selectionEnd,
+                onSelectionChange = onSelectionChange,
+                onSourceChangeWithSelection = replaceContentWithSelection,
             )
         }
         FfiItemKind.JSONL -> {
@@ -84,6 +96,13 @@ fun TypicaViewerRouter(
                 modifier = modifier,
                 presentationMode = state.editorPresentationMode,
                 presentationSyncToken = state.editorPresentationToken,
+                findMatches = state.editorFindMatchRanges,
+                activeFindMatchIndex = state.editorFindActiveMatchIndex,
+                findRevealToken = state.editorFindRevealToken,
+                draftSelectionStart = draft.selectionStart,
+                draftSelectionEnd = draft.selectionEnd,
+                onSelectionChange = onSelectionChange,
+                onSourceChangeWithSelection = replaceContentWithSelection,
             )
         }
         FfiItemKind.XML -> {
@@ -96,6 +115,13 @@ fun TypicaViewerRouter(
                 modifier = modifier,
                 presentationMode = state.editorPresentationMode,
                 presentationSyncToken = state.editorPresentationToken,
+                findMatches = state.editorFindMatchRanges,
+                activeFindMatchIndex = state.editorFindActiveMatchIndex,
+                findRevealToken = state.editorFindRevealToken,
+                draftSelectionStart = draft.selectionStart,
+                draftSelectionEnd = draft.selectionEnd,
+                onSelectionChange = onSelectionChange,
+                onSourceChangeWithSelection = replaceContentWithSelection,
             )
         }
         FfiItemKind.HTML -> {
@@ -107,6 +133,13 @@ fun TypicaViewerRouter(
                 modifier = modifier,
                 presentationMode = state.editorPresentationMode,
                 presentationSyncToken = state.editorPresentationToken,
+                findMatches = state.editorFindMatchRanges,
+                activeFindMatchIndex = state.editorFindActiveMatchIndex,
+                findRevealToken = state.editorFindRevealToken,
+                draftSelectionStart = draft.selectionStart,
+                draftSelectionEnd = draft.selectionEnd,
+                onSelectionChange = onSelectionChange,
+                onSourceChangeWithSelection = replaceContentWithSelection,
             )
         }
         FfiItemKind.LINK -> {
@@ -121,6 +154,13 @@ fun TypicaViewerRouter(
                 modifier = modifier,
                 presentationMode = state.editorPresentationMode,
                 presentationSyncToken = state.editorPresentationToken,
+                findMatches = state.editorFindMatchRanges,
+                activeFindMatchIndex = state.editorFindActiveMatchIndex,
+                findRevealToken = state.editorFindRevealToken,
+                draftSelectionStart = draft.selectionStart,
+                draftSelectionEnd = draft.selectionEnd,
+                onSelectionChange = onSelectionChange,
+                onSourceChangeWithSelection = replaceContentWithSelection,
             )
         }
         FfiItemKind.IMAGE -> {

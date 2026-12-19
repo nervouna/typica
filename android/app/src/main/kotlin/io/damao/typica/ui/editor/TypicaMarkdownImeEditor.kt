@@ -61,6 +61,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import io.damao.typica.data.JsonValue
 import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.editor.AndroidKeymapBridge
+import io.damao.typica.editor.EditorPendingEdit
+import io.damao.typica.editor.EditorPendingEditApplier
 import io.damao.typica.editor.ExternalSyncDecision
 import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.editor.ImeComposingGuard
@@ -635,6 +637,7 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     var findMatches: List<EditorFindMatch> = emptyList()
     var activeFindMatchIndex: Int? = null
     private var appliedFindRevealToken: Long = 0L
+    private var appliedPendingEditToken: Long = 0L
 
     private val editableKeyListener = keyListener
 
@@ -663,7 +666,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                 val editable = s ?: return
                 val comp = readComposingRange(editable)
                 imeGuard.updateObservedComposition(comp?.first, comp?.second, editable.length)
-                applyMarkdownDecorations(editable, comp)
+                if (!isApplyingExternalState) {
+                    applyMarkdownDecorations(editable, comp)
+                }
                 if (!isApplyingExternalState && !isReadOnlyMode) {
                     val selStart = selectionStart.coerceIn(0, editable.length)
                     val selEnd = selectionEnd.coerceIn(0, editable.length)
@@ -797,11 +802,15 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
 
         val editable = text
         val currentText = editable?.toString().orEmpty()
+        val unappliedEdits = draft.pendingEdits.filter {
+            it.token > appliedPendingEditToken && it.detailSyncToken == draft.detailSyncToken
+        }
         val decision = imeGuard.evaluateExternalUpdate(
             editorText = currentText,
             incomingText = draft.content,
             incomingSyncToken = draft.detailSyncToken,
             isFocused = isFocused,
+            hasPendingEdits = unappliedEdits.isNotEmpty(),
         )
 
         when (decision) {
@@ -820,6 +829,9 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                         isApplyingExternalState = true
                         try {
                             Selection.setSelection(editable, selStart, selEnd)
+                            if (layout != null) {
+                                bringPointIntoView(selStart)
+                            }
                         } finally {
                             isApplyingExternalState = false
                         }
@@ -829,15 +841,68 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                     applyMarkdownDecorations(editable, readComposingRange(editable))
                 }
             }
-            ExternalSyncDecision.APPLY_TEXT_UPDATE, ExternalSyncDecision.APPLY_FULL_RESET -> {
+            ExternalSyncDecision.APPLY_PENDING_EDITS -> {
                 appliedFindRevealToken = incomingFindRevealToken
+                appliedPendingEditToken = unappliedEdits.lastOrNull()?.token ?: appliedPendingEditToken
                 isApplyingExternalState = true
                 try {
-                    if (decision == ExternalSyncDecision.APPLY_FULL_RESET) {
-                        clearComposingText()
-                        imeGuard.onFinishComposingText()
-                        imeGuard.markDetailSyncToken(draft.detailSyncToken)
+                    if (editable == null) {
+                        setText(draft.content)
+                    } else {
+                        if (readComposingRange(editable) != null || imeGuard.hasActiveComposition) {
+                            clearComposingText()
+                            imeGuard.onFinishComposingText()
+                        }
+                        applyPendingEditsToEditable(editable, unappliedEdits, draft.content)
                     }
+                    val activeEditable = text
+                    val len = activeEditable?.length ?: 0
+                    val selStart = draft.selectionStart.coerceIn(0, len)
+                    val selEnd = draft.selectionEnd.coerceIn(selStart, len)
+                    if (activeEditable != null) {
+                        Selection.setSelection(activeEditable, selStart, selEnd)
+                        if (layout != null) {
+                            bringPointIntoView(selStart)
+                        }
+                        applyMarkdownDecorations(activeEditable, readComposingRange(activeEditable))
+                    }
+                } finally {
+                    isApplyingExternalState = false
+                }
+            }
+            ExternalSyncDecision.APPLY_TEXT_UPDATE -> {
+                appliedFindRevealToken = incomingFindRevealToken
+                appliedPendingEditToken = draft.pendingEdits.lastOrNull()?.token ?: appliedPendingEditToken
+                isApplyingExternalState = true
+                try {
+                    if (editable == null) {
+                        setText(draft.content)
+                    } else {
+                        editable.replace(0, editable.length, draft.content)
+                    }
+                    val activeEditable = text
+                    val len = activeEditable?.length ?: 0
+                    val selStart = draft.selectionStart.coerceIn(0, len)
+                    val selEnd = draft.selectionEnd.coerceIn(selStart, len)
+                    if (activeEditable != null) {
+                        Selection.setSelection(activeEditable, selStart, selEnd)
+                        if (layout != null) {
+                            bringPointIntoView(selStart)
+                        }
+                        applyMarkdownDecorations(activeEditable, readComposingRange(activeEditable))
+                    }
+                } finally {
+                    isApplyingExternalState = false
+                }
+            }
+            ExternalSyncDecision.APPLY_FULL_RESET -> {
+                appliedFindRevealToken = incomingFindRevealToken
+                appliedPendingEditToken = draft.pendingEdits.lastOrNull()?.token ?: 0L
+                isApplyingExternalState = true
+                try {
+                    clearComposingText()
+                    imeGuard.onFinishComposingText()
+                    imeGuard.markDetailSyncToken(draft.detailSyncToken)
                     setText(draft.content)
                     val len = text?.length ?: 0
                     val selStart = draft.selectionStart.coerceIn(0, len)
@@ -849,6 +914,37 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                     isApplyingExternalState = false
                 }
             }
+        }
+    }
+
+    private fun applyPendingEditsToEditable(
+        editable: Editable,
+        edits: List<EditorPendingEdit>,
+        expectedFinalContent: String,
+    ) {
+        var allAppliedCleanly = true
+        for (edit in edits) {
+            if (!EditorPendingEditApplier.arePatchesValid(editable.length, edit.patches)) {
+                allAppliedCleanly = false
+                break
+            }
+            if (edit.patches.size > 1) {
+                beginBatchEdit()
+                try {
+                    for (patch in edit.patches.asReversed()) {
+                        editable.replace(patch.start, patch.end, patch.replacement)
+                    }
+                } finally {
+                    endBatchEdit()
+                }
+            } else {
+                for (patch in edit.patches.asReversed()) {
+                    editable.replace(patch.start, patch.end, patch.replacement)
+                }
+            }
+        }
+        if (!allAppliedCleanly || editable.toString() != expectedFinalContent) {
+            editable.replace(0, editable.length, expectedFinalContent)
         }
     }
 

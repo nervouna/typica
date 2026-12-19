@@ -14,14 +14,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,11 +29,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.damao.typica.state.EditorFindMatch
 import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.HtmlSandboxPolicy
 import io.damao.typica.viewers.HtmlViewerMode
 import io.damao.typica.viewers.HtmlViewerModel
+import io.damao.typica.viewers.StructuredViewerFindSupport
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -117,11 +118,19 @@ fun HtmlViewerPane(
     modifier: Modifier = Modifier,
     presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
     presentationSyncToken: Long = 0L,
+    findMatches: List<EditorFindMatch> = emptyList(),
+    activeFindMatchIndex: Int? = null,
+    findRevealToken: Long = 0L,
+    draftSelectionStart: Int = 0,
+    draftSelectionEnd: Int = 0,
+    onSelectionChange: (Int, Int) -> Unit = { _, _ -> },
+    onSourceChangeWithSelection: ((String, Int, Int) -> Unit)? = null,
 ) {
     val colors = LocalTypicaColors.current
     val model = remember(itemId) { HtmlViewerModel() }
     var mode by remember(itemId) { mutableStateOf(model.mode) }
     var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
+    var lastAppliedFindRevealToken by remember(itemId) { mutableLongStateOf(0L) }
     var jsEnabled by remember(itemId) { mutableStateOf(false) }
 
     LaunchedEffect(itemId, presentationSyncToken) {
@@ -134,6 +143,21 @@ fun HtmlViewerPane(
             }
             mode = next
             model.mode = next
+        }
+    }
+
+    LaunchedEffect(itemId, findRevealToken) {
+        if (findRevealToken != lastAppliedFindRevealToken) {
+            lastAppliedFindRevealToken = findRevealToken
+            val hasActiveMatch = StructuredViewerFindSupport.shouldAutoSwitchToSource(
+                matches = findMatches,
+                activeMatchIndex = activeFindMatchIndex,
+            )
+            val next = StructuredViewerFindSupport.resolveHtmlModeForFind(mode, hasActiveMatch)
+            if (next != mode) {
+                mode = next
+                model.mode = next
+            }
         }
     }
     var allowExternalNav by remember(itemId) { mutableStateOf(false) }
@@ -199,14 +223,21 @@ fun HtmlViewerPane(
                 )
             }
             HtmlViewerMode.SOURCE -> {
-                OutlinedTextField(
-                    value = sourceText,
-                    onValueChange = { if (!readOnly) onSourceChange(it) },
+                StructuredSourceFindEditor(
+                    itemId = itemId,
+                    sourceText = sourceText,
+                    onSourceChange = onSourceChange,
                     readOnly = readOnly,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
+                        .weight(1f),
+                    findMatches = findMatches,
+                    activeFindMatchIndex = activeFindMatchIndex,
+                    findRevealToken = findRevealToken,
+                    draftSelectionStart = draftSelectionStart,
+                    draftSelectionEnd = draftSelectionEnd,
+                    onSelectionChange = onSelectionChange,
+                    onSourceChangeWithSelection = onSourceChangeWithSelection,
                 )
             }
             HtmlViewerMode.SPLIT -> {
@@ -217,14 +248,21 @@ fun HtmlViewerPane(
                         .fillMaxWidth()
                         .weight(1f),
                 )
-                OutlinedTextField(
-                    value = sourceText,
-                    onValueChange = { if (!readOnly) onSourceChange(it) },
+                StructuredSourceFindEditor(
+                    itemId = itemId,
+                    sourceText = sourceText,
+                    onSourceChange = onSourceChange,
                     readOnly = readOnly,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState()),
+                        .weight(1f),
+                    findMatches = findMatches,
+                    activeFindMatchIndex = activeFindMatchIndex,
+                    findRevealToken = findRevealToken,
+                    draftSelectionStart = draftSelectionStart,
+                    draftSelectionEnd = draftSelectionEnd,
+                    onSelectionChange = onSelectionChange,
+                    onSourceChangeWithSelection = onSourceChangeWithSelection,
                 )
             }
         }

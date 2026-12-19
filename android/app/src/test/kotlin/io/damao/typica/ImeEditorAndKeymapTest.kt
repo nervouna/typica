@@ -1,6 +1,9 @@
 package io.damao.typica
 
 import io.damao.typica.editor.AndroidKeymapBridge
+import io.damao.typica.editor.EditorPendingEdit
+import io.damao.typica.editor.EditorPendingEditApplier
+import io.damao.typica.editor.EditorTextPatch
 import io.damao.typica.editor.ExternalSyncDecision
 import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.editor.ImeComposingGuard
@@ -666,5 +669,100 @@ class ImeEditorAndKeymapTest {
         } finally {
             bridge.close()
         }
+    }
+
+    @Test
+    fun imeComposingGuardRoutesPendingFindReplacementsWithoutFullReset() {
+        val guard = ImeComposingGuard()
+        guard.markDetailSyncToken(42L)
+
+        val focusedPending = guard.evaluateExternalUpdate(
+            editorText = "alpha beta alpha",
+            incomingText = "gamma beta alpha",
+            incomingSyncToken = 42L,
+            isFocused = true,
+            hasPendingEdits = true,
+        )
+        assertEquals(ExternalSyncDecision.APPLY_PENDING_EDITS, focusedPending)
+
+        val unfocusedPending = guard.evaluateExternalUpdate(
+            editorText = "alpha beta alpha",
+            incomingText = "gamma beta alpha",
+            incomingSyncToken = 42L,
+            isFocused = false,
+            hasPendingEdits = true,
+        )
+        assertEquals(ExternalSyncDecision.APPLY_PENDING_EDITS, unfocusedPending)
+
+        val tokenMismatch = guard.evaluateExternalUpdate(
+            editorText = "alpha beta alpha",
+            incomingText = "other note",
+            incomingSyncToken = 43L,
+            isFocused = true,
+            hasPendingEdits = true,
+        )
+        assertEquals(ExternalSyncDecision.APPLY_FULL_RESET, tokenMismatch)
+
+        val patches = listOf(
+            EditorTextPatch(start = 0, end = 5, replacement = "gamma"),
+            EditorTextPatch(start = 11, end = 16, replacement = "omega"),
+        )
+        assertTrue(EditorPendingEditApplier.arePatchesValid(16, patches))
+        assertEquals(
+            "gamma beta omega",
+            EditorPendingEditApplier.applyPatchesToText("alpha beta alpha", patches),
+        )
+        assertFalse(
+            EditorPendingEditApplier.arePatchesValid(
+                10,
+                listOf(EditorTextPatch(start = 8, end = 12, replacement = "x")),
+            )
+        )
+        assertFalse(
+            EditorPendingEditApplier.arePatchesValid(
+                20,
+                listOf(
+                    EditorTextPatch(start = 2, end = 6, replacement = "a"),
+                    EditorTextPatch(start = 5, end = 9, replacement = "b"),
+                ),
+            )
+        )
+
+        val queued = listOf(
+            EditorPendingEdit(
+                token = 1L,
+                detailSyncToken = 42L,
+                patches = listOf(EditorTextPatch(start = 0, end = 5, replacement = "gamma")),
+                expectedContent = "gamma beta alpha",
+                selectionStart = 11,
+                selectionEnd = 16,
+            ),
+            EditorPendingEdit(
+                token = 2L,
+                detailSyncToken = 42L,
+                patches = listOf(EditorTextPatch(start = 11, end = 16, replacement = "gamma")),
+                expectedContent = "gamma beta gamma",
+                selectionStart = 16,
+                selectionEnd = 16,
+            ),
+        )
+        assertEquals(
+            "gamma beta gamma",
+            EditorPendingEditApplier.applyPendingEditsToText(
+                initialText = "alpha beta alpha",
+                pendingEdits = queued,
+                lastAppliedToken = 0L,
+                detailSyncToken = 42L,
+            ),
+        )
+        assertEquals(
+            "gamma beta gamma",
+            EditorPendingEditApplier.applyPendingEditsToText(
+                initialText = "gamma beta alpha",
+                pendingEdits = queued,
+                lastAppliedToken = 1L,
+                detailSyncToken = 42L,
+            ),
+        )
     }
 }

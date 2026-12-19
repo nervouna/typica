@@ -16,6 +16,8 @@ import io.damao.typica.data.WorkspaceSearchResult
 import io.damao.typica.data.defaultAiGlobalPolicy
 import io.damao.typica.data.unwrapFfiErrorMessage
 import io.damao.typica.editor.AndroidKeymapBridge
+import io.damao.typica.editor.EditorPendingEdit
+import io.damao.typica.editor.EditorTextPatch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -102,6 +104,7 @@ data class EditorDraftState(
     val isFocused: Boolean = false,
     val isLocked: Boolean = false,
     val isReadOnly: Boolean = false,
+    val pendingEdits: List<EditorPendingEdit> = emptyList(),
 ) {
     val isDirty: Boolean
         get() = itemId != null && !isLocked && !isReadOnly && (title != cleanTitle || content != cleanContent)
@@ -333,6 +336,7 @@ class TypicaWorkspaceState(
     private val keymapApprovalLock = Any()
     private val boundKeymapBridges = linkedSetOf<AndroidKeymapBridge>()
     private val detailSyncCounter = AtomicLong(0L)
+    private val editorPendingEditCounter = AtomicLong(0L)
     private var configuredSyncEndpointKey: String? = null
     private var lastConfiguredSyncEndpointKey: String? = null
     private var hasAuthenticatedPinGateThisSession: Boolean = false
@@ -352,6 +356,22 @@ class TypicaWorkspaceState(
     }
 
     private fun nextDetailSyncToken(): Long = detailSyncCounter.incrementAndGet()
+
+    private fun nextEditorPendingEditToken(): Long = editorPendingEditCounter.incrementAndGet()
+
+    fun supportsEditorFind(kind: FfiItemKind): Boolean = when (kind) {
+        FfiItemKind.MARKDOWN,
+        FfiItemKind.PLAINTEXT,
+        FfiItemKind.JSON,
+        FfiItemKind.JSONL,
+        FfiItemKind.XML,
+        FfiItemKind.HTML,
+        FfiItemKind.LINK -> true
+        FfiItemKind.IMAGE,
+        FfiItemKind.AUDIO,
+        FfiItemKind.VIDEO,
+        FfiItemKind.FILE -> false
+    }
 
     private fun ensureAppCommands(base: List<FfiCommandDescriptor>): List<FfiCommandDescriptor> {
         val existingIds = base.mapTo(mutableSetOf()) { it.id }
@@ -1666,6 +1686,7 @@ class TypicaWorkspaceState(
                             scrollOffsetPx = preservedScroll,
                             isFocused = preservedFocus,
                             isLocked = updated.item.decryptionLocked,
+                            pendingEdits = if (contentMatchesDraft) state.editorDraft.pendingEdits else emptyList(),
                         ),
                         outboxPending = outbox,
                         lastError = null,
@@ -3371,7 +3392,7 @@ class TypicaWorkspaceState(
                 return
             }
             val detail = current.selectedItemDetail
-            if (detail == null || current.editorDraft.isLocked) {
+            if (detail == null || current.editorDraft.isLocked || !supportsEditorFind(detail.item.kind)) {
                 closeEditorFind()
                 return
             }
@@ -3415,7 +3436,8 @@ class TypicaWorkspaceState(
                 detail == null ||
                 current.editorDraft.isLocked ||
                 current.editorDraft.isReadOnly ||
-                detail.item.deletedAt != null
+                detail.item.deletedAt != null ||
+                !supportsEditorFind(detail.item.kind)
             ) {
                 return
             }
@@ -3469,7 +3491,13 @@ class TypicaWorkspaceState(
     fun findNextEditorMatch(): Boolean {
         synchronized(editorDraftLock) {
             val current = _uiState.value
-            if (isClosed.get() || current.isAppLocked || current.selectedItemDetail == null || current.editorDraft.isLocked) {
+            val detail = current.selectedItemDetail
+            if (isClosed.get() ||
+                current.isAppLocked ||
+                detail == null ||
+                current.editorDraft.isLocked ||
+                !supportsEditorFind(detail.item.kind)
+            ) {
                 return false
             }
             if (current.editorFindQuery.isEmpty()) {
@@ -3529,7 +3557,13 @@ class TypicaWorkspaceState(
     fun findPreviousEditorMatch(): Boolean {
         synchronized(editorDraftLock) {
             val current = _uiState.value
-            if (isClosed.get() || current.isAppLocked || current.selectedItemDetail == null || current.editorDraft.isLocked) {
+            val detail = current.selectedItemDetail
+            if (isClosed.get() ||
+                current.isAppLocked ||
+                detail == null ||
+                current.editorDraft.isLocked ||
+                !supportsEditorFind(detail.item.kind)
+            ) {
                 return false
             }
             if (current.editorFindQuery.isEmpty()) {
@@ -3595,7 +3629,8 @@ class TypicaWorkspaceState(
                 detail == null ||
                 current.editorDraft.isLocked ||
                 current.editorDraft.isReadOnly ||
-                detail.item.deletedAt != null
+                detail.item.deletedAt != null ||
+                !supportsEditorFind(detail.item.kind)
             ) {
                 return false
             }
@@ -3664,8 +3699,22 @@ class TypicaWorkspaceState(
                 nextSelStart = nextMatches[nextIdx].start
                 nextSelEnd = nextMatches[nextIdx].end
             }
-            val syncToken = nextDetailSyncToken()
+            val pendingEdit = EditorPendingEdit(
+                token = nextEditorPendingEditToken(),
+                detailSyncToken = current.editorDraft.detailSyncToken,
+                patches = listOf(
+                    EditorTextPatch(
+                        start = target.start,
+                        end = target.end,
+                        replacement = replacement,
+                    )
+                ),
+                expectedContent = updatedContent,
+                selectionStart = nextSelStart,
+                selectionEnd = nextSelEnd,
+            )
             _uiState.update { state ->
+                val nextPendingEdits = (state.editorDraft.pendingEdits + pendingEdit).takeLast(MAX_PENDING_EDITOR_EDITS)
                 state.copy(
                     editorFindMatchRanges = nextMatches,
                     editorFindActiveMatchIndex = nextActiveIndex,
@@ -3677,7 +3726,7 @@ class TypicaWorkspaceState(
                         selectionEnd = nextSelEnd,
                         compositionStart = null,
                         compositionEnd = null,
-                        detailSyncToken = syncToken,
+                        pendingEdits = nextPendingEdits,
                     ),
                 )
             }
@@ -3694,7 +3743,8 @@ class TypicaWorkspaceState(
                 detail == null ||
                 current.editorDraft.isLocked ||
                 current.editorDraft.isReadOnly ||
-                detail.item.deletedAt != null
+                detail.item.deletedAt != null ||
+                !supportsEditorFind(detail.item.kind)
             ) {
                 return 0
             }
@@ -3743,8 +3793,22 @@ class TypicaWorkspaceState(
             val nextActiveIndex = if (nextMatches.isEmpty()) null else 0
             val nextSelStart = nextMatches.firstOrNull()?.start ?: 0
             val nextSelEnd = nextMatches.firstOrNull()?.end ?: 0
-            val syncToken = nextDetailSyncToken()
+            val pendingEdit = EditorPendingEdit(
+                token = nextEditorPendingEditToken(),
+                detailSyncToken = current.editorDraft.detailSyncToken,
+                patches = matches.map { match ->
+                    EditorTextPatch(
+                        start = match.start,
+                        end = match.end,
+                        replacement = replacement,
+                    )
+                },
+                expectedContent = updatedContent,
+                selectionStart = nextSelStart,
+                selectionEnd = nextSelEnd,
+            )
             _uiState.update { state ->
+                val nextPendingEdits = (state.editorDraft.pendingEdits + pendingEdit).takeLast(MAX_PENDING_EDITOR_EDITS)
                 state.copy(
                     editorFindMatchRanges = nextMatches,
                     editorFindActiveMatchIndex = nextActiveIndex,
@@ -3756,7 +3820,7 @@ class TypicaWorkspaceState(
                         selectionEnd = nextSelEnd,
                         compositionStart = null,
                         compositionEnd = null,
-                        detailSyncToken = syncToken,
+                        pendingEdits = nextPendingEdits,
                     ),
                 )
             }
@@ -3769,7 +3833,11 @@ class TypicaWorkspaceState(
         syncSelection: Boolean,
     ): WorkspaceUiState {
         val detail = state.selectedItemDetail
-        if (detail == null || state.editorDraft.isLocked || state.editorFindQuery.isEmpty()) {
+        if (detail == null ||
+            state.editorDraft.isLocked ||
+            state.editorFindQuery.isEmpty() ||
+            !supportsEditorFind(detail.item.kind)
+        ) {
             return state.copy(
                 editorFindMatchRanges = emptyList(),
                 editorFindActiveMatchIndex = null,
@@ -5048,7 +5116,8 @@ class TypicaWorkspaceState(
             }
             "editor.find" -> {
                 val current = _uiState.value
-                if (current.selectedItemDetail != null && !current.editorDraft.isLocked) {
+                val detail = current.selectedItemDetail
+                if (detail != null && !current.editorDraft.isLocked && supportsEditorFind(detail.item.kind)) {
                     openEditorFind(includeReplace = false)
                 } else {
                     closeEditorFind()
@@ -5057,7 +5126,8 @@ class TypicaWorkspaceState(
             }
             "editor.find_next" -> {
                 val current = _uiState.value
-                if (current.selectedItemDetail != null && !current.editorDraft.isLocked) {
+                val detail = current.selectedItemDetail
+                if (detail != null && !current.editorDraft.isLocked && supportsEditorFind(detail.item.kind)) {
                     if (current.editorFindQuery.isEmpty()) {
                         openEditorFind(includeReplace = false)
                     } else {
@@ -5067,7 +5137,8 @@ class TypicaWorkspaceState(
             }
             "editor.find_prev" -> {
                 val current = _uiState.value
-                if (current.selectedItemDetail != null && !current.editorDraft.isLocked) {
+                val detail = current.selectedItemDetail
+                if (detail != null && !current.editorDraft.isLocked && supportsEditorFind(detail.item.kind)) {
                     if (current.editorFindQuery.isEmpty()) {
                         openEditorFind(includeReplace = false)
                     } else {
@@ -5081,7 +5152,8 @@ class TypicaWorkspaceState(
                 if (detail != null &&
                     !current.editorDraft.isLocked &&
                     !current.editorDraft.isReadOnly &&
-                    detail.item.deletedAt == null
+                    detail.item.deletedAt == null &&
+                    supportsEditorFind(detail.item.kind)
                 ) {
                     if (!current.isEditorFindVisible) {
                         openEditorFind(includeReplace = true)
@@ -9019,5 +9091,6 @@ class TypicaWorkspaceState(
 
     companion object {
         private const val VAULT_ROTATION_IN_PROGRESS_MESSAGE = "Privacy Vault rotation is in progress."
+        private const val MAX_PENDING_EDITOR_EDITS = 64
     }
 }

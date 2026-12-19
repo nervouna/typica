@@ -4,7 +4,70 @@ enum class ExternalSyncDecision {
     NO_OP,
     DEFER_PRESERVE_COMPOSITION,
     APPLY_TEXT_UPDATE,
+    APPLY_PENDING_EDITS,
     APPLY_FULL_RESET,
+}
+
+data class EditorTextPatch(
+    val start: Int,
+    val end: Int,
+    val replacement: String,
+)
+
+data class EditorPendingEdit(
+    val token: Long,
+    val detailSyncToken: Long,
+    val patches: List<EditorTextPatch>,
+    val expectedContent: String,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+)
+
+object EditorPendingEditApplier {
+    fun arePatchesValid(textLength: Int, patches: List<EditorTextPatch>): Boolean {
+        if (patches.isEmpty()) {
+            return false
+        }
+        var previousEnd = 0
+        for (patch in patches) {
+            if (patch.start < previousEnd || patch.end < patch.start || patch.end > textLength) {
+                return false
+            }
+            previousEnd = patch.end
+        }
+        return true
+    }
+
+    fun applyPatchesToText(initialText: String, patches: List<EditorTextPatch>): String? {
+        if (!arePatchesValid(initialText.length, patches)) {
+            return null
+        }
+        val builder = StringBuilder(initialText)
+        for (patch in patches.asReversed()) {
+            builder.replace(patch.start, patch.end, patch.replacement)
+        }
+        return builder.toString()
+    }
+
+    fun applyPendingEditsToText(
+        initialText: String,
+        pendingEdits: List<EditorPendingEdit>,
+        lastAppliedToken: Long,
+        detailSyncToken: Long,
+    ): String? {
+        var current = initialText
+        for (edit in pendingEdits) {
+            if (edit.token <= lastAppliedToken || edit.detailSyncToken != detailSyncToken) {
+                continue
+            }
+            val next = applyPatchesToText(current, edit.patches) ?: return null
+            if (next != edit.expectedContent) {
+                return null
+            }
+            current = next
+        }
+        return current
+    }
 }
 
 data class ImeBufferSnapshot(
@@ -124,9 +187,13 @@ class ImeComposingGuard {
         incomingText: String,
         incomingSyncToken: Long,
         isFocused: Boolean,
+        hasPendingEdits: Boolean = false,
     ): ExternalSyncDecision {
         if (incomingSyncToken != appliedSyncToken) {
             return ExternalSyncDecision.APPLY_FULL_RESET
+        }
+        if (hasPendingEdits) {
+            return ExternalSyncDecision.APPLY_PENDING_EDITS
         }
         if (hasActiveComposition) {
             return ExternalSyncDecision.DEFER_PRESERVE_COMPOSITION
