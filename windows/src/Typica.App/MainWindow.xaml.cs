@@ -848,7 +848,9 @@ public sealed partial class MainWindow : Window
                 EditorFindTextBox.Focus(FocusState.Programmatic);
                 EditorFindTextBox.SelectAll();
             }
-            if (e.PropertyName == nameof(EditorFindReplaceState.RevealToken) && _layout.FindReplace.IsVisible)
+            if (e.PropertyName == nameof(EditorFindReplaceState.RevealToken)
+                && !IsContentProtected
+                && _layout.CanUseInEditorFind)
             {
                 _isRevealingSelection = true;
                 try

@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Xml;
 using System.Xml.Linq;
+using Typica.Core.Editor;
 using Typica.Core.Ffi;
 
 namespace Typica.Core.Viewers;
@@ -819,7 +820,8 @@ public sealed class JsonTreeModel
 public enum JsonlViewerMode
 {
     Table,
-    Source
+    Source,
+    Split
 }
 
 public enum JsonlFilterOperator
@@ -869,6 +871,9 @@ public sealed record JsonlViewportRow(int RowIndex, string RawJson, IReadOnlyDic
 
 public sealed class JsonlTableModel
 {
+    private sealed record JsonlSourceRowSpan(int RowIndex, int Start, int Length);
+
+    private readonly List<JsonlSourceRowSpan> _inlineRowSpans = new();
     private string _inlineText = string.Empty;
     private string? _activeFilePath;
 
@@ -926,12 +931,99 @@ public sealed class JsonlTableModel
         }
     }
 
+    public static string NormalizeLineEndings(string? raw) =>
+        string.IsNullOrEmpty(raw)
+            ? string.Empty
+            : raw.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+
+    public static int MapRawOffsetToLf(string? raw, int rawOffset)
+    {
+        if (string.IsNullOrEmpty(raw) || rawOffset <= 0)
+        {
+            return 0;
+        }
+
+        var clampedOffset = Math.Min(rawOffset, raw.Length);
+        var lfOffset = 0;
+        var i = 0;
+        while (i < clampedOffset)
+        {
+            if (raw[i] == '\r' && i + 1 < raw.Length && raw[i + 1] == '\n')
+            {
+                if (i + 1 < clampedOffset)
+                {
+                    lfOffset++;
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            lfOffset++;
+            i++;
+        }
+        return lfOffset;
+    }
+
+    public static int MapLfOffsetToRaw(string? raw, int lfOffset)
+    {
+        if (string.IsNullOrEmpty(raw) || lfOffset <= 0)
+        {
+            return 0;
+        }
+
+        var rawOffset = 0;
+        var lfPos = 0;
+        while (rawOffset < raw.Length && lfPos < lfOffset)
+        {
+            if (raw[rawOffset] == '\r' && rawOffset + 1 < raw.Length && raw[rawOffset + 1] == '\n')
+            {
+                rawOffset += 2;
+            }
+            else
+            {
+                rawOffset++;
+            }
+            lfPos++;
+        }
+        return rawOffset;
+    }
+
+    public static Utf16Range MapRawRangeToLf(string? raw, int start, int length)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return new Utf16Range(0, 0);
+        }
+
+        var safeStart = Math.Clamp(start, 0, raw.Length);
+        var safeLength = Math.Clamp(length, 0, raw.Length - safeStart);
+        var lfStart = MapRawOffsetToLf(raw, safeStart);
+        var lfEnd = MapRawOffsetToLf(raw, safeStart + safeLength);
+        return new Utf16Range(lfStart, Math.Max(0, lfEnd - lfStart));
+    }
+
+    public static Utf16Range MapLfRangeToRaw(string? raw, int start, int length)
+    {
+        if (string.IsNullOrEmpty(raw))
+        {
+            return new Utf16Range(0, 0);
+        }
+
+        var safeStart = Math.Max(0, start);
+        var safeLength = Math.Max(0, length);
+        var lfEnd = (int)Math.Min((long)safeStart + safeLength, int.MaxValue);
+        var rawStart = MapLfOffsetToRaw(raw, safeStart);
+        var rawEnd = MapLfOffsetToRaw(raw, lfEnd);
+        return new Utf16Range(rawStart, Math.Max(0, rawEnd - rawStart));
+    }
+
     public void LoadInline(string text)
     {
-        _inlineText = text ?? string.Empty;
+        _inlineText = NormalizeLineEndings(text);
         _activeFilePath = null;
         Columns = Array.Empty<JsonlColumnDescriptor>();
         Offset = 0;
+        RebuildInlineRowSpans();
         ReloadViewport();
     }
 
@@ -939,6 +1031,7 @@ public sealed class JsonlTableModel
     {
         _activeFilePath = path;
         _inlineText = string.Empty;
+        _inlineRowSpans.Clear();
         Offset = 0;
         try
         {
@@ -1005,6 +1098,80 @@ public sealed class JsonlTableModel
         ProjectedFields.Clear();
         Offset = 0;
         ReloadViewport();
+    }
+
+    public JsonlViewportRow? RevealSourceRange(int start, int length)
+    {
+        if (_activeFilePath is not null
+            || _inlineRowSpans.Count == 0
+            || !string.IsNullOrWhiteSpace(FilterField))
+        {
+            return null;
+        }
+
+        var safeStart = Math.Clamp(start, 0, _inlineText.Length);
+        JsonlSourceRowSpan? target = null;
+        foreach (var span in _inlineRowSpans)
+        {
+            if (safeStart <= span.Start + span.Length)
+            {
+                target = span;
+                break;
+            }
+        }
+        target ??= _inlineRowSpans[^1];
+
+        var targetPage = (int)(((ulong)(target.RowIndex - 1) / PageSize) + 1);
+        if (CurrentPage != targetPage)
+        {
+            GoToPage(targetPage);
+        }
+        return Rows.FirstOrDefault(r => r.RowIndex == target.RowIndex);
+    }
+
+    public bool TryGetSourceRangeForRow(int rowIndex, out Utf16Range range)
+    {
+        if (_activeFilePath is null
+            && string.IsNullOrWhiteSpace(FilterField)
+            && rowIndex >= 1
+            && rowIndex <= _inlineRowSpans.Count)
+        {
+            var span = _inlineRowSpans[rowIndex - 1];
+            range = new Utf16Range(span.Start, span.Length);
+            return true;
+        }
+        range = default;
+        return false;
+    }
+
+    private void RebuildInlineRowSpans()
+    {
+        _inlineRowSpans.Clear();
+        if (string.IsNullOrEmpty(_inlineText))
+        {
+            return;
+        }
+
+        var rowNumber = 0;
+        var lineStart = 0;
+        while (lineStart <= _inlineText.Length)
+        {
+            var newlineIdx = _inlineText.IndexOf('\n', lineStart);
+            var contentEnd = newlineIdx >= 0 ? newlineIdx : _inlineText.Length;
+
+            var length = contentEnd - lineStart;
+            if (length > 0 && !_inlineText.AsSpan(lineStart, length).IsWhiteSpace())
+            {
+                rowNumber++;
+                _inlineRowSpans.Add(new JsonlSourceRowSpan(rowNumber, lineStart, length));
+            }
+
+            if (newlineIdx < 0)
+            {
+                break;
+            }
+            lineStart = newlineIdx + 1;
+        }
     }
 
     public void ReloadViewport()
