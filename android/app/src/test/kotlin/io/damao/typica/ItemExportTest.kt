@@ -12,6 +12,7 @@ import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.TypicaWorkspaceState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -29,6 +30,7 @@ import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiItemKind
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class ItemExportTest {
@@ -656,6 +658,232 @@ class ItemExportTest {
                 assertTrue(state2.uiState.value.exportVaultLockedError)
                 assertNotNull(state2.uiState.value.exportError)
                 assertNull(state2.currentPendingExportRequest())
+            }
+        }
+    }
+
+    @Test
+    fun switchingItemsWhileWritePendingExportSuspendedDoesNotLeakExportStateToNewItem() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-export-switch-in-flight").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val noteA = state.createNote(
+                    title = "First Note",
+                    content = "Body for first note",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteA)
+                val noteB = state.createNote(
+                    title = "Second Note",
+                    content = "Body for second note",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteB)
+
+                state.selectItem(noteA.item.id)
+                state.dispatchCommand("item.export")
+                state.selectExportFormat(ExportFormat.JSON)
+                awaitCondition {
+                    !state.uiState.value.isPreparingExport && state.uiState.value.preparedExport != null
+                }
+
+                val writeStarted = CompletableDeferred<ByteArray>()
+                val writeGate = CompletableDeferred<Unit>()
+                val requestA = PendingExportRequest(
+                    itemId = noteA.item.id,
+                    format = ExportFormat.JSON,
+                    destinationUri = "content://saf/export/slow-a",
+                    destinationLabel = "First-Note.json",
+                )
+                state.setPendingExportRequest(requestA)
+                val writeDeferred = async {
+                    state.writePendingExport(requestA) { bytes ->
+                        writeStarted.complete(bytes)
+                        writeGate.await()
+                    }
+                }
+
+                val writtenBytes = writeStarted.await()
+                assertTrue(state.uiState.value.isWritingExport)
+
+                state.closeExportSheet()
+                state.selectItem(noteB.item.id)
+                assertEquals(noteB.item.id, state.uiState.value.selectedItemId)
+                assertFalse(state.uiState.value.isExportSheetVisible)
+                assertNull(state.uiState.value.preparedExport)
+
+                writeGate.complete(Unit)
+                assertTrue(writeDeferred.await())
+
+                assertEquals(noteB.item.id, state.uiState.value.selectedItemId)
+                assertFalse(state.uiState.value.isExportSheetVisible)
+                assertFalse(state.uiState.value.isWritingExport)
+                assertNull(state.uiState.value.preparedExport)
+                assertNull(state.uiState.value.exportStatusMessage)
+                assertNull(state.uiState.value.exportError)
+                assertNull(state.currentPendingExportRequest())
+                assertNull(state.uiState.value.pendingExportRequest)
+                val parsedA = TypicaJsonCodec.parse(writtenBytes.toString(Charsets.UTF_8)) as JsonValue.Object
+                assertEquals(noteA.item.id, TypicaJsonCodec.asString(parsedA.entries["id"]))
+
+                state.dispatchCommand("item.export")
+                awaitCondition {
+                    !state.uiState.value.isPreparingExport && state.uiState.value.preparedExport != null
+                }
+                assertEquals("Second-Note.md", state.uiState.value.preparedExport?.filename)
+                state.closeExportSheet()
+
+                val failStarted = CompletableDeferred<Unit>()
+                val failGate = CompletableDeferred<Unit>()
+                val requestB = PendingExportRequest(
+                    itemId = noteB.item.id,
+                    format = ExportFormat.RAW,
+                    destinationUri = "content://saf/export/slow-b",
+                    destinationLabel = "Second-Note.md",
+                )
+                val failDeferred = async {
+                    state.writePendingExport(requestB) {
+                        failStarted.complete(Unit)
+                        failGate.await()
+                        throw IllegalStateException("Slow SAF write failed")
+                    }
+                }
+                failStarted.await()
+                state.selectItem(noteA.item.id)
+                failGate.complete(Unit)
+                assertFalse(failDeferred.await())
+                assertEquals(noteA.item.id, state.uiState.value.selectedItemId)
+                assertFalse(state.uiState.value.isExportSheetVisible)
+                assertNull(state.uiState.value.preparedExport)
+                assertNull(state.uiState.value.exportError)
+                assertNull(state.uiState.value.exportStatusMessage)
+            }
+        }
+    }
+
+    @Test
+    fun appLockMidFlightDuringWritePendingExportPreservesRequestAndResumesAfterUnlock() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-export-lock-midflight").absolutePath
+        val exportStarted = CompletableDeferred<Unit>()
+        val exportGate = CompletableDeferred<Unit>()
+        val blockNoteBFirstExport = AtomicBoolean(true)
+        var targetNoteBId: String? = null
+
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(
+                repository = repo,
+                ioDispatcher = Dispatchers.IO,
+                exportItemExecutor = { itemId, format ->
+                    if (itemId == targetNoteBId && blockNoteBFirstExport.compareAndSet(true, false)) {
+                        exportStarted.complete(Unit)
+                        exportGate.await()
+                    }
+                    repo.exportItem(itemId, format)
+                },
+            ).use { state ->
+                state.bootstrapColdStart()
+                state.setLocalPin("135790")
+
+                val noteA = state.createNote(
+                    title = "Midflight Write",
+                    content = "Body for midflight writeBytes lock",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteA)
+                val noteB = state.createNote(
+                    title = "Midflight ExportNow",
+                    content = "Body for midflight exportItemNow lock",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteB)
+                targetNoteBId = noteB.item.id
+
+                state.selectItem(noteA.item.id)
+                val writeStarted = CompletableDeferred<Unit>()
+                val writeGate = CompletableDeferred<Unit>()
+                val blockedWriteOut = ByteArrayOutputStream()
+                val requestA = PendingExportRequest(
+                    itemId = noteA.item.id,
+                    format = ExportFormat.JSON,
+                    destinationUri = "content://saf/export/midflight-write",
+                    destinationLabel = "midflight-write.json",
+                )
+                val writeDuringWriteBytes = async {
+                    state.writePendingExport(requestA) { bytes ->
+                        writeStarted.complete(Unit)
+                        writeGate.await()
+                        blockedWriteOut.write(bytes)
+                    }
+                }
+                writeStarted.await()
+
+                state.lockApp()
+                assertTrue(state.uiState.value.isAppLocked)
+                assertNull(state.uiState.value.pendingExportRequest)
+                assertEquals(requestA, state.currentPendingExportRequest())
+
+                writeGate.complete(Unit)
+                assertFalse(writeDuringWriteBytes.await())
+                assertEquals(requestA, state.currentPendingExportRequest())
+
+                assertTrue(state.unlockAppWithPin("135790"))
+                assertFalse(state.uiState.value.isAppLocked)
+                assertEquals(ExportFormat.JSON, state.uiState.value.exportFormat)
+                assertEquals(requestA, state.uiState.value.pendingExportRequest)
+
+                val resumedAOut = ByteArrayOutputStream()
+                assertTrue(state.resumePendingExport { bytes -> resumedAOut.write(bytes) })
+                val parsedA = TypicaJsonCodec.parse(resumedAOut.toByteArray().toString(Charsets.UTF_8)) as JsonValue.Object
+                assertEquals(noteA.item.id, TypicaJsonCodec.asString(parsedA.entries["id"]))
+                assertTrue(state.uiState.value.isExportSheetVisible)
+                assertEquals(ExportFormat.JSON, state.uiState.value.exportFormat)
+                assertTrue(state.uiState.value.exportStatusMessage?.contains("midflight-write.json") == true)
+                assertNull(state.currentPendingExportRequest())
+                assertNull(state.uiState.value.pendingExportRequest)
+                state.closeExportSheet()
+
+                state.selectItem(noteB.item.id)
+                val outDuringExportNow = ByteArrayOutputStream()
+                val requestB = PendingExportRequest(
+                    itemId = noteB.item.id,
+                    format = ExportFormat.RAW,
+                    destinationUri = "content://saf/export/midflight-export",
+                    destinationLabel = "midflight-export.md",
+                )
+                val writeDuringExportNow = async {
+                    state.writePendingExport(requestB) { bytes ->
+                        outDuringExportNow.write(bytes)
+                    }
+                }
+                exportStarted.await()
+
+                state.lockApp()
+                assertTrue(state.uiState.value.isAppLocked)
+                assertEquals(requestB, state.currentPendingExportRequest())
+
+                exportGate.complete(Unit)
+                assertFalse(writeDuringExportNow.await())
+                assertEquals(0, outDuringExportNow.size())
+                assertEquals(requestB, state.currentPendingExportRequest())
+
+                assertTrue(state.unlockAppWithPin("135790"))
+                assertFalse(state.uiState.value.isAppLocked)
+                assertEquals(ExportFormat.RAW, state.uiState.value.exportFormat)
+                assertEquals(requestB, state.uiState.value.pendingExportRequest)
+
+                val resumedBOut = ByteArrayOutputStream()
+                assertTrue(state.resumePendingExport { bytes -> resumedBOut.write(bytes) })
+                assertEquals(
+                    "Body for midflight exportItemNow lock",
+                    resumedBOut.toByteArray().toString(Charsets.UTF_8),
+                )
+                assertTrue(state.uiState.value.isExportSheetVisible)
+                assertEquals(ExportFormat.RAW, state.uiState.value.exportFormat)
+                assertTrue(state.uiState.value.exportStatusMessage?.contains("midflight-export.md") == true)
+                assertNull(state.currentPendingExportRequest())
+                assertNull(state.uiState.value.pendingExportRequest)
             }
         }
     }

@@ -128,6 +128,7 @@ fun TypicaWorkspaceScreen(
     var pendingSafExportFormatName by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingSafExportUri by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingSafExportLabel by rememberSaveable { mutableStateOf<String?>(null) }
+    var activeSafExportWrite by remember { mutableStateOf<Pair<PendingExportRequest, Any>?>(null) }
     val exportDocumentLauncher = rememberLauncherForActivityResult(
         contract = remember { ExportCreateDocumentContract() },
     ) { uri ->
@@ -136,6 +137,7 @@ fun TypicaWorkspaceScreen(
             pendingSafExportFormatName = null
             pendingSafExportUri = null
             pendingSafExportLabel = null
+            activeSafExportWrite = null
             workspaceState.clearPendingExportRequest()
             return@rememberLauncherForActivityResult
         }
@@ -235,38 +237,83 @@ fun TypicaWorkspaceScreen(
         }
     }
 
+    val localSafExportRequest = pendingSafExportItemId?.let { itemId ->
+        PendingExportRequest(
+            itemId = itemId,
+            format = pendingSafExportFormatName?.let(::parseExportFormatOrNull) ?: ExportFormat.MARKDOWN,
+            destinationUri = pendingSafExportUri,
+            destinationLabel = pendingSafExportLabel,
+        )
+    }
+
     LaunchedEffect(
         workspaceState,
         state.isAppLocked,
-        pendingSafExportItemId,
-        pendingSafExportFormatName,
-        pendingSafExportUri,
+        localSafExportRequest,
+        state.pendingExportRequest,
     ) {
-        val itemId = pendingSafExportItemId ?: return@LaunchedEffect
-        val format = pendingSafExportFormatName?.let(::parseExportFormatOrNull) ?: ExportFormat.MARKDOWN
-        val uriString = pendingSafExportUri
-        val label = pendingSafExportLabel
-        val request = PendingExportRequest(
-            itemId = itemId,
-            format = format,
-            destinationUri = uriString,
-            destinationLabel = label,
-        )
-        if (state.isAppLocked || uriString == null) {
-            workspaceState.setPendingExportRequest(request)
+        if (state.isAppLocked) {
+            activeSafExportWrite = null
+            if (localSafExportRequest != null &&
+                workspaceState.currentPendingExportRequest() != localSafExportRequest
+            ) {
+                workspaceState.setPendingExportRequest(localSafExportRequest)
+            }
             return@LaunchedEffect
         }
-        pendingSafExportItemId = null
-        pendingSafExportFormatName = null
-        pendingSafExportUri = null
-        pendingSafExportLabel = null
-        val destinationUri = Uri.parse(uriString)
-        workspaceState.writePendingExport(
-            request = request,
-            writeBytes = { bytes ->
-                writeSafExportBytes(context.applicationContext, destinationUri, bytes)
-            },
-        )
+        val effectiveRequest = localSafExportRequest
+            ?: state.pendingExportRequest?.takeIf { it.destinationUri != null }
+            ?: return@LaunchedEffect
+        val destinationUriString = effectiveRequest.destinationUri
+        if (destinationUriString == null) {
+            if (localSafExportRequest != null && state.pendingExportRequest != localSafExportRequest) {
+                workspaceState.setPendingExportRequest(localSafExportRequest)
+            }
+            return@LaunchedEffect
+        }
+        if (activeSafExportWrite?.first == effectiveRequest) {
+            return@LaunchedEffect
+        }
+        val writeToken = Any()
+        activeSafExportWrite = effectiveRequest to writeToken
+        val destinationUri = Uri.parse(destinationUriString)
+        val shouldResumeExisting = workspaceState.currentPendingExportRequest() == effectiveRequest
+        scope.launch {
+            try {
+                val wrote = if (shouldResumeExisting) {
+                    workspaceState.resumePendingExport(
+                        writeBytes = { bytes ->
+                            writeSafExportBytes(context.applicationContext, destinationUri, bytes)
+                        },
+                    )
+                } else {
+                    workspaceState.writePendingExport(
+                        request = effectiveRequest,
+                        writeBytes = { bytes ->
+                            writeSafExportBytes(context.applicationContext, destinationUri, bytes)
+                        },
+                    )
+                }
+                val stillLockedOrRetained = workspaceState.uiState.value.isAppLocked ||
+                    workspaceState.currentPendingExportRequest() == effectiveRequest
+                if ((wrote || !stillLockedOrRetained) && activeSafExportWrite?.second === writeToken) {
+                    if (pendingSafExportItemId == effectiveRequest.itemId &&
+                        (pendingSafExportFormatName == null || pendingSafExportFormatName == effectiveRequest.format.name) &&
+                        pendingSafExportUri == effectiveRequest.destinationUri &&
+                        pendingSafExportLabel == effectiveRequest.destinationLabel
+                    ) {
+                        pendingSafExportItemId = null
+                        pendingSafExportFormatName = null
+                        pendingSafExportUri = null
+                        pendingSafExportLabel = null
+                    }
+                }
+            } finally {
+                if (activeSafExportWrite?.second === writeToken) {
+                    activeSafExportWrite = null
+                }
+            }
+        }
     }
 
     DisposableEffect(workspaceState) {
@@ -711,6 +758,7 @@ fun TypicaWorkspaceScreen(
                     pendingSafExportFormatName = null
                     pendingSafExportUri = null
                     pendingSafExportLabel = null
+                    activeSafExportWrite = null
                     workspaceState.closeExportSheet()
                     workspaceState.openAuthSheet(AuthSectionTab.VAULT)
                 },
@@ -743,6 +791,7 @@ fun TypicaWorkspaceScreen(
                     pendingSafExportFormatName = null
                     pendingSafExportUri = null
                     pendingSafExportLabel = null
+                    activeSafExportWrite = null
                     workspaceState.closeExportSheet()
                 },
             )

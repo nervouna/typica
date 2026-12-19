@@ -3637,18 +3637,25 @@ class TypicaWorkspaceState(
         request: PendingExportRequest,
         writeBytes: suspend (ByteArray) -> Unit,
     ): Boolean {
-        if (isClosed.get() || _uiState.value.isAppLocked) {
-            return false
+        synchronized(editorDraftLock) {
+            if (isClosed.get()) {
+                return false
+            }
+            retainedPendingExportRequest = request
+            if (_uiState.value.isAppLocked) {
+                _uiState.update { it.copy(pendingExportRequest = null) }
+                return false
+            }
         }
         return stateScope.async {
-            if (isClosed.get() || _uiState.value.isAppLocked) {
-                return@async false
-            }
+            var lockEpoch = 0L
+            var writeGeneration = 0L
             var reusablePrepared: ExportedItem? = null
             synchronized(editorDraftLock) {
                 if (isClosed.get() || _uiState.value.isAppLocked) {
                     return@async false
                 }
+                lockEpoch = appLockEpoch.get()
                 val current = _uiState.value
                 if (current.selectedItemId != request.itemId || current.selectedItemDetail?.item?.id != request.itemId) {
                     val canSwitch = !current.editorDraft.isDirty ||
@@ -3662,25 +3669,30 @@ class TypicaWorkspaceState(
                         }
                     }
                 }
+                writeGeneration = cancelExportPreparation()
                 val afterSelect = _uiState.value
+                val isTargetSelected = afterSelect.selectedItemId == request.itemId &&
+                    afterSelect.selectedItemDetail?.item?.id == request.itemId
                 reusablePrepared = afterSelect.preparedExport.takeIf {
                     it != null &&
-                        afterSelect.selectedItemId == request.itemId &&
+                        isTargetSelected &&
                         afterSelect.exportFormat == request.format &&
                         !afterSelect.editorDraft.isDirty &&
                         !afterSelect.exportVaultLockedError
                 }
-                _uiState.update {
-                    it.copy(
-                        isExportSheetVisible = it.selectedItemDetail != null,
-                        exportFormat = request.format,
-                        preparedExport = reusablePrepared,
-                        isPreparingExport = false,
-                        isWritingExport = true,
-                        exportStatusMessage = null,
-                        exportError = null,
-                        exportVaultLockedError = false,
-                    )
+                if (isTargetSelected) {
+                    _uiState.update {
+                        it.copy(
+                            isExportSheetVisible = true,
+                            exportFormat = request.format,
+                            preparedExport = reusablePrepared,
+                            isPreparingExport = false,
+                            isWritingExport = true,
+                            exportStatusMessage = null,
+                            exportError = null,
+                            exportVaultLockedError = false,
+                        )
+                    }
                 }
             }
             try {
@@ -3689,7 +3701,7 @@ class TypicaWorkspaceState(
                 withContext(ioDispatcher) {
                     writeBytes(exported.bytes)
                 }
-                if (isClosed.get() || _uiState.value.isAppLocked) {
+                if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
                     return@async false
                 }
                 if (vaultIsolated && !(_uiState.value.vaultUnlocked && repository.isVaultUnlocked())) {
@@ -3702,44 +3714,88 @@ class TypicaWorkspaceState(
                     "Exported ${exported.filename}."
                 }
                 synchronized(editorDraftLock) {
-                    retainedPendingExportRequest = null
-                    _uiState.update {
-                        it.copy(
-                            isExportSheetVisible = it.selectedItemDetail != null,
-                            exportFormat = request.format,
-                            preparedExport = exported,
-                            isPreparingExport = false,
-                            isWritingExport = false,
-                            exportStatusMessage = message,
-                            exportError = null,
-                            exportVaultLockedError = false,
-                            pendingExportRequest = null,
-                            lastError = null,
-                        )
+                    if (isClosed.get() || _uiState.value.isAppLocked || appLockEpoch.get() != lockEpoch) {
+                        return@async false
+                    }
+                    if (retainedPendingExportRequest == request) {
+                        retainedPendingExportRequest = null
+                    }
+                    val current = _uiState.value
+                    val matchesActiveSession = exportGeneration.get() == writeGeneration &&
+                        current.selectedItemId == request.itemId &&
+                        current.selectedItemDetail?.item?.id == request.itemId
+                    if (matchesActiveSession) {
+                        _uiState.update {
+                            it.copy(
+                                isExportSheetVisible = true,
+                                exportFormat = request.format,
+                                preparedExport = exported,
+                                isPreparingExport = false,
+                                isWritingExport = false,
+                                exportStatusMessage = message,
+                                exportError = null,
+                                exportVaultLockedError = false,
+                                pendingExportRequest = null,
+                                lastError = null,
+                            )
+                        }
+                    } else if (current.pendingExportRequest == request) {
+                        _uiState.update { it.copy(pendingExportRequest = null) }
                     }
                 }
                 true
             } catch (err: CancellationException) {
-                _uiState.update { it.copy(isWritingExport = false) }
+                synchronized(editorDraftLock) {
+                    if (!isClosed.get() &&
+                        !_uiState.value.isAppLocked &&
+                        appLockEpoch.get() == lockEpoch &&
+                        exportGeneration.get() == writeGeneration
+                    ) {
+                        _uiState.update { it.copy(isWritingExport = false) }
+                    }
+                }
                 throw err
             } catch (err: Throwable) {
                 val isVaultLocked = err is FfiException.VaultLocked
                 val msg = unwrapFfiErrorMessage(err)
-                if (!isClosed.get() && !_uiState.value.isAppLocked) {
-                    synchronized(editorDraftLock) {
-                        retainedPendingExportRequest = null
-                        _uiState.update {
-                            val hasActiveItem = it.selectedItemDetail != null
-                            it.copy(
-                                isWritingExport = false,
-                                isExportSheetVisible = hasActiveItem,
-                                exportFormat = request.format,
-                                exportStatusMessage = null,
-                                exportError = msg,
-                                exportVaultLockedError = isVaultLocked,
-                                pendingExportRequest = null,
-                                lastError = if (hasActiveItem) it.lastError else msg,
-                            )
+                synchronized(editorDraftLock) {
+                    if (!isClosed.get() && !_uiState.value.isAppLocked && appLockEpoch.get() == lockEpoch) {
+                        if (retainedPendingExportRequest == request) {
+                            retainedPendingExportRequest = null
+                        }
+                        val current = _uiState.value
+                        val matchesActiveSession = exportGeneration.get() == writeGeneration &&
+                            current.selectedItemId == request.itemId &&
+                            current.selectedItemDetail?.item?.id == request.itemId
+                        if (matchesActiveSession) {
+                            _uiState.update {
+                                it.copy(
+                                    isWritingExport = false,
+                                    isExportSheetVisible = true,
+                                    exportFormat = request.format,
+                                    exportStatusMessage = null,
+                                    exportError = msg,
+                                    exportVaultLockedError = isVaultLocked,
+                                    pendingExportRequest = null,
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                val clearPending = if (it.pendingExportRequest == request) {
+                                    null
+                                } else {
+                                    it.pendingExportRequest
+                                }
+                                val nextLastError = if (it.selectedItemDetail == null && exportGeneration.get() == writeGeneration) {
+                                    msg
+                                } else {
+                                    it.lastError
+                                }
+                                it.copy(
+                                    pendingExportRequest = clearPending,
+                                    lastError = nextLastError,
+                                )
+                            }
                         }
                     }
                 }
