@@ -19,17 +19,18 @@ use typica_linux_core::{
     AiGlobalPolicyUpdateTicket, AiIndexState, AuthTokenRecord, AuthTokenScope, AuthTokenType,
     ChangePasswordRequest, ChangePasswordResponse, ConfigFetchExecution, ConfigLoadRunner,
     ConfigLoadTicket, ConfigSaveExecution, ConfigSaveRunner, ConfigSaveTicket,
-    CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse, ExportFormat,
-    GraphLoadRunner, GraphLoadTicket, GraphOutcome, GraphResolveRunner, GraphResolveTicket,
-    ImeAction, ImeCoordinator, KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError,
-    LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
+    CreateAuthTokenRequest, CreatePublicShareRequest, CreatedAuthTokenResponse,
+    EditorFindReplaceState, EditorPresentationMode, ExportFormat, GraphLoadRunner, GraphLoadTicket,
+    GraphOutcome, GraphResolveRunner, GraphResolveTicket, ImeAction, ImeCoordinator,
+    KEYRING_APPLICATION_ID, KeyModifiers, LayoutMode, LinuxCoreError, LinuxFolderPatch,
+    LinuxItemCreate, LinuxItemPatch, LinuxKeymapController, LinuxSyncRunner,
     LinuxVaultRotationRunner, LinuxWorkspaceState, PasskeyLoadTicket, PasskeyRecord,
     PasskeyRevokeTicket, PasswordChangeTicket, PendingRemoteKeymapOverrides, PublicShareRecord,
     RevokeAuthTokenResponse, RevokePasskeyResponse, RevokePublicShareResponse, SaveDraftOutcome,
     SearchMode, SecretKeyring, ShareCreateTicket, ShareExpiryPreset, ShareLoadTicket,
-    ShareRevokeTicket, SyncReport, SyncRunOutcome, ThemeStudioDraft, TokenCreateTicket,
-    TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket, VaultRotationExecution,
-    VaultRotationOutcome, WorkspaceSearchHit,
+    ShareRevokeTicket, SyncReport, SyncRunOutcome, TextBufferEdit, ThemeStudioDraft,
+    TokenCreateTicket, TokenExpiryPreset, TokenLoadTicket, TokenRevokeTicket,
+    VaultRotationExecution, VaultRotationOutcome, WorkspaceSearchHit,
 };
 use typica_model::{
     AiIndexPolicy, AiIndexStatus, EncryptionMode, Folder, ItemKind, ItemRevision, Tag,
@@ -44,7 +45,10 @@ use crate::config_dialog::{
     WorkspaceConfigDialogHandle, WorkspaceConfigDialogSnapshot, WorkspaceConfigUiContext,
     present_workspace_config_dialog,
 };
-use crate::editor::MarkdownLiveDecorator;
+use crate::editor::{
+    MarkdownLiveDecorator, apply_buffer_edits_undoable, apply_find_highlights,
+    buffer_selection_char_range, select_and_scroll_find_match,
+};
 use crate::knowledge_graph::{
     GraphDialogSnapshot, GraphFolderChoice, GraphUiContext, KnowledgeGraphHandle,
     present_knowledge_graph_dialog,
@@ -144,6 +148,25 @@ struct AppContext {
     keymap_approval_approve_btn: gtk4::Button,
     keymap_approval_reject_btn: gtk4::Button,
     title_entry: gtk4::Entry,
+    editor_mode_box: gtk4::Box,
+    mode_live_btn: gtk4::ToggleButton,
+    mode_source_btn: gtk4::ToggleButton,
+    mode_split_btn: gtk4::ToggleButton,
+    find_bar_box: gtk4::Box,
+    find_entry: gtk4::Entry,
+    find_count_label: gtk4::Label,
+    find_case_btn: gtk4::ToggleButton,
+    find_prev_btn: gtk4::Button,
+    find_next_btn: gtk4::Button,
+    find_replace_toggle_btn: gtk4::ToggleButton,
+    replace_row: gtk4::Box,
+    replace_entry: gtk4::Entry,
+    replace_one_btn: gtk4::Button,
+    replace_all_btn: gtk4::Button,
+    editor_split_paned: gtk4::Paned,
+    markdown_preview_scroller: gtk4::ScrolledWindow,
+    markdown_preview_view: gtk4::TextView,
+    markdown_preview_buffer: gtk4::TextBuffer,
     editor_view: gtk4::TextView,
     editor_buffer: gtk4::TextBuffer,
     im_context: gtk4::IMMulticontext,
@@ -371,6 +394,42 @@ fn can_trigger_ai_reindex(
         && !ai_state.is_vault_blocked
         && policy.enabled
         && !ai_state.is_reindexing
+}
+
+fn should_decorate_markdown_editor(is_markdown: bool, mode: EditorPresentationMode) -> bool {
+    is_markdown && mode == EditorPresentationMode::LivePreview
+}
+
+fn should_show_split_preview(is_markdown: bool, mode: EditorPresentationMode) -> bool {
+    is_markdown && mode == EditorPresentationMode::Split
+}
+
+fn editor_uses_monospace(is_markdown: bool, mode: EditorPresentationMode) -> bool {
+    is_markdown
+        && matches!(
+            mode,
+            EditorPresentationMode::Source | EditorPresentationMode::Split
+        )
+}
+
+fn format_find_match_badge(find: &EditorFindReplaceState) -> String {
+    find.badge_text()
+}
+
+fn can_replace_in_editor(has_item: bool, locked: bool, in_trash: bool, match_count: usize) -> bool {
+    has_item && !locked && !in_trash && match_count > 0
+}
+
+fn should_reveal_source_for_find(
+    find_visible: bool,
+    select_active: bool,
+    has_active_match: bool,
+) -> bool {
+    find_visible || (select_active && has_active_match)
+}
+
+fn should_select_active_find_match(select_active: bool, has_active_match: bool) -> bool {
+    select_active && has_active_match
 }
 
 impl WorkspaceConfigUiContext for AppContext {
@@ -792,6 +851,13 @@ impl SecurityUiContext for AppContext {
             self.search_notice_label.set_visible(false);
             self.title_entry.set_text("");
             self.editor_buffer.set_text("");
+            self.markdown_preview_buffer.set_text("");
+            self.markdown_preview_scroller.set_visible(false);
+            self.editor_mode_box.set_visible(false);
+            self.find_entry.set_text("");
+            self.replace_entry.set_text("");
+            self.find_bar_box.set_visible(false);
+            self.replace_row.set_visible(false);
             self.title_entry.set_sensitive(false);
             self.editor_view.set_editable(false);
             self.config_btn.set_sensitive(false);
@@ -1376,16 +1442,20 @@ impl AppContext {
             locked,
             detail,
             cached_blob,
-            active_theme,
             search_entry,
             search_mode_dropdown,
             title_entry,
             editor_buffer,
             editor_view,
+            markdown_preview_buffer,
+            markdown_preview_scroller,
+            editor_mode_box,
+            find_bar_box,
+            replace_row,
+            find_entry,
+            replace_entry,
             sync_flag,
-            decorator,
             viewer_pane,
-            window_width,
             config_btn,
             graph_btn,
             share_btn,
@@ -1413,11 +1483,6 @@ impl AppContext {
                 .as_ref()
                 .and_then(|d| d.item.blob_sha256.as_deref())
                 .and_then(|sha| guard.workspace.get_cached_blob(sha).ok().flatten());
-            let width = if guard.window.width() > 0 {
-                guard.window.width()
-            } else {
-                guard.window.default_width()
-            };
             let ai_state = guard.workspace.ai_state();
             let should_fetch_ai = !app_locked
                 && guard.workspace.layout().is_inspector_open
@@ -1443,16 +1508,20 @@ impl AppContext {
                 app_locked || guard.workspace.layout().draft.locked,
                 detail,
                 cached_blob,
-                guard.workspace.active_theme().clone(),
                 guard.search_entry.clone(),
                 guard.search_mode_dropdown.clone(),
                 guard.title_entry.clone(),
                 guard.editor_buffer.clone(),
                 guard.editor_view.clone(),
+                guard.markdown_preview_buffer.clone(),
+                guard.markdown_preview_scroller.clone(),
+                guard.editor_mode_box.clone(),
+                guard.find_bar_box.clone(),
+                guard.replace_row.clone(),
+                guard.find_entry.clone(),
+                guard.replace_entry.clone(),
                 guard.sync_programmatic_edit.clone(),
-                guard.decorator.clone(),
                 guard.viewer_pane.clone(),
-                width,
                 guard.config_btn.clone(),
                 guard.graph_btn.clone(),
                 guard.share_btn.clone(),
@@ -1462,7 +1531,7 @@ impl AppContext {
                 should_fetch_ai,
             )
         };
-        let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
+        let edit_guard = ProgrammaticEditGuard::new(sync_flag);
         search_entry.set_sensitive(!app_locked);
         search_mode_dropdown.set_sensitive(!app_locked);
         title_entry.set_text(&title);
@@ -1476,26 +1545,457 @@ impl AppContext {
         export_btn.set_sensitive(has_item && !in_trash);
         watch_btn.set_sensitive(!app_locked && !watch_in_flight);
         if app_locked {
+            markdown_preview_buffer.set_text("");
+            markdown_preview_scroller.set_visible(false);
+            editor_mode_box.set_visible(false);
+            find_entry.set_text("");
+            replace_entry.set_text("");
+            find_bar_box.set_visible(false);
+            replace_row.set_visible(false);
+            drop(edit_guard);
             viewer_pane.load_item(None, "", None);
             return;
         }
-        let kind = detail.as_ref().map(|d| d.item.kind);
-        {
-            let mut dec = decorator.borrow_mut();
-            dec.invalidate();
-            dec.apply_typography_to_view(&editor_view, &active_theme, window_width);
-            if matches!(kind, None | Some(ItemKind::Markdown)) {
-                dec.decorate_if_safe(&editor_buffer, &active_theme, true);
-            } else {
-                let s = editor_buffer.start_iter();
-                let e = editor_buffer.end_iter();
-                editor_buffer.remove_all_tags(&s, &e);
-            }
-        }
+        drop(edit_guard);
         viewer_pane.load_item(detail.as_ref(), &content, cached_blob.as_deref());
+        Self::sync_editor_presentation_ui(ctx);
+        Self::sync_find_replace_ui(ctx, false, false);
         if should_fetch_ai {
             Self::trigger_ai_status_refresh(ctx);
         }
+    }
+
+    fn sync_cursor_selection_from_active_buffer(&mut self) {
+        if let Some((_, buf, _)) = self.active_find_target() {
+            let (cursor_char, sel_len) = buffer_selection_char_range(&buf);
+            let layout = self.workspace.layout_mut();
+            layout.editor_cursor_offset = cursor_char;
+            layout.editor_selection_len = sel_len;
+        }
+    }
+
+    fn active_find_target(&self) -> Option<(gtk4::TextView, gtk4::TextBuffer, Option<ItemKind>)> {
+        if self.workspace.is_app_locked() || self.workspace.layout().draft.locked {
+            return None;
+        }
+        let item_id = self.workspace.layout().draft.selected_item_id.as_deref()?;
+        let detail = self.workspace.get_item_snapshot(item_id).ok().flatten()?;
+        if detail.decryption_locked {
+            return None;
+        }
+        match detail.item.kind {
+            ItemKind::Markdown | ItemKind::Plaintext => {
+                Some((self.editor_view.clone(), self.editor_buffer.clone(), None))
+            }
+            ItemKind::Json | ItemKind::Xml | ItemKind::Html => self
+                .viewer_pane
+                .active_source_view_and_buffer(detail.item.kind)
+                .map(|(v, b)| (v, b, Some(detail.item.kind))),
+            ItemKind::Jsonl if detail.item.blob_sha256.is_none() => self
+                .viewer_pane
+                .active_source_view_and_buffer(ItemKind::Jsonl)
+                .map(|(v, b)| (v, b, Some(ItemKind::Jsonl))),
+            _ => None,
+        }
+    }
+
+    fn sync_editor_presentation_ui(ctx: &Rc<RefCell<Self>>) {
+        let (
+            app_locked,
+            has_item,
+            locked,
+            is_md,
+            mode,
+            layout_mode,
+            window_width,
+            active_theme,
+            find_replace,
+            decorator,
+            editor_view,
+            editor_buffer,
+            editor_split_paned,
+            markdown_preview_scroller,
+            markdown_preview_view,
+            markdown_preview_buffer,
+            editor_mode_box,
+            mode_live_btn,
+            mode_source_btn,
+            mode_split_btn,
+            sync_flag,
+        ) = {
+            let guard = ctx.borrow();
+            let app_locked = guard.workspace.is_app_locked();
+            let has_item = !app_locked && guard.workspace.layout().draft.selected_item_id.is_some();
+            let locked = app_locked || guard.workspace.layout().draft.locked;
+            let detail = if app_locked {
+                None
+            } else {
+                guard
+                    .workspace
+                    .layout()
+                    .draft
+                    .selected_item_id
+                    .as_deref()
+                    .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten())
+            };
+            let is_md = !app_locked
+                && has_item
+                && !locked
+                && detail
+                    .as_ref()
+                    .is_some_and(|d| d.item.kind == ItemKind::Markdown);
+            let width = if guard.window.width() > 0 {
+                guard.window.width()
+            } else {
+                guard.window.default_width()
+            };
+            (
+                app_locked,
+                has_item,
+                locked,
+                is_md,
+                guard.workspace.layout().editor_presentation_mode,
+                guard.workspace.layout().mode,
+                width,
+                guard.workspace.active_theme().clone(),
+                guard.workspace.layout().find_replace.clone(),
+                guard.decorator.clone(),
+                guard.editor_view.clone(),
+                guard.editor_buffer.clone(),
+                guard.editor_split_paned.clone(),
+                guard.markdown_preview_scroller.clone(),
+                guard.markdown_preview_view.clone(),
+                guard.markdown_preview_buffer.clone(),
+                guard.editor_mode_box.clone(),
+                guard.mode_live_btn.clone(),
+                guard.mode_source_btn.clone(),
+                guard.mode_split_btn.clone(),
+                guard.sync_programmatic_edit.clone(),
+            )
+        };
+        let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
+        editor_mode_box.set_visible(!app_locked && has_item && !locked && is_md);
+        match mode {
+            EditorPresentationMode::LivePreview => mode_live_btn.set_active(true),
+            EditorPresentationMode::Source => mode_source_btn.set_active(true),
+            EditorPresentationMode::Split => mode_split_btn.set_active(true),
+        }
+        let show_split = should_show_split_preview(is_md, mode);
+        markdown_preview_scroller.set_visible(show_split);
+        editor_split_paned.set_orientation(if layout_mode == LayoutMode::Compact {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        if editor_uses_monospace(is_md, mode) {
+            editor_view.remove_css_class("typica-prose-editor");
+            editor_view.add_css_class("typica-mono-editor");
+        } else {
+            editor_view.remove_css_class("typica-mono-editor");
+            editor_view.add_css_class("typica-prose-editor");
+        }
+        {
+            let mut dec = decorator.borrow_mut();
+            dec.invalidate();
+            let editor_width = if show_split && layout_mode != LayoutMode::Compact {
+                (window_width / 2).max(260)
+            } else {
+                window_width
+            };
+            dec.apply_typography_to_view(&editor_view, &active_theme, editor_width);
+            if should_decorate_markdown_editor(is_md, mode) {
+                dec.decorate_if_safe(&editor_buffer, &active_theme, true);
+            } else {
+                dec.clear_markdown_decoration(&editor_buffer);
+            }
+            if show_split {
+                let text = editor_buffer
+                    .text(
+                        &editor_buffer.start_iter(),
+                        &editor_buffer.end_iter(),
+                        false,
+                    )
+                    .to_string();
+                markdown_preview_buffer.set_text(&text);
+                dec.apply_typography_to_view(&markdown_preview_view, &active_theme, editor_width);
+                dec.decorate_preview(&markdown_preview_buffer, &active_theme);
+            }
+        }
+        if is_md {
+            apply_find_highlights(&editor_buffer, &find_replace, &active_theme);
+        }
+    }
+
+    fn sync_find_replace_ui(ctx: &Rc<RefCell<Self>>, select_active: bool, focus_find_entry: bool) {
+        let (
+            app_locked,
+            has_item,
+            locked,
+            in_trash,
+            find_replace,
+            active_theme,
+            target,
+            viewer_pane,
+            editor_buffer,
+            find_bar_box,
+            replace_row,
+            find_entry,
+            replace_entry,
+            find_case_btn,
+            find_count_label,
+            find_prev_btn,
+            find_next_btn,
+            find_replace_toggle_btn,
+            replace_one_btn,
+            replace_all_btn,
+            sync_flag,
+        ) = {
+            let guard = ctx.borrow();
+            let app_locked = guard.workspace.is_app_locked();
+            let has_item = !app_locked && guard.workspace.layout().draft.selected_item_id.is_some();
+            let locked = app_locked || guard.workspace.layout().draft.locked;
+            let detail = if app_locked {
+                None
+            } else {
+                guard
+                    .workspace
+                    .layout()
+                    .draft
+                    .selected_item_id
+                    .as_deref()
+                    .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten())
+            };
+            let in_trash = detail.as_ref().is_some_and(|d| d.item.deleted_at.is_some());
+            (
+                app_locked,
+                has_item,
+                locked,
+                in_trash,
+                guard.workspace.layout().find_replace.clone(),
+                guard.workspace.active_theme().clone(),
+                guard.active_find_target(),
+                guard.viewer_pane.clone(),
+                guard.editor_buffer.clone(),
+                guard.find_bar_box.clone(),
+                guard.replace_row.clone(),
+                guard.find_entry.clone(),
+                guard.replace_entry.clone(),
+                guard.find_case_btn.clone(),
+                guard.find_count_label.clone(),
+                guard.find_prev_btn.clone(),
+                guard.find_next_btn.clone(),
+                guard.find_replace_toggle_btn.clone(),
+                guard.replace_one_btn.clone(),
+                guard.replace_all_btn.clone(),
+                guard.sync_programmatic_edit.clone(),
+            )
+        };
+        {
+            let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
+            if app_locked || !has_item || locked || target.is_none() {
+                find_bar_box.set_visible(false);
+                replace_row.set_visible(false);
+                if app_locked {
+                    find_entry.set_text("");
+                    replace_entry.set_text("");
+                }
+                apply_find_highlights(
+                    &editor_buffer,
+                    &EditorFindReplaceState::default(),
+                    &active_theme,
+                );
+                return;
+            }
+            find_bar_box.set_visible(find_replace.visible);
+            replace_row.set_visible(find_replace.visible && find_replace.replace_visible);
+            if find_entry.text().as_str() != find_replace.query {
+                find_entry.set_text(&find_replace.query);
+            }
+            if replace_entry.text().as_str() != find_replace.replacement {
+                replace_entry.set_text(&find_replace.replacement);
+            }
+            find_case_btn.set_active(find_replace.case_sensitive);
+            find_replace_toggle_btn.set_active(find_replace.replace_visible);
+            find_count_label.set_text(&format_find_match_badge(&find_replace));
+            let has_matches = !find_replace.matches.is_empty();
+            find_prev_btn.set_sensitive(has_matches);
+            find_next_btn.set_sensitive(has_matches);
+            let can_replace =
+                can_replace_in_editor(has_item, locked, in_trash, find_replace.matches.len());
+            replace_entry.set_sensitive(has_item && !locked && !in_trash);
+            replace_one_btn.set_sensitive(can_replace);
+            replace_all_btn.set_sensitive(can_replace);
+
+            if let Some((ref view, ref buf, viewer_kind)) = target {
+                let has_active_match = find_replace.active_match_range.is_some();
+                if should_reveal_source_for_find(
+                    find_replace.visible,
+                    select_active,
+                    has_active_match,
+                ) && let Some(kind) = viewer_kind
+                {
+                    viewer_pane.reveal_source_for_find(kind);
+                }
+                apply_find_highlights(buf, &find_replace, &active_theme);
+                if should_select_active_find_match(select_active, has_active_match)
+                    && let Some(range) = find_replace.active_match_range
+                {
+                    select_and_scroll_find_match(view, buf, range);
+                }
+            }
+        }
+        if focus_find_entry && find_replace.visible {
+            find_entry.grab_focus();
+        }
+    }
+
+    fn trigger_replace_current(ctx: &Rc<RefCell<Self>>) {
+        let edits = {
+            let mut guard = ctx.borrow_mut();
+            guard.sync_cursor_selection_from_active_buffer();
+            if guard
+                .workspace
+                .is_active_item_replaceable()
+                .unwrap_or(false)
+                && guard.workspace.layout_mut().replace_current_editor_match()
+            {
+                guard.workspace.layout_mut().take_last_replace_edits()
+            } else {
+                Vec::new()
+            }
+        };
+        if !edits.is_empty() {
+            Self::apply_draft_content_to_active_buffer_after_replace(ctx, &edits);
+        }
+    }
+
+    fn attach_mode_toggle_handler(
+        btn: &gtk4::ToggleButton,
+        mode: EditorPresentationMode,
+        sync_flag: &Rc<Cell<bool>>,
+        ctx: &Rc<RefCell<Self>>,
+    ) {
+        let ctx_ref = ctx.clone();
+        let flag = sync_flag.clone();
+        btn.connect_toggled(move |toggle| {
+            if flag.get() || !toggle.is_active() {
+                return;
+            }
+            {
+                let mut guard = ctx_ref.borrow_mut();
+                if guard.workspace.is_app_locked() {
+                    return;
+                }
+                guard
+                    .workspace
+                    .layout_mut()
+                    .set_editor_presentation_mode(mode);
+            }
+            Self::sync_editor_presentation_ui(&ctx_ref);
+        });
+    }
+
+    fn attach_find_escape_handler(widget: &impl IsA<gtk4::Widget>, ctx: &Rc<RefCell<Self>>) {
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let ctx_ref = ctx.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                ctx_ref
+                    .borrow_mut()
+                    .workspace
+                    .layout_mut()
+                    .close_editor_find();
+                Self::sync_find_replace_ui(&ctx_ref, false, false);
+                ctx_ref.borrow().editor_view.grab_focus();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        widget.add_controller(key_ctrl);
+    }
+
+    fn apply_draft_content_to_active_buffer_after_replace(
+        ctx: &Rc<RefCell<Self>>,
+        edits: &[TextBufferEdit],
+    ) {
+        let (
+            content,
+            kind,
+            mime_type,
+            mode,
+            cursor_offset,
+            active_match_range,
+            active_theme,
+            sync_flag,
+            decorator,
+            editor_buffer,
+            markdown_preview_buffer,
+            viewer_pane,
+        ) = {
+            let guard = ctx.borrow();
+            let detail = guard
+                .workspace
+                .layout()
+                .draft
+                .selected_item_id
+                .as_deref()
+                .and_then(|id| guard.workspace.get_item_snapshot(id).ok().flatten());
+            (
+                guard.workspace.layout().draft.content_draft.clone(),
+                detail.as_ref().map(|d| d.item.kind),
+                detail
+                    .as_ref()
+                    .map(|d| d.item.mime_type.clone())
+                    .unwrap_or_default(),
+                guard.workspace.layout().editor_presentation_mode,
+                guard.workspace.layout().editor_cursor_offset,
+                guard.workspace.layout().find_replace.active_match_range,
+                guard.workspace.active_theme().clone(),
+                guard.sync_programmatic_edit.clone(),
+                guard.decorator.clone(),
+                guard.editor_buffer.clone(),
+                guard.markdown_preview_buffer.clone(),
+                guard.viewer_pane.clone(),
+            )
+        };
+        {
+            let _edit_guard = ProgrammaticEditGuard::new(sync_flag);
+            match kind {
+                None | Some(ItemKind::Markdown) | Some(ItemKind::Plaintext) => {
+                    apply_buffer_edits_undoable(&editor_buffer, edits, &content);
+                    if active_match_range.is_none() {
+                        let total_chars = editor_buffer.end_iter().offset().max(0) as usize;
+                        let clamped = cursor_offset.min(total_chars) as i32;
+                        let iter = editor_buffer.iter_at_offset(clamped);
+                        editor_buffer.place_cursor(&iter);
+                    }
+                    let is_md = kind == Some(ItemKind::Markdown);
+                    let mut dec = decorator.borrow_mut();
+                    dec.invalidate();
+                    if should_decorate_markdown_editor(is_md, mode) {
+                        dec.decorate_if_safe(&editor_buffer, &active_theme, true);
+                    } else {
+                        dec.clear_markdown_decoration(&editor_buffer);
+                    }
+                    if should_show_split_preview(is_md, mode) {
+                        markdown_preview_buffer.set_text(&content);
+                        dec.decorate_preview(&markdown_preview_buffer, &active_theme);
+                    }
+                }
+                Some(k) => {
+                    viewer_pane.update_source_text(k, &content, &mime_type, edits);
+                    if active_match_range.is_none()
+                        && let Some((_, buf)) = viewer_pane.active_source_view_and_buffer(k)
+                    {
+                        let total_chars = buf.end_iter().offset().max(0) as usize;
+                        let clamped = cursor_offset.min(total_chars) as i32;
+                        let iter = buf.iter_at_offset(clamped);
+                        buf.place_cursor(&iter);
+                    }
+                }
+            }
+        }
+        Self::sync_find_replace_ui(ctx, true, false);
     }
 
     fn refresh_inspector(&self) {
@@ -1776,10 +2276,30 @@ impl AppContext {
         }
         self.outer_split.set_show_content(true);
         self.inner_split.set_show_content(true);
-        self.decorator.borrow().apply_typography_to_view(
+        let split_compact = self.workspace.layout().mode == LayoutMode::Compact;
+        self.editor_split_paned.set_orientation(if split_compact {
+            gtk4::Orientation::Vertical
+        } else {
+            gtk4::Orientation::Horizontal
+        });
+        let editor_width = if self.workspace.layout().editor_presentation_mode
+            == EditorPresentationMode::Split
+            && !split_compact
+        {
+            (width / 2).max(260)
+        } else {
+            width
+        };
+        let dec = self.decorator.borrow();
+        dec.apply_typography_to_view(
             &self.editor_view,
             self.workspace.active_theme(),
-            width,
+            editor_width,
+        );
+        dec.apply_typography_to_view(
+            &self.markdown_preview_view,
+            self.workspace.active_theme(),
+            editor_width,
         );
     }
 
@@ -1801,29 +2321,13 @@ impl AppContext {
     }
 
     fn apply_theme_and_decorate(ctx: &Rc<RefCell<Self>>, resolved: typica_theme::ResolvedTheme) {
-        let (editor_view, editor_buffer, decorator, width, is_md) = {
+        {
             let mut guard = ctx.borrow_mut();
             guard.css.apply(&resolved);
-            guard.workspace.preview_theme(resolved.clone());
-            let w = if guard.window.width() > 0 {
-                guard.window.width()
-            } else {
-                guard.window.default_width()
-            };
-            let is_md = guard.is_selected_item_markdown();
-            (
-                guard.editor_view.clone(),
-                guard.editor_buffer.clone(),
-                guard.decorator.clone(),
-                w,
-                is_md,
-            )
-        };
-        let mut dec = decorator.borrow_mut();
-        dec.apply_typography_to_view(&editor_view, &resolved, width);
-        if is_md {
-            dec.decorate_if_safe(&editor_buffer, &resolved, true);
+            guard.workspace.preview_theme(resolved);
         }
+        Self::sync_editor_presentation_ui(ctx);
+        Self::sync_find_replace_ui(ctx, false, false);
     }
 
     fn open_theme_studio(ctx: &Rc<RefCell<Self>>) {
@@ -2942,22 +3446,130 @@ impl AppContext {
                 true
             }
             CommandId::ItemRevisions => {
-                let should_refresh_ai = {
+                let (res, should_refresh_ai) = {
                     let mut guard = ctx.borrow_mut();
-                    if !guard.workspace.layout().is_inspector_open {
-                        guard.workspace.layout_mut().toggle_inspector();
-                    }
+                    let res = guard.workspace.dispatch_command(CommandId::ItemRevisions);
                     guard.refresh_inspector();
-                    !guard.workspace.is_app_locked()
+                    let should_refresh_ai = res.is_ok()
+                        && !guard.workspace.is_app_locked()
                         && guard.workspace.layout().is_inspector_open
                         && guard.workspace.layout().draft.selected_item_id.is_some()
                         && !guard.workspace.ai_state().is_vault_blocked
-                        && (guard.workspace.is_signed_in() || guard.workspace.is_sync_configured())
+                        && (guard.workspace.is_signed_in() || guard.workspace.is_sync_configured());
+                    (res, should_refresh_ai)
                 };
-                if should_refresh_ai {
+                if let Err(err) = res {
+                    ctx.borrow().set_error_status(&err.to_string());
+                } else if should_refresh_ai {
                     Self::trigger_ai_status_refresh(ctx);
                 }
                 true
+            }
+            CommandId::EditorTogglePreview
+            | CommandId::EmacsTogglePreview
+            | CommandId::EditorToggleSplit => {
+                let res = ctx.borrow_mut().workspace.dispatch_command(inv.command);
+                match res {
+                    Ok(_) => Self::sync_editor_presentation_ui(ctx),
+                    Err(err) => ctx.borrow().set_error_status(&err.to_string()),
+                }
+                true
+            }
+            CommandId::EditorFind => {
+                let (res, focus_search, find_visible) = {
+                    let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
+                    let res = guard.workspace.dispatch_command(CommandId::EditorFind);
+                    let focus_search = guard.workspace.layout().is_search_focused;
+                    let find_visible = guard.workspace.layout().find_replace.visible;
+                    (res, focus_search, find_visible)
+                };
+                match res {
+                    Ok(_) => {
+                        Self::sync_find_replace_ui(ctx, true, find_visible);
+                        if focus_search {
+                            let search_entry = ctx.borrow().search_entry.clone();
+                            search_entry.grab_focus();
+                            ctx.borrow_mut().workspace.layout_mut().is_search_focused = false;
+                        }
+                    }
+                    Err(err) => ctx.borrow().set_error_status(&err.to_string()),
+                }
+                true
+            }
+            CommandId::EditorFindNext | CommandId::EditorFindPrev => {
+                let (res, find_visible) = {
+                    let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
+                    let res = guard.workspace.dispatch_command(inv.command);
+                    let find_visible = guard.workspace.layout().find_replace.visible;
+                    (res, find_visible)
+                };
+                match res {
+                    Ok(handled) => {
+                        if handled {
+                            let focus_entry = ctx
+                                .borrow()
+                                .workspace
+                                .layout()
+                                .find_replace
+                                .query
+                                .is_empty();
+                            Self::sync_find_replace_ui(ctx, true, focus_entry && find_visible);
+                        }
+                        handled
+                    }
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        true
+                    }
+                }
+            }
+            CommandId::EditorReplace => {
+                let (was_visible, had_query, res, edits) = {
+                    let mut guard = ctx.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
+                    let was_visible = guard.workspace.layout().find_replace.visible;
+                    let had_query = !guard.workspace.layout().find_replace.query.is_empty();
+                    let res = guard.workspace.dispatch_command(CommandId::EditorReplace);
+                    let edits = guard.workspace.layout_mut().take_last_replace_edits();
+                    (was_visible, had_query, res, edits)
+                };
+                match res {
+                    Ok(handled) => {
+                        if handled {
+                            if was_visible && had_query && !edits.is_empty() {
+                                Self::apply_draft_content_to_active_buffer_after_replace(
+                                    ctx, &edits,
+                                );
+                            } else {
+                                Self::sync_find_replace_ui(ctx, true, !was_visible || !had_query);
+                            }
+                        }
+                        handled
+                    }
+                    Err(err) => {
+                        ctx.borrow().set_error_status(&err.to_string());
+                        true
+                    }
+                }
+            }
+            CommandId::EditorCancel => {
+                let was_visible = {
+                    let mut guard = ctx.borrow_mut();
+                    let was_visible = guard.workspace.layout().find_replace.visible;
+                    if was_visible {
+                        guard.workspace.layout_mut().close_editor_find();
+                    }
+                    was_visible
+                };
+                if was_visible {
+                    Self::sync_find_replace_ui(ctx, false, false);
+                    ctx.borrow().editor_view.grab_focus();
+                    true
+                } else {
+                    false
+                }
             }
             CommandId::ItemNew => {
                 let parent = ctx.borrow().window.clone();
@@ -3471,8 +4083,19 @@ impl AppContext {
                 true
             }
             CommandId::EmacsKeyboardQuit => {
+                let was_find_visible = {
+                    let mut guard = ctx.borrow_mut();
+                    let was_visible = guard.workspace.layout().find_replace.visible;
+                    if was_visible {
+                        guard.workspace.layout_mut().close_editor_find();
+                    }
+                    guard.clear_status();
+                    was_visible
+                };
                 buf.place_cursor(&iter);
-                ctx.borrow().clear_status();
+                if was_find_visible {
+                    Self::sync_find_replace_ui(ctx, false, false);
+                }
                 true
             }
             _ => false,
@@ -3704,6 +4327,59 @@ pub fn build_application() -> adw::Application {
 
         let title_entry = gtk4::Entry::new();
         title_entry.set_placeholder_text(Some("Item title"));
+        title_entry.set_hexpand(true);
+        let mode_live_btn = gtk4::ToggleButton::with_label("Live");
+        let mode_source_btn = gtk4::ToggleButton::with_label("Source");
+        mode_source_btn.set_group(Some(&mode_live_btn));
+        let mode_split_btn = gtk4::ToggleButton::with_label("Split");
+        mode_split_btn.set_group(Some(&mode_live_btn));
+        mode_live_btn.set_active(true);
+        let editor_mode_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        editor_mode_box.add_css_class("linked");
+        editor_mode_box.append(&mode_live_btn);
+        editor_mode_box.append(&mode_source_btn);
+        editor_mode_box.append(&mode_split_btn);
+        editor_mode_box.set_visible(false);
+        let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        title_row.append(&title_entry);
+        title_row.append(&editor_mode_box);
+
+        let find_entry = gtk4::Entry::new();
+        find_entry.set_placeholder_text(Some("Find in item..."));
+        find_entry.set_hexpand(true);
+        let find_count_label = gtk4::Label::new(Some("0"));
+        find_count_label.add_css_class("dim-label");
+        let find_case_btn = gtk4::ToggleButton::with_label("Aa");
+        let find_prev_btn = gtk4::Button::with_label("Prev");
+        let find_next_btn = gtk4::Button::with_label("Next");
+        let find_replace_toggle_btn = gtk4::ToggleButton::with_label("Replace");
+        let find_close_btn = gtk4::Button::with_label("Close");
+        let find_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        find_row.append(&find_entry);
+        find_row.append(&find_count_label);
+        find_row.append(&find_case_btn);
+        find_row.append(&find_prev_btn);
+        find_row.append(&find_next_btn);
+        find_row.append(&find_replace_toggle_btn);
+        find_row.append(&find_close_btn);
+
+        let replace_entry = gtk4::Entry::new();
+        replace_entry.set_placeholder_text(Some("Replace with..."));
+        replace_entry.set_hexpand(true);
+        let replace_one_btn = gtk4::Button::with_label("Replace");
+        let replace_all_btn = gtk4::Button::with_label("All");
+        let replace_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        replace_row.append(&replace_entry);
+        replace_row.append(&replace_one_btn);
+        replace_row.append(&replace_all_btn);
+        replace_row.set_visible(false);
+
+        let find_bar_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        find_bar_box.add_css_class("typica-status-banner");
+        find_bar_box.append(&find_row);
+        find_bar_box.append(&replace_row);
+        find_bar_box.set_visible(false);
+
         let editor_view = gtk4::TextView::new();
         editor_view.set_wrap_mode(gtk4::WrapMode::WordChar);
         editor_view.set_top_margin(12);
@@ -3719,19 +4395,54 @@ pub fn build_application() -> adw::Application {
             .child(&editor_view)
             .build();
 
+        let markdown_preview_view = gtk4::TextView::new();
+        markdown_preview_view.set_editable(false);
+        markdown_preview_view.set_cursor_visible(false);
+        markdown_preview_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        markdown_preview_view.set_top_margin(12);
+        markdown_preview_view.set_bottom_margin(12);
+        markdown_preview_view.set_left_margin(16);
+        markdown_preview_view.set_right_margin(16);
+        markdown_preview_view.add_css_class("typica-prose-editor");
+        let markdown_preview_buffer = markdown_preview_view.buffer();
+        let markdown_preview_scroller = gtk4::ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .child(&markdown_preview_view)
+            .build();
+        markdown_preview_scroller.set_visible(false);
+
+        let editor_split_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        editor_split_paned.set_vexpand(true);
+        editor_split_paned.set_hexpand(true);
+        editor_split_paned.set_start_child(Some(&editor_scroller));
+        editor_split_paned.set_end_child(Some(&markdown_preview_scroller));
+        editor_split_paned.set_resize_start_child(true);
+        editor_split_paned.set_resize_end_child(true);
+        editor_split_paned.set_shrink_start_child(false);
+        editor_split_paned.set_shrink_end_child(false);
+
         let sync_programmatic_edit = Rc::new(Cell::new(false));
         let decorator = Rc::new(RefCell::new(MarkdownLiveDecorator::new()));
         let draft_content_sink: Rc<RefCell<Option<Rc<RefCell<AppContext>>>>> =
             Rc::new(RefCell::new(None));
         let sink_for_viewer = draft_content_sink.clone();
-        let viewer_pane = MultiFormatViewerPane::new(&editor_scroller, move |updated_content| {
+        let viewer_pane = MultiFormatViewerPane::new(&editor_split_paned, move |updated_content| {
             if let Some(ctx_rc) = sink_for_viewer.borrow().as_ref() {
-                ctx_rc
-                    .borrow_mut()
-                    .workspace
-                    .layout_mut()
-                    .draft
-                    .content_draft = updated_content;
+                let should_sync_find = {
+                    let mut guard = ctx_rc.borrow_mut();
+                    guard.workspace.layout_mut().draft.content_draft = updated_content;
+                    guard.sync_cursor_selection_from_active_buffer();
+                    let active_find = guard.workspace.layout().find_replace.visible
+                        || !guard.workspace.layout().find_replace.query.is_empty();
+                    if active_find {
+                        guard.workspace.layout_mut().refresh_editor_find_matches(false);
+                    }
+                    active_find
+                };
+                if should_sync_find {
+                    AppContext::sync_find_replace_ui(ctx_rc, false, false);
+                }
             }
         });
 
@@ -3743,7 +4454,8 @@ pub fn build_application() -> adw::Application {
         editor_column.set_margin_end(12);
         editor_column.append(&status_label);
         editor_column.append(&keymap_approval_banner_box);
-        editor_column.append(&title_entry);
+        editor_column.append(&title_row);
+        editor_column.append(&find_bar_box);
         editor_column.append(viewer_pane.widget());
 
         let inspector_meta_label = gtk4::Label::new(Some("No item selected"));
@@ -3939,6 +4651,25 @@ pub fn build_application() -> adw::Application {
             keymap_approval_approve_btn: keymap_approval_approve_btn.clone(),
             keymap_approval_reject_btn: keymap_approval_reject_btn.clone(),
             title_entry: title_entry.clone(),
+            editor_mode_box: editor_mode_box.clone(),
+            mode_live_btn: mode_live_btn.clone(),
+            mode_source_btn: mode_source_btn.clone(),
+            mode_split_btn: mode_split_btn.clone(),
+            find_bar_box: find_bar_box.clone(),
+            find_entry: find_entry.clone(),
+            find_count_label: find_count_label.clone(),
+            find_case_btn: find_case_btn.clone(),
+            find_prev_btn: find_prev_btn.clone(),
+            find_next_btn: find_next_btn.clone(),
+            find_replace_toggle_btn: find_replace_toggle_btn.clone(),
+            replace_row: replace_row.clone(),
+            replace_entry: replace_entry.clone(),
+            replace_one_btn: replace_one_btn.clone(),
+            replace_all_btn: replace_all_btn.clone(),
+            editor_split_paned: editor_split_paned.clone(),
+            markdown_preview_scroller: markdown_preview_scroller.clone(),
+            markdown_preview_view: markdown_preview_view.clone(),
+            markdown_preview_buffer: markdown_preview_buffer.clone(),
             editor_view: editor_view.clone(),
             editor_buffer: editor_buffer.clone(),
             im_context: im_context.clone(),
@@ -3987,6 +4718,23 @@ pub fn build_application() -> adw::Application {
         }));
         ctx.borrow_mut().self_weak = Some(Rc::downgrade(&ctx));
         *draft_content_sink.borrow_mut() = Some(ctx.clone());
+
+        {
+            let ctx_weak = Rc::downgrade(&ctx);
+            let sync_flag = sync_programmatic_edit.clone();
+            let viewer_ref = ctx.borrow().viewer_pane.clone();
+            viewer_ref.connect_source_selection_changed(move |cursor_char, sel_len| {
+                if sync_flag.get() {
+                    return;
+                }
+                if let Some(ctx_rc) = ctx_weak.upgrade() {
+                    let mut guard = ctx_rc.borrow_mut();
+                    let layout = guard.workspace.layout_mut();
+                    layout.editor_cursor_offset = cursor_char;
+                    layout.editor_selection_len = sel_len;
+                }
+            });
+        }
 
         {
             let ctx_weak_fetch = Rc::downgrade(&ctx);
@@ -4399,14 +5147,48 @@ pub fn build_application() -> adw::Application {
                 let start = buf.start_iter();
                 let end = buf.end_iter();
                 let text = buf.text(&start, &end, false).to_string();
-                let (theme, is_md) = {
+                let (cursor_char, sel_len) = buffer_selection_char_range(buf);
+                let (
+                    theme,
+                    is_md,
+                    mode,
+                    preview_buf,
+                    find_replace,
+                    refresh_find_ui,
+                ) = {
                     let mut guard = ctx_ref.borrow_mut();
-                    guard.workspace.layout_mut().draft.content_draft = text;
+                    let layout = guard.workspace.layout_mut();
+                    layout.draft.content_draft = text.clone();
+                    layout.editor_cursor_offset = cursor_char;
+                    layout.editor_selection_len = sel_len;
+                    let refresh_find_ui =
+                        layout.find_replace.visible || !layout.find_replace.query.is_empty();
+                    if refresh_find_ui {
+                        layout.refresh_editor_find_matches(false);
+                    }
                     let is_md = guard.is_selected_item_markdown();
-                    (guard.workspace.active_theme().clone(), is_md)
+                    let mode = guard.workspace.layout().editor_presentation_mode;
+                    let find_replace = guard.workspace.layout().find_replace.clone();
+                    (
+                        guard.workspace.active_theme().clone(),
+                        is_md,
+                        mode,
+                        guard.markdown_preview_buffer.clone(),
+                        find_replace,
+                        refresh_find_ui,
+                    )
                 };
-                if is_md {
+                if should_decorate_markdown_editor(is_md, mode) {
                     dec_ref.borrow_mut().decorate_if_safe(buf, &theme, false);
+                } else if should_show_split_preview(is_md, mode) {
+                    preview_buf.set_text(&text);
+                    dec_ref.borrow().decorate_preview(&preview_buf, &theme);
+                }
+                if find_replace.visible {
+                    apply_find_highlights(buf, &find_replace, &theme);
+                }
+                if refresh_find_ui {
+                    AppContext::sync_find_replace_ui(&ctx_ref, false, false);
                 }
             });
         }
@@ -4419,14 +5201,28 @@ pub fn build_application() -> adw::Application {
                 if sync_flag.get() {
                     return;
                 }
-                if mark.name().as_deref() == Some("insert") {
-                    let (theme, is_md) = {
-                        let guard = ctx_ref.borrow();
+                if matches!(
+                    mark.name().as_deref(),
+                    Some("insert" | "selection_bound")
+                ) {
+                    let (cursor_char, sel_len) = buffer_selection_char_range(buf);
+                    let (theme, is_md, mode, find_replace) = {
+                        let mut guard = ctx_ref.borrow_mut();
+                        let layout = guard.workspace.layout_mut();
+                        layout.editor_cursor_offset = cursor_char;
+                        layout.editor_selection_len = sel_len;
                         let is_md = guard.is_selected_item_markdown();
-                        (guard.workspace.active_theme().clone(), is_md)
+                        let mode = guard.workspace.layout().editor_presentation_mode;
+                        let find_replace = guard.workspace.layout().find_replace.clone();
+                        (guard.workspace.active_theme().clone(), is_md, mode, find_replace)
                     };
-                    if is_md {
+                    if mark.name().as_deref() == Some("insert")
+                        && should_decorate_markdown_editor(is_md, mode)
+                    {
                         dec_ref.borrow_mut().decorate_if_safe(buf, &theme, false);
+                        if find_replace.visible {
+                            apply_find_highlights(buf, &find_replace, &theme);
+                        }
                     }
                 }
             });
@@ -4465,7 +5261,16 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             let dec_ref = decorator.clone();
             im_context.connect_preedit_end(move |_| {
-                let (outcome, editor_buffer, im_context, theme, has_preedit, is_md) = {
+                let (
+                    outcome,
+                    editor_buffer,
+                    im_context,
+                    theme,
+                    has_preedit,
+                    is_md,
+                    mode,
+                    find_replace,
+                ) = {
                     let mut guard = ctx_ref.borrow_mut();
                     let outcome = guard.key_controller.on_ime_preedit_end();
                     guard.update_mode_badge();
@@ -4477,13 +5282,21 @@ pub fn build_application() -> adw::Application {
                         guard.workspace.active_theme().clone(),
                         guard.key_controller.ime().has_active_preedit(),
                         is_md,
+                        guard.workspace.layout().editor_presentation_mode,
+                        guard.workspace.layout().find_replace.clone(),
                     )
                 };
                 AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
                 let mut dec = dec_ref.borrow_mut();
                 dec.set_preedit_active(has_preedit);
-                if is_md && !dec.is_preedit_active() && dec.has_pending_redecorate() {
+                if should_decorate_markdown_editor(is_md, mode)
+                    && !dec.is_preedit_active()
+                    && dec.has_pending_redecorate()
+                {
                     dec.decorate_if_safe(&editor_buffer, &theme, true);
+                    if find_replace.visible {
+                        apply_find_highlights(&editor_buffer, &find_replace, &theme);
+                    }
                 }
             });
         }
@@ -4492,7 +5305,16 @@ pub fn build_application() -> adw::Application {
             let ctx_ref = ctx.clone();
             let dec_ref = decorator.clone();
             im_context.connect_commit(move |_, text| {
-                let (outcome, editor_buffer, im_context, theme, has_preedit, is_md) = {
+                let (
+                    outcome,
+                    editor_buffer,
+                    im_context,
+                    theme,
+                    has_preedit,
+                    is_md,
+                    mode,
+                    find_replace,
+                ) = {
                     let mut guard = ctx_ref.borrow_mut();
                     let outcome = guard.key_controller.on_ime_commit(text);
                     guard.update_mode_badge();
@@ -4504,14 +5326,19 @@ pub fn build_application() -> adw::Application {
                         guard.workspace.active_theme().clone(),
                         guard.key_controller.ime().has_active_preedit(),
                         is_md,
+                        guard.workspace.layout().editor_presentation_mode,
+                        guard.workspace.layout().find_replace.clone(),
                     )
                 };
                 AppContext::apply_ime_actions(&editor_buffer, &im_context, &outcome.ime_actions);
                 let mut dec = dec_ref.borrow_mut();
                 dec.set_preedit_active(has_preedit);
-                if is_md && !dec.is_preedit_active() {
+                if should_decorate_markdown_editor(is_md, mode) && !dec.is_preedit_active() {
                     let force = dec.has_pending_redecorate();
                     dec.decorate_if_safe(&editor_buffer, &theme, force);
+                    if find_replace.visible {
+                        apply_find_highlights(&editor_buffer, &find_replace, &theme);
+                    }
                 }
             });
         }
@@ -4574,6 +5401,10 @@ pub fn build_application() -> adw::Application {
                             AppContext::open_knowledge_graph(&ctx_ref);
                             return glib::Propagation::Stop;
                         }
+                        typica_keymap::KeyCode::Char('f') | typica_keymap::KeyCode::Char('F') => {
+                            AppContext::dispatch_command(&ctx_ref, CommandId::EditorFind);
+                            return glib::Propagation::Stop;
+                        }
                         _ => {}
                     }
                 }
@@ -4581,6 +5412,170 @@ pub fn build_application() -> adw::Application {
             });
         }
         window.add_controller(window_key_ctrl);
+
+        AppContext::attach_mode_toggle_handler(
+            &mode_live_btn,
+            EditorPresentationMode::LivePreview,
+            &sync_programmatic_edit,
+            &ctx,
+        );
+        AppContext::attach_mode_toggle_handler(
+            &mode_source_btn,
+            EditorPresentationMode::Source,
+            &sync_programmatic_edit,
+            &ctx,
+        );
+        AppContext::attach_mode_toggle_handler(
+            &mode_split_btn,
+            EditorPresentationMode::Split,
+            &sync_programmatic_edit,
+            &ctx,
+        );
+
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            find_entry.connect_changed(move |entry| {
+                if sync_flag.get() {
+                    return;
+                }
+                let q = entry.text().to_string();
+                {
+                    let mut guard = ctx_ref.borrow_mut();
+                    if guard.workspace.is_app_locked() {
+                        return;
+                    }
+                    guard.sync_cursor_selection_from_active_buffer();
+                    guard.workspace.layout_mut().update_editor_find_query(&q);
+                }
+                AppContext::sync_find_replace_ui(&ctx_ref, true, false);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            find_entry.connect_activate(move |_| {
+                if ctx_ref.borrow().workspace.is_app_locked() {
+                    return;
+                }
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorFindNext);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            find_case_btn.connect_toggled(move |btn| {
+                if sync_flag.get() {
+                    return;
+                }
+                let active = btn.is_active();
+                {
+                    let mut guard = ctx_ref.borrow_mut();
+                    if guard.workspace.is_app_locked() {
+                        return;
+                    }
+                    guard.sync_cursor_selection_from_active_buffer();
+                    guard
+                        .workspace
+                        .layout_mut()
+                        .set_editor_find_case_sensitive(active);
+                }
+                AppContext::sync_find_replace_ui(&ctx_ref, true, false);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            find_prev_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorFindPrev);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            find_next_btn.connect_clicked(move |_| {
+                AppContext::dispatch_command(&ctx_ref, CommandId::EditorFindNext);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            find_replace_toggle_btn.connect_toggled(move |btn| {
+                if sync_flag.get() {
+                    return;
+                }
+                let active = btn.is_active();
+                {
+                    let mut guard = ctx_ref.borrow_mut();
+                    if guard.workspace.is_app_locked() {
+                        return;
+                    }
+                    guard.workspace.layout_mut().find_replace.replace_visible = active;
+                }
+                AppContext::sync_find_replace_ui(&ctx_ref, false, false);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            find_close_btn.connect_clicked(move |_| {
+                ctx_ref
+                    .borrow_mut()
+                    .workspace
+                    .layout_mut()
+                    .close_editor_find();
+                AppContext::sync_find_replace_ui(&ctx_ref, false, false);
+                ctx_ref.borrow().editor_view.grab_focus();
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            let sync_flag = sync_programmatic_edit.clone();
+            replace_entry.connect_changed(move |entry| {
+                if sync_flag.get() {
+                    return;
+                }
+                let rep = entry.text().to_string();
+                let mut guard = ctx_ref.borrow_mut();
+                if !guard.workspace.is_app_locked() {
+                    guard.workspace.layout_mut().find_replace.replacement = rep;
+                }
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            replace_entry.connect_activate(move |_| {
+                AppContext::trigger_replace_current(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            replace_one_btn.connect_clicked(move |_| {
+                AppContext::trigger_replace_current(&ctx_ref);
+            });
+        }
+        {
+            let ctx_ref = ctx.clone();
+            replace_all_btn.connect_clicked(move |_| {
+                let edits = {
+                    let mut guard = ctx_ref.borrow_mut();
+                    guard.sync_cursor_selection_from_active_buffer();
+                    if guard.workspace.is_active_item_replaceable().unwrap_or(false) {
+                        let count = guard.workspace.layout_mut().replace_all_editor_matches();
+                        if count > 0 {
+                            guard.workspace.layout_mut().take_last_replace_edits()
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if !edits.is_empty() {
+                    AppContext::apply_draft_content_to_active_buffer_after_replace(
+                        &ctx_ref, &edits,
+                    );
+                }
+            });
+        }
+        AppContext::attach_find_escape_handler(&find_entry, &ctx);
+        AppContext::attach_find_escape_handler(&replace_entry, &ctx);
 
         {
             let ctx_ref = ctx.clone();
@@ -5147,5 +6142,85 @@ mod tests {
             .map(|f| f.display_title())
             .collect();
         assert_eq!(labels, vec!["Markdown", "Original File", "JSON"]);
+    }
+
+    #[test]
+    fn editor_presentation_and_find_replace_ui_helpers_enforce_guards() {
+        assert!(should_decorate_markdown_editor(
+            true,
+            EditorPresentationMode::LivePreview
+        ));
+        assert!(!should_decorate_markdown_editor(
+            true,
+            EditorPresentationMode::Source
+        ));
+        assert!(!should_decorate_markdown_editor(
+            true,
+            EditorPresentationMode::Split
+        ));
+        assert!(!should_decorate_markdown_editor(
+            false,
+            EditorPresentationMode::LivePreview
+        ));
+
+        assert!(should_show_split_preview(
+            true,
+            EditorPresentationMode::Split
+        ));
+        assert!(!should_show_split_preview(
+            true,
+            EditorPresentationMode::LivePreview
+        ));
+        assert!(!should_show_split_preview(
+            false,
+            EditorPresentationMode::Split
+        ));
+
+        assert!(editor_uses_monospace(true, EditorPresentationMode::Source));
+        assert!(editor_uses_monospace(true, EditorPresentationMode::Split));
+        assert!(!editor_uses_monospace(
+            true,
+            EditorPresentationMode::LivePreview
+        ));
+        assert!(!editor_uses_monospace(
+            false,
+            EditorPresentationMode::Source
+        ));
+
+        let mut find = EditorFindReplaceState::default();
+        assert_eq!(format_find_match_badge(&find), "0");
+        find.query = "你好".to_string();
+        assert_eq!(format_find_match_badge(&find), "0/0");
+        find.active_match_index = Some(1);
+        find.matches = vec![
+            typica_linux_core::EditorMatchRange {
+                utf8_start: 0,
+                utf8_end: 6,
+                char_start: 0,
+                char_end: 2,
+            },
+            typica_linux_core::EditorMatchRange {
+                utf8_start: 7,
+                utf8_end: 13,
+                char_start: 3,
+                char_end: 5,
+            },
+        ];
+        assert_eq!(format_find_match_badge(&find), "2/2");
+
+        assert!(can_replace_in_editor(true, false, false, 1));
+        assert!(!can_replace_in_editor(false, false, false, 1));
+        assert!(!can_replace_in_editor(true, true, false, 1));
+        assert!(!can_replace_in_editor(true, false, true, 1));
+        assert!(!can_replace_in_editor(true, false, false, 0));
+
+        assert!(should_reveal_source_for_find(true, false, false));
+        assert!(should_reveal_source_for_find(false, true, true));
+        assert!(!should_reveal_source_for_find(false, true, false));
+        assert!(!should_reveal_source_for_find(false, false, true));
+
+        assert!(should_select_active_find_match(true, true));
+        assert!(!should_select_active_find_match(false, true));
+        assert!(!should_select_active_find_match(true, false));
     }
 }
