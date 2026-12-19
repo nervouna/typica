@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::oneshot;
 use typica_crypto::{
     KdfParams, derive_vault_master_key, encrypt_inline_item, setup_vault_credentials, unwrap_dek,
 };
@@ -36,8 +36,8 @@ impl MockResponse {
 }
 
 struct SetupPauseGate {
-    entered_tx: mpsc::UnboundedSender<()>,
-    release: Arc<Notify>,
+    entered_tx: oneshot::Sender<()>,
+    release_rx: oneshot::Receiver<()>,
 }
 
 struct MockVaultState {
@@ -223,15 +223,15 @@ async fn handle_conn(mut stream: TcpStream, state: Arc<Mutex<MockVaultState>>) {
         let mut guard = state.lock().expect("mock state lock");
         if let Some(gate) = guard.setup_pause_gate.take() {
             let _ = gate.entered_tx.send(());
-            Some(gate.release)
+            Some(gate.release_rx)
         } else {
             None
         }
     } else {
         None
     };
-    if let Some(release) = gate_release {
-        release.notified().await;
+    if let Some(release_rx) = gate_release {
+        let _ = release_rx.await;
     }
 
     let resp = {
@@ -1017,13 +1017,13 @@ fn recover_vault_with_remote_sync_guards_concurrent_mutations_and_preserves_lock
         .expect("configure pat");
     ws.sync_now().expect("initial sync");
 
-    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
-    let release = Arc::new(Notify::new());
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
     {
         let mut s = server.state.lock().expect("lock");
         s.setup_pause_gate = Some(SetupPauseGate {
             entered_tx,
-            release: Arc::clone(&release),
+            release_rx,
         });
     }
 
@@ -1035,7 +1035,7 @@ fn recover_vault_with_remote_sync_guards_concurrent_mutations_and_preserves_lock
 
     let handle = ws.tokio_handle().spawn(async move { runner.run().await });
     ws.tokio_handle()
-        .block_on(async { entered_rx.recv().await })
+        .block_on(entered_rx)
         .expect("server reached PUT /v1/auth/vault/setup");
 
     let create_err = ws
@@ -1077,7 +1077,7 @@ fn recover_vault_with_remote_sync_guards_concurrent_mutations_and_preserves_lock
         .expect("lock_vault succeeds during rotation");
     assert!(!ws.is_vault_unlocked());
 
-    release.notify_waiters();
+    let _ = release_tx.send(());
     let exec = ws
         .tokio_handle()
         .block_on(handle)
@@ -1105,13 +1105,13 @@ fn recover_vault_with_remote_sync_guards_concurrent_mutations_and_preserves_lock
     assert!(ws.unlock_vault("rotated-pass-222").expect("unlock new"));
     assert!(ws.is_vault_unlocked());
 
-    let (entered_tx2, mut entered_rx2) = mpsc::unbounded_channel();
-    let release2 = Arc::new(Notify::new());
+    let (entered_tx2, entered_rx2) = oneshot::channel();
+    let (release_tx2, release_rx2) = oneshot::channel();
     {
         let mut s = server.state.lock().expect("lock");
         s.setup_pause_gate = Some(SetupPauseGate {
             entered_tx: entered_tx2,
-            release: Arc::clone(&release2),
+            release_rx: release_rx2,
         });
     }
     let second_mnemonic = outcome1.recovery_words.join(" ");
@@ -1120,13 +1120,13 @@ fn recover_vault_with_remote_sync_guards_concurrent_mutations_and_preserves_lock
         .expect("begin second rotation");
     let handle2 = ws.tokio_handle().spawn(async move { runner2.run().await });
     ws.tokio_handle()
-        .block_on(async { entered_rx2.recv().await })
+        .block_on(entered_rx2)
         .expect("server reached second setup");
 
     ws.lock_app().expect("lock_app succeeds during rotation");
     assert!(ws.is_app_locked());
 
-    release2.notify_waiters();
+    let _ = release_tx2.send(());
     let exec2 = ws
         .tokio_handle()
         .block_on(handle2)
@@ -1256,13 +1256,13 @@ fn recover_vault_locking_app_redacts_clean_draft_and_items_and_preserves_pending
         .expect("configure pat");
     ws.sync_now().expect("initial sync");
 
-    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
-    let release = Arc::new(Notify::new());
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
     {
         let mut s = server.state.lock().expect("lock");
         s.setup_pause_gate = Some(SetupPauseGate {
             entered_tx,
-            release: Arc::clone(&release),
+            release_rx,
         });
         s.queued_push_failures.push_back(MockResponse::json(
             503,
@@ -1276,13 +1276,13 @@ fn recover_vault_locking_app_redacts_clean_draft_and_items_and_preserves_pending
         .expect("begin rotation");
     let handle = ws.tokio_handle().spawn(async move { runner.run().await });
     ws.tokio_handle()
-        .block_on(async { entered_rx.recv().await })
+        .block_on(entered_rx)
         .expect("server reached PUT /v1/auth/vault/setup");
 
     ws.lock_app().expect("lock_app during rotation");
     assert!(ws.is_app_locked());
 
-    release.notify_waiters();
+    let _ = release_tx.send(());
     let exec = ws
         .tokio_handle()
         .block_on(handle)

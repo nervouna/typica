@@ -46,6 +46,10 @@ use crate::config::{
     validate_keymap_config_value,
 };
 use crate::error::LinuxCoreError;
+use crate::keymap::{
+    list_sensitive_remote_keymap_commands, validate_keymap_overrides_json,
+    validate_remote_keymap_overrides_json,
+};
 use crate::keyring::{
     KEYRING_ACCOUNT_LOCAL_PIN, KEYRING_ACCOUNT_SYNC_TOKEN, KEYRING_ACCOUNT_VAULT_PASSPHRASE,
     SecretKeyring,
@@ -77,6 +81,7 @@ const SYNC_STATE_LOCAL_PIN_HASH: &str = "local_pin_hash";
 const SYNC_STATE_PIN_RATE_LIMIT: &str = "local_pin_rate_limit";
 const SYNC_STATE_AUTH_ENDPOINT: &str = "auth_endpoint_url";
 const SYNC_STATE_AUTH_USERNAME: &str = "auth_username";
+const SYNC_STATE_KEYMAP_APPROVAL: &str = "keymap_overrides_approval_state";
 const DEFAULT_VAULT_KEY_ID: &str = "vk_1";
 
 const CONFIG_THEME_ACTIVE: &str = "theme.active";
@@ -145,6 +150,30 @@ pub struct ItemViewDetail {
     pub decryption_locked: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRemoteKeymapOverrides {
+    pub value_json: String,
+    pub revision: u64,
+    pub updated_at: i64,
+    pub payload_digest: String,
+    pub sensitive_commands: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct KeymapApprovalRecord {
+    revision: u64,
+    payload_digest: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedKeymapApprovalState {
+    approved: Option<KeymapApprovalRecord>,
+    rejected: Option<KeymapApprovalRecord>,
+    approved_overrides_json: Option<String>,
+    active_overrides_locally_approved: bool,
+    pending_local_save_payload_digest: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ColdStartSnapshot {
     pub last_open_item_id: Option<String>,
@@ -155,6 +184,8 @@ pub struct ColdStartSnapshot {
     pub active_theme: ResolvedTheme,
     pub keymap_mode: KeymapMode,
     pub keymap_overrides_json: Option<String>,
+    pub keymap_overrides_locally_approved: bool,
+    pub pending_remote_keymap_overrides: Option<PendingRemoteKeymapOverrides>,
     pub ai_global_policy: AiGlobalPolicy,
     pub vault_configured: bool,
     pub vault_unlocked: bool,
@@ -904,6 +935,8 @@ pub struct LinuxWorkspaceState {
     active_theme: ResolvedTheme,
     keymap_mode: KeymapMode,
     keymap_overrides_json: Option<String>,
+    active_keymap_overrides_locally_approved: bool,
+    pending_remote_keymap_overrides: Option<PendingRemoteKeymapOverrides>,
     layout: AdaptiveLayoutState,
     share_state: PublicShareState,
     token_state: TokenManagementState,
@@ -999,6 +1032,8 @@ impl LinuxWorkspaceState {
             active_theme,
             keymap_mode: KeymapMode::Default,
             keymap_overrides_json: None,
+            active_keymap_overrides_locally_approved: false,
+            pending_remote_keymap_overrides: None,
             layout: AdaptiveLayoutState::default(),
             share_state: PublicShareState::default(),
             token_state: TokenManagementState::default(),
@@ -1054,6 +1089,74 @@ impl LinuxWorkspaceState {
 
     pub fn keymap_overrides_json(&self) -> Option<&str> {
         self.keymap_overrides_json.as_deref()
+    }
+
+    pub fn is_active_keymap_overrides_locally_approved(&self) -> bool {
+        !self.app_locked && self.active_keymap_overrides_locally_approved
+    }
+
+    pub fn pending_remote_keymap_overrides(&self) -> Option<&PendingRemoteKeymapOverrides> {
+        if self.app_locked {
+            None
+        } else {
+            self.pending_remote_keymap_overrides.as_ref()
+        }
+    }
+
+    pub fn approve_pending_remote_keymap_overrides(
+        &mut self,
+    ) -> Result<Option<PendingRemoteKeymapOverrides>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let Some(pending) = self.pending_remote_keymap_overrides.clone() else {
+            return Ok(None);
+        };
+        validate_remote_keymap_overrides_json(&pending.value_json, true)?;
+        let mut state = self.load_persisted_keymap_approval_state();
+        state.approved = Some(KeymapApprovalRecord {
+            revision: pending.revision,
+            payload_digest: pending.payload_digest.clone(),
+        });
+        state.rejected = None;
+        state.approved_overrides_json = Some(pending.value_json.clone());
+        state.active_overrides_locally_approved = true;
+        state.pending_local_save_payload_digest = None;
+        self.save_persisted_keymap_approval_state(&state)?;
+
+        self.pending_remote_keymap_overrides = None;
+        self.keymap_overrides_json = Some(pending.value_json.clone());
+        self.active_keymap_overrides_locally_approved = true;
+        self.config_state.config_error = None;
+        self.config_state.config_conflict = None;
+        self.config_state.config_message = Some(format!(
+            "Approved remote keymap.overrides (rev {}).",
+            pending.revision
+        ));
+        Ok(Some(pending))
+    }
+
+    pub fn reject_pending_remote_keymap_overrides(
+        &mut self,
+    ) -> Result<Option<PendingRemoteKeymapOverrides>, LinuxCoreError> {
+        self.ensure_workspace_unlocked()?;
+        let Some(pending) = self.pending_remote_keymap_overrides.take() else {
+            return Ok(None);
+        };
+        let mut state = self.load_persisted_keymap_approval_state();
+        state.rejected = Some(KeymapApprovalRecord {
+            revision: pending.revision,
+            payload_digest: pending.payload_digest.clone(),
+        });
+        self.save_persisted_keymap_approval_state(&state)?;
+
+        self.keymap_overrides_json = state.approved_overrides_json;
+        self.active_keymap_overrides_locally_approved = state.active_overrides_locally_approved;
+        self.config_state.config_error = None;
+        self.config_state.config_conflict = None;
+        self.config_state.config_message = Some(format!(
+            "Rejected remote keymap.overrides (rev {}); keeping previous overrides.",
+            pending.revision
+        ));
+        Ok(Some(pending))
     }
 
     pub fn layout(&self) -> &AdaptiveLayoutState {
@@ -1245,7 +1348,6 @@ impl LinuxWorkspaceState {
         let tags = self.storage.list_tags(None, false)?;
         let active_theme = self.resolve_active_theme()?;
         let keymap_mode = self.resolve_keymap_mode()?;
-        let keymap_overrides_json = self.resolve_keymap_overrides_json()?;
         let vault_configured = self
             .storage
             .get_sync_state(SYNC_STATE_VAULT_SALT)?
@@ -1271,7 +1373,9 @@ impl LinuxWorkspaceState {
         self.items = recent_items.clone();
         self.active_theme = active_theme.clone();
         self.keymap_mode = keymap_mode;
-        self.keymap_overrides_json = keymap_overrides_json.clone();
+        self.keymap_overrides_json = None;
+        self.active_keymap_overrides_locally_approved = false;
+        self.pending_remote_keymap_overrides = None;
         self.vault_configured = vault_configured;
         self.vault_unlocked = vault_unlocked;
         self.pin_configured = pin_configured;
@@ -1314,8 +1418,10 @@ impl LinuxWorkspaceState {
             folders,
             tags,
             active_theme,
-            keymap_mode,
-            keymap_overrides_json,
+            keymap_mode: self.keymap_mode,
+            keymap_overrides_json: self.keymap_overrides_json.clone(),
+            keymap_overrides_locally_approved: self.is_active_keymap_overrides_locally_approved(),
+            pending_remote_keymap_overrides: self.pending_remote_keymap_overrides().cloned(),
             ai_global_policy,
             vault_configured,
             vault_unlocked,
@@ -3335,6 +3441,8 @@ impl LinuxWorkspaceState {
         self.ai_state.reset_for_lock_or_logout();
         self.config_state.reset_for_lock_or_logout();
         self.keymap_overrides_json = None;
+        self.active_keymap_overrides_locally_approved = false;
+        self.pending_remote_keymap_overrides = None;
         self.app_locked = true;
         self.clear_selected_revisions();
         Ok(())
@@ -3939,17 +4047,186 @@ impl LinuxWorkspaceState {
         Ok(KeymapMode::Default)
     }
 
-    fn resolve_keymap_overrides_json(&self) -> Result<Option<String>, LinuxCoreError> {
-        match self.storage.get_config(CONFIG_KEYMAP_OVERRIDES)? {
-            Some(entry) if !entry.value.is_null() => Ok(Some(serde_json::to_string(&entry.value)?)),
-            _ => Ok(None),
+    fn load_persisted_keymap_approval_state(&self) -> PersistedKeymapApprovalState {
+        self.storage
+            .get_sync_state(SYNC_STATE_KEYMAP_APPROVAL)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_persisted_keymap_approval_state(
+        &self,
+        state: &PersistedKeymapApprovalState,
+    ) -> Result<(), LinuxCoreError> {
+        let json = serde_json::to_string(state)?;
+        self.storage
+            .set_sync_state(SYNC_STATE_KEYMAP_APPROVAL, &json, now_ms())?;
+        Ok(())
+    }
+
+    fn canonical_keymap_payload_digest(raw_json: &str) -> String {
+        let trimmed = raw_json.trim();
+        let canonical_bytes = match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) => serde_json::to_vec(&val).unwrap_or_else(|_| trimmed.as_bytes().to_vec()),
+            Err(_) => trimmed.as_bytes().to_vec(),
+        };
+        hex::encode(Sha256::digest(&canonical_bytes))
+    }
+
+    fn apply_keymap_overrides_from_storage(
+        &mut self,
+        is_local_save: bool,
+    ) -> Result<(), LinuxCoreError> {
+        let entry = self.storage.get_config(CONFIG_KEYMAP_OVERRIDES)?;
+        let mut state = self.load_persisted_keymap_approval_state();
+        let Some(entry) = entry else {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = None;
+            self.active_keymap_overrides_locally_approved = false;
+            state.approved_overrides_json = None;
+            state.active_overrides_locally_approved = false;
+            state.pending_local_save_payload_digest = None;
+            let _ = self.save_persisted_keymap_approval_state(&state);
+            return Ok(());
+        };
+        let raw = serde_json::to_string(&entry.value)?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() || trimmed == "null" {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = None;
+            self.active_keymap_overrides_locally_approved = false;
+            state.approved_overrides_json = None;
+            state.active_overrides_locally_approved = false;
+            state.pending_local_save_payload_digest = None;
+            let _ = self.save_persisted_keymap_approval_state(&state);
+            return Ok(());
         }
+        if validate_keymap_overrides_json(&trimmed).is_err() {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = state.approved_overrides_json;
+            self.active_keymap_overrides_locally_approved = state.active_overrides_locally_approved;
+            return Ok(());
+        }
+
+        let digest = Self::canonical_keymap_payload_digest(&trimmed);
+        let record = KeymapApprovalRecord {
+            revision: entry.revision,
+            payload_digest: digest.clone(),
+        };
+        let has_pending_outbox = self
+            .storage
+            .has_pending_config_outbox(CONFIG_KEYMAP_OVERRIDES)
+            .unwrap_or(false);
+
+        if is_local_save {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = Some(trimmed.clone());
+            self.active_keymap_overrides_locally_approved = true;
+            state.approved = Some(record);
+            state.rejected = None;
+            state.approved_overrides_json = Some(trimmed);
+            state.active_overrides_locally_approved = true;
+            state.pending_local_save_payload_digest = if has_pending_outbox {
+                Some(digest)
+            } else {
+                None
+            };
+            let _ = self.save_persisted_keymap_approval_state(&state);
+            return Ok(());
+        }
+
+        if state.pending_local_save_payload_digest.as_deref() == Some(digest.as_str()) {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = Some(trimmed.clone());
+            self.active_keymap_overrides_locally_approved = true;
+            state.approved = Some(record);
+            state.rejected = None;
+            state.approved_overrides_json = Some(trimmed);
+            state.active_overrides_locally_approved = true;
+            if !has_pending_outbox {
+                state.pending_local_save_payload_digest = None;
+            }
+            let _ = self.save_persisted_keymap_approval_state(&state);
+            return Ok(());
+        }
+
+        let sensitive_commands =
+            list_sensitive_remote_keymap_commands(&trimmed).unwrap_or_default();
+        let is_remote_valid_unapproved =
+            validate_remote_keymap_overrides_json(&trimmed, false).is_ok();
+
+        if is_remote_valid_unapproved && sensitive_commands.is_empty() {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = Some(trimmed.clone());
+            self.active_keymap_overrides_locally_approved = false;
+            state.approved_overrides_json = Some(trimmed);
+            state.active_overrides_locally_approved = false;
+            if !has_pending_outbox {
+                state.pending_local_save_payload_digest = None;
+            }
+            let _ = self.save_persisted_keymap_approval_state(&state);
+            return Ok(());
+        }
+
+        if state.approved.as_ref() == Some(&record) {
+            if validate_remote_keymap_overrides_json(&trimmed, true).is_ok() {
+                self.pending_remote_keymap_overrides = None;
+                self.keymap_overrides_json = Some(trimmed.clone());
+                self.active_keymap_overrides_locally_approved = true;
+                state.approved_overrides_json = Some(trimmed);
+                state.active_overrides_locally_approved = true;
+                if !has_pending_outbox {
+                    state.pending_local_save_payload_digest = None;
+                }
+                let _ = self.save_persisted_keymap_approval_state(&state);
+            } else {
+                self.pending_remote_keymap_overrides = None;
+                self.keymap_overrides_json = state.approved_overrides_json;
+                self.active_keymap_overrides_locally_approved =
+                    state.active_overrides_locally_approved;
+            }
+            return Ok(());
+        }
+
+        if state.rejected.as_ref() == Some(&record) {
+            self.pending_remote_keymap_overrides = None;
+            self.keymap_overrides_json = state.approved_overrides_json.clone();
+            self.active_keymap_overrides_locally_approved = state.active_overrides_locally_approved;
+            if !has_pending_outbox && state.pending_local_save_payload_digest.is_some() {
+                state.pending_local_save_payload_digest = None;
+                let _ = self.save_persisted_keymap_approval_state(&state);
+            }
+            return Ok(());
+        }
+
+        if !has_pending_outbox && state.pending_local_save_payload_digest.is_some() {
+            state.pending_local_save_payload_digest = None;
+            let _ = self.save_persisted_keymap_approval_state(&state);
+        }
+        self.pending_remote_keymap_overrides = Some(PendingRemoteKeymapOverrides {
+            value_json: trimmed,
+            revision: entry.revision,
+            updated_at: entry.updated_at,
+            payload_digest: digest,
+            sensitive_commands,
+        });
+        self.keymap_overrides_json = state.approved_overrides_json;
+        self.active_keymap_overrides_locally_approved = state.active_overrides_locally_approved;
+        Ok(())
     }
 
     fn refresh_derived_keymap_state(&mut self) -> Result<(), LinuxCoreError> {
+        self.refresh_derived_keymap_state_with_local_save(false)
+    }
+
+    fn refresh_derived_keymap_state_with_local_save(
+        &mut self,
+        is_local_save: bool,
+    ) -> Result<(), LinuxCoreError> {
         self.keymap_mode = self.resolve_keymap_mode()?;
-        self.keymap_overrides_json = self.resolve_keymap_overrides_json()?;
-        Ok(())
+        self.apply_keymap_overrides_from_storage(is_local_save)
     }
 
     fn enqueue_entity_mutation(
@@ -5936,6 +6213,7 @@ impl LinuxWorkspaceState {
         }
         self.config_state.bump_config_mutation_epoch(&ticket.key);
         let token = self.current_sync_token();
+        let mut local_keymap_overrides_saved = false;
         match result {
             Ok(ConfigSaveExecution::SavedRemote(entry)) => {
                 if let Ok(false) = self.config_state.apply_saved_remote_config(
@@ -5945,6 +6223,9 @@ impl LinuxWorkspaceState {
                 ) {
                     return false;
                 }
+                if entry.key == CONFIG_KEYMAP_OVERRIDES {
+                    local_keymap_overrides_saved = true;
+                }
             }
             Ok(ConfigSaveExecution::OfflineFallback) => {
                 let notice = if self.is_sync_configured() || self.is_signed_in() {
@@ -5952,12 +6233,18 @@ impl LinuxWorkspaceState {
                 } else {
                     "Sync not configured — saved config locally for sync."
                 };
-                let _ = self.save_local_config_with_outbox(
-                    &ticket.key,
-                    &ticket.value_json,
-                    ticket.base_revision,
-                    notice,
-                );
+                if self
+                    .save_local_config_with_outbox(
+                        &ticket.key,
+                        &ticket.value_json,
+                        ticket.base_revision,
+                        notice,
+                    )
+                    .is_ok()
+                    && ticket.key == CONFIG_KEYMAP_OVERRIDES
+                {
+                    local_keymap_overrides_saved = true;
+                }
             }
             Ok(ConfigSaveExecution::Conflict {
                 base_revision,
@@ -5985,7 +6272,7 @@ impl LinuxWorkspaceState {
                 }
             }
         }
-        let _ = self.refresh_derived_keymap_state();
+        let _ = self.refresh_derived_keymap_state_with_local_save(local_keymap_overrides_saved);
         true
     }
 

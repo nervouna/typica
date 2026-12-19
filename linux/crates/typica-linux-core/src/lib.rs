@@ -35,9 +35,10 @@ pub use ime::{
 };
 pub use keymap::{
     CommandMatch, KeyController, KeyDispatchOutcome, KeyModifiers, LinuxKeymapController,
-    default_keymap_overrides_pretty_json, keymap_mode_as_str, lookup_command,
-    parse_keymap_mode_str, rank_commands, rank_commands_from, translate_gdk_keyval,
-    validate_keymap_overrides_json,
+    default_keymap_overrides_pretty_json, keymap_mode_as_str,
+    list_sensitive_remote_keymap_commands, lookup_command, parse_keymap_mode_str, rank_commands,
+    rank_commands_from, translate_gdk_keyval, validate_keymap_overrides_json,
+    validate_remote_keymap_overrides_json,
 };
 #[cfg(target_os = "linux")]
 pub use keyring::SecretServiceKeyring;
@@ -86,7 +87,7 @@ pub use viewers::{
 pub use workspace::{
     ColdStartSnapshot, FilterCriteria, ItemView, ItemViewDetail, LinuxBlobService,
     LinuxFolderPatch, LinuxItemCreate, LinuxItemPatch, LinuxSyncRunner, LinuxVaultRotationRunner,
-    LinuxWatchRunner, LinuxWorkspaceState, SaveDraftOutcome, SyncConfiguration, SyncReport,
-    SyncRunOutcome, VaultRotationExecution, VaultRotationOutcome, VaultRotationTicket, WatchReport,
-    WatchRunOutcome,
+    LinuxWatchRunner, LinuxWorkspaceState, PendingRemoteKeymapOverrides, SaveDraftOutcome,
+    SyncConfiguration, SyncReport, SyncRunOutcome, VaultRotationExecution, VaultRotationOutcome,
+    VaultRotationTicket, WatchReport, WatchRunOutcome,
 };

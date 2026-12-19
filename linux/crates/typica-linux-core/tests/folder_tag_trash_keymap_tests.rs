@@ -5,7 +5,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use typica_keymap::{CommandId, KeyCode, KeyEvent, KeymapMode, Modifiers};
+use typica_keymap::{CommandId, KeyCode, KeyEvent, KeymapError, KeymapMode, Modifiers};
 use typica_linux_core::{
     ImeCoordinator, InMemoryKeyring, KEYMAP_MODE_CONFIG_KEY, KEYMAP_OVERRIDES_CONFIG_KEY,
     LinuxCoreError, LinuxFolderPatch, LinuxItemCreate, LinuxKeymapController, LinuxWorkspaceState,
@@ -789,8 +789,19 @@ fn synced_keymap_mode_and_overrides_apply_live_across_save_conflict_offline_and_
 
         let mut controller =
             LinuxKeymapController::new(KeymapMode::Default, ImeCoordinator::system_default());
+        assert!(matches!(
+            controller.apply_synced_config(ws.keymap_mode(), ws.keymap_overrides_json()),
+            Err(LinuxCoreError::Keymap(
+                KeymapError::SensitiveCommandRequiresApproval(_)
+            ))
+        ));
+        assert!(ws.is_active_keymap_overrides_locally_approved());
         controller
-            .apply_synced_config(ws.keymap_mode(), ws.keymap_overrides_json())
+            .apply_synced_config_with_approval(
+                ws.keymap_mode(),
+                ws.keymap_overrides_json(),
+                ws.is_active_keymap_overrides_locally_approved(),
+            )
             .expect("apply synced keymap config");
         assert_eq!(controller.mode(), KeymapMode::Vim);
 
@@ -868,7 +879,7 @@ fn synced_keymap_mode_and_overrides_apply_live_across_save_conflict_offline_and_
             "imeAutoSwitch": true,
             "disabled": [],
             "global": [
-                { "keys": "Ctrl+m", "command": "sync.trigger" }
+                { "keys": "Ctrl+m", "command": "nav.command_palette" }
             ],
             "presets": {}
         });
@@ -948,7 +959,7 @@ fn synced_keymap_mode_and_overrides_apply_live_across_save_conflict_offline_and_
             },
         ));
         assert_eq!(ctrl_m.commands.len(), 1);
-        assert_eq!(ctrl_m.commands[0].command, CommandId::SyncTrigger);
+        assert_eq!(ctrl_m.commands[0].command, CommandId::NavCommandPalette);
 
         ws.configure_sync("http://127.0.0.1:9", Some("tok-offline".to_string()))
             .expect("point sync at unreachable port");
@@ -994,7 +1005,10 @@ fn synced_keymap_mode_and_overrides_apply_live_across_save_conflict_offline_and_
         },
     ));
     assert_eq!(ctrl_m_startup.commands.len(), 1);
-    assert_eq!(ctrl_m_startup.commands[0].command, CommandId::SyncTrigger);
+    assert_eq!(
+        ctrl_m_startup.commands[0].command,
+        CommandId::NavCommandPalette
+    );
 }
 
 #[test]
@@ -1214,4 +1228,684 @@ fn synced_trash_item_restores_without_local_revision_and_enqueues_upsert() {
         .expect("item still exists");
     assert!(post_pull.item.deleted_at.is_none());
     assert_eq!(post_pull.item.revision, 5);
+}
+
+#[test]
+fn remote_sensitive_keymap_overrides_require_local_approval_and_preserve_prior_overrides() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+
+    let store = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, ConfigEntry>::new(),
+    ));
+    let pending_deltas = Arc::new(Mutex::new(VecDeque::<MockHttpResponse>::new()));
+    let store_ref = store.clone();
+    let deltas_ref = pending_deltas.clone();
+
+    let server = MockServer::start(move |req| {
+        let store_inner = store_ref.clone();
+        let deltas_inner = deltas_ref.clone();
+        async move {
+            if let Some(key) = req.path.strip_prefix("/v1/config/") {
+                if req.method == "GET" {
+                    let guard = store_inner.lock().expect("store lock");
+                    if let Some(entry) = guard.get(key) {
+                        return MockHttpResponse::json(200, serde_json::to_string(entry).unwrap());
+                    }
+                    return MockHttpResponse::json(
+                        404,
+                        json!({ "error": "not found" }).to_string(),
+                    );
+                }
+                if req.method == "PUT" {
+                    let body_val: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+                    let base_rev = body_val.get("base_revision").and_then(|v| v.as_u64());
+                    let value = body_val.get("value").cloned().unwrap_or(json!(null));
+                    let mut guard = store_inner.lock().expect("store lock");
+                    let current_rev = guard.get(key).map(|e| e.revision);
+                    if current_rev != base_rev {
+                        return MockHttpResponse::json(
+                            409,
+                            json!({
+                                "error": "config revision conflict",
+                                "base_revision": base_rev,
+                                "current_revision": current_rev
+                            })
+                            .to_string(),
+                        );
+                    }
+                    let next_rev = current_rev.unwrap_or(0) + 1;
+                    let entry = ConfigEntry {
+                        key: key.to_string(),
+                        value,
+                        revision: next_rev,
+                        updated_at: 1_700_000_100_000 + next_rev as i64,
+                    };
+                    guard.insert(key.to_string(), entry.clone());
+                    return MockHttpResponse::json(200, serde_json::to_string(&entry).unwrap());
+                }
+            }
+            if req.method == "GET" && req.path == "/v1/sync/delta" {
+                return deltas_inner
+                    .lock()
+                    .expect("deltas lock")
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        MockHttpResponse::json(
+                            200,
+                            json!({
+                                "since_seq": 0,
+                                "latest_seq": 0,
+                                "has_more": false,
+                                "entries": [],
+                                "entities": {
+                                    "items": [],
+                                    "folders": [],
+                                    "tags": [],
+                                    "config": []
+                                }
+                            })
+                            .to_string(),
+                        )
+                    });
+            }
+            if req.method == "POST" && req.path == "/v1/sync/push" {
+                return MockHttpResponse::json(200, json!({ "results": [] }).to_string());
+            }
+            MockHttpResponse::json(404, json!({ "error": "not found" }).to_string())
+        }
+    });
+
+    let local_baseline = json!({
+        "version": 1,
+        "imeAutoSwitch": true,
+        "disabled": [],
+        "global": [
+            {
+                "keys": "Ctrl+Alt+b",
+                "command": "editor.insert_link",
+                "args": { "text": "Local", "url": "https://local.example" }
+            },
+            { "keys": "Ctrl+Alt+s", "command": "item.save" }
+        ],
+        "presets": {}
+    })
+    .to_string();
+
+    let baseline_saved_json;
+    {
+        let mut ws =
+            LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring.clone())
+                .expect("open");
+        ws.bootstrap_cold_start(50).expect("cold start");
+        ws.set_local_pin("4321").expect("set pin");
+        ws.configure_sync(&server.base_url, Some("tok-keymap-approval".to_string()))
+            .expect("configure sync");
+
+        let saved_local = ws
+            .put_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY, &local_baseline, None)
+            .expect("local sensitive override saves immediately");
+        assert_eq!(saved_local.entry.revision, 1);
+        assert!(ws.pending_remote_keymap_overrides().is_none());
+        assert!(ws.is_active_keymap_overrides_locally_approved());
+        baseline_saved_json = ws
+            .keymap_overrides_json()
+            .expect("active baseline overrides")
+            .to_string();
+
+        let mut controller =
+            LinuxKeymapController::new(KeymapMode::Default, ImeCoordinator::system_default());
+        assert!(matches!(
+            controller.set_remote_overrides_json(&baseline_saved_json, false),
+            Err(LinuxCoreError::Keymap(
+                KeymapError::SensitiveCommandRequiresApproval(_)
+            ))
+        ));
+        controller
+            .apply_synced_config_with_approval(
+                ws.keymap_mode(),
+                ws.keymap_overrides_json(),
+                ws.is_active_keymap_overrides_locally_approved(),
+            )
+            .expect("locally approved baseline activates");
+
+        let save_hit = controller.handle_key(KeyEvent::new(
+            KeyCode::Char('s'),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                meta: false,
+            },
+        ));
+        assert_eq!(save_hit.commands.len(), 1);
+        assert_eq!(save_hit.commands[0].command, CommandId::ItemSave);
+
+        let remote_v5 = json!({
+            "version": 1,
+            "imeAutoSwitch": true,
+            "disabled": [],
+            "global": [
+                { "keys": "Ctrl+Alt+d", "command": "item.delete" },
+                { "keys": "Ctrl+Alt+l", "command": "app.lock_vault" }
+            ],
+            "presets": {}
+        });
+        store.lock().expect("store lock").insert(
+            KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            ConfigEntry {
+                key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+                value: remote_v5,
+                revision: 5,
+                updated_at: 5_000,
+            },
+        );
+
+        ws.get_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY)
+            .expect("fetch remote rev 5");
+        let pending_v5 = ws
+            .pending_remote_keymap_overrides()
+            .expect("remote sensitive override rev 5 must be held pending")
+            .clone();
+        assert_eq!(pending_v5.revision, 5);
+        assert_eq!(
+            pending_v5.sensitive_commands,
+            vec!["item.delete".to_string(), "app.lock_vault".to_string()]
+        );
+        assert_eq!(
+            ws.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+
+        controller
+            .apply_synced_config_with_approval(
+                ws.keymap_mode(),
+                ws.keymap_overrides_json(),
+                ws.is_active_keymap_overrides_locally_approved(),
+            )
+            .expect("baseline remains active");
+        let blocked_delete = controller.handle_key(KeyEvent::new(
+            KeyCode::Char('d'),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                meta: false,
+            },
+        ));
+        assert!(blocked_delete.commands.is_empty());
+        let preserved_link = controller.handle_key(KeyEvent::new(
+            KeyCode::Char('b'),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                meta: false,
+            },
+        ));
+        assert_eq!(preserved_link.commands.len(), 1);
+        assert_eq!(
+            preserved_link.commands[0].command,
+            CommandId::EditorInsertLink
+        );
+
+        let rejected = ws
+            .reject_pending_remote_keymap_overrides()
+            .expect("reject rev 5")
+            .expect("pending present");
+        assert_eq!(rejected.revision, 5);
+        assert!(ws.pending_remote_keymap_overrides().is_none());
+        assert_eq!(
+            ws.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+
+        ws.get_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY)
+            .expect("re-fetch rejected rev 5");
+        assert!(ws.pending_remote_keymap_overrides().is_none());
+        assert_eq!(
+            ws.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+    }
+
+    {
+        let mut reopened =
+            LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring.clone())
+                .expect("reopen");
+        reopened.bootstrap_cold_start(50).expect("cold start");
+        assert!(reopened.unlock_app_with_pin("4321").expect("unlock pin"));
+        assert!(reopened.pending_remote_keymap_overrides().is_none());
+        assert_eq!(
+            reopened.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+
+        reopened
+            .configure_sync(&server.base_url, Some("tok-keymap-approval".to_string()))
+            .expect("configure sync");
+
+        let remote_v6 = json!({
+            "version": 1,
+            "imeAutoSwitch": true,
+            "disabled": [],
+            "global": [
+                { "keys": "Ctrl+Alt+r", "command": "sync.trigger" }
+            ],
+            "presets": {}
+        });
+        store.lock().expect("store lock").insert(
+            KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            ConfigEntry {
+                key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+                value: remote_v6.clone(),
+                revision: 6,
+                updated_at: 6_000,
+            },
+        );
+        pending_deltas
+            .lock()
+            .expect("deltas lock")
+            .push_back(MockHttpResponse::json(
+                200,
+                json!({
+                    "since_seq": 0,
+                    "latest_seq": 1,
+                    "has_more": false,
+                    "entries": [
+                        {
+                            "seq": 1,
+                            "entity_type": "config",
+                            "entity_id": KEYMAP_OVERRIDES_CONFIG_KEY,
+                            "op": "upsert",
+                            "created_at": 6_000_i64,
+                            "payload": null
+                        }
+                    ],
+                    "entities": {
+                        "items": [],
+                        "folders": [],
+                        "tags": [],
+                        "config": [
+                            {
+                                "key": KEYMAP_OVERRIDES_CONFIG_KEY,
+                                "value": remote_v6,
+                                "revision": 6,
+                                "updated_at": 6_000_i64
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ));
+
+        reopened.sync_now().expect("sync rev 6");
+        let pending_v6 = reopened
+            .pending_remote_keymap_overrides()
+            .expect("rev 6 held pending");
+        assert_eq!(pending_v6.revision, 6);
+        assert_eq!(
+            pending_v6.sensitive_commands,
+            vec!["sync.trigger".to_string()]
+        );
+        assert_eq!(
+            reopened.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+
+        reopened.lock_app().expect("lock app");
+        assert!(reopened.pending_remote_keymap_overrides().is_none());
+        assert!(reopened.keymap_overrides_json().is_none());
+        assert!(matches!(
+            reopened.approve_pending_remote_keymap_overrides(),
+            Err(LinuxCoreError::Auth(_))
+        ));
+
+        assert!(reopened.unlock_app_with_pin("4321").expect("unlock app"));
+        assert_eq!(
+            reopened
+                .pending_remote_keymap_overrides()
+                .map(|p| p.revision),
+            Some(6)
+        );
+        assert_eq!(
+            reopened.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+
+        let approved = reopened
+            .approve_pending_remote_keymap_overrides()
+            .expect("approve rev 6")
+            .expect("pending rev 6 approved");
+        assert_eq!(approved.revision, 6);
+        assert!(reopened.pending_remote_keymap_overrides().is_none());
+        assert!(reopened.is_active_keymap_overrides_locally_approved());
+        assert_ne!(
+            reopened.keymap_overrides_json(),
+            Some(baseline_saved_json.as_str())
+        );
+
+        let mut controller =
+            LinuxKeymapController::new(KeymapMode::Default, ImeCoordinator::system_default());
+        controller
+            .apply_synced_config_with_approval(
+                reopened.keymap_mode(),
+                reopened.keymap_overrides_json(),
+                reopened.is_active_keymap_overrides_locally_approved(),
+            )
+            .expect("approved rev 6 activates");
+        let sync_hit = controller.handle_key(KeyEvent::new(
+            KeyCode::Char('r'),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                meta: false,
+            },
+        ));
+        assert_eq!(sync_hit.commands.len(), 1);
+        assert_eq!(sync_hit.commands[0].command, CommandId::SyncTrigger);
+
+        let remote_v7 = json!({
+            "version": 1,
+            "imeAutoSwitch": true,
+            "disabled": [],
+            "global": [
+                { "keys": "Ctrl+Alt+x", "command": "item.export" }
+            ],
+            "presets": {}
+        });
+        pending_deltas
+            .lock()
+            .expect("deltas lock")
+            .push_back(MockHttpResponse::json(
+                200,
+                json!({
+                    "since_seq": 1,
+                    "latest_seq": 2,
+                    "has_more": false,
+                    "entries": [
+                        {
+                            "seq": 2,
+                            "entity_type": "config",
+                            "entity_id": KEYMAP_OVERRIDES_CONFIG_KEY,
+                            "op": "upsert",
+                            "created_at": 7_000_i64,
+                            "payload": null
+                        }
+                    ],
+                    "entities": {
+                        "items": [],
+                        "folders": [],
+                        "tags": [],
+                        "config": [
+                            {
+                                "key": KEYMAP_OVERRIDES_CONFIG_KEY,
+                                "value": remote_v7.clone(),
+                                "revision": 7,
+                                "updated_at": 7_000_i64
+                            }
+                        ]
+                    }
+                })
+                .to_string(),
+            ));
+        store.lock().expect("store lock").insert(
+            KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            ConfigEntry {
+                key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+                value: remote_v7,
+                revision: 7,
+                updated_at: 7_000,
+            },
+        );
+        server.queue_ws_event(json!({
+            "seq": 2,
+            "entity_type": "config",
+            "entity_id": KEYMAP_OVERRIDES_CONFIG_KEY,
+            "op": "upsert"
+        }));
+
+        let watch_rep = reopened
+            .watch_sync_once(Some(1), Some(5), true)
+            .expect("watch rev 7");
+        assert!(watch_rep.pulls_run >= 1);
+        let pending_v7 = reopened
+            .pending_remote_keymap_overrides()
+            .expect("rev 7 held pending via watch");
+        assert_eq!(pending_v7.revision, 7);
+        assert_eq!(
+            pending_v7.sensitive_commands,
+            vec!["item.export".to_string()]
+        );
+        assert_eq!(
+            reopened.keymap_overrides_json(),
+            Some(approved.value_json.as_str())
+        );
+
+        let local_bypass = json!({
+            "version": 1,
+            "imeAutoSwitch": true,
+            "disabled": [],
+            "global": [
+                { "keys": "Ctrl+Alt+n", "command": "item.new" }
+            ],
+            "presets": {}
+        })
+        .to_string();
+        reopened
+            .put_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY, &local_bypass, Some(7))
+            .expect("local edit bypasses pending remote approval");
+        assert!(reopened.pending_remote_keymap_overrides().is_none());
+        assert!(reopened.is_active_keymap_overrides_locally_approved());
+        assert!(
+            reopened
+                .keymap_overrides_json()
+                .is_some_and(|j| j.contains("item.new"))
+        );
+    }
+
+    let mut persisted =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("reopen");
+    persisted.bootstrap_cold_start(50).expect("cold start");
+    assert!(persisted.unlock_app_with_pin("4321").expect("unlock"));
+    assert!(persisted.pending_remote_keymap_overrides().is_none());
+    assert!(persisted.is_active_keymap_overrides_locally_approved());
+    assert!(
+        persisted
+            .keymap_overrides_json()
+            .is_some_and(|j| j.contains("item.new"))
+    );
+}
+
+#[test]
+fn offline_local_keymap_override_syncs_without_reapproval_and_conflict_requires_approval() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("typica.db");
+    let blobs_dir = dir.path().join("blobs");
+    let keyring: Arc<dyn SecretKeyring> = Arc::new(InMemoryKeyring::new());
+
+    let store = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, ConfigEntry>::new(),
+    ));
+    let store_ref = store.clone();
+
+    let server = MockServer::start(move |req| {
+        let store_inner = store_ref.clone();
+        async move {
+            if let Some(key) = req.path.strip_prefix("/v1/config/") {
+                if req.method == "GET" {
+                    let guard = store_inner.lock().expect("store lock");
+                    if let Some(entry) = guard.get(key) {
+                        return MockHttpResponse::json(200, serde_json::to_string(entry).unwrap());
+                    }
+                    return MockHttpResponse::json(
+                        404,
+                        json!({ "error": "not found" }).to_string(),
+                    );
+                }
+                if req.method == "PUT" {
+                    let body_val: serde_json::Value =
+                        serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+                    let base_rev = body_val.get("base_revision").and_then(|v| v.as_u64());
+                    let value = body_val.get("value").cloned().unwrap_or(json!(null));
+                    let mut guard = store_inner.lock().expect("store lock");
+                    let current_rev = guard.get(key).map(|e| e.revision);
+                    if current_rev != base_rev {
+                        return MockHttpResponse::json(
+                            409,
+                            json!({
+                                "error": "config revision conflict",
+                                "base_revision": base_rev,
+                                "current_revision": current_rev
+                            })
+                            .to_string(),
+                        );
+                    }
+                    let next_rev = current_rev.unwrap_or(0) + 1;
+                    let entry = ConfigEntry {
+                        key: key.to_string(),
+                        value,
+                        revision: next_rev,
+                        updated_at: 1_700_000_200_000 + next_rev as i64,
+                    };
+                    guard.insert(key.to_string(), entry.clone());
+                    return MockHttpResponse::json(200, serde_json::to_string(&entry).unwrap());
+                }
+            }
+            if req.method == "GET" && req.path == "/v1/sync/delta" {
+                return MockHttpResponse::json(
+                    200,
+                    json!({
+                        "since_seq": 0,
+                        "latest_seq": 1,
+                        "has_more": false,
+                        "entries": [],
+                        "entities": {
+                            "items": [],
+                            "folders": [],
+                            "tags": [],
+                            "config": []
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if req.method == "POST" && req.path == "/v1/sync/push" {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_else(|_| json!({}));
+                let mut results = Vec::new();
+                if let Some(mutations) = parsed["mutations"].as_array() {
+                    let mut guard = store_inner.lock().expect("store lock");
+                    for m in mutations {
+                        let entity_id = m["entity_id"].as_str().unwrap_or("");
+                        let value = m["data"]["value"].clone();
+                        let entry = ConfigEntry {
+                            key: entity_id.to_string(),
+                            value,
+                            revision: 4,
+                            updated_at: 1_700_000_250_000,
+                        };
+                        guard.insert(entity_id.to_string(), entry.clone());
+                        results.push(json!({
+                            "client_mutation_id": m["client_mutation_id"],
+                            "status": "applied",
+                            "replayed": false,
+                            "entity_type": "config",
+                            "entity_id": entity_id,
+                            "op": "upsert",
+                            "seq": 1,
+                            "revision": 4,
+                            "entry": entry
+                        }));
+                    }
+                }
+                return MockHttpResponse::json(
+                    200,
+                    json!({ "results": results, "conflicts": [], "latest_seq": 1 }).to_string(),
+                );
+            }
+            MockHttpResponse::json(404, json!({ "error": "not found" }).to_string())
+        }
+    });
+
+    let mut ws =
+        LinuxWorkspaceState::open(&db_path, &blobs_dir, 64 * 1024 * 1024, keyring).expect("open");
+    ws.bootstrap_cold_start(50).expect("cold start");
+
+    let offline_local = json!({
+        "version": 1,
+        "imeAutoSwitch": true,
+        "disabled": [],
+        "global": [
+            { "keys": "Ctrl+Alt+s", "command": "item.save" }
+        ],
+        "presets": {}
+    })
+    .to_string();
+    let offline_saved = ws
+        .put_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY, &offline_local, None)
+        .expect("offline local save succeeds");
+    assert!(offline_saved.is_local_fallback);
+    assert!(ws.pending_remote_keymap_overrides().is_none());
+    assert!(ws.is_active_keymap_overrides_locally_approved());
+    let local_active_json = ws
+        .keymap_overrides_json()
+        .expect("local active")
+        .to_string();
+
+    ws.configure_sync(&server.base_url, Some("tok-offline-keymap".to_string()))
+        .expect("configure sync");
+    let sync_rep = ws.sync_now().expect("push local override to server");
+    assert_eq!(sync_rep.pushed_acked, 1);
+    assert!(ws.pending_remote_keymap_overrides().is_none());
+    assert!(ws.is_active_keymap_overrides_locally_approved());
+    assert_eq!(ws.keymap_overrides_json(), Some(local_active_json.as_str()));
+
+    let server_conflict_sensitive = json!({
+        "version": 1,
+        "imeAutoSwitch": true,
+        "disabled": [],
+        "global": [
+            { "keys": "Ctrl+Alt+d", "command": "item.delete" }
+        ],
+        "presets": {}
+    });
+    store.lock().expect("store lock").insert(
+        KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+        ConfigEntry {
+            key: KEYMAP_OVERRIDES_CONFIG_KEY.to_string(),
+            value: server_conflict_sensitive,
+            revision: 9,
+            updated_at: 9_000,
+        },
+    );
+
+    let local_attempt = json!({
+        "version": 1,
+        "imeAutoSwitch": true,
+        "disabled": [],
+        "global": [
+            { "keys": "Ctrl+Alt+n", "command": "item.new" }
+        ],
+        "presets": {}
+    })
+    .to_string();
+    let conflict_err = ws
+        .put_remote_config(KEYMAP_OVERRIDES_CONFIG_KEY, &local_attempt, Some(4))
+        .expect_err("stale base rev triggers 409");
+    assert!(matches!(conflict_err, LinuxCoreError::Conflict(_)));
+
+    let pending_conflict = ws
+        .pending_remote_keymap_overrides()
+        .expect("conflicting server sensitive override must require approval");
+    assert_eq!(pending_conflict.revision, 9);
+    assert_eq!(
+        pending_conflict.sensitive_commands,
+        vec!["item.delete".to_string()]
+    );
+    assert_eq!(ws.keymap_overrides_json(), Some(local_active_json.as_str()));
 }
