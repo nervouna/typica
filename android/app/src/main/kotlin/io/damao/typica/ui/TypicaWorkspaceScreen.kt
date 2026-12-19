@@ -49,8 +49,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
@@ -73,12 +76,14 @@ import io.damao.typica.auth.AndroidKeystoreSecretStore
 import io.damao.typica.auth.AndroidKeystoreVaultProtector
 import io.damao.typica.auth.SharedPreferencesAuthMetadataStore
 import io.damao.typica.auth.TypicaAuthStore
+import io.damao.typica.data.ExportFormat
 import io.damao.typica.share.PublicShareController
 import io.damao.typica.share.ShareClipboardWriter
 import io.damao.typica.share.ShareFlowException
 import io.damao.typica.state.AdaptiveLayoutMode
 import io.damao.typica.state.AuthSectionTab
 import io.damao.typica.state.CompactRoute
+import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.PendingRemoteKeymapOverrides
 import io.damao.typica.state.TypicaWorkspaceState
 import io.damao.typica.ui.auth.DeviceLockGateScreen
@@ -119,26 +124,52 @@ fun TypicaWorkspaceScreen(
         )
     }
     val scope = rememberCoroutineScope()
+    var pendingSafExportItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSafExportFormatName by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSafExportUri by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSafExportLabel by rememberSaveable { mutableStateOf<String?>(null) }
     val exportDocumentLauncher = rememberLauncherForActivityResult(
         contract = remember { ExportCreateDocumentContract() },
     ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                workspaceState.writePreparedExport(
-                    destinationLabel = resolveSafDisplayName(context, uri),
-                    writeBytes = { bytes ->
-                        val stream = runCatching {
-                            context.contentResolver.openOutputStream(uri, "wt")
-                        }.getOrNull() ?: context.contentResolver.openOutputStream(uri)
-                            ?: throw IllegalStateException("Unable to open destination output stream.")
-                        stream.use { out ->
-                            out.write(bytes)
-                            out.flush()
-                        }
-                    },
-                )
-            }
+        if (uri == null) {
+            pendingSafExportItemId = null
+            pendingSafExportFormatName = null
+            pendingSafExportUri = null
+            pendingSafExportLabel = null
+            workspaceState.clearPendingExportRequest()
+            return@rememberLauncherForActivityResult
         }
+        val uriString = uri.toString()
+        val label = resolveSafDisplayName(context, uri)
+        val currentUiState = workspaceState.uiState.value
+        val retained = workspaceState.currentPendingExportRequest()
+        val resolvedItemId = pendingSafExportItemId
+            ?: retained?.itemId
+            ?: currentUiState.selectedItemDetail?.item?.id
+            ?: currentUiState.selectedItemId
+        val resolvedFormat = pendingSafExportFormatName?.let(::parseExportFormatOrNull)
+            ?: retained?.format
+            ?: currentUiState.exportFormat
+        if (resolvedItemId == null) {
+            pendingSafExportItemId = null
+            pendingSafExportFormatName = null
+            pendingSafExportUri = null
+            pendingSafExportLabel = null
+            workspaceState.clearPendingExportRequest()
+            return@rememberLauncherForActivityResult
+        }
+        pendingSafExportItemId = resolvedItemId
+        pendingSafExportFormatName = resolvedFormat.name
+        pendingSafExportUri = uriString
+        pendingSafExportLabel = label
+        workspaceState.setPendingExportRequest(
+            PendingExportRequest(
+                itemId = resolvedItemId,
+                format = resolvedFormat,
+                destinationUri = uriString,
+                destinationLabel = label,
+            ),
+        )
     }
     val shareController = remember(workspaceState, context) {
         PublicShareController(
@@ -202,6 +233,40 @@ fun TypicaWorkspaceScreen(
         } else {
             workspaceState.stopBackgroundWatchLoop()
         }
+    }
+
+    LaunchedEffect(
+        workspaceState,
+        state.isAppLocked,
+        pendingSafExportItemId,
+        pendingSafExportFormatName,
+        pendingSafExportUri,
+    ) {
+        val itemId = pendingSafExportItemId ?: return@LaunchedEffect
+        val format = pendingSafExportFormatName?.let(::parseExportFormatOrNull) ?: ExportFormat.MARKDOWN
+        val uriString = pendingSafExportUri
+        val label = pendingSafExportLabel
+        val request = PendingExportRequest(
+            itemId = itemId,
+            format = format,
+            destinationUri = uriString,
+            destinationLabel = label,
+        )
+        if (state.isAppLocked || uriString == null) {
+            workspaceState.setPendingExportRequest(request)
+            return@LaunchedEffect
+        }
+        pendingSafExportItemId = null
+        pendingSafExportFormatName = null
+        pendingSafExportUri = null
+        pendingSafExportLabel = null
+        val destinationUri = Uri.parse(uriString)
+        workspaceState.writePendingExport(
+            request = request,
+            writeBytes = { bytes ->
+                writeSafExportBytes(context.applicationContext, destinationUri, bytes)
+            },
+        )
     }
 
     DisposableEffect(workspaceState) {
@@ -642,18 +707,44 @@ fun TypicaWorkspaceScreen(
                 onSelectFormat = workspaceState::selectExportFormat,
                 onRetry = workspaceState::retryExportPreparation,
                 onOpenVaultUnlock = {
+                    pendingSafExportItemId = null
+                    pendingSafExportFormatName = null
+                    pendingSafExportUri = null
+                    pendingSafExportLabel = null
                     workspaceState.closeExportSheet()
                     workspaceState.openAuthSheet(AuthSectionTab.VAULT)
                 },
                 onLaunchSaveDocument = { exported ->
-                    exportDocumentLauncher.launch(
-                        ExportDocumentRequest(
-                            filename = exported.filename,
-                            mimeType = exported.mimeType,
-                        ),
+                    val request = PendingExportRequest(
+                        itemId = activeExportItem.id,
+                        format = state.exportFormat,
                     )
+                    pendingSafExportItemId = request.itemId
+                    pendingSafExportFormatName = request.format.name
+                    pendingSafExportUri = null
+                    pendingSafExportLabel = null
+                    workspaceState.setPendingExportRequest(request)
+                    val launchResult = runCatching {
+                        exportDocumentLauncher.launch(
+                            ExportDocumentRequest(
+                                filename = exported.filename,
+                                mimeType = exported.mimeType,
+                            ),
+                        )
+                    }
+                    if (launchResult.isFailure) {
+                        pendingSafExportItemId = null
+                        pendingSafExportFormatName = null
+                        workspaceState.clearPendingExportRequest()
+                    }
                 },
-                onDismiss = workspaceState::closeExportSheet,
+                onDismiss = {
+                    pendingSafExportItemId = null
+                    pendingSafExportFormatName = null
+                    pendingSafExportUri = null
+                    pendingSafExportLabel = null
+                    workspaceState.closeExportSheet()
+                },
             )
         }
     }
@@ -689,6 +780,25 @@ private fun resolveSafDisplayName(context: Context, uri: Uri): String? {
     }.getOrNull()
     return queried?.takeIf { it.isNotBlank() }
         ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+}
+
+private fun parseExportFormatOrNull(name: String): ExportFormat? {
+    return ExportFormat.entries.firstOrNull { it.name == name }
+}
+
+private fun writeSafExportBytes(
+    context: Context,
+    uri: Uri,
+    bytes: ByteArray,
+) {
+    val stream = runCatching {
+        context.contentResolver.openOutputStream(uri, "wt")
+    }.getOrNull() ?: context.contentResolver.openOutputStream(uri)
+        ?: throw IllegalStateException("Unable to open destination output stream.")
+    stream.use { out ->
+        out.write(bytes)
+        out.flush()
+    }
 }
 
 @Composable

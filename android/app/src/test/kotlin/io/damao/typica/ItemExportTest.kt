@@ -1,5 +1,6 @@
 package io.damao.typica
 
+import io.damao.typica.auth.TypicaBiometricEvaluating
 import io.damao.typica.data.ExportFormat
 import io.damao.typica.data.ExportedItem
 import io.damao.typica.data.JsonValue
@@ -7,6 +8,7 @@ import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.HardwareKeyInput
+import io.damao.typica.state.PendingExportRequest
 import io.damao.typica.state.TypicaWorkspaceState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +28,7 @@ import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiException
 import uniffi.typica_ffi.FfiItemKind
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 class ItemExportTest {
@@ -416,6 +419,243 @@ class ItemExportTest {
                 assertEquals(ExportFormat.JSON, state.uiState.value.exportFormat)
                 assertEquals("Async.json", state.uiState.value.preparedExport?.filename)
                 assertEquals(2, calls.get())
+            }
+        }
+    }
+
+    @Test
+    fun pendingExportRequestRestoresNonDefaultFormatAcrossProcessRecreation() = runBlocking {
+        val root = tempFolder.newFolder("process-recreation-export")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        var exportedItemId: String
+        var otherItemId: String
+        var savedPendingRequest: PendingExportRequest
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+            TypicaWorkspaceState(repo1).use { state1 ->
+                state1.bootstrapColdStart()
+
+                val noteA = state1.createNote(
+                    title = "Spec One",
+                    content = "Body for JSON export",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteA)
+                exportedItemId = noteA.item.id
+
+                val noteB = state1.createNote(
+                    title = "Other Note",
+                    content = "Unrelated note",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteB)
+                otherItemId = noteB.item.id
+
+                state1.selectItem(exportedItemId)
+                state1.dispatchCommand("item.export")
+                state1.selectExportFormat(ExportFormat.JSON)
+                awaitCondition {
+                    !state1.uiState.value.isPreparingExport && state1.uiState.value.preparedExport != null
+                }
+                savedPendingRequest = PendingExportRequest(
+                    itemId = exportedItemId,
+                    format = state1.uiState.value.exportFormat,
+                )
+                state1.setPendingExportRequest(savedPendingRequest)
+                assertEquals(ExportFormat.JSON, state1.uiState.value.pendingExportRequest?.format)
+
+                repo1.setLastOpenItemId(otherItemId)
+            }
+        }
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+            TypicaWorkspaceState(repo2).use { state2 ->
+                state2.bootstrapColdStart()
+
+                assertEquals(ExportFormat.MARKDOWN, state2.uiState.value.exportFormat)
+                assertFalse(state2.uiState.value.isExportSheetVisible)
+                assertNull(state2.uiState.value.preparedExport)
+                assertEquals(otherItemId, state2.uiState.value.selectedItemId)
+
+                val out = ByteArrayOutputStream()
+                val restoredWithUri = savedPendingRequest.copy(
+                    destinationUri = "content://saf/export/42",
+                    destinationLabel = "Spec-One.json",
+                )
+                val wrote = state2.writePendingExport(restoredWithUri) { bytes ->
+                    out.write(bytes)
+                }
+                assertTrue(wrote)
+                assertEquals(exportedItemId, state2.uiState.value.selectedItemId)
+                assertEquals(ExportFormat.JSON, state2.uiState.value.exportFormat)
+                assertTrue(state2.uiState.value.isExportSheetVisible)
+                assertEquals("Spec-One.json", state2.uiState.value.preparedExport?.filename)
+                assertTrue(state2.uiState.value.exportStatusMessage?.contains("Spec-One.json") == true)
+                assertNull(state2.uiState.value.exportError)
+                assertNull(state2.currentPendingExportRequest())
+                assertNull(state2.uiState.value.pendingExportRequest)
+
+                val parsed = TypicaJsonCodec.parse(out.toByteArray().toString(Charsets.UTF_8)) as JsonValue.Object
+                assertEquals(exportedItemId, TypicaJsonCodec.asString(parsed.entries["id"]))
+                assertEquals("Spec One", TypicaJsonCodec.asString(parsed.entries["title"]))
+                assertEquals("Body for JSON export", TypicaJsonCodec.asString(parsed.entries["content_inline"]))
+            }
+        }
+    }
+
+    @Test
+    fun pendingExportRetainsSafDestinationAcrossPinAndBiometricUnlockAndResumes() = runBlocking {
+        val root = tempFolder.newFolder("locked-export-resume")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        var noteId: String
+        TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+            TypicaWorkspaceState(repo1).use { state1 ->
+                state1.bootstrapColdStart()
+                state1.setLocalPin("246810")
+
+                val note = state1.createNote(
+                    title = "Locked Raw Note",
+                    content = "Plain raw content without frontmatter",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(note)
+                noteId = note.item.id
+            }
+        }
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+            TypicaWorkspaceState(repo2).use { state2 ->
+                state2.bootstrapColdStart()
+                assertTrue(state2.uiState.value.isAppLocked)
+                assertEquals(ExportFormat.MARKDOWN, state2.uiState.value.exportFormat)
+
+                val lockedWriteBuffer = ByteArrayOutputStream()
+                val safDeliveredWhileLocked = PendingExportRequest(
+                    itemId = noteId,
+                    format = ExportFormat.RAW,
+                    destinationUri = "content://saf/export/77",
+                    destinationLabel = "locked-raw.md",
+                )
+                val wroteWhileLocked = state2.writePendingExport(safDeliveredWhileLocked) { bytes ->
+                    lockedWriteBuffer.write(bytes)
+                }
+                assertFalse(wroteWhileLocked)
+                assertEquals(0, lockedWriteBuffer.size())
+                assertNull(state2.uiState.value.pendingExportRequest)
+                assertEquals(safDeliveredWhileLocked, state2.currentPendingExportRequest())
+
+                assertTrue(state2.unlockAppWithPin("246810"))
+                assertFalse(state2.uiState.value.isAppLocked)
+                assertEquals(ExportFormat.RAW, state2.uiState.value.exportFormat)
+                assertEquals(safDeliveredWhileLocked, state2.uiState.value.pendingExportRequest)
+
+                val resumedOut = ByteArrayOutputStream()
+                val resumed = state2.resumePendingExport { bytes ->
+                    resumedOut.write(bytes)
+                }
+                assertTrue(resumed)
+                assertEquals(
+                    "Plain raw content without frontmatter",
+                    resumedOut.toByteArray().toString(Charsets.UTF_8),
+                )
+                assertTrue(state2.uiState.value.isExportSheetVisible)
+                assertEquals(ExportFormat.RAW, state2.uiState.value.exportFormat)
+                assertTrue(state2.uiState.value.exportStatusMessage?.contains("locked-raw.md") == true)
+                assertNull(state2.currentPendingExportRequest())
+                assertNull(state2.uiState.value.pendingExportRequest)
+
+                val preLockRequest = PendingExportRequest(
+                    itemId = noteId,
+                    format = ExportFormat.JSON,
+                )
+                state2.setPendingExportRequest(preLockRequest)
+                state2.lockApp()
+                assertTrue(state2.uiState.value.isAppLocked)
+                assertNull(state2.uiState.value.pendingExportRequest)
+                assertEquals(preLockRequest, state2.currentPendingExportRequest())
+
+                assertTrue(
+                    state2.retainPendingExportDestination(
+                        destinationUri = "content://saf/export/88",
+                        destinationLabel = "bio-export.json",
+                    ),
+                )
+                val blockedBioBuffer = ByteArrayOutputStream()
+                assertFalse(state2.resumePendingExport { bytes -> blockedBioBuffer.write(bytes) })
+                assertEquals(0, blockedBioBuffer.size())
+
+                val bioEvaluator = object : TypicaBiometricEvaluating {
+                    override fun canEvaluateBiometrics(): Boolean = true
+                    override suspend fun evaluateBiometrics(title: String, subtitle: String): Boolean = true
+                }
+                assertTrue(state2.unlockAppWithBiometrics(bioEvaluator))
+                assertFalse(state2.uiState.value.isAppLocked)
+                assertEquals("content://saf/export/88", state2.uiState.value.pendingExportRequest?.destinationUri)
+
+                val bioOut = ByteArrayOutputStream()
+                assertTrue(state2.resumePendingExport { bytes -> bioOut.write(bytes) })
+                val bioJson = TypicaJsonCodec.parse(bioOut.toByteArray().toString(Charsets.UTF_8)) as JsonValue.Object
+                assertEquals(noteId, TypicaJsonCodec.asString(bioJson.entries["id"]))
+                assertEquals(ExportFormat.JSON, state2.uiState.value.exportFormat)
+                assertTrue(state2.uiState.value.exportStatusMessage?.contains("bio-export.json") == true)
+                assertNull(state2.currentPendingExportRequest())
+            }
+        }
+    }
+
+    @Test
+    fun pendingExportAcrossProcessRecreationSurfacesVaultLockedErrorInRestoredFormat() = runBlocking {
+        val root = tempFolder.newFolder("vault-recreation-export")
+        val dbPath = File(root, "typica.db").absolutePath
+        val blobsDir = File(root, "blobs").absolutePath
+
+        var secretNoteId: String
+        TypicaRepository.open(dbPath, blobsDir).use { repo1 ->
+            TypicaWorkspaceState(repo1).use { state1 ->
+                state1.bootstrapColdStart()
+                state1.setupVault("vault-export-recreate")
+                val vaultFolder = state1.createFolder("Vault", isVault = true)
+                requireNotNull(vaultFolder)
+                val secretNote = state1.createNote(
+                    title = "Encrypted Spec",
+                    content = "Secret body",
+                    folderId = vaultFolder.id,
+                    encrypt = true,
+                )
+                requireNotNull(secretNote)
+                secretNoteId = secretNote.item.id
+            }
+        }
+
+        TypicaRepository.open(dbPath, blobsDir).use { repo2 ->
+            TypicaWorkspaceState(repo2).use { state2 ->
+                state2.bootstrapColdStart()
+                assertFalse(state2.uiState.value.vaultUnlocked)
+
+                val out = ByteArrayOutputStream()
+                val wrote = state2.writePendingExport(
+                    PendingExportRequest(
+                        itemId = secretNoteId,
+                        format = ExportFormat.JSON,
+                        destinationUri = "content://saf/export/99",
+                        destinationLabel = "secret.json",
+                    ),
+                ) { bytes ->
+                    out.write(bytes)
+                }
+
+                assertFalse(wrote)
+                assertEquals(0, out.size())
+                assertEquals(secretNoteId, state2.uiState.value.selectedItemId)
+                assertTrue(state2.uiState.value.isExportSheetVisible)
+                assertEquals(ExportFormat.JSON, state2.uiState.value.exportFormat)
+                assertTrue(state2.uiState.value.exportVaultLockedError)
+                assertNotNull(state2.uiState.value.exportError)
+                assertNull(state2.currentPendingExportRequest())
             }
         }
     }
