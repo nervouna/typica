@@ -185,3 +185,54 @@ public static class ItemDisplayHelpers
         new CaptureKindOption(FfiItemKind.Xml, "XML Document")
     ];
 }
+
+public enum WorkspaceExportFormat
+{
+    Markdown,
+    Raw,
+    Json
+}
+
+public static class WorkspaceExportFormatExtensions
+{
+    public static FfiExportFormat ToFfi(this WorkspaceExportFormat format) => format switch
+    {
+        WorkspaceExportFormat.Markdown => FfiExportFormat.Markdown,
+        WorkspaceExportFormat.Raw => FfiExportFormat.Raw,
+        WorkspaceExportFormat.Json => FfiExportFormat.Json,
+        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported export format.")
+    };
+
+    public static WorkspaceExportFormat ToWorkspaceExportFormat(this FfiExportFormat format) => format switch
+    {
+        FfiExportFormat.Markdown => WorkspaceExportFormat.Markdown,
+        FfiExportFormat.Raw => WorkspaceExportFormat.Raw,
+        FfiExportFormat.Json => WorkspaceExportFormat.Json,
+        _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported FFI export format.")
+    };
+
+    public static string GetDisplayTitle(this WorkspaceExportFormat format) => format switch
+    {
+        WorkspaceExportFormat.Markdown => "Markdown",
+        WorkspaceExportFormat.Raw => "Original File",
+        WorkspaceExportFormat.Json => "JSON",
+        _ => format.ToString()
+    };
+}
+
+public sealed record WorkspaceExportedItem(
+    string Filename,
+    string MimeType,
+    byte[] Bytes,
+    string? TextPreview = null)
+{
+    public static WorkspaceExportedItem FromFfi(FfiExportedItem exported)
+    {
+        ArgumentNullException.ThrowIfNull(exported);
+        return new WorkspaceExportedItem(
+            Filename: exported.Filename,
+            MimeType: exported.MimeType,
+            Bytes: exported.Bytes,
+            TextPreview: exported.TextPreview);
+    }
+}

@@ -41,6 +41,7 @@ public static class CommandPaletteEngine
         new PaletteCommandEntry("item.save", "Save Current Item", "Items", "Ctrl+S"),
         new PaletteCommandEntry("item.pin_toggle", "Toggle Pin on Selected Item", "Items", "Ctrl+Shift+P"),
         new PaletteCommandEntry("item.share", "Share Item", "Items", string.Empty),
+        new PaletteCommandEntry("item.export", "Export Item", "Items", string.Empty),
         new PaletteCommandEntry("item.delete", "Move Selected Item to Trash", "Items", "Del"),
         new PaletteCommandEntry("folder.new", "New Folder", "Folders", "Ctrl+Shift+M"),
         new PaletteCommandEntry("folder.manage", "Manage Folders & Tags", "Folders", string.Empty),

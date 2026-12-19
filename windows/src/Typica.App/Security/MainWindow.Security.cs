@@ -187,6 +187,7 @@ public sealed partial class MainWindow
         _activeSecurityCenterControl?.ClearSensitiveState();
         _activeSecurityCenterControl?.Detach();
         _activeShareControl?.Detach();
+        _activeExportControl?.Detach();
         _activeGraphControl?.Detach();
         _activeOrganizationControl?.Detach();
         _activeKeymapStudioControl?.Detach();
@@ -194,11 +195,14 @@ public sealed partial class MainWindow
         _securityCoordinator?.ClearLastCreatedRawToken();
         TryHideDialog(_activeSecurityCenterDialog);
         TryHideDialog(_activeShareDialog);
+        TryHideDialog(_activeExportDialog);
         TryHideDialog(_activeThemeStudioDialog);
         TryHideDialog(_activeGraphDialog);
         TryHideDialog(_activeOrganizationDialog);
         TryHideDialog(_activeKeymapStudioDialog);
         TryHideDialog(_activeModalDialog);
+        _layout.CloseShareDialog();
+        _layout.CloseExportDialog();
         _layout.CloseGraphDialog();
         _layout.CloseOrganizationDialog();
         _layout.CloseKeymapStudioDialog();
