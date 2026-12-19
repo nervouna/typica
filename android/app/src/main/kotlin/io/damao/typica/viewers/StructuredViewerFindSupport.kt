@@ -126,4 +126,21 @@ object StructuredViewerFindSupport {
         val desired = (lineTopPx - viewportHeightPx / 3f).roundToInt()
         return desired.coerceIn(0, maxScrollPx)
     }
+
+    fun isLayoutReadyForReveal(
+        layoutText: String?,
+        sourceText: String,
+        lineCount: Int,
+        targetOffset: Int,
+        findRevealToken: Long,
+        scrolledRevealToken: Long,
+    ): Boolean {
+        if (layoutText == null || findRevealToken <= 0L || findRevealToken == scrolledRevealToken) {
+            return false
+        }
+        if (lineCount <= 0 || layoutText != sourceText) {
+            return false
+        }
+        return targetOffset in 0..layoutText.length
+    }
 }

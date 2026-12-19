@@ -467,4 +467,93 @@ class MultiFormatViewersTest {
             )
         )
     }
+
+    @Test
+    fun structuredViewerFindSupportDefersRevealUntilLayoutMatchesCurrentSourceText() {
+        val oldText = "hit\nline two\nline three\ntarget match near end"
+        val insertedLinesText = "replacement\nwith extra\nlines\nline two\nline three\ntarget match near end"
+        val nextMatchOffset = insertedLinesText.indexOf("target")
+        assertTrue(nextMatchOffset <= oldText.length)
+
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = oldText,
+                sourceText = insertedLinesText,
+                lineCount = 4,
+                targetOffset = nextMatchOffset,
+                findRevealToken = 5L,
+                scrolledRevealToken = 4L,
+            )
+        )
+        assertTrue(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = insertedLinesText,
+                sourceText = insertedLinesText,
+                lineCount = 6,
+                targetOffset = nextMatchOffset,
+                findRevealToken = 5L,
+                scrolledRevealToken = 4L,
+            )
+        )
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = insertedLinesText,
+                sourceText = insertedLinesText,
+                lineCount = 6,
+                targetOffset = nextMatchOffset,
+                findRevealToken = 5L,
+                scrolledRevealToken = 5L,
+            )
+        )
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = "alpha\nbeta",
+                sourceText = "gamma\nbeta",
+                lineCount = 2,
+                targetOffset = 6,
+                findRevealToken = 2L,
+                scrolledRevealToken = 1L,
+            )
+        )
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = null,
+                sourceText = insertedLinesText,
+                lineCount = 6,
+                targetOffset = nextMatchOffset,
+                findRevealToken = 5L,
+                scrolledRevealToken = 4L,
+            )
+        )
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = insertedLinesText,
+                sourceText = insertedLinesText,
+                lineCount = 0,
+                targetOffset = nextMatchOffset,
+                findRevealToken = 5L,
+                scrolledRevealToken = 4L,
+            )
+        )
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = insertedLinesText,
+                sourceText = insertedLinesText,
+                lineCount = 6,
+                targetOffset = insertedLinesText.length + 1,
+                findRevealToken = 5L,
+                scrolledRevealToken = 4L,
+            )
+        )
+        assertFalse(
+            StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = insertedLinesText,
+                sourceText = insertedLinesText,
+                lineCount = 6,
+                targetOffset = nextMatchOffset,
+                findRevealToken = 0L,
+                scrolledRevealToken = 0L,
+            )
+        )
+    }
 }

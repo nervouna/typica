@@ -89,13 +89,18 @@ internal fun StructuredSourceFindEditor(
         }
     }
 
-    LaunchedEffect(itemId, findRevealToken, activeFindMatchIndex, textLayoutResult) {
+    LaunchedEffect(itemId, sourceText, findRevealToken, activeFindMatchIndex, activeSelection, textLayoutResult) {
         val layout = textLayoutResult ?: return@LaunchedEffect
-        if (findRevealToken <= 0L || findRevealToken == scrolledRevealToken) {
-            return@LaunchedEffect
-        }
         val selection = activeSelection ?: return@LaunchedEffect
-        if (layout.lineCount <= 0 || layout.layoutInput.text.length < selection.start) {
+        if (!StructuredViewerFindSupport.isLayoutReadyForReveal(
+                layoutText = layout.layoutInput.text.text,
+                sourceText = sourceText,
+                lineCount = layout.lineCount,
+                targetOffset = selection.start,
+                findRevealToken = findRevealToken,
+                scrolledRevealToken = scrolledRevealToken,
+            )
+        ) {
             return@LaunchedEffect
         }
         scrolledRevealToken = findRevealToken
