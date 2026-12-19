@@ -22,6 +22,8 @@ public final class TypicaAuthStore {
     private let apiClient: TypicaAuthAPIClient
     private let passkeyCoordinator: PasskeyCoordinator
     private let defaults: UserDefaults
+    private var authStateGeneration: Int = 0
+    private var busyOperationCount: Int = 0
 
     public var endpointURL: String = "" {
         didSet {
@@ -124,8 +126,8 @@ public final class TypicaAuthStore {
         deviceName: String? = "Typica Apple"
     ) async throws {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         let response = try await apiClient.loginWithPassword(
             endpoint: endpoint,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -148,8 +150,8 @@ public final class TypicaAuthStore {
         deviceName: String? = "Typica Apple"
     ) async throws {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         let response = try await apiClient.setupOwner(
             endpoint: endpoint,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -170,8 +172,8 @@ public final class TypicaAuthStore {
     public func registerPasskey(deviceName: String) async throws -> PasskeyRegisterVerifyResponse {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
         let token = try requireBearerToken()
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         let response = try await passkeyCoordinator.registerPasskey(
             endpoint: endpoint,
             token: token,
@@ -186,8 +188,8 @@ public final class TypicaAuthStore {
 
     public func loginWithPasskey() async throws {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         let response = try await passkeyCoordinator.signInWithPasskey(endpoint: endpoint)
         try applyAuthenticatedSession(
             endpoint: endpoint,
@@ -199,8 +201,9 @@ public final class TypicaAuthStore {
     }
 
     public func logout() async throws {
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
+        authStateGeneration &+= 1
         if let endpoint = try? TypicaAuthAPIClient.normalizeEndpoint(endpointURL),
            let token = try? keychain.readString(account: TypicaKeychainAccounts.bearerToken),
            !token.isEmpty {
@@ -220,14 +223,21 @@ public final class TypicaAuthStore {
     public func refreshPasskeys() async throws {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
         let token = try requireBearerToken()
-        isBusy = true
-        defer { isBusy = false }
+        let generation = authStateGeneration
+        beginBusy()
+        defer { endBusy() }
         do {
-            passkeys = try await apiClient.listPasskeys(endpoint: endpoint, token: token)
+            let fetched = try await apiClient.listPasskeys(endpoint: endpoint, token: token)
+            guard generation == authStateGeneration else {
+                return
+            }
+            passkeys = fetched
             errorMessage = nil
         } catch {
-            errorMessage = Self.formattedAuthError(error, action: .listPasskeys)
-            statusMessage = nil
+            if generation == authStateGeneration {
+                errorMessage = Self.formattedAuthError(error, action: .listPasskeys)
+                statusMessage = nil
+            }
             throw error
         }
     }
@@ -243,19 +253,24 @@ public final class TypicaAuthStore {
         }
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
         let token = try requireBearerToken()
-        isBusy = true
-        defer { isBusy = false }
+        let generation = authStateGeneration
+        beginBusy()
+        defer { endBusy() }
         do {
             let existingName = passkeys.first(where: { $0.credentialId == trimmedId })?.deviceName
             let response = try await apiClient.revokePasskey(endpoint: endpoint, token: token, id: trimmedId)
-            passkeys.removeAll { $0.credentialId == trimmedId }
-            let label = existingName ?? trimmedId
-            statusMessage = "Revoked passkey \(label)."
-            errorMessage = nil
+            if generation == authStateGeneration {
+                passkeys.removeAll { $0.credentialId == trimmedId }
+                let label = existingName ?? trimmedId
+                statusMessage = "Revoked passkey \(label)."
+                errorMessage = nil
+            }
             return response
         } catch {
-            errorMessage = Self.formattedAuthError(error, action: .revokePasskey)
-            statusMessage = nil
+            if generation == authStateGeneration {
+                errorMessage = Self.formattedAuthError(error, action: .revokePasskey)
+                statusMessage = nil
+            }
             throw error
         }
     }
@@ -293,8 +308,9 @@ public final class TypicaAuthStore {
         }
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
         let token = try requireBearerToken()
-        isBusy = true
-        defer { isBusy = false }
+        let generation = authStateGeneration
+        beginBusy()
+        defer { endBusy() }
         do {
             let response = try await apiClient.changePassword(
                 endpoint: endpoint,
@@ -305,14 +321,18 @@ public final class TypicaAuthStore {
                     revokeOtherSessions: revokeOtherSessions
                 )
             )
-            lastPasswordRotation = response
-            let sessionWord = response.revokedSessions == 1 ? "session" : "sessions"
-            statusMessage = "Owner password updated (\(response.revokedSessions) other \(sessionWord) revoked)."
-            errorMessage = nil
+            if generation == authStateGeneration {
+                lastPasswordRotation = response
+                let sessionWord = response.revokedSessions == 1 ? "session" : "sessions"
+                statusMessage = "Owner password updated (\(response.revokedSessions) other \(sessionWord) revoked)."
+                errorMessage = nil
+            }
             return response
         } catch {
-            errorMessage = Self.formattedAuthError(error, action: .changePassword)
-            statusMessage = nil
+            if generation == authStateGeneration {
+                errorMessage = Self.formattedAuthError(error, action: .changePassword)
+                statusMessage = nil
+            }
             throw error
         }
     }
@@ -408,8 +428,8 @@ public final class TypicaAuthStore {
         guard passphrase.count >= 8 else {
             throw AuthFlowError.invalidInput("Vault passphrase must be at least 8 characters.")
         }
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
 
         let syncCredentials: (endpoint: URL, token: String)?
         if syncToServer {
@@ -489,8 +509,8 @@ public final class TypicaAuthStore {
               let resolvedCheck, !resolvedCheck.isEmpty else {
             throw AuthFlowError.invalidInput("No pending Privacy Vault parameters to sync.")
         }
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         do {
             _ = try await apiClient.setupVaultParams(
                 endpoint: endpoint,
@@ -511,8 +531,8 @@ public final class TypicaAuthStore {
     public func syncVaultParamsFromServer() async throws {
         let endpoint = try TypicaAuthAPIClient.normalizeEndpoint(endpointURL)
         let token = try requireBearerToken()
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         do {
             let params = try await apiClient.fetchVaultParams(endpoint: endpoint, token: token)
             guard params.configured,
@@ -588,8 +608,8 @@ public final class TypicaAuthStore {
             errorMessage = error.localizedDescription
             throw error
         }
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
 
         let actor: String
         if let username = signedInUsername?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -685,8 +705,8 @@ public final class TypicaAuthStore {
     }
 
     public func syncIncompleteVaultRotationOutbox() async {
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy()
+        defer { endBusy() }
         await workspaceStore.triggerSync()
         if let syncError = workspaceStore.syncStatus.lastError, !syncError.isEmpty {
             errorMessage = syncError
@@ -744,6 +764,7 @@ public final class TypicaAuthStore {
     private func applyAuthenticatedSession(endpoint: URL, token: String, username: String) throws {
         let previousEndpoint = Self.comparableEndpointKey(endpointURL)
         try keychain.saveString(token, account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        authStateGeneration &+= 1
         endpointURL = endpoint.absoluteString
         if previousEndpoint != endpoint.absoluteString {
             clearCachedEndpointState()
@@ -775,7 +796,18 @@ public final class TypicaAuthStore {
             ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func beginBusy() {
+        busyOperationCount += 1
+        isBusy = true
+    }
+
+    private func endBusy() {
+        busyOperationCount = max(0, busyOperationCount - 1)
+        isBusy = busyOperationCount > 0
+    }
+
     private func clearCachedEndpointState() {
+        authStateGeneration &+= 1
         passkeys = []
         tokens = []
         lastCreatedRawToken = nil

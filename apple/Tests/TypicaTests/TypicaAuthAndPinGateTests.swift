@@ -1209,4 +1209,236 @@ final class TypicaAuthAndPinGateTests: XCTestCase {
             XCTAssertTrue(authStore.errorMessage?.contains("45") == true)
         }
     }
+
+    @MainActor
+    func testStalePasskeyAndPasswordResponsesAreDiscardedOnEndpointSwitchLogoutAndResignIn() async throws {
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+
+        let keychain = InMemoryKeychainStore()
+        try keychain.saveString("owner_session_a", account: TypicaKeychainAccounts.bearerToken, requireBiometry: false)
+        let suite = "typica-stale-gen-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func waitUntilEntered() async {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    if entered {
+                        lock.unlock()
+                        continuation.resume()
+                    } else {
+                        enteredContinuation = continuation
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func enterAndSuspend() async {
+                await withCheckedContinuation { continuation in
+                    lock.lock()
+                    entered = true
+                    let waiter = enteredContinuation
+                    enteredContinuation = nil
+                    releaseContinuation = continuation
+                    lock.unlock()
+                    waiter?.resume()
+                }
+            }
+
+            func release() {
+                lock.lock()
+                let waiter = releaseContinuation
+                releaseContinuation = nil
+                lock.unlock()
+                waiter?.resume()
+            }
+        }
+
+        let refreshSwitchGate = Gate()
+        let refreshOverlapAGate = Gate()
+        let refreshOverlapBGate = Gate()
+        let refreshLogoutGate = Gate()
+        let revokeGate = Gate()
+        let passwordGate = Gate()
+
+        enum Mode: Sendable {
+            case refreshSwitch
+            case refreshOverlap
+            case refreshLogout
+            case revokeOnSessionChange
+            case passwordOnLogout
+        }
+        let modeLock = NSLock()
+        nonisolated(unsafe) var mode: Mode = .refreshSwitch
+
+        final class AsyncSuspendingTransport: AuthHTTPTransport, @unchecked Sendable {
+            private let fn: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+
+            init(_ fn: @escaping @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)) {
+                self.fn = fn
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                try await fn(request)
+            }
+        }
+
+        let asyncTransport = AsyncSuspendingTransport { request in
+            let url = request.url!
+            let currentMode = modeLock.withLock { mode }
+            if url.path == "/v1/auth/logout" && request.httpMethod == "POST" {
+                return (
+                    Data("{\"ok\":true,\"revoked\":true}".utf8),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                )
+            }
+
+            switch currentMode {
+            case .refreshSwitch:
+                if url.host == "a.example.com" && url.path == "/v1/auth/passkeys" {
+                    await refreshSwitchGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-stale-a\",\"device_name\":\"Stale A\",\"transports\":[\"internal\"],\"created_at\":1700000000000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            case .refreshOverlap:
+                if url.host == "a.example.com" && url.path == "/v1/auth/passkeys" {
+                    await refreshOverlapAGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-stale-overlap\",\"device_name\":\"Stale Overlap\",\"transports\":[\"internal\"],\"created_at\":1700000000000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+                if url.host == "b.example.com" && url.path == "/v1/auth/passkeys" {
+                    await refreshOverlapBGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-fresh-b\",\"device_name\":\"Fresh B\",\"transports\":[\"internal\"],\"created_at\":1700000001000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            case .refreshLogout:
+                if url.path == "/v1/auth/passkeys" {
+                    await refreshLogoutGate.enterAndSuspend()
+                    let json = "{\"passkeys\":[{\"credential_id\":\"cred-after-logout\",\"device_name\":\"After Logout\",\"transports\":[\"internal\"],\"created_at\":1700000000000,\"last_used_at\":null}]}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            case .revokeOnSessionChange:
+                if url.path == "/v1/auth/passkeys/cred-keep" && request.httpMethod == "DELETE" {
+                    await revokeGate.enterAndSuspend()
+                    return (
+                        Data("{\"error\":\"Unauthorized\"}".utf8),
+                        HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                    )
+                }
+            case .passwordOnLogout:
+                if url.path == "/v1/auth/password" && request.httpMethod == "PUT" {
+                    await passwordGate.enterAndSuspend()
+                    let json = "{\"ok\":true,\"updated_at\":1700003000000,\"revoked_sessions\":1}"
+                    return (Data(json.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                }
+            }
+            return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+        }
+
+        let authStore = TypicaAuthStore(
+            workspaceStore: store,
+            keychain: keychain,
+            biometrics: MockBiometricEvaluator(result: true),
+            passkeyAuthorizer: MockPasskeyAuthorizer(),
+            transport: asyncTransport,
+            settingsDefaults: defaults
+        )
+        authStore.endpointURL = "https://a.example.com"
+        authStore.loadPersistedSessionIfUnlocked()
+
+        let switchTask = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshSwitchGate.waitUntilEntered()
+        XCTAssertTrue(authStore.isBusy)
+        authStore.endpointURL = "https://b.example.com"
+        authStore.statusMessage = "Switched endpoint."
+        authStore.errorMessage = nil
+        refreshSwitchGate.release()
+        try await switchTask.value
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertEqual(authStore.statusMessage, "Switched endpoint.")
+        XCTAssertNil(authStore.errorMessage)
+        XCTAssertFalse(authStore.isBusy)
+
+        modeLock.withLock { mode = .refreshOverlap }
+        authStore.endpointURL = "https://a.example.com"
+        let overlapTaskA = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshOverlapAGate.waitUntilEntered()
+        authStore.endpointURL = "https://b.example.com"
+        let overlapTaskB = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshOverlapBGate.waitUntilEntered()
+        refreshOverlapAGate.release()
+        try await overlapTaskA.value
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertTrue(authStore.isBusy)
+        refreshOverlapBGate.release()
+        try await overlapTaskB.value
+        XCTAssertEqual(authStore.passkeys.map(\.credentialId), ["cred-fresh-b"])
+        XCTAssertFalse(authStore.isBusy)
+
+        modeLock.withLock { mode = .refreshLogout }
+        let logoutRefreshTask = Task { @MainActor in
+            try await authStore.refreshPasskeys()
+        }
+        await refreshLogoutGate.waitUntilEntered()
+        try await authStore.logout()
+        XCTAssertEqual(authStore.statusMessage, "Signed out.")
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        refreshLogoutGate.release()
+        try await logoutRefreshTask.value
+        XCTAssertTrue(authStore.passkeys.isEmpty)
+        XCTAssertEqual(authStore.statusMessage, "Signed out.")
+        XCTAssertNil(authStore.errorMessage)
+
+        modeLock.withLock { mode = .revokeOnSessionChange }
+        try authStore.configureManualPAT(endpoint: "https://b.example.com", token: "tok_session_1")
+        let revokeTask = Task { @MainActor in
+            do {
+                _ = try await authStore.revokePasskey(id: "cred-keep")
+                XCTFail("Expected 401 from stale revokePasskey")
+            } catch let error as AuthFlowError {
+                guard case .httpError(let status, _) = error else {
+                    XCTFail("Expected httpError, got \(error)")
+                    return
+                }
+                XCTAssertEqual(status, 401)
+            } catch {
+                XCTFail("Unexpected error \(error)")
+            }
+        }
+        await revokeGate.waitUntilEntered()
+        try authStore.configureManualPAT(endpoint: "https://b.example.com", token: "tok_session_2")
+        revokeGate.release()
+        await revokeTask.value
+        XCTAssertEqual(authStore.statusMessage, "Sync endpoint and PAT configured.")
+        XCTAssertNil(authStore.errorMessage)
+
+        modeLock.withLock { mode = .passwordOnLogout }
+        let passwordTask = Task { @MainActor in
+            try await authStore.changePassword(
+                currentPassword: "old-password-1",
+                newPassword: "new-password-2"
+            )
+        }
+        await passwordGate.waitUntilEntered()
+        try await authStore.logout()
+        passwordGate.release()
+        _ = try await passwordTask.value
+        XCTAssertNil(authStore.lastPasswordRotation)
+        XCTAssertEqual(authStore.statusMessage, "Signed out.")
+        XCTAssertNil(authStore.errorMessage)
+    }
 }
