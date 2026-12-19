@@ -52,6 +52,12 @@ const loginPasswordSchema = z.object({
   device_name: z.string().trim().min(1).max(128).optional(),
 });
 
+const changePasswordSchema = z.object({
+  current_password: z.string().min(1).max(1024),
+  new_password: z.string().min(8).max(1024),
+  revoke_other_sessions: z.boolean().default(true),
+});
+
 const createTokenSchema = z.object({
   name: z.string().trim().min(1).max(128),
   token_type: z.enum(TOKEN_TYPES).default("pat"),
@@ -213,6 +219,14 @@ type PasskeyRow = {
   sign_count: number;
   transports_json: string | null;
   device_name: string;
+};
+
+type PasskeyListRow = {
+  credential_id: string;
+  device_name: string;
+  transports_json: string | null;
+  created_at: number;
+  last_used_at: number | null;
 };
 
 export const authRoutes = new Hono<AppEnv>();
@@ -720,6 +734,140 @@ authRoutes.post("/passkey/login/verify", async (c) => {
     token_type: session.tokenType,
     scopes: session.scopes,
     expires_at: session.expiresAt,
+  });
+});
+
+authRoutes.get("/passkeys", requireAuth(), requireScopes("owner"), async (c) => {
+  const result = await c.env.DB.prepare(
+    "SELECT credential_id, device_name, transports_json, created_at, last_used_at FROM auth_passkeys ORDER BY created_at DESC, credential_id ASC",
+  ).all<PasskeyListRow>();
+
+  return c.json({
+    passkeys: result.results.map((row) => ({
+      credential_id: row.credential_id,
+      device_name: row.device_name,
+      transports: parseTransportsJson(row.transports_json) ?? [],
+      created_at: row.created_at,
+      last_used_at: row.last_used_at,
+    })),
+  });
+});
+
+authRoutes.delete("/passkeys/:id", requireAuth(), requireScopes("owner"), async (c) => {
+  if (!isOwnerSession(c.get("auth"))) {
+    return c.json(
+      {
+        error: "Forbidden",
+        message: "Revoking passkeys requires an owner session",
+      },
+      403,
+    );
+  }
+
+  const credentialId = c.req.param("id").trim();
+  if (!credentialId) {
+    return c.json({ error: "Passkey credential_id is required" }, 400);
+  }
+
+  const deleteResult = await c.env.DB.prepare(
+    "DELETE FROM auth_passkeys WHERE credential_id = ?",
+  )
+    .bind(credentialId)
+    .run();
+
+  if (deleteResult.meta.changes !== 1) {
+    return c.json({ error: "Passkey not found" }, 404);
+  }
+
+  return c.json({
+    ok: true,
+    credential_id: credentialId,
+    deleted: true,
+  });
+});
+
+authRoutes.put("/password", requireAuth(), requireScopes("owner"), async (c) => {
+  const auth = c.get("auth");
+  if (!isOwnerSession(auth)) {
+    return c.json(
+      {
+        error: "Forbidden",
+        message: "Changing password requires an owner session",
+      },
+      403,
+    );
+  }
+
+  const rateLimitKeys = getPasswordLoginRateLimitKeys(c.req.raw.headers);
+  const rateLimit = await checkRateLimit(c.env.DB, rateLimitKeys);
+  if (!rateLimit.allowed) {
+    c.header("Retry-After", String(rateLimit.retryAfterSeconds));
+    return c.json(
+      {
+        error: "Too many password attempts",
+        retry_after_seconds: rateLimit.retryAfterSeconds,
+      },
+      429,
+    );
+  }
+
+  const bodyResult = await parseJsonBody(c, changePasswordSchema);
+  if (!bodyResult.ok) {
+    return bodyResult.response;
+  }
+  const { current_password, new_password, revoke_other_sessions } = bodyResult.data;
+
+  const owner = await c.env.DB.prepare(
+    "SELECT username, password_hash FROM auth_owner WHERE id = 1",
+  ).first<OwnerRow>();
+
+  const passwordOk = await verifyPasswordConstantTime(
+    current_password,
+    owner?.password_hash ?? null,
+  );
+  if (!owner || !passwordOk) {
+    await recordRateLimitFailure(c.env.DB, rateLimitKeys);
+    return c.json({ error: "Invalid current password" }, 401);
+  }
+
+  await clearRateLimits(c.env.DB, rateLimitKeys);
+
+  const newPasswordHash = await hashPassword(new_password);
+  const updatedAt = Date.now();
+  const shouldRevokeOtherSessions = revoke_other_sessions !== false;
+
+  if (shouldRevokeOtherSessions) {
+    const batchResults = await c.env.DB.batch([
+      c.env.DB.prepare(
+        "UPDATE auth_owner SET password_hash = ?, updated_at = ? WHERE id = 1",
+      ).bind(newPasswordHash, updatedAt),
+      c.env.DB.prepare(
+        "UPDATE auth_tokens SET revoked_at = ? WHERE token_type = 'session' AND id != ? AND revoked_at IS NULL",
+      ).bind(updatedAt, auth.tokenId),
+    ]);
+    if (batchResults[0].meta.changes !== 1) {
+      return c.json({ error: "Owner not initialized" }, 404);
+    }
+    return c.json({
+      ok: true,
+      updated_at: updatedAt,
+      revoked_sessions: batchResults[1].meta.changes ?? 0,
+    });
+  }
+
+  const updateResult = await c.env.DB.prepare(
+    "UPDATE auth_owner SET password_hash = ?, updated_at = ? WHERE id = 1",
+  )
+    .bind(newPasswordHash, updatedAt)
+    .run();
+  if (updateResult.meta.changes !== 1) {
+    return c.json({ error: "Owner not initialized" }, 404);
+  }
+
+  return c.json({
+    ok: true,
+    updated_at: updatedAt,
+    revoked_sessions: 0,
   });
 });
 

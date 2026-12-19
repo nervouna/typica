@@ -155,6 +155,80 @@ paths:
           description: Session token issued
         "401":
           description: Authentication failed
+  /v1/auth/passkeys:
+    get:
+      tags: [Auth]
+      summary: List enrolled WebAuthn passkeys (owner scope)
+      responses:
+        "200":
+          description: Passkey list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [passkeys]
+                properties:
+                  passkeys:
+                    type: array
+                    items:
+                      type: object
+                      required: [credential_id, device_name, transports, created_at, last_used_at]
+                      properties:
+                        credential_id: { type: string }
+                        device_name: { type: string }
+                        transports:
+                          type: array
+                          items: { type: string }
+                        created_at: { type: integer }
+                        last_used_at: { type: [integer, "null"] }
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (missing owner scope)
+  /v1/auth/passkeys/{id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke enrolled WebAuthn passkey by credential id (owner session required)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Passkey revoked
+        "401":
+          description: Unauthorized
+        "403":
+          description: Forbidden (missing owner scope or non-session token)
+        "404":
+          description: Passkey not found
+  /v1/auth/password:
+    put:
+      tags: [Auth]
+      summary: Rotate owner account password (owner session required)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, minLength: 1, maxLength: 1024 }
+                new_password: { type: string, minLength: 8, maxLength: 1024 }
+                revoke_other_sessions: { type: boolean, default: true }
+      responses:
+        "200":
+          description: Password updated
+        "400":
+          description: Validation failed
+        "401":
+          description: Unauthorized or invalid current password
+        "403":
+          description: Forbidden (missing owner scope or non-session token)
+        "429":
+          description: Rate limited
   /v1/auth/tokens:
     get:
       tags: [Auth]
