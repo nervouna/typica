@@ -24,6 +24,11 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         var configRequests: [(method: String, key: String)] = []
         var vaultParams: [String: Any]?
         var lastVaultSetupBody: [String: Any]?
+        var passkeys: [[String: Any]] = []
+        var ownerPassword: String = "initial-password"
+        var isOwnerSessionToken: Bool = true
+        var activeOtherSessions: Int = 0
+        var passwordRateLimitRetryAfterSeconds: Int?
         var revisions: [String: [[String: Any]]] = [:]
         var queuedPushResponses: [(status: Int, body: [String: Any])] = []
         var requestGate: RequestGate?
@@ -361,6 +366,48 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
 
     func lastVaultSetupBody() -> [String: Any]? {
         lock.withLock { state.lastVaultSetupBody }
+    }
+
+    func setPasskeys(_ passkeys: [[String: Any]]) {
+        lock.withLock {
+            state.passkeys = passkeys
+        }
+    }
+
+    func currentPasskeys() -> [[String: Any]] {
+        lock.withLock { state.passkeys }
+    }
+
+    func setOwnerPassword(_ password: String) {
+        lock.withLock {
+            state.ownerPassword = password
+        }
+    }
+
+    func currentOwnerPassword() -> String {
+        lock.withLock { state.ownerPassword }
+    }
+
+    func setOwnerSessionToken(_ isSession: Bool) {
+        lock.withLock {
+            state.isOwnerSessionToken = isSession
+        }
+    }
+
+    func setActiveOtherSessions(_ count: Int) {
+        lock.withLock {
+            state.activeOtherSessions = max(0, count)
+        }
+    }
+
+    func currentActiveOtherSessions() -> Int {
+        lock.withLock { state.activeOtherSessions }
+    }
+
+    func setPasswordRateLimit(retryAfterSeconds: Int?) {
+        lock.withLock {
+            state.passwordRateLimitRetryAfterSeconds = retryAfterSeconds
+        }
     }
 
     func enqueuePushResponse(status: Int, body: [String: Any]) {
@@ -1222,6 +1269,102 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
             }
         }
 
+        if method == "GET" && path == "/v1/auth/passkeys" {
+            let passkeys: [[String: Any]] = lock.withLock { state.passkeys }
+            return jsonResponse(status: 200, object: ["passkeys": passkeys])
+        }
+
+        if method == "DELETE" && path.hasPrefix("/v1/auth/passkeys/") {
+            let rawId = String(path.dropFirst("/v1/auth/passkeys/".count))
+            let credentialId = (rawId.removingPercentEncoding ?? rawId).trimmingCharacters(in: .whitespacesAndNewlines)
+            if credentialId.isEmpty {
+                return jsonResponse(status: 400, object: ["error": "Passkey credential_id is required"])
+            }
+            let outcome: (status: Int, body: [String: Any]) = lock.withLock {
+                if !state.isOwnerSessionToken {
+                    return (
+                        403,
+                        [
+                            "error": "Forbidden",
+                            "message": "Revoking passkeys requires an owner session",
+                        ]
+                    )
+                }
+                guard let idx = state.passkeys.firstIndex(where: { ($0["credential_id"] as? String) == credentialId }) else {
+                    return (404, ["error": "Passkey not found"])
+                }
+                state.passkeys.remove(at: idx)
+                return (
+                    200,
+                    [
+                        "ok": true,
+                        "credential_id": credentialId,
+                        "deleted": true,
+                    ]
+                )
+            }
+            return jsonResponse(status: outcome.status, object: outcome.body)
+        }
+
+        if method == "PUT" && path == "/v1/auth/password" {
+            guard let parsed = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+                return jsonResponse(status: 400, object: ["error": "Invalid JSON"])
+            }
+            let result: (status: Int, body: [String: Any], extraHeaders: [String: String]) = lock.withLock {
+                if !state.isOwnerSessionToken {
+                    return (
+                        403,
+                        [
+                            "error": "Forbidden",
+                            "message": "Changing password requires an owner session",
+                        ],
+                        [:]
+                    )
+                }
+                if let retryAfter = state.passwordRateLimitRetryAfterSeconds {
+                    return (
+                        429,
+                        [
+                            "error": "Too many password attempts",
+                            "retry_after_seconds": retryAfter,
+                        ],
+                        ["Retry-After": "\(retryAfter)"]
+                    )
+                }
+                let currentPassword = parsed["current_password"] as? String ?? ""
+                let newPassword = parsed["new_password"] as? String ?? ""
+                let revokeOtherSessions = (parsed["revoke_other_sessions"] as? Bool) ?? true
+                if currentPassword.isEmpty || newPassword.count < 8 || newPassword.count > 1024 {
+                    return (400, ["error": "Validation failed"], [:])
+                }
+                if currentPassword != state.ownerPassword {
+                    return (401, ["error": "Invalid current password"], [:])
+                }
+                state.ownerPassword = newPassword
+                let revoked = revokeOtherSessions ? state.activeOtherSessions : 0
+                if revokeOtherSessions {
+                    state.activeOtherSessions = 0
+                }
+                let updatedAt = Int64(Date().timeIntervalSince1970 * 1000)
+                return (
+                    200,
+                    [
+                        "ok": true,
+                        "updated_at": updatedAt,
+                        "revoked_sessions": revoked,
+                    ],
+                    [:]
+                )
+            }
+            let encoded = (try? JSONSerialization.data(withJSONObject: result.body)) ?? Data("{}".utf8)
+            return httpResponse(
+                status: result.status,
+                contentType: "application/json",
+                body: encoded,
+                extraHeaders: result.extraHeaders
+            )
+        }
+
         if method == "GET" && path == "/v1/auth/vault/params" {
             let params: [String: Any]? = lock.withLock { state.vaultParams }
             if let params {
@@ -1324,8 +1467,10 @@ final class MockSyncHttpAndWsServer: @unchecked Sendable {
         case 201: reason = "Created"
         case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 409: reason = "Conflict"
+        case 429: reason = "Too Many Requests"
         case 503: reason = "Service Unavailable"
         default: reason = "Status"
         }
