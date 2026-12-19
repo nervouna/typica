@@ -47,6 +47,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,11 +59,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import io.damao.typica.data.JsonValue
-import io.damao.typica.data.TypicaJsonCodec
 import io.damao.typica.editor.AndroidKeymapBridge
+import io.damao.typica.editor.EditorFormattingCommands
 import io.damao.typica.editor.EditorPendingEdit
 import io.damao.typica.editor.EditorPendingEditApplier
+import io.damao.typica.editor.EditorTextPatch
 import io.damao.typica.editor.ExternalSyncDecision
 import io.damao.typica.editor.HardwareKeyInput
 import io.damao.typica.editor.ImeComposingGuard
@@ -90,6 +91,7 @@ internal object KeymapInvocationDispatcher {
     data class ApplyOutcome(
         val state: TextBufferState,
         val handled: Boolean,
+        val patches: List<EditorTextPatch> = emptyList(),
     )
 
     private val basicBufferCommands = setOf(
@@ -136,6 +138,20 @@ internal object KeymapInvocationDispatcher {
         applyState: (TextBufferState) -> Unit,
         onExecuteCommand: (String) -> Unit,
     ) {
+        dispatchResultWithOutcome(
+            readState = readState,
+            result = result,
+            applyOutcome = { outcome -> applyState(outcome.state) },
+            onExecuteCommand = onExecuteCommand,
+        )
+    }
+
+    fun dispatchResultWithOutcome(
+        readState: () -> TextBufferState,
+        result: KeymapInterceptResult,
+        applyOutcome: (ApplyOutcome) -> Unit,
+        onExecuteCommand: (String) -> Unit,
+    ) {
         val invocations = if (result.invocations.isNotEmpty()) {
             result.invocations
         } else {
@@ -156,8 +172,8 @@ internal object KeymapInvocationDispatcher {
             val current = readState()
             val outcome = applyInvocation(current, inv)
             if (outcome.handled) {
-                if (outcome.state != current) {
-                    applyState(outcome.state)
+                if (outcome.state != current || outcome.patches.isNotEmpty()) {
+                    applyOutcome(outcome)
                 }
             } else {
                 onExecuteCommand(inv.commandId)
@@ -180,37 +196,37 @@ internal object KeymapInvocationDispatcher {
             "emacs.move_forward_char", "vim.move_right", "editor.move_right" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 ApplyOutcome(
-                    state.copy(cursor = advanceCodePoints(state.text, cursor, count, state.text.length)),
+                    state.collapseTo(advanceCodePoints(state.text, cursor, count, state.text.length)),
                     handled = true,
                 )
             }
             "emacs.move_backward_char", "vim.move_left", "editor.move_left" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 ApplyOutcome(
-                    state.copy(cursor = retreatCodePoints(state.text, cursor, count, 0)),
+                    state.collapseTo(retreatCodePoints(state.text, cursor, count, 0)),
                     handled = true,
                 )
             }
             "vim.move_first_non_blank" ->
-                ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
+                ApplyOutcome(state.collapseTo(firstNonBlankOnLine(state.text, state.cursor)), handled = true)
             "vim.move_line_number" -> {
                 val targetLine = ((invocation.target as? FfiCommandTarget.Motion)?.motion as? FfiVimMotion.LineNumber)
                     ?.line?.toInt() ?: count
-                ApplyOutcome(state.copy(cursor = moveToLineNumber(state.text, targetLine)), handled = true)
+                ApplyOutcome(state.collapseTo(moveToLineNumber(state.text, targetLine)), handled = true)
             }
             "vim.move_word_forward", "emacs.move_forward_word", "editor.move_word_forward" ->
                 ApplyOutcome(
-                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordForward(it.text, it.cursor)) },
+                    repeatBufferTransform(state, count) { it.collapseTo(moveWordForward(it.text, it.cursor)) },
                     handled = true,
                 )
             "vim.move_word_backward", "emacs.move_backward_word", "editor.move_word_backward" ->
                 ApplyOutcome(
-                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordBackward(it.text, it.cursor)) },
+                    repeatBufferTransform(state, count) { it.collapseTo(moveWordBackward(it.text, it.cursor)) },
                     handled = true,
                 )
             "vim.move_word_end" ->
                 ApplyOutcome(
-                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordEnd(it.text, it.cursor)) },
+                    repeatBufferTransform(state, count) { it.collapseTo(moveWordEnd(it.text, it.cursor)) },
                     handled = true,
                 )
             "vim.delete_char" -> {
@@ -266,12 +282,12 @@ internal object KeymapInvocationDispatcher {
             "vim.enter_insert_after" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val lineEnd = lineEndIndex(state.text, cursor)
-                ApplyOutcome(state.copy(cursor = advanceCodePoints(state.text, cursor, 1, lineEnd)), handled = true)
+                ApplyOutcome(state.collapseTo(advanceCodePoints(state.text, cursor, 1, lineEnd)), handled = true)
             }
             "vim.enter_insert_line_start" ->
-                ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
+                ApplyOutcome(state.collapseTo(firstNonBlankOnLine(state.text, state.cursor)), handled = true)
             "vim.enter_insert_line_end" ->
-                ApplyOutcome(state.copy(cursor = lineEndIndex(state.text, state.cursor.coerceIn(0, state.text.length))), handled = true)
+                ApplyOutcome(state.collapseTo(lineEndIndex(state.text, state.cursor.coerceIn(0, state.text.length))), handled = true)
             "vim.open_line_below" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val lineEnd = lineEndIndex(state.text, cursor)
@@ -284,16 +300,33 @@ internal object KeymapInvocationDispatcher {
                 val updated = StringBuilder(state.text).insert(lineStart, '\n').toString()
                 ApplyOutcome(TextBufferState(updated, lineStart), handled = true)
             }
-            "editor.insert_link" -> {
-                val parsedArgs = invocation.argsJson?.let { raw ->
-                    runCatching { TypicaJsonCodec.parse(raw) as? JsonValue.Object }.getOrNull()
+            "editor.toggle_bold",
+            "editor.toggle_italic",
+            "editor.toggle_code",
+            "editor.insert_link",
+            "editor.indent",
+            "editor.outdent" -> {
+                val transformed = EditorFormattingCommands.applyCommand(
+                    commandId = cmdId,
+                    text = state.text,
+                    selectionStart = state.cursor,
+                    selectionEnd = state.selectionEnd,
+                    count = count,
+                    argsJson = invocation.argsJson,
+                )
+                if (transformed != null) {
+                    ApplyOutcome(
+                        state = TextBufferState(
+                            text = transformed.text,
+                            cursor = transformed.selectionStart,
+                            selectionEnd = transformed.selectionEnd,
+                        ),
+                        handled = true,
+                        patches = transformed.patches,
+                    )
+                } else {
+                    ApplyOutcome(state, handled = false)
                 }
-                val linkText = TypicaJsonCodec.asString(parsedArgs?.entries?.get("text"))?.ifBlank { null } ?: "link"
-                val linkUrl = TypicaJsonCodec.asString(parsedArgs?.entries?.get("url"))?.ifBlank { null } ?: "https://"
-                val snippet = "[$linkText]($linkUrl)"
-                val cursor = state.cursor.coerceIn(0, state.text.length)
-                val updated = StringBuilder(state.text).insert(cursor, snippet).toString()
-                ApplyOutcome(TextBufferState(updated, cursor + snippet.length), handled = true)
             }
             else -> ApplyOutcome(state, handled = false)
         }
@@ -924,43 +957,90 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     ) {
         var allAppliedCleanly = true
         for (edit in edits) {
-            if (!EditorPendingEditApplier.arePatchesValid(editable.length, edit.patches)) {
+            if (!applyPatchesToEditablePreservingUndo(editable, edit.patches)) {
                 allAppliedCleanly = false
                 break
             }
-            if (edit.patches.size > 1) {
-                beginBatchEdit()
-                try {
-                    for (patch in edit.patches.asReversed()) {
-                        editable.replace(patch.start, patch.end, patch.replacement)
-                    }
-                } finally {
-                    endBatchEdit()
-                }
-            } else {
-                for (patch in edit.patches.asReversed()) {
-                    editable.replace(patch.start, patch.end, patch.replacement)
-                }
-            }
         }
         if (!allAppliedCleanly || editable.toString() != expectedFinalContent) {
-            editable.replace(0, editable.length, expectedFinalContent)
+            applyMinimalDiffToEditable(editable, expectedFinalContent)
         }
     }
 
-    fun applyBufferEdit(nextState: TextBufferState) {
+    private fun applyPatchesToEditablePreservingUndo(
+        editable: Editable,
+        patches: List<EditorTextPatch>,
+    ): Boolean {
+        if (!EditorPendingEditApplier.arePatchesValid(editable.length, patches)) {
+            return false
+        }
+        if (patches.size > 1) {
+            beginBatchEdit()
+            try {
+                for (patch in patches.asReversed()) {
+                    editable.replace(patch.start, patch.end, patch.replacement)
+                }
+            } finally {
+                endBatchEdit()
+            }
+        } else {
+            for (patch in patches.asReversed()) {
+                editable.replace(patch.start, patch.end, patch.replacement)
+            }
+        }
+        return true
+    }
+
+    private fun applyMinimalDiffToEditable(
+        editable: Editable,
+        expectedText: String,
+    ) {
+        val current = editable.toString()
+        if (current == expectedText) {
+            return
+        }
+        var prefix = 0
+        val minLen = minOf(current.length, expectedText.length)
+        while (prefix < minLen && current[prefix] == expectedText[prefix]) {
+            prefix += 1
+        }
+        var suffix = 0
+        while (suffix < minLen - prefix &&
+            current[current.length - 1 - suffix] == expectedText[expectedText.length - 1 - suffix]
+        ) {
+            suffix += 1
+        }
+        editable.replace(
+            prefix,
+            current.length - suffix,
+            expectedText.substring(prefix, expectedText.length - suffix),
+        )
+    }
+
+    fun applyBufferEdit(
+        nextState: TextBufferState,
+        patches: List<EditorTextPatch> = emptyList(),
+    ) {
         if (isReadOnlyMode) {
             return
         }
         val editable = text ?: return
         isApplyingExternalState = true
         try {
-            editable.replace(0, editable.length, nextState.text)
-            val clamped = nextState.cursor.coerceIn(0, editable.length)
-            Selection.setSelection(editable, clamped, clamped)
+            if (patches.isNotEmpty()) {
+                val applied = applyPatchesToEditablePreservingUndo(editable, patches)
+                if (!applied || editable.toString() != nextState.text) {
+                    applyMinimalDiffToEditable(editable, nextState.text)
+                }
+            } else {
+                applyMinimalDiffToEditable(editable, nextState.text)
+            }
+            val selStart = minOf(nextState.cursor, nextState.selectionEnd).coerceIn(0, editable.length)
+            val selEnd = maxOf(nextState.cursor, nextState.selectionEnd).coerceIn(selStart, editable.length)
+            Selection.setSelection(editable, selStart, selEnd)
             val comp = readComposingRange(editable)
             applyMarkdownDecorations(editable, comp)
-            onDraftChange?.invoke(editable.toString(), clamped, clamped, comp?.first, comp?.second)
+            onDraftChange?.invoke(editable.toString(), selStart, selEnd, comp?.first, comp?.second)
         } finally {
             isApplyingExternalState = false
         }
@@ -1126,6 +1206,7 @@ fun TypicaMarkdownImeEditor(
     findMatches: List<EditorFindMatch> = emptyList(),
     activeFindMatchIndex: Int? = null,
     findRevealToken: Long = 0L,
+    editorFocusRequestToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val typography = LocalTypicaTypography.current
@@ -1148,6 +1229,12 @@ fun TypicaMarkdownImeEditor(
     DisposableEffect(keymapBridge) {
         onDispose {
             keymapBridge.close()
+        }
+    }
+
+    LaunchedEffect(editorFocusRequestToken, draft.itemId, draft.isReadOnly, draft.isLocked) {
+        if (editorFocusRequestToken > 0L && !draft.isReadOnly && !draft.isLocked) {
+            editTextRef?.requestFocus()
         }
     }
 
@@ -1282,15 +1369,20 @@ fun TypicaMarkdownImeEditor(
                             vimModeBadge = result.vimMode
                             pendingHint = result.pendingHint
                             commandBuffer = result.commandBuffer
-                            KeymapInvocationDispatcher.dispatchResult(
+                            KeymapInvocationDispatcher.dispatchResultWithOutcome(
                                 readState = {
+                                    val selA = view.selectionStart.coerceAtLeast(0)
+                                    val selB = view.selectionEnd.coerceAtLeast(0)
                                     TextBufferState(
                                         text = view.text?.toString().orEmpty(),
-                                        cursor = view.selectionStart.coerceAtLeast(0),
+                                        cursor = minOf(selA, selB),
+                                        selectionEnd = maxOf(selA, selB),
                                     )
                                 },
                                 result = result,
-                                applyState = { updatedBuf -> view.applyBufferEdit(updatedBuf) },
+                                applyOutcome = { outcome ->
+                                    view.applyBufferEdit(outcome.state, outcome.patches)
+                                },
                                 onExecuteCommand = onExecuteCommand,
                             )
                             result.consumed

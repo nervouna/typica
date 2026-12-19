@@ -246,7 +246,13 @@ class AndroidKeymapBridge(
 data class TextBufferState(
     val text: String,
     val cursor: Int,
-)
+    val selectionEnd: Int = cursor,
+) {
+    fun collapseTo(nextCursor: Int): TextBufferState {
+        val clamped = nextCursor.coerceIn(0, text.length)
+        return copy(cursor = clamped, selectionEnd = clamped)
+    }
+}
 
 object TextBufferCommandApplier {
     fun applyAll(state: TextBufferState, commands: List<String>): TextBufferState {
@@ -259,25 +265,25 @@ object TextBufferCommandApplier {
         val cursor = state.cursor.coerceIn(0, len)
         return when (commandId) {
             "emacs.move_forward_char", "vim.move_right", "editor.move_right" ->
-                state.copy(cursor = (cursor + 1).coerceAtMost(len))
+                state.collapseTo((cursor + 1).coerceAtMost(len))
             "emacs.move_backward_char", "vim.move_left", "editor.move_left" ->
-                state.copy(cursor = (cursor - 1).coerceAtLeast(0))
+                state.collapseTo((cursor - 1).coerceAtLeast(0))
             "emacs.move_line_start", "vim.move_line_start", "editor.move_line_start" -> {
                 val lineStart = text.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
-                state.copy(cursor = if (cursor == 0) 0 else lineStart)
+                state.collapseTo(if (cursor == 0) 0 else lineStart)
             }
             "emacs.move_line_end", "vim.move_line_end", "editor.move_line_end" -> {
                 val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) len else it }
-                state.copy(cursor = lineEnd)
+                state.collapseTo(lineEnd)
             }
             "emacs.move_next_line", "vim.move_down", "editor.move_down" ->
                 moveVertical(text, cursor, 1)
             "emacs.move_prev_line", "vim.move_up", "editor.move_up" ->
                 moveVertical(text, cursor, -1)
             "emacs.move_doc_start", "vim.move_doc_start", "editor.move_doc_start" ->
-                state.copy(cursor = 0)
+                state.collapseTo(0)
             "emacs.move_doc_end", "vim.move_doc_end", "editor.move_doc_end" ->
-                state.copy(cursor = len)
+                state.collapseTo(len)
             "emacs.kill_line" -> {
                 val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) len else it }
                 val updated = if (lineEnd == cursor && cursor < len && text[cursor] == '\n') {
