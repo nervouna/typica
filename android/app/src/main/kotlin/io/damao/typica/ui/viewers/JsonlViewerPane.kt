@@ -34,6 +34,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.JsonlFilterOperator
 import io.damao.typica.viewers.JsonlViewerMode
@@ -46,14 +47,29 @@ fun JsonlViewerPane(
     onSourceChange: (String) -> Unit,
     readOnly: Boolean = false,
     modifier: Modifier = Modifier,
+    presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    presentationSyncToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val model = remember(itemId) { JsonlViewerModel() }
     var mode by remember(itemId) { mutableStateOf(JsonlViewerMode.TABLE) }
+    var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
     var filterField by remember(itemId) { mutableStateOf("") }
     var filterOp by remember(itemId) { mutableStateOf(JsonlFilterOperator.EQ) }
     var filterValue by remember(itemId) { mutableStateOf("") }
     var version by remember(itemId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(itemId, presentationSyncToken) {
+        if (presentationSyncToken != lastAppliedPresentationToken) {
+            lastAppliedPresentationToken = presentationSyncToken
+            val next = when (presentationMode) {
+                EditorPresentationMode.LIVE_PREVIEW, EditorPresentationMode.SPLIT -> JsonlViewerMode.TABLE
+                EditorPresentationMode.SOURCE -> JsonlViewerMode.SOURCE
+            }
+            mode = next
+            model.mode = next
+        }
+    }
 
     LaunchedEffect(itemId, sourceText) {
         model.loadInline(sourceText)

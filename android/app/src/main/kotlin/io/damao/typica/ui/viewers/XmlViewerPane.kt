@@ -32,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.HtmlSandboxPolicy
 import io.damao.typica.viewers.XmlTreeNode
@@ -51,12 +52,28 @@ fun XmlViewerPane(
     onSourceChange: (String) -> Unit,
     readOnly: Boolean = false,
     modifier: Modifier = Modifier,
+    presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    presentationSyncToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val model = remember(itemId) { XmlViewerModel() }
     var mode by remember(itemId) { mutableStateOf(XmlViewerMode.TREE) }
+    var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
     var xpathQuery by remember(itemId) { mutableStateOf(model.xpathQuery) }
     var version by remember(itemId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(itemId, presentationSyncToken) {
+        if (presentationSyncToken != lastAppliedPresentationToken) {
+            lastAppliedPresentationToken = presentationSyncToken
+            val next = when (presentationMode) {
+                EditorPresentationMode.LIVE_PREVIEW -> if (model.isSvg) XmlViewerMode.SVG_PREVIEW else XmlViewerMode.TREE
+                EditorPresentationMode.SOURCE -> XmlViewerMode.SOURCE
+                EditorPresentationMode.SPLIT -> XmlViewerMode.TREE
+            }
+            mode = next
+            model.mode = next
+        }
+    }
 
     LaunchedEffect(itemId, sourceText, mimeType) {
         model.load(sourceText, mimeType)

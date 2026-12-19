@@ -20,6 +20,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.HtmlSandboxPolicy
 import io.damao.typica.viewers.HtmlViewerMode
@@ -113,11 +115,27 @@ fun HtmlViewerPane(
     onSourceChange: (String) -> Unit,
     readOnly: Boolean = false,
     modifier: Modifier = Modifier,
+    presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    presentationSyncToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val model = remember(itemId) { HtmlViewerModel() }
     var mode by remember(itemId) { mutableStateOf(model.mode) }
+    var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
     var jsEnabled by remember(itemId) { mutableStateOf(false) }
+
+    LaunchedEffect(itemId, presentationSyncToken) {
+        if (presentationSyncToken != lastAppliedPresentationToken) {
+            lastAppliedPresentationToken = presentationSyncToken
+            val next = when (presentationMode) {
+                EditorPresentationMode.LIVE_PREVIEW -> HtmlViewerMode.PREVIEW
+                EditorPresentationMode.SOURCE -> HtmlViewerMode.SOURCE
+                EditorPresentationMode.SPLIT -> HtmlViewerMode.SPLIT
+            }
+            mode = next
+            model.mode = next
+        }
+    }
     var allowExternalNav by remember(itemId) { mutableStateOf(false) }
 
     val policy = HtmlSandboxPolicy(

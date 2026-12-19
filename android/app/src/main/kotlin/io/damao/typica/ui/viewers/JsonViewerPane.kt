@@ -34,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.damao.typica.state.EditorPresentationMode
 import io.damao.typica.ui.theme.LocalTypicaColors
 import io.damao.typica.viewers.JsonTreeNode
 import io.damao.typica.viewers.JsonValueKind
@@ -52,12 +53,28 @@ fun JsonViewerPane(
     onSourceChange: (String) -> Unit,
     readOnly: Boolean = false,
     modifier: Modifier = Modifier,
+    presentationMode: EditorPresentationMode = EditorPresentationMode.LIVE_PREVIEW,
+    presentationSyncToken: Long = 0L,
 ) {
     val colors = LocalTypicaColors.current
     val model = remember(itemId) { JsonViewerModel() }
     var mode by remember(itemId) { mutableStateOf(StructuredViewerMode.TREE) }
+    var lastAppliedPresentationToken by remember(itemId) { mutableStateOf(presentationSyncToken) }
     var query by remember(itemId) { mutableStateOf(model.jsonPathQuery) }
     var version by remember(itemId) { mutableIntStateOf(0) }
+
+    LaunchedEffect(itemId, presentationSyncToken) {
+        if (presentationSyncToken != lastAppliedPresentationToken) {
+            lastAppliedPresentationToken = presentationSyncToken
+            val next = when (presentationMode) {
+                EditorPresentationMode.LIVE_PREVIEW -> StructuredViewerMode.TREE
+                EditorPresentationMode.SOURCE -> StructuredViewerMode.SOURCE
+                EditorPresentationMode.SPLIT -> StructuredViewerMode.SPLIT
+            }
+            mode = next
+            model.mode = next
+        }
+    }
 
     LaunchedEffect(itemId, sourceText) {
         model.load(sourceText)
