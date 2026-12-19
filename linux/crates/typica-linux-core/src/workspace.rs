@@ -60,6 +60,9 @@ use crate::keyring::{
     SecretKeyring,
 };
 use crate::layout::{AdaptiveLayoutState, DraftConflict, DraftResolution};
+pub use crate::layout::{
+    EditorFindReplaceState, EditorMatchRange, EditorPresentationMode, compute_editor_find_matches,
+};
 use crate::search_graph_ai::{
     AiIndexState, AiReindexRunner, AiReindexTicket, AiStatusRunner, AiStatusTicket,
     DirectAiReindexRunner, DirectAiStatusRunner, GraphLoadRunner, GraphLoadTicket, GraphOutcome,
@@ -1446,6 +1449,7 @@ impl LinuxWorkspaceState {
         self.last_synced_seq = last_synced_seq;
         self.cold_start_latency_ms = Some(elapsed_ms);
         self.layout.draft.reconcile(last_open_item.as_ref());
+        self.sync_find_replace_with_active_item(false);
         let ai_global_policy = if self.app_locked {
             self.ai_state.reset_for_lock_or_logout();
             self.config_state.reset_for_lock_or_logout();
@@ -1685,6 +1689,7 @@ impl LinuxWorkspaceState {
         if self.layout.draft.selected_item_id.as_deref() == item_id {
             self.graph_state.cancel_resolve();
             self.refresh_selected_revisions()?;
+            self.sync_find_replace_with_active_item(false);
             return match item_id {
                 Some(id) => self.get_item_snapshot(id),
                 None => Ok(None),
@@ -1707,6 +1712,7 @@ impl LinuxWorkspaceState {
             self.layout.draft.select_none();
             self.layout.reset_cursor_tracking();
             self.layout.close_share_sheet();
+            self.layout.find_replace.clear(true, false);
             self.share_state.reset_for_item_change();
             self.ai_state.prepare_active_item_context(None, false);
             self.clear_selected_revisions();
@@ -1737,11 +1743,14 @@ impl LinuxWorkspaceState {
             self.set_last_open_item_id(Some(id.to_string()))?;
         }
         self.refresh_selected_revisions()?;
+        self.sync_find_replace_with_active_item(true);
         Ok(detail)
     }
 
     pub fn reconcile_selected_item(&mut self, detail: &ItemViewDetail) -> DraftResolution {
-        self.layout.draft.reconcile(Some(detail))
+        let res = self.layout.draft.reconcile(Some(detail));
+        self.sync_find_replace_with_active_item(false);
+        res
     }
 
     pub fn create_folder(
@@ -2457,6 +2466,7 @@ impl LinuxWorkspaceState {
         if self.layout.draft.selected_item_id.as_deref() == Some(id) {
             self.layout.draft.select_none();
             self.layout.close_export_sheet();
+            self.layout.find_replace.clear(true, false);
             self.clear_selected_revisions();
         }
         if self.share_state.active_item_id.as_deref() == Some(id) {
@@ -2709,6 +2719,7 @@ impl LinuxWorkspaceState {
         self.layout.draft.apply_detail(Some(&restored));
         self.layout.reset_cursor_tracking();
         self.refresh_selected_revisions()?;
+        self.sync_find_replace_with_active_item(false);
         Ok(restored)
     }
 
@@ -3382,6 +3393,7 @@ impl LinuxWorkspaceState {
         }
         self.reload_filtered_items()?;
         self.refresh_selected_revisions()?;
+        self.sync_find_replace_with_active_item(false);
         Ok(true)
     }
 
@@ -3422,6 +3434,7 @@ impl LinuxWorkspaceState {
             let detail = self.get_item_snapshot(&selected_id)?;
             self.layout.draft.reconcile(detail.as_ref());
         }
+        self.sync_find_replace_with_active_item(false);
         self.refresh_selected_revisions()?;
         self.reload_filtered_items()
     }
@@ -3492,6 +3505,7 @@ impl LinuxWorkspaceState {
         self.layout.close_share_sheet();
         self.layout.close_export_sheet();
         self.layout.close_graph_dialog();
+        self.layout.find_replace.clear(true, true);
         self.share_state.reset_for_item_change();
         self.token_state.reset_for_endpoint_or_logout();
         self.passkey_state.reset_for_endpoint_or_logout();
@@ -3546,6 +3560,7 @@ impl LinuxWorkspaceState {
             self.reload_filtered_items()?;
         }
         self.refresh_selected_revisions()?;
+        self.sync_find_replace_with_active_item(false);
         Ok(true)
     }
 
@@ -3664,6 +3679,7 @@ impl LinuxWorkspaceState {
         self.layout.close_share_sheet();
         self.layout.close_export_sheet();
         self.layout.close_graph_dialog();
+        self.layout.find_replace.clear(true, true);
         self.share_state.reset_for_item_change();
         self.token_state.reset_for_endpoint_or_logout();
         self.passkey_state.reset_for_endpoint_or_logout();
@@ -5160,6 +5176,45 @@ impl LinuxWorkspaceState {
         self.layout.close_share_sheet();
     }
 
+    pub fn is_active_item_findable(&self) -> Result<bool, LinuxCoreError> {
+        if self.app_locked || self.layout.draft.locked {
+            return Ok(false);
+        }
+        let Some(item_id) = self.layout.draft.selected_item_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(detail) = self.get_item_snapshot(item_id)? else {
+            return Ok(false);
+        };
+        Ok(!detail.decryption_locked && supports_in_editor_find(&detail.item))
+    }
+
+    pub fn is_active_item_replaceable(&self) -> Result<bool, LinuxCoreError> {
+        if self.app_locked || self.layout.draft.locked {
+            return Ok(false);
+        }
+        let Some(item_id) = self.layout.draft.selected_item_id.as_deref() else {
+            return Ok(false);
+        };
+        let Some(detail) = self.get_item_snapshot(item_id)? else {
+            return Ok(false);
+        };
+        Ok(!detail.decryption_locked
+            && detail.item.deleted_at.is_none()
+            && supports_in_editor_find(&detail.item))
+    }
+
+    fn sync_find_replace_with_active_item(&mut self, item_changed: bool) {
+        if !self.is_active_item_findable().unwrap_or(false) {
+            self.layout.find_replace.clear(true, false);
+        } else if item_changed
+            || self.layout.find_replace.visible
+            || !self.layout.find_replace.query.is_empty()
+        {
+            self.layout.refresh_editor_find_matches(false);
+        }
+    }
+
     pub fn dispatch_command(&mut self, command: CommandId) -> Result<bool, LinuxCoreError> {
         self.ensure_workspace_unlocked()?;
         let handled = match command {
@@ -5174,6 +5229,67 @@ impl LinuxWorkspaceState {
             CommandId::NavToggleInspector => {
                 self.layout.toggle_inspector();
                 true
+            }
+            CommandId::ItemRevisions => {
+                self.layout.is_inspector_open = true;
+                self.refresh_selected_revisions()?;
+                true
+            }
+            CommandId::EditorTogglePreview | CommandId::EmacsTogglePreview => {
+                self.layout.toggle_editor_preview();
+                true
+            }
+            CommandId::EditorToggleSplit => {
+                self.layout.toggle_editor_split();
+                true
+            }
+            CommandId::EditorFind => {
+                if self.is_active_item_findable()? {
+                    self.layout.open_editor_find(false);
+                } else {
+                    self.layout.close_editor_find();
+                    self.layout.is_search_focused = true;
+                }
+                true
+            }
+            CommandId::EditorFindNext => {
+                if self.is_active_item_findable()? {
+                    if self.layout.find_replace.query.is_empty() {
+                        self.layout.open_editor_find(false);
+                    } else {
+                        self.layout.find_next_editor_match();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorFindPrev => {
+                if self.is_active_item_findable()? {
+                    if self.layout.find_replace.query.is_empty() {
+                        self.layout.open_editor_find(false);
+                    } else {
+                        self.layout.find_prev_editor_match();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            CommandId::EditorReplace => {
+                if self.is_active_item_replaceable()? {
+                    if !self.layout.find_replace.visible {
+                        self.layout.open_editor_find(true);
+                    } else {
+                        self.layout.find_replace.replace_visible = true;
+                        if !self.layout.find_replace.query.is_empty() {
+                            self.layout.replace_current_editor_match();
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
             }
             CommandId::ItemSave | CommandId::EmacsSaveBuffer => {
                 match self.save_dirty_draft("owner")? {
@@ -7201,5 +7317,22 @@ impl LinuxWorkspaceState {
             return self.load_sync_token_from_keyring().ok().flatten();
         }
         None
+    }
+}
+
+pub fn supports_in_editor_find(item: &ItemView) -> bool {
+    if item.decryption_locked {
+        return false;
+    }
+    match item.kind {
+        ItemKind::Markdown
+        | ItemKind::Plaintext
+        | ItemKind::Html
+        | ItemKind::Json
+        | ItemKind::Xml => true,
+        ItemKind::Jsonl => item.blob_sha256.is_none(),
+        ItemKind::Link | ItemKind::Image | ItemKind::Audio | ItemKind::Video | ItemKind::File => {
+            false
+        }
     }
 }

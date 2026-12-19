@@ -50,7 +50,9 @@ pub use keyring::{
     default_keyring,
 };
 pub use layout::{
-    AdaptiveLayoutState, DraftConflict, DraftResolution, DraftState, LayoutMode, SplitVisibility,
+    AdaptiveLayoutState, DraftConflict, DraftResolution, DraftState, EditorFindReplaceState,
+    EditorMatchRange, EditorPresentationMode, LayoutMode, SplitVisibility, TextBufferEdit,
+    compute_editor_find_matches,
 };
 pub use markdown_tags::{
     MAX_CJK_AUTO_SPACING_BOUNDARIES, MAX_DECORATOR_TAGS, MAX_LIVE_PREVIEW_BYTES,
@@ -93,4 +95,5 @@ pub use workspace::{
     LinuxVaultRotationRunner, LinuxWatchRunner, LinuxWorkspaceState, PendingRemoteKeymapOverrides,
     SaveDraftOutcome, SyncConfiguration, SyncReport, SyncRunOutcome, VaultRotationExecution,
     VaultRotationOutcome, VaultRotationTicket, WatchReport, WatchRunOutcome,
+    supports_in_editor_find,
 };

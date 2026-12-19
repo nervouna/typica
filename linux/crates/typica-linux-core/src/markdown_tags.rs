@@ -210,14 +210,32 @@ impl MarkdownDecoratorPlan {
         }
 
         let doc = MarkdownDocument::parse(source);
-        Self::build_with_document(
+        Self::build_with_document_inner(
             source,
             &doc,
-            selection_start_utf8,
-            selection_end_utf8,
+            Some((selection_start_utf8, selection_end_utf8)),
             None,
             theme,
         )
+    }
+
+    pub fn build_preview(source: &str, theme: &ResolvedTheme) -> Self {
+        if source.is_empty() {
+            return Self {
+                tags: Vec::new(),
+                suspended_for_preedit: false,
+                skipped_due_to_size: false,
+            };
+        }
+        if source.len() > MAX_LIVE_PREVIEW_BYTES {
+            return Self {
+                tags: Vec::new(),
+                suspended_for_preedit: false,
+                skipped_due_to_size: true,
+            };
+        }
+        let doc = MarkdownDocument::parse(source);
+        Self::build_with_document_inner(source, &doc, None, None, theme)
     }
 
     pub fn build_with_document(
@@ -225,6 +243,22 @@ impl MarkdownDecoratorPlan {
         doc: &MarkdownDocument,
         selection_start_utf8: usize,
         selection_end_utf8: usize,
+        active_preedit_utf8_range: Option<(usize, usize)>,
+        theme: &ResolvedTheme,
+    ) -> Self {
+        Self::build_with_document_inner(
+            source,
+            doc,
+            Some((selection_start_utf8, selection_end_utf8)),
+            active_preedit_utf8_range,
+            theme,
+        )
+    }
+
+    fn build_with_document_inner(
+        source: &str,
+        doc: &MarkdownDocument,
+        selection_utf8: Option<(usize, usize)>,
         active_preedit_utf8_range: Option<(usize, usize)>,
         theme: &ResolvedTheme,
     ) -> Self {
@@ -252,17 +286,16 @@ impl MarkdownDecoratorPlan {
 
         let byte_to_char = build_byte_to_char_table(source);
         let line_ranges = compute_line_ranges(source);
-        let sel_lo = selection_start_utf8
-            .min(selection_end_utf8)
-            .min(source.len());
-        let sel_hi = selection_start_utf8
-            .max(selection_end_utf8)
-            .min(source.len());
-        let active_line_start = line_index_for_byte(sel_lo, &line_ranges);
-        let active_line_end = line_index_for_byte(
-            if sel_hi > sel_lo { sel_hi - 1 } else { sel_lo },
-            &line_ranges,
-        );
+        let active_lines = selection_utf8.map(|(sel_start, sel_end)| {
+            let sel_lo = sel_start.min(sel_end).min(source.len());
+            let sel_hi = sel_start.max(sel_end).min(source.len());
+            let active_line_start = line_index_for_byte(sel_lo, &line_ranges);
+            let active_line_end = line_index_for_byte(
+                if sel_hi > sel_lo { sel_hi - 1 } else { sel_lo },
+                &line_ranges,
+            );
+            (active_line_start, active_line_end)
+        });
 
         let mut tags = Vec::new();
 
@@ -272,13 +305,15 @@ impl MarkdownDecoratorPlan {
             }
             let r = span.range.utf8;
             let content = span.content_range.map(|c| c.utf8).unwrap_or(r);
-            let is_active = span_overlaps_active_lines(
-                r.start,
-                r.end,
-                active_line_start,
-                active_line_end,
-                &line_ranges,
-            );
+            let is_active = active_lines.is_some_and(|(active_line_start, active_line_end)| {
+                span_overlaps_active_lines(
+                    r.start,
+                    r.end,
+                    active_line_start,
+                    active_line_end,
+                    &line_ranges,
+                )
+            });
 
             match &span.kind {
                 MarkdownSpanKind::Heading { level } => {
