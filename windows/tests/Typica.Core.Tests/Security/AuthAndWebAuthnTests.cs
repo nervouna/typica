@@ -696,6 +696,128 @@ public sealed class AuthAndWebAuthnTests : IDisposable
         Assert.Empty(coordinator.Passkeys);
     }
 
+    [Fact]
+    public async Task ReplacingOwnerSessionWithScopedPatAtSameEndpointClearsCachedPasskeys()
+    {
+        using var server = new MockSyncHttpAndWsServer("owner_session_same_ep");
+        server.AddNonOwnerToken("scoped_pat_same_ep");
+        server.SetOwnerPassword("owner-pw-123456", otherActiveSessions: 1);
+        server.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-owner-1",
+            "Owner Hello",
+            ["internal"],
+            1700000000000L,
+            null));
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_session_same_ep");
+        await coordinator.RefreshPasskeysAsync();
+        await coordinator.ChangePasswordAsync("owner-pw-123456", "owner-pw-654321", "owner-pw-654321");
+        Assert.Single(coordinator.Passkeys);
+        Assert.NotNull(coordinator.LastPasswordRotation);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "scoped_pat_same_ep");
+        Assert.Empty(coordinator.Passkeys);
+        Assert.Null(coordinator.LastPasswordRotation);
+
+        var forbiddenEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
+        Assert.Equal(AuthErrorKind.Forbidden, forbiddenEx.Kind);
+        Assert.Empty(coordinator.Passkeys);
+    }
+
+    [Fact]
+    public async Task LogoutBlocksNewAuthOpsImmediatelyAndDiscardsInFlightRefreshAfterClearance()
+    {
+        using var server = new MockSyncHttpAndWsServer("owner_logout_race");
+        server.SeedPasskey(new MockSyncHttpAndWsServer.SeededPasskey(
+            "cred-logout-race",
+            "Hello Key",
+            ["internal"],
+            1700000000000L,
+            null));
+
+        using var transport = new HttpClientAuthTransport();
+        var authClient = new TypicaAuthApiClient(transport);
+        var coordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: authClient);
+
+        coordinator.ConfigureManualPat(server.BaseUrl, "owner_logout_race");
+
+        var logoutArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var logoutRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.SetRequestGate("POST /v1/auth/logout", logoutArrival, logoutRelease);
+
+        var logoutTask = coordinator.LogoutAsync();
+        await logoutArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(coordinator.IsSignedIn);
+        var duringLogoutEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
+        Assert.Equal(AuthErrorKind.NotSignedIn, duringLogoutEx.Kind);
+
+        logoutRelease.SetResult();
+        await logoutTask;
+        Assert.Empty(coordinator.Passkeys);
+        Assert.False(coordinator.IsSignedIn);
+
+        var refreshArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refreshRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var raceTransport = new MockAuthTransport(async req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/auth/passkeys")
+            {
+                refreshArrival.TrySetResult();
+                await refreshRelease.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                return (
+                    HttpStatusCode.OK,
+                    JsonSerializer.Serialize(new
+                    {
+                        passkeys = new[]
+                        {
+                            new
+                            {
+                                credential_id = "cred-stale-after-logout",
+                                device_name = "Stale Key",
+                                transports = new[] { "internal" },
+                                created_at = 1700000000000L,
+                                last_used_at = (long?)null
+                            }
+                        }
+                    }),
+                    new Dictionary<string, string>());
+            }
+            if (req.RequestUri.AbsolutePath == "/v1/auth/logout")
+            {
+                return (HttpStatusCode.OK, "{}", new Dictionary<string, string>());
+            }
+            return (HttpStatusCode.NotFound, "{}", new Dictionary<string, string>());
+        });
+
+        var raceCoordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: new TypicaAuthApiClient(raceTransport));
+        raceCoordinator.ConfigureManualPat("https://notes.example.com", "owner-race-tok");
+
+        var staleRefreshTask = raceCoordinator.RefreshPasskeysAsync();
+        await refreshArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await raceCoordinator.LogoutAsync();
+        refreshRelease.SetResult();
+
+        var staleRefreshResult = await staleRefreshTask;
+        Assert.Empty(staleRefreshResult);
+        Assert.Empty(raceCoordinator.Passkeys);
+        Assert.False(raceCoordinator.IsSignedIn);
+    }
+
     private sealed class MockAuthTransport(
         Func<HttpRequestMessage, Task<(HttpStatusCode Status, string Body, IReadOnlyDictionary<string, string> Headers)>> handler)
         : IAuthHttpTransport

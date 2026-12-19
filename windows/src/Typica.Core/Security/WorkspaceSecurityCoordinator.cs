@@ -196,6 +196,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     private long _vaultLockEpoch;
     private long _appLockEpoch;
     private long _sessionEpoch;
+    private int _logoutInFlightCount;
     private PrivacyVaultSetupOutcome? _pendingRecoverySetup;
     private PrivacyVaultRotationOutcome? _lastVaultRotationResult;
     private PrivacyVaultSetupOutcome? _deferredRecoverySetupWhileLocked;
@@ -271,13 +272,24 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     public PrivacyVaultCoordinator PrivacyVault => _privacyVault;
     public VaultBiometricProtector BiometricProtector => _biometricProtector;
 
-    public bool IsSignedIn => !IsAppLocked && !string.IsNullOrWhiteSpace(_activeBearerToken);
+    private bool IsLoggingOut
+    {
+        get
+        {
+            lock (_lockStateGate)
+            {
+                return _logoutInFlightCount > 0;
+            }
+        }
+    }
+
+    public bool IsSignedIn => !IsAppLocked && !IsLoggingOut && !string.IsNullOrWhiteSpace(_activeBearerToken);
     public string? EndpointUrl => _endpointUrl;
-    public string? ActiveBearerToken => IsAppLocked ? null : _activeBearerToken;
-    public string? LastCreatedRawToken => IsAppLocked ? null : _lastCreatedRawToken;
-    public IReadOnlyList<AuthTokenRecord> Tokens => IsAppLocked ? [] : _tokens;
-    public IReadOnlyList<PasskeyRecord> Passkeys => IsAppLocked ? [] : _passkeys;
-    public ChangePasswordResponse? LastPasswordRotation => IsAppLocked ? null : _lastPasswordRotation;
+    public string? ActiveBearerToken => !IsSignedIn ? null : _activeBearerToken;
+    public string? LastCreatedRawToken => !IsSignedIn ? null : _lastCreatedRawToken;
+    public IReadOnlyList<AuthTokenRecord> Tokens => !IsSignedIn ? [] : _tokens;
+    public IReadOnlyList<PasskeyRecord> Passkeys => !IsSignedIn ? [] : _passkeys;
+    public ChangePasswordResponse? LastPasswordRotation => !IsSignedIn ? null : _lastPasswordRotation;
 
     public bool IsAppLocked => StartupGate.IsLocked;
     public bool PinConfigured => _bridge.ColdStartSnapshot(0).PinConfigured;
@@ -342,29 +354,45 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
         lock (_lockStateGate)
         {
+            _logoutInFlightCount++;
             _sessionEpoch++;
         }
+        OnPropertyChanged(nameof(IsSignedIn));
 
-        if (!string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(token))
+        try
         {
-            await _authClient.LogoutAsync(endpoint, token, cancellationToken).ConfigureAwait(false);
-        }
+            if (!string.IsNullOrWhiteSpace(endpoint) && !string.IsNullOrWhiteSpace(token))
+            {
+                await _authClient.LogoutAsync(endpoint, token, cancellationToken).ConfigureAwait(false);
+            }
 
-        _activeBearerToken = null;
-        _lastCreatedRawToken = null;
-        _tokens = [];
-        _passkeys = [];
-        _lastPasswordRotation = null;
-        _secretStore.DeleteSecret(SecretAccountKeys.BearerToken);
-        if (_workspaceStore is not null)
-        {
-            _workspaceStore.ClearSyncConfiguration();
+            lock (_lockStateGate)
+            {
+                _sessionEpoch++;
+            }
+            _activeBearerToken = null;
+            _lastCreatedRawToken = null;
+            _tokens = [];
+            _passkeys = [];
+            _lastPasswordRotation = null;
+            _secretStore.DeleteSecret(SecretAccountKeys.BearerToken);
+            if (_workspaceStore is not null)
+            {
+                _workspaceStore.ClearSyncConfiguration();
+            }
+            else
+            {
+                _bridge.ClearSyncConfigurationState();
+            }
         }
-        else
+        finally
         {
-            _bridge.ClearSyncConfigurationState();
+            lock (_lockStateGate)
+            {
+                _logoutInFlightCount = Math.Max(0, _logoutInFlightCount - 1);
+            }
+            RaiseSessionChanged();
         }
-        RaiseSessionChanged();
     }
 
     public async Task<PasskeyRegistrationVerifyResponse> RegisterPasskeyAsync(
@@ -464,7 +492,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                 currentAppEpoch = _appLockEpoch;
                 currentSessionEpoch = _sessionEpoch;
             }
-            if (IsAppLocked || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
+            if (!IsSignedIn || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
             {
                 return;
             }
@@ -506,7 +534,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                 currentAppEpoch = _appLockEpoch;
                 currentSessionEpoch = _sessionEpoch;
             }
-            if (IsAppLocked || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
+            if (!IsSignedIn || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
             {
                 return;
             }
@@ -571,7 +599,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
                 currentAppEpoch = _appLockEpoch;
                 currentSessionEpoch = _sessionEpoch;
             }
-            if (IsAppLocked || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
+            if (!IsSignedIn || currentAppEpoch != startAppEpoch || currentSessionEpoch != startSessionEpoch)
             {
                 return;
             }
@@ -1244,14 +1272,15 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
 
     private void ApplySignedInSession(string normalizedEndpoint, string token)
     {
-        var endpointChanged = !string.Equals(_endpointUrl, normalizedEndpoint, StringComparison.OrdinalIgnoreCase);
+        var credentialsChanged = !string.Equals(_endpointUrl, normalizedEndpoint, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(_activeBearerToken, token, StringComparison.Ordinal);
         lock (_lockStateGate)
         {
             _sessionEpoch++;
         }
         _endpointUrl = normalizedEndpoint;
         _activeBearerToken = token;
-        if (endpointChanged)
+        if (credentialsChanged)
         {
             _tokens = [];
             _passkeys = [];
@@ -1344,7 +1373,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
         {
             throw new AuthFlowException(AuthErrorKind.NotSignedIn, "Workspace must be unlocked before authenticating network operations.");
         }
-        if (string.IsNullOrWhiteSpace(_endpointUrl) || string.IsNullOrWhiteSpace(_activeBearerToken))
+        if (IsLoggingOut || string.IsNullOrWhiteSpace(_endpointUrl) || string.IsNullOrWhiteSpace(_activeBearerToken))
         {
             throw new AuthFlowException(AuthErrorKind.NotSignedIn, "Sign in to Typica before managing passkeys or tokens.");
         }

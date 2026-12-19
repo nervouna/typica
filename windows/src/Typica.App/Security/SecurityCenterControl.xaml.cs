@@ -207,7 +207,7 @@ public sealed partial class SecurityCenterControl : UserControl
 
             CreatedTokenSecretBox.Text = _coordinator.LastCreatedRawToken ?? string.Empty;
 
-            var passkeys = _coordinator.Passkeys;
+            var passkeys = signedIn ? _coordinator.Passkeys : [];
             PasskeysHeaderText.Text = $"Enrolled Passkeys ({passkeys.Count})";
             if (passkeys.Count == 0)
             {
