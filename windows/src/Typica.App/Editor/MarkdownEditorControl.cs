@@ -9,7 +9,6 @@ using Typica.Core.Editor;
 using Typica.Core.Ffi;
 using Typica.Core.Theme;
 using Windows.UI;
-using Windows.UI.Text;
 
 namespace Typica.App.Editor;
 

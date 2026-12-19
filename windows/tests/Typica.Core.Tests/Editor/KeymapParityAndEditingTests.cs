@@ -144,31 +144,31 @@ public sealed class KeymapParityAndEditingTests
         Assert.False(emacsToggle.Consumed);
         controller.SetMode(FfiKeymapMode.Emacs);
         executor.Execute(
-            new FfiCommandInvocation("emacs.toggle_preview", 1, null, null, null, null, null),
+            new FfiCommandInvocation("emacs.toggle_preview", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Emacs);
         executor.Execute(
-            new FfiCommandInvocation("editor.toggle_split", 1, null, null, null, null, null),
+            new FfiCommandInvocation("editor.toggle_split", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Default);
         executor.Execute(
-            new FfiCommandInvocation("item.revisions", 1, null, null, null, null, null),
+            new FfiCommandInvocation("item.revisions", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Default);
         executor.Execute(
-            new FfiCommandInvocation("editor.find", 1, null, null, null, null, null),
+            new FfiCommandInvocation("editor.find", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Default);
         executor.Execute(
-            new FfiCommandInvocation("editor.find_next", 1, null, null, null, null, null),
+            new FfiCommandInvocation("editor.find_next", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Default);
         executor.Execute(
-            new FfiCommandInvocation("editor.find_prev", 1, null, null, null, null, null),
+            new FfiCommandInvocation("editor.find_prev", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Default);
         executor.Execute(
-            new FfiCommandInvocation("editor.replace", 1, null, null, null, null, null),
+            new FfiCommandInvocation("editor.replace", 1, null, null, null, null, null, null),
             buffer,
             FfiKeymapMode.Default);
         Assert.Contains("emacs.toggle_preview", workspaceCommands);
