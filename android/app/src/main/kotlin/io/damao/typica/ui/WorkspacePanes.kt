@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -1468,42 +1469,98 @@ fun EditorPane(
             return
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = buildString {
-                    append(state.selectedItemDetail?.item?.kind?.name?.lowercase() ?: "note")
-                    draft.baseRevision?.let { append(" · r$it") }
-                    if (draft.isDirty) append(" · unsaved")
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.fgMuted,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = onSave, enabled = draft.isDirty && detail?.item?.deletedAt == null) {
-                    Icon(Icons.Default.Check, contentDescription = "Save")
-                }
-                IconButton(onClick = onTogglePin, enabled = detail?.item?.deletedAt == null) {
-                    Icon(
-                        Icons.Default.Star,
-                        contentDescription = "Pin",
-                        tint = if (state.selectedItemDetail?.item?.pinned == true) colors.accent else colors.fgMuted,
-                    )
-                }
-                IconButton(onClick = onExport, enabled = detail?.item?.deletedAt == null) {
-                    Icon(Icons.Default.Download, contentDescription = "Export")
-                }
-                IconButton(onClick = onShare, enabled = detail?.item?.deletedAt == null) {
-                    Icon(Icons.Default.Share, contentDescription = "Share")
-                }
-                IconButton(onClick = onToggleInspector) {
-                    Icon(Icons.Default.Info, contentDescription = "Inspector")
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = colors.error)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactToolbar = maxWidth < 400.dp
+            val canMutateActiveItem = detail?.item?.deletedAt == null
+            var actionsMenuExpanded by remember(draft.itemId, compactToolbar) { mutableStateOf(false) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = buildString {
+                        append(state.selectedItemDetail?.item?.kind?.name?.lowercase() ?: "note")
+                        draft.baseRevision?.let { append(" · r$it") }
+                        if (draft.isDirty) append(" · unsaved")
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fgMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(onClick = onSave, enabled = draft.isDirty && canMutateActiveItem) {
+                        Icon(Icons.Default.Check, contentDescription = "Save")
+                    }
+                    IconButton(onClick = onTogglePin, enabled = canMutateActiveItem) {
+                        Icon(
+                            Icons.Default.Star,
+                            contentDescription = "Pin",
+                            tint = if (state.selectedItemDetail?.item?.pinned == true) colors.accent else colors.fgMuted,
+                        )
+                    }
+                    if (compactToolbar) {
+                        IconButton(onClick = onToggleInspector) {
+                            Icon(Icons.Default.Info, contentDescription = "Inspector")
+                        }
+                        Box {
+                            IconButton(onClick = { actionsMenuExpanded = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More actions")
+                            }
+                            DropdownMenu(
+                                expanded = actionsMenuExpanded,
+                                onDismissRequest = { actionsMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Export") },
+                                    leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                    enabled = canMutateActiveItem,
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onExport()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share") },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                    enabled = canMutateActiveItem,
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onShare()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete", color = colors.error) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = null,
+                                            tint = colors.error,
+                                        )
+                                    },
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onDelete()
+                                    },
+                                )
+                            }
+                        }
+                    } else {
+                        IconButton(onClick = onExport, enabled = canMutateActiveItem) {
+                            Icon(Icons.Default.Download, contentDescription = "Export")
+                        }
+                        IconButton(onClick = onShare, enabled = canMutateActiveItem) {
+                            Icon(Icons.Default.Share, contentDescription = "Share")
+                        }
+                        IconButton(onClick = onToggleInspector) {
+                            Icon(Icons.Default.Info, contentDescription = "Inspector")
+                        }
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = colors.error)
+                        }
+                    }
                 }
             }
         }
