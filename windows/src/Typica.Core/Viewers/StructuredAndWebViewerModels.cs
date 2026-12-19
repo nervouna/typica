@@ -874,6 +874,7 @@ public sealed class JsonlTableModel
     private sealed record JsonlSourceRowSpan(int RowIndex, int Start, int Length);
 
     private readonly List<JsonlSourceRowSpan> _inlineRowSpans = new();
+    private string _rawInlineText = string.Empty;
     private string _inlineText = string.Empty;
     private string? _activeFilePath;
 
@@ -896,6 +897,8 @@ public sealed class JsonlTableModel
     public List<string> ProjectedFields { get; } = new();
 
     public bool IsFileBacked => _activeFilePath is not null;
+
+    public string RawInlineText => _rawInlineText;
 
     public int CurrentPage => (int)(Offset / Math.Max(1UL, PageSize)) + 1;
 
@@ -1017,9 +1020,28 @@ public sealed class JsonlTableModel
         return new Utf16Range(rawStart, Math.Max(0, rawEnd - rawStart));
     }
 
+    public Utf16Range MapDraftRangeToLf(int start, int length) =>
+        MapRawRangeToLf(_rawInlineText, start, length);
+
+    public Utf16Range MapLfRangeToDraft(int start, int length) =>
+        MapLfRangeToRaw(_rawInlineText, start, length);
+
+    public Utf16Range MapDraftRangeToViewer(string? viewerText, int draftStart, int draftLength)
+    {
+        var lfRange = MapDraftRangeToLf(draftStart, draftLength);
+        return MapLfRangeToRaw(viewerText, lfRange.Start, lfRange.Length);
+    }
+
+    public Utf16Range MapViewerRangeToDraft(string? viewerText, int viewerStart, int viewerLength)
+    {
+        var lfRange = MapRawRangeToLf(viewerText, viewerStart, viewerLength);
+        return MapLfRangeToDraft(lfRange.Start, lfRange.Length);
+    }
+
     public void LoadInline(string text)
     {
-        _inlineText = NormalizeLineEndings(text);
+        _rawInlineText = text ?? string.Empty;
+        _inlineText = NormalizeLineEndings(_rawInlineText);
         _activeFilePath = null;
         Columns = Array.Empty<JsonlColumnDescriptor>();
         Offset = 0;
@@ -1030,6 +1052,7 @@ public sealed class JsonlTableModel
     public void LoadFile(string path)
     {
         _activeFilePath = path;
+        _rawInlineText = string.Empty;
         _inlineText = string.Empty;
         _inlineRowSpans.Clear();
         Offset = 0;
@@ -1129,6 +1152,12 @@ public sealed class JsonlTableModel
         return Rows.FirstOrDefault(r => r.RowIndex == target.RowIndex);
     }
 
+    public JsonlViewportRow? RevealDraftRange(int draftStart, int draftLength)
+    {
+        var lfRange = MapDraftRangeToLf(draftStart, draftLength);
+        return RevealSourceRange(lfRange.Start, lfRange.Length);
+    }
+
     public bool TryGetSourceRangeForRow(int rowIndex, out Utf16Range range)
     {
         if (_activeFilePath is null
@@ -1138,6 +1167,17 @@ public sealed class JsonlTableModel
         {
             var span = _inlineRowSpans[rowIndex - 1];
             range = new Utf16Range(span.Start, span.Length);
+            return true;
+        }
+        range = default;
+        return false;
+    }
+
+    public bool TryGetDraftRangeForRow(int rowIndex, out Utf16Range range)
+    {
+        if (TryGetSourceRangeForRow(rowIndex, out var lfRange))
+        {
+            range = MapLfRangeToDraft(lfRange.Start, lfRange.Length);
             return true;
         }
         range = default;

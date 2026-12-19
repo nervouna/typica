@@ -515,7 +515,7 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
         {
             if (!_syncing && !_isFileBacked)
             {
-                var mapped = JsonlTableModel.MapRawRangeToLf(
+                var mapped = _model.MapViewerRangeToDraft(
                     _sourceBox.Text,
                     _sourceBox.SelectionStart,
                     _sourceBox.SelectionLength);
@@ -543,8 +543,8 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
                 {
                     _syncing = false;
                 }
-                var lfRange = JsonlTableModel.MapRawRangeToLf(rawText, rawRange.Start, 0);
-                _onSelectionChanged?.Invoke(lfRange.Start, lfRange.Length);
+                var draftRange = _model.MapViewerRangeToDraft(rawText, rawRange.Start, 0);
+                _onSelectionChanged?.Invoke(draftRange.Start, draftRange.Length);
             }
         };
 
@@ -624,7 +624,7 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
             {
                 _sourceBox.Text = normalizedDraft;
             }
-            _model.LoadInline(normalizedDraft);
+            _model.LoadInline(draftContent);
             RefreshRows();
         }
         finally
@@ -658,9 +658,8 @@ public sealed class JsonlViewerControl : UserControl, ITypicaItemViewerControl
             _modeCombo.SelectedIndex = 2;
         }
         var rawText = _sourceBox.Text ?? string.Empty;
-        var rawRange = JsonlTableModel.MapLfRangeToRaw(rawText, start, length);
-        var lfRange = JsonlTableModel.MapRawRangeToLf(rawText, rawRange.Start, rawRange.Length);
-        var matchedRow = _model.RevealSourceRange(lfRange.Start, lfRange.Length);
+        var rawRange = _model.MapDraftRangeToViewer(rawText, start, length);
+        var matchedRow = _model.RevealDraftRange(start, length);
         _syncing = true;
         try
         {

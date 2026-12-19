@@ -357,4 +357,53 @@ public sealed class AllFormatViewersTests : IDisposable
         Assert.Equal(new Utf16Range(0, 0), JsonlTableModel.MapRawRangeToLf(null, 0, 5));
         Assert.Equal(new Utf16Range(0, 0), JsonlTableModel.MapLfRangeToRaw(null, 0, 5));
     }
+
+    [Fact]
+    public void JsonlTableModelAlignsDraftAndViewerSelectionCoordinatesAcrossCrlfAndCr()
+    {
+        var crlfDraft = "{\"id\":1,\"msg\":\"alpha\"}\r\n{\"id\":2,\"msg\":\"beta\"}\r\n{\"id\":3,\"msg\":\"gamma\"}";
+        var lfViewer = JsonlTableModel.NormalizeLineEndings(crlfDraft);
+        var crViewer = lfViewer.Replace('\n', '\r');
+
+        var model = new JsonlTableModel(pageSize: 2);
+        model.LoadInline(crlfDraft);
+
+        Assert.Equal(crlfDraft, model.RawInlineText);
+        var gammaDraftStart = crlfDraft.IndexOf("gamma", StringComparison.Ordinal);
+        var gammaViewerLf = model.MapDraftRangeToViewer(lfViewer, gammaDraftStart, "gamma".Length);
+        var gammaViewerCr = model.MapDraftRangeToViewer(crViewer, gammaDraftStart, "gamma".Length);
+        Assert.Equal(lfViewer.IndexOf("gamma", StringComparison.Ordinal), gammaViewerLf.Start);
+        Assert.Equal("gamma", lfViewer.Substring(gammaViewerLf.Start, gammaViewerLf.Length));
+        Assert.Equal("gamma", crViewer.Substring(gammaViewerCr.Start, gammaViewerCr.Length));
+
+        var revealedGamma = model.RevealDraftRange(gammaDraftStart, "gamma".Length);
+        Assert.NotNull(revealedGamma);
+        Assert.Equal(3, revealedGamma.RowIndex);
+        Assert.Equal(2, model.CurrentPage);
+
+        Assert.True(model.TryGetDraftRangeForRow(2, out var row2DraftRange));
+        Assert.Equal("{\"id\":2,\"msg\":\"beta\"}", crlfDraft.Substring(row2DraftRange.Start, row2DraftRange.Length));
+
+        Assert.Equal(
+            new Utf16Range(gammaDraftStart, "gamma".Length),
+            model.MapViewerRangeToDraft(lfViewer, gammaViewerLf.Start, gammaViewerLf.Length));
+        Assert.Equal(
+            new Utf16Range(gammaDraftStart, "gamma".Length),
+            model.MapViewerRangeToDraft(crViewer, gammaViewerCr.Start, gammaViewerCr.Length));
+
+        var bareCrDraft = "{\"id\":1,\"msg\":\"alpha\"}\r{\"id\":2,\"msg\":\"beta\"}\r{\"id\":3,\"msg\":\"gamma\"}";
+        model.LoadInline(bareCrDraft);
+        Assert.Equal(bareCrDraft, model.RawInlineText);
+
+        var bareCrGammaStart = bareCrDraft.IndexOf("gamma", StringComparison.Ordinal);
+        var bareCrViewerLf = model.MapDraftRangeToViewer(lfViewer, bareCrGammaStart, "gamma".Length);
+        Assert.Equal("gamma", lfViewer.Substring(bareCrViewerLf.Start, bareCrViewerLf.Length));
+        Assert.Equal(
+            new Utf16Range(bareCrGammaStart, "gamma".Length),
+            model.MapViewerRangeToDraft(lfViewer, bareCrViewerLf.Start, bareCrViewerLf.Length));
+
+        var bareCrRow = model.RevealDraftRange(bareCrGammaStart, "gamma".Length);
+        Assert.NotNull(bareCrRow);
+        Assert.Equal(3, bareCrRow.RowIndex);
+    }
 }

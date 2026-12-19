@@ -1,6 +1,7 @@
 using Typica.Core;
 using Typica.Core.Editor;
 using Typica.Core.Ffi;
+using Typica.Core.Viewers;
 using Xunit;
 
 namespace Typica.Core.Tests.Editor;
@@ -536,5 +537,125 @@ public sealed class WorkspaceCommandEditorWiringTests : IDisposable
 
         var blobBackedJsonl = inlineJsonl.Item with { BlobSha256 = "0123456789abcdef" };
         Assert.False(WorkspaceLayoutState.SupportsInEditorFind(blobBackedJsonl));
+    }
+
+    [Fact]
+    public void PreExistingCrlfAndCrInlineJsonlDraftsAlignFindAndSelectionBeforeEdit()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("jsonl-crlf-find-selection");
+        using var _ = bridge;
+
+        var crlfBody = "{\"id\":1,\"msg\":\"alpha\"}\r\n{\"id\":2,\"msg\":\"beta\"}\r\n{\"id\":3,\"msg\":\"alpha\"}";
+        var created = store.CreateItem("Events CRLF", crlfBody, FfiItemKind.Jsonl);
+        Assert.NotNull(created);
+
+        store.SelectItem(null);
+        store.SelectItem(created.Item.Id);
+        Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(crlfBody, store.DraftContent);
+
+        var model = new JsonlTableModel(pageSize: 50);
+        model.LoadInline(store.DraftContent);
+        var lfViewerText = JsonlTableModel.NormalizeLineEndings(store.DraftContent);
+        var crViewerText = lfViewerText.Replace('\n', '\r');
+
+        Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(crlfBody, store.DraftContent);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        layout.FindReplace.SetFindText("alpha");
+        Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(crlfBody, store.DraftContent);
+        Assert.Equal(2, layout.FindReplace.MatchCount);
+
+        var firstAlphaDraft = crlfBody.IndexOf("alpha", StringComparison.Ordinal);
+        var secondAlphaDraft = crlfBody.LastIndexOf("alpha", StringComparison.Ordinal);
+        Assert.Equal(new Utf16Range(firstAlphaDraft, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(firstAlphaDraft, layout.EditorSelectionStart);
+        Assert.Equal(5, layout.EditorSelectionLength);
+
+        var match1ViewerLf = model.MapDraftRangeToViewer(lfViewerText, layout.EditorSelectionStart, layout.EditorSelectionLength);
+        Assert.Equal("alpha", lfViewerText.Substring(match1ViewerLf.Start, match1ViewerLf.Length));
+        Assert.Equal(1, model.RevealDraftRange(layout.EditorSelectionStart, layout.EditorSelectionLength)?.RowIndex);
+
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(secondAlphaDraft, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(secondAlphaDraft, layout.EditorSelectionStart);
+
+        var match2ViewerLf = model.MapDraftRangeToViewer(lfViewerText, layout.EditorSelectionStart, layout.EditorSelectionLength);
+        var match2ViewerCr = model.MapDraftRangeToViewer(crViewerText, layout.EditorSelectionStart, layout.EditorSelectionLength);
+        Assert.Equal(lfViewerText.LastIndexOf("alpha", StringComparison.Ordinal), match2ViewerLf.Start);
+        Assert.Equal("alpha", lfViewerText.Substring(match2ViewerLf.Start, match2ViewerLf.Length));
+        Assert.Equal("alpha", crViewerText.Substring(match2ViewerCr.Start, match2ViewerCr.Length));
+        Assert.Equal(3, model.RevealDraftRange(layout.EditorSelectionStart, layout.EditorSelectionLength)?.RowIndex);
+
+        Assert.True(model.TryGetSourceRangeForRow(2, out var row2LfRange));
+        var row2ViewerCr = JsonlTableModel.MapLfRangeToRaw(crViewerText, row2LfRange.Start, 0);
+        var row2DraftCaret = model.MapViewerRangeToDraft(crViewerText, row2ViewerCr.Start, 0);
+        Assert.Equal(crlfBody.IndexOf("{\"id\":2", StringComparison.Ordinal), row2DraftCaret.Start);
+        layout.SetEditorSelection(row2DraftCaret.Start, row2DraftCaret.Length);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.Equal(1, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(secondAlphaDraft, 5), layout.FindReplace.ActiveMatchRange);
+        Assert.True(dispatcher.Execute("editor.find_prev"));
+        Assert.Equal(0, layout.FindReplace.ActiveMatchIndex);
+        Assert.Equal(new Utf16Range(firstAlphaDraft, 5), layout.FindReplace.ActiveMatchRange);
+
+        var betaViewerStart = crViewerText.IndexOf("beta", StringComparison.Ordinal);
+        var betaDraftRange = model.MapViewerRangeToDraft(crViewerText, betaViewerStart, 4);
+        Assert.Equal("beta", store.DraftContent.Substring(betaDraftRange.Start, betaDraftRange.Length));
+        layout.SetEditorSelection(betaDraftRange.Start, betaDraftRange.Length);
+        layout.FindReplace.SetFindText("beta");
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+        Assert.Equal(betaDraftRange, layout.FindReplace.ActiveMatchRange);
+        Assert.False(store.HasUnsavedChanges);
+
+        layout.FindReplace.SetReplaceText("delta");
+        Assert.True(layout.FindReplace.ReplaceCurrent());
+        Assert.True(store.HasUnsavedChanges);
+        Assert.Equal("{\"id\":1,\"msg\":\"alpha\"}\r\n{\"id\":2,\"msg\":\"delta\"}\r\n{\"id\":3,\"msg\":\"alpha\"}", store.DraftContent);
+
+        model.LoadInline(store.DraftContent);
+        var postEditViewer = JsonlTableModel.NormalizeLineEndings(store.DraftContent);
+        var postEditRange = model.MapDraftRangeToViewer(postEditViewer, layout.EditorSelectionStart, layout.EditorSelectionLength);
+        Assert.Equal(
+            new Utf16Range(postEditViewer.IndexOf("delta", StringComparison.Ordinal) + "delta".Length, 0),
+            postEditRange);
+        Assert.Equal(
+            new Utf16Range(layout.EditorSelectionStart, layout.EditorSelectionLength),
+            model.MapViewerRangeToDraft(postEditViewer, postEditRange.Start, postEditRange.Length));
+
+        var editedLf = postEditViewer.Replace("delta", "epsilon", StringComparison.Ordinal);
+        store.UpdateDraft("Events CRLF", editedLf);
+        model.LoadInline(store.DraftContent);
+        Assert.Equal(editedLf, model.RawInlineText);
+        layout.FindReplace.SetFindText("epsilon");
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+        var epsilonViewer = model.MapDraftRangeToViewer(editedLf, layout.EditorSelectionStart, layout.EditorSelectionLength);
+        Assert.Equal("epsilon", editedLf.Substring(epsilonViewer.Start, epsilonViewer.Length));
+
+        var crBody = "{\"id\":1,\"msg\":\"alpha\"}\r{\"id\":2,\"msg\":\"beta\"}\r{\"id\":3,\"msg\":\"alpha\"}";
+        var crCreated = store.CreateItem("Events CR", crBody, FfiItemKind.Jsonl);
+        Assert.NotNull(crCreated);
+        store.SelectItem(null);
+        store.SelectItem(crCreated.Item.Id);
+        Assert.False(store.HasUnsavedChanges);
+        Assert.Equal(crBody, store.DraftContent);
+
+        model.LoadInline(store.DraftContent);
+        var crItemLfViewer = JsonlTableModel.NormalizeLineEndings(store.DraftContent);
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(2, layout.FindReplace.MatchCount);
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        var crSecondAlphaDraft = crBody.LastIndexOf("alpha", StringComparison.Ordinal);
+        Assert.Equal(new Utf16Range(crSecondAlphaDraft, 5), layout.FindReplace.ActiveMatchRange);
+        var crSecondAlphaViewer = model.MapDraftRangeToViewer(crItemLfViewer, layout.EditorSelectionStart, layout.EditorSelectionLength);
+        Assert.Equal("alpha", crItemLfViewer.Substring(crSecondAlphaViewer.Start, crSecondAlphaViewer.Length));
+        Assert.Equal(3, model.RevealDraftRange(layout.EditorSelectionStart, layout.EditorSelectionLength)?.RowIndex);
+        Assert.False(store.HasUnsavedChanges);
     }
 }
