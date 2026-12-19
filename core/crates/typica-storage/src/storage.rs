@@ -1183,6 +1183,25 @@ impl Storage {
             [&item.id],
         )?;
         let tag_names: Vec<String> = detail.tags.iter().map(|t| t.name.clone()).collect();
+        let mut data = serde_json::json!({
+            "id": detail.item.id,
+            "kind": detail.item.kind,
+            "title": detail.item.title,
+            "content_inline": detail.item.content_inline,
+            "blob_sha256": detail.item.blob_sha256,
+            "mime_type": detail.item.mime_type,
+            "metadata": detail.item.metadata,
+            "extracted_text": serde_json::Value::Null,
+            "folder_id": detail.item.folder_id,
+            "encryption_mode": detail.item.encryption_mode,
+            "encryption_meta": detail.item.encryption_meta,
+            "ai_index_status": detail.item.ai_index_status,
+            "pinned": detail.item.pinned,
+            "tags": tag_names,
+        });
+        if options.fallback_base_revision.is_some() {
+            data["deleted_at"] = serde_json::Value::Null;
+        }
         let mutation = PushMutation {
             client_mutation_id: client_mutation_id.to_owned(),
             entity_type: SyncEntityType::Item,
@@ -1190,22 +1209,7 @@ impl Storage {
             op: SyncOp::Upsert,
             base_revision: coalesced_base_revision,
             permanent: None,
-            data: Some(serde_json::json!({
-                "id": detail.item.id,
-                "kind": detail.item.kind,
-                "title": detail.item.title,
-                "content_inline": detail.item.content_inline,
-                "blob_sha256": detail.item.blob_sha256,
-                "mime_type": detail.item.mime_type,
-                "metadata": detail.item.metadata,
-                "extracted_text": serde_json::Value::Null,
-                "folder_id": detail.item.folder_id,
-                "encryption_mode": detail.item.encryption_mode,
-                "encryption_meta": detail.item.encryption_meta,
-                "ai_index_status": detail.item.ai_index_status,
-                "pinned": detail.item.pinned,
-                "tags": tag_names,
-            })),
+            data: Some(data),
             payload: None,
         };
         enqueue_outbox_tx_with_retry(&tx, &mutation, now_ms, now_ms)?;

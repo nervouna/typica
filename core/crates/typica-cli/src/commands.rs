@@ -34,10 +34,11 @@ use crate::config::{
     CliError, DecryptedItemView, SYNC_STATE_DEFAULT_KEY_ID, SYNC_STATE_LOCAL_PIN_HASH,
     SYNC_STATE_VAULT_CHECK, SYNC_STATE_VAULT_SALT, SYNC_STATE_VAULT_WRAPPED_RECOVERY, SavedConfig,
     decrypt_item_fields, encrypt_item_fields, enqueue_item_delete, enqueue_item_upsert,
-    enqueue_outbox_mutation, ensure_folder_move_preserves_vault_isolation, is_vault_folder,
-    list_all_items, load_config, new_uuid, now_ms, parse_item_kind, parse_recovery_key,
-    resolve_or_create_tag_ids, resolve_paths, save_config, sync_links_for_item,
-    unlock_vault_context_with_credentials, unlock_vmk_with_credentials,
+    enqueue_item_upsert_clearing_deleted, enqueue_outbox_mutation,
+    ensure_folder_move_preserves_vault_isolation, is_vault_folder, list_all_items, load_config,
+    new_uuid, now_ms, parse_item_kind, parse_recovery_key, resolve_or_create_tag_ids,
+    resolve_paths, save_config, sync_links_for_item, unlock_vault_context_with_credentials,
+    unlock_vmk_with_credentials,
 };
 use crate::mcp::{McpServerConfig, run_stdio};
 use crate::query::{ContentEditSpec, SliceRequest, apply_content_edit, slice_item};
@@ -1609,7 +1610,13 @@ fn cmd_restore(storage: &Storage, args: RestoreArgs) -> Result<Value, CliError> 
 
     let restored = storage.restore_item_revision(&args.id, args.revision, "owner", ts)?;
     sync_links_for_item(storage, &restored.item, None)?;
-    enqueue_item_upsert(storage, &restored, Some(existing.revision), ts)?;
+    enqueue_item_upsert_clearing_deleted(
+        storage,
+        &restored,
+        Some(existing.revision),
+        existing.deleted_at.is_some(),
+        ts,
+    )?;
 
     let mut out = serde_json::to_value(&restored)?;
     if restored.item.encryption_mode == EncryptionMode::E2eeV1 {
