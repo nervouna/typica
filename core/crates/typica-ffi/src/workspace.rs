@@ -1197,10 +1197,17 @@ impl TypicaWorkspace {
             detail.item.mime_type.clone()
         };
 
+        let can_use_inline_body = is_text_item_kind(detail.item.kind)
+            || (detail.item.blob_sha256.is_none()
+                && is_text_preview_eligible(detail.item.kind, &effective_mime));
+
         match format {
             FfiExportFormat::Markdown => {
-                let resolved_body =
-                    self.resolve_text_body(&detail.item, inline_body, vmk.as_ref())?;
+                let resolved_body = if can_use_inline_body {
+                    self.resolve_text_body(&detail.item, inline_body, vmk.as_ref())?
+                } else {
+                    None
+                };
                 let rendered =
                     render_markdown_export(&detail.item, &title, resolved_body.as_deref(), &tags);
                 let filename = sanitize_export_filename(&title, &detail.item.id, "md");
@@ -1214,7 +1221,9 @@ impl TypicaWorkspace {
             FfiExportFormat::Raw => {
                 let ext = extension_for_item(detail.item.kind, &effective_mime);
                 let filename = sanitize_export_filename(&title, &detail.item.id, ext);
-                let (bytes, text_preview) = if let Some(text) = inline_body {
+                let (bytes, text_preview) = if let Some(text) =
+                    inline_body.filter(|_| can_use_inline_body)
+                {
                     (text.clone().into_bytes(), Some(text))
                 } else if let Some(sha) = detail.item.blob_sha256.as_deref() {
                     let blob_bytes = self

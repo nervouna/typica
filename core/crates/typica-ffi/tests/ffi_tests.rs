@@ -7512,3 +7512,108 @@ fn ffi_export_item_e2ee_vault_lock_and_unlocked_export() {
     assert_eq!(blob_unlocked.bytes, blob_plain);
     assert!(blob_unlocked.text_preview.is_none());
 }
+
+#[test]
+fn ffi_export_item_prefers_blob_over_attachment_sidecar_inline() {
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir
+        .path()
+        .join("sidecar-export.db")
+        .to_string_lossy()
+        .to_string();
+    let blobs_dir = dir.path().join("blobs").to_string_lossy().to_string();
+    let ws =
+        TypicaWorkspace::open(db_path, blobs_dir.clone(), 8 * 1024 * 1024).expect("open workspace");
+
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x10\x20\x30".to_vec();
+    let png_sha = ws
+        .register_local_blob("image/png".to_string(), png_bytes.clone(), false)
+        .expect("register png blob");
+    let img_sidecar = "{\"filename\":\"diagram.png\",\"mime_type\":\"image/png\"}";
+    let img = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("sidecar-img-1".to_string()),
+                kind: FfiItemKind::Image,
+                title: "Diagram Sidecar".to_string(),
+                content_inline: Some(img_sidecar.to_string()),
+                folder_id: None,
+                tag_names: vec!["media".to_string()],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(png_sha.clone()),
+            Some("image/png".to_string()),
+            "share_extension".to_string(),
+        )
+        .expect("create sidecar image");
+
+    let raw_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Raw)
+        .expect("raw export image with sidecar");
+    assert_eq!(raw_img.filename, "Diagram-Sidecar.png");
+    assert_eq!(raw_img.mime_type, "image/png");
+    assert_eq!(raw_img.bytes, png_bytes);
+    assert!(raw_img.text_preview.is_none());
+
+    let md_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("markdown export image with sidecar");
+    assert_eq!(md_img.filename, "Diagram-Sidecar.md");
+    assert_eq!(md_img.mime_type, "text/markdown");
+    let md_img_text = String::from_utf8(md_img.bytes).expect("utf8 md img");
+    assert!(md_img_text.contains(&format!("![Diagram Sidecar](blob://{png_sha})")));
+    assert!(!md_img_text.contains("diagram.png"));
+
+    let json_img = ws
+        .export_item(img.item.id.clone(), FfiExportFormat::Json)
+        .expect("json export image with sidecar");
+    let json_img_val: Value = serde_json::from_slice(&json_img.bytes).expect("parse json img");
+    assert_eq!(json_img_val["content_inline"], img_sidecar);
+    assert_eq!(json_img_val["blob_sha256"], png_sha);
+
+    let pdf_bytes = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".to_vec();
+    let pdf_sha = ws
+        .register_local_blob("application/pdf".to_string(), pdf_bytes.clone(), false)
+        .expect("register pdf blob");
+    let pdf_sidecar = "{\"filename\":\"spec.pdf\"}";
+    let file_item = ws
+        .create_item_with_blob(
+            FfiItemCreate {
+                id: Some("sidecar-file-1".to_string()),
+                kind: FfiItemKind::File,
+                title: "Spec PDF".to_string(),
+                content_inline: Some(pdf_sidecar.to_string()),
+                folder_id: None,
+                tag_names: vec![],
+                pinned: false,
+                encrypt: false,
+            },
+            Some(pdf_sha.clone()),
+            Some("application/pdf".to_string()),
+            "share_extension".to_string(),
+        )
+        .expect("create sidecar file");
+
+    let raw_file = ws
+        .export_item(file_item.item.id.clone(), FfiExportFormat::Raw)
+        .expect("raw export file with sidecar");
+    assert_eq!(raw_file.filename, "Spec-PDF.pdf");
+    assert_eq!(raw_file.mime_type, "application/pdf");
+    assert_eq!(raw_file.bytes, pdf_bytes);
+    assert!(raw_file.text_preview.is_none());
+
+    let md_file = ws
+        .export_item(file_item.item.id.clone(), FfiExportFormat::Markdown)
+        .expect("markdown export file with sidecar");
+    let md_file_text = String::from_utf8(md_file.bytes).expect("utf8 md file");
+    assert!(md_file_text.contains(&format!("[blob:{pdf_sha}](blob://{pdf_sha})")));
+    assert!(!md_file_text.contains("spec.pdf"));
+
+    std::fs::remove_dir_all(&blobs_dir).expect("clear blobs dir");
+    std::fs::create_dir_all(&blobs_dir).expect("recreate blobs dir");
+    let missing_err = ws
+        .export_item(img.item.id, FfiExportFormat::Raw)
+        .expect_err("missing cached blob must fail instead of exporting sidecar");
+    assert!(matches!(missing_err, FfiError::NotFound { .. }));
+}
