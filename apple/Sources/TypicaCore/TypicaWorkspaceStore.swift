@@ -46,6 +46,12 @@ public protocol TypicaWorkspaceStoreObserver: AnyObject {
         didUpdateKeymapMode mode: KeymapMode,
         overridesJson: String?
     )
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didDeleteItems itemIds: Set<String>,
+        permanent: Bool
+    )
+    func workspaceStoreDidReloadItems(_ store: TypicaWorkspaceStore)
 }
 
 public extension TypicaWorkspaceStoreObserver {
@@ -79,6 +85,14 @@ public extension TypicaWorkspaceStoreObserver {
         didUpdateKeymapMode mode: KeymapMode,
         overridesJson: String?
     ) {}
+
+    func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didDeleteItems itemIds: Set<String>,
+        permanent: Bool
+    ) {}
+
+    func workspaceStoreDidReloadItems(_ store: TypicaWorkspaceStore) {}
 }
 
 private final class WeakStoreObserver {
@@ -321,8 +335,11 @@ public final class TypicaWorkspaceStore {
             try reloadFilteredItems()
             if let currentId = selectedItemId {
                 selectedItemDetail = try bridge.getItem(id: currentId)
-                if selectedItemDetail == nil {
+                if selectedItemDetail == nil || (selectedItemDetail?.item.deletedAt != nil && !trashOnlyFilter) {
                     selectedItemId = nil
+                    selectedItemDetail = nil
+                    resetItemRevisionsState()
+                    try? bridge.setLastOpenItemId(nil)
                 }
             } else {
                 selectedItemDetail = nil
@@ -335,6 +352,7 @@ public final class TypicaWorkspaceStore {
             } else {
                 notifySelectionUpdated()
             }
+            notifyItemsReloaded()
             notifyKeymapUpdated()
         } catch {
             lastError = error.localizedDescription
@@ -372,7 +390,9 @@ public final class TypicaWorkspaceStore {
         } catch {
             lastError = error.localizedDescription
         }
+        clearTrashedSelectionIfOutsideTrash()
         notifyFilterUpdated()
+        notifyItemsReloaded()
     }
 
     public func selectTag(_ tagName: String?) {
@@ -389,7 +409,9 @@ public final class TypicaWorkspaceStore {
         } catch {
             lastError = error.localizedDescription
         }
+        clearTrashedSelectionIfOutsideTrash()
         notifyFilterUpdated()
+        notifyItemsReloaded()
     }
 
     public func selectPinnedFilter() {
@@ -406,7 +428,9 @@ public final class TypicaWorkspaceStore {
         } catch {
             lastError = error.localizedDescription
         }
+        clearTrashedSelectionIfOutsideTrash()
         notifyFilterUpdated()
+        notifyItemsReloaded()
     }
 
     public func selectTrashFilter() {
@@ -425,6 +449,7 @@ public final class TypicaWorkspaceStore {
             lastError = error.localizedDescription
         }
         notifyFilterUpdated()
+        notifyItemsReloaded()
     }
 
     public func selectItem(_ itemId: String?) {
@@ -432,13 +457,17 @@ public final class TypicaWorkspaceStore {
             return
         }
         do {
-            try bridge.setLastOpenItemId(itemId)
             let detail: WorkspaceItemDetail?
             if let itemId {
                 detail = try bridge.getItem(id: itemId)
+                guard detail != nil else {
+                    lastError = WorkspaceError.notFound("Item not found").localizedDescription
+                    return
+                }
             } else {
                 detail = nil
             }
+            try bridge.setLastOpenItemId(itemId)
             selectedItemId = itemId
             selectedItemDetail = detail
             resetAiStatusState()
@@ -648,6 +677,7 @@ public final class TypicaWorkspaceStore {
             try reloadFilteredItems()
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
+            notifyDeletedItems([id], permanent: permanent)
             if deletedSelected {
                 notifySelectionUpdated()
             }
@@ -775,8 +805,10 @@ public final class TypicaWorkspaceStore {
         do {
             let trashedItems = try fetchTrashedItems(limit: Int.max)
             var clearedSelection = false
+            var purgedItemIds: Set<String> = []
             for item in trashedItems {
                 try bridge.deleteItem(id: item.id, permanent: true)
+                purgedItemIds.insert(item.id)
                 if selectedItemId == item.id {
                     selectedItemId = nil
                     selectedItemDetail = nil
@@ -798,6 +830,7 @@ public final class TypicaWorkspaceStore {
             try reloadFilteredItems()
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
+            notifyDeletedItems(purgedItemIds, permanent: true)
             if clearedSelection {
                 notifySelectionUpdated()
             }
@@ -846,6 +879,7 @@ public final class TypicaWorkspaceStore {
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
             notifySelectionUpdated()
+            notifyItemsReloaded()
             return updated
         } catch {
             lastError = error.localizedDescription
@@ -874,6 +908,7 @@ public final class TypicaWorkspaceStore {
                 notifyFilterUpdated()
             }
             notifySelectionUpdated()
+            notifyItemsReloaded()
         } catch {
             lastError = error.localizedDescription
             throw error
@@ -937,6 +972,7 @@ public final class TypicaWorkspaceStore {
                 notifyFilterUpdated()
             }
             notifySelectionUpdated()
+            notifyItemsReloaded()
         } catch {
             lastError = error.localizedDescription
             throw error
@@ -2145,6 +2181,7 @@ public final class TypicaWorkspaceStore {
                 }
                 lastError = nil
                 notifySelectionUpdated()
+                notifyItemsReloaded()
             }
             return unlocked
         } catch {
@@ -2177,6 +2214,7 @@ public final class TypicaWorkspaceStore {
                 }
                 lastError = nil
                 notifySelectionUpdated()
+                notifyItemsReloaded()
             }
             return unlocked
         } catch {
@@ -2222,6 +2260,7 @@ public final class TypicaWorkspaceStore {
             syncStatus.outboxPending = try bridge.outboxPendingCount()
             lastError = nil
             notifySelectionUpdated()
+            notifyItemsReloaded()
             return setup
         } catch {
             lastError = error.localizedDescription
@@ -2284,6 +2323,7 @@ public final class TypicaWorkspaceStore {
                 }
                 lastError = nil
                 notifySelectionUpdated()
+                notifyItemsReloaded()
             }
             return result
         } catch {
@@ -2383,6 +2423,7 @@ public final class TypicaWorkspaceStore {
             if selectedItemId == trimmedId {
                 notifyCommittedItem(restored)
             }
+            notifyItemsReloaded()
             return restored
         } catch {
             lastError = error.localizedDescription
@@ -3051,6 +3092,7 @@ public final class TypicaWorkspaceStore {
         scheduleItemRevisionsLoad(for: selectedItemDetail)
         lastError = nil
         notifySelectionUpdated()
+        notifyItemsReloaded()
         notifyKeymapUpdated()
     }
 
@@ -3243,6 +3285,36 @@ public final class TypicaWorkspaceStore {
         for observer in snapshotObservers {
             observer.workspaceStore(self, didUpdateFilterSelectedFolderId: selectedFolderId)
         }
+    }
+
+    private func notifyDeletedItems(_ itemIds: Set<String>, permanent: Bool) {
+        guard !itemIds.isEmpty else {
+            return
+        }
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStore(self, didDeleteItems: itemIds, permanent: permanent)
+        }
+    }
+
+    private func notifyItemsReloaded() {
+        observers.removeAll { $0.value == nil }
+        let snapshotObservers = observers.compactMap(\.value)
+        for observer in snapshotObservers {
+            observer.workspaceStoreDidReloadItems(self)
+        }
+    }
+
+    private func clearTrashedSelectionIfOutsideTrash() {
+        guard !trashOnlyFilter, selectedItemDetail?.item.deletedAt != nil else {
+            return
+        }
+        selectedItemId = nil
+        selectedItemDetail = nil
+        resetItemRevisionsState()
+        try? bridge.setLastOpenItemId(nil)
+        notifySelectionUpdated()
     }
 
     private func clearSearchState() {

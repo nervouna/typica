@@ -348,4 +348,159 @@ final class WorkspaceNavigationAndFocusTests: XCTestCase {
         XCTAssertTrue(ctx.layout.canNavigateBack)
         XCTAssertEqual(ctx.layout.focusedPane, .inspector)
     }
+
+    func testDeletionPathsPruneTabsAndStaleTabSelectionIsRejected() async throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let itemA = try ctx.store.createItem(title: "Alpha", content: "Body A")
+        let itemB = try ctx.store.createItem(title: "Beta", content: "Body B")
+        let itemC = try ctx.store.createItem(title: "Gamma", content: "Body C")
+        let itemD = try ctx.store.createItem(title: "Delta", content: "Body D")
+        let itemE = try ctx.store.createItem(title: "Epsilon", content: "Body E")
+
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemA.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemB.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemC.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemD.item.id))
+        XCTAssertEqual(
+            ctx.layout.openTabItemIds,
+            [itemA.item.id, itemB.item.id, itemC.item.id, itemD.item.id, itemE.item.id]
+        )
+
+        try ctx.store.deleteItem(id: itemB.item.id, permanent: false)
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(itemB.item.id))
+        XCTAssertFalse(ctx.layout.navigationBackStack.contains(itemB.item.id))
+        XCTAssertEqual(ctx.layout.selectedItemId, itemD.item.id)
+        XCTAssertEqual(ctx.store.selectedItemId, itemD.item.id)
+
+        ctx.layout.editorContentDraft = "Delta unsaved edit"
+
+        try ctx.bridge.deleteItem(id: itemC.item.id, permanent: true)
+        XCTAssertFalse(ctx.dispatcher.selectTab(itemC.item.id))
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(itemC.item.id))
+        XCTAssertFalse(ctx.layout.navigationBackStack.contains(itemC.item.id))
+        XCTAssertEqual(ctx.store.selectedItemId, itemD.item.id)
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.id, itemD.item.id)
+        XCTAssertEqual(ctx.layout.selectedItemId, itemD.item.id)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "Delta unsaved edit")
+
+        try ctx.bridge.deleteItem(id: itemA.item.id, permanent: false)
+        XCTAssertFalse(ctx.dispatcher.selectTab(itemA.item.id))
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(itemA.item.id))
+        XCTAssertFalse(ctx.layout.navigationBackStack.contains(itemA.item.id))
+        XCTAssertEqual(ctx.store.selectedItemId, itemD.item.id)
+        XCTAssertEqual(ctx.store.selectedItemDetail?.item.id, itemD.item.id)
+        XCTAssertEqual(ctx.layout.selectedItemId, itemD.item.id)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "Delta unsaved edit")
+
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemE.item.id))
+        XCTAssertEqual(ctx.layout.selectedItemId, itemE.item.id)
+        XCTAssertEqual(try ctx.bridge.getItem(id: itemD.item.id)?.item.contentInline, "Delta unsaved edit")
+
+        XCTAssertTrue(ctx.dispatcher.deleteItem(id: itemE.item.id, permanent: false))
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(itemE.item.id))
+        XCTAssertFalse(ctx.layout.navigationBackStack.contains(itemE.item.id))
+        XCTAssertNil(ctx.layout.selectedItemId)
+        XCTAssertNil(ctx.store.selectedItemId)
+
+        ctx.store.selectTrashFilter()
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemA.item.id))
+        XCTAssertTrue(ctx.layout.openTabItemIds.contains(itemA.item.id))
+        ctx.store.selectFolder(nil)
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(itemA.item.id))
+        XCTAssertNil(ctx.layout.selectedItemId)
+
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemD.item.id))
+        let extra = try ctx.store.createItem(title: "Zeta", content: "Body Z")
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemD.item.id))
+        try ctx.bridge.deleteItem(id: extra.item.id, permanent: false)
+        await ctx.store.refreshFromStorage()
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(extra.item.id))
+        XCTAssertFalse(ctx.layout.navigationBackStack.contains(extra.item.id))
+
+        ctx.store.selectTrashFilter()
+        XCTAssertTrue(ctx.dispatcher.selectTab(itemA.item.id))
+        try ctx.store.purgeTrash()
+        XCTAssertFalse(ctx.layout.openTabItemIds.contains(itemA.item.id))
+        XCTAssertNil(ctx.layout.selectedItemId)
+    }
+
+    func testTabTitlesPreservedAcrossFolderTagPinnedAndTrashFilterChanges() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        _ = try ctx.bridge.setupVault(passphrase: "correct horse battery staple")
+        let workFolder = try ctx.store.createFolder(name: "Work")
+        let personalFolder = try ctx.store.createFolder(name: "Personal")
+        let vaultFolder = try ctx.store.createFolder(name: "Secret Vault", isVault: true)
+
+        let note1 = try ctx.store.createItem(
+            title: "Architecture Spec",
+            content: "Spec body",
+            folderId: workFolder.id,
+            tagNames: ["design"],
+            pinned: true
+        )
+        let note2 = try ctx.store.createItem(
+            title: "   ",
+            content: "Blank title body",
+            folderId: workFolder.id
+        )
+        let note3 = try ctx.store.createItem(
+            title: "Grocery List",
+            content: "Milk",
+            folderId: personalFolder.id
+        )
+        let secretNote = try ctx.store.createItem(
+            title: "Vault Key",
+            content: "Secret",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+
+        XCTAssertTrue(ctx.dispatcher.selectTab(note1.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectTab(note2.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectTab(secretNote.item.id))
+        XCTAssertTrue(ctx.dispatcher.selectTab(note3.item.id))
+
+        let view = TypicaWorkspaceView(store: ctx.store, layout: ctx.layout)
+
+        ctx.dispatcher.selectFolder(personalFolder.id)
+        XCTAssertEqual(ctx.store.items.map(\.id), [note3.item.id])
+        XCTAssertEqual(view.tabTitle(for: note1.item.id), "Architecture Spec")
+        XCTAssertEqual(ctx.layout.tabTitle(for: note1.item.id, store: ctx.store), "Architecture Spec")
+        XCTAssertEqual(view.tabTitle(for: note2.item.id), "Untitled")
+        XCTAssertEqual(view.tabTitle(for: secretNote.item.id), "Vault Key")
+        XCTAssertEqual(view.tabTitle(for: note3.item.id), "Grocery List")
+
+        ctx.store.selectTag("design")
+        XCTAssertEqual(ctx.store.items.map(\.id), [note1.item.id])
+        XCTAssertEqual(view.tabTitle(for: note2.item.id), "Untitled")
+        XCTAssertEqual(view.tabTitle(for: note3.item.id), "Grocery List")
+
+        ctx.store.selectPinnedFilter()
+        XCTAssertEqual(view.tabTitle(for: note1.item.id), "Architecture Spec")
+        XCTAssertEqual(view.tabTitle(for: note2.item.id), "Untitled")
+        XCTAssertEqual(view.tabTitle(for: note3.item.id), "Grocery List")
+
+        ctx.store.selectTrashFilter()
+        XCTAssertTrue(ctx.store.items.isEmpty)
+        XCTAssertEqual(view.tabTitle(for: note1.item.id), "Architecture Spec")
+        XCTAssertEqual(view.tabTitle(for: note2.item.id), "Untitled")
+        XCTAssertEqual(view.tabTitle(for: note3.item.id), "Grocery List")
+
+        ctx.dispatcher.selectFolder(workFolder.id)
+        XCTAssertTrue(ctx.dispatcher.selectTab(note1.item.id))
+        ctx.layout.editorTitleDraft = "Updated Spec"
+        XCTAssertTrue(ctx.dispatcher.saveCurrentDraft())
+        ctx.dispatcher.selectFolder(personalFolder.id)
+        XCTAssertTrue(ctx.dispatcher.selectTab(note3.item.id))
+        XCTAssertEqual(view.tabTitle(for: note1.item.id), "Updated Spec")
+
+        ctx.dispatcher.execute(commandId: "app.lock_vault")
+        XCTAssertNotEqual(view.tabTitle(for: secretNote.item.id), "Vault Key")
+        XCTAssertTrue(try ctx.store.unlockVault(passphrase: "correct horse battery staple"))
+        XCTAssertEqual(view.tabTitle(for: secretNote.item.id), "Vault Key")
+    }
 }

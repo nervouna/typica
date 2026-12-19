@@ -115,24 +115,62 @@ public struct WorkspaceCommandDispatcher {
         guard !store.isAppLocked else {
             return false
         }
+        guard let itemId else {
+            if layout.selectedItemId == nil && store.selectedItemId == nil {
+                return true
+            }
+            guard commitPendingDraftIfNeeded() else {
+                return false
+            }
+            store.selectItem(nil)
+            layout.applyItemDetail(nil)
+            return true
+        }
+        guard isSelectableItem(itemId) else {
+            pruneInvalidItem(itemId)
+            return false
+        }
         if itemId == layout.selectedItemId && store.selectedItemId == itemId {
             if let detail = store.selectedItemDetail {
                 layout.reconcile(with: detail)
             }
-            if let itemId {
-                layout.ensureCompactItemRouteIfNeeded(itemId)
-            }
+            layout.ensureCompactItemRouteIfNeeded(itemId)
             return true
         }
         guard commitPendingDraftIfNeeded() else {
             return false
         }
-        store.selectItem(itemId)
-        if let itemId, store.selectedItemDetail?.item.id != itemId {
+        if applyValidatedStoreSelection(itemId) {
+            return true
+        }
+        pruneInvalidItem(itemId)
+        return false
+    }
+
+    @discardableResult
+    public func selectTab(_ itemId: String) -> Bool {
+        selectItem(itemId)
+    }
+
+    @discardableResult
+    public func deleteItem(id: String, permanent: Bool = false) -> Bool {
+        guard !store.isAppLocked else {
             return false
         }
-        layout.applyItemDetail(store.selectedItemDetail)
-        return true
+        do {
+            let wasSelected = layout.selectedItemId == id
+            try store.deleteItem(id: id, permanent: permanent)
+            layout.removeItemFromNavigation(id)
+            if wasSelected {
+                layout.withoutHistoryRecording {
+                    layout.selectItem(nil)
+                }
+            }
+            return true
+        } catch {
+            store.lastError = error.localizedDescription
+            return false
+        }
     }
 
     public func focusPane(_ pane: WorkspacePaneFocus) {
@@ -176,7 +214,11 @@ public struct WorkspaceCommandDispatcher {
         guard let fallbackId = layout.tabTargetId(forward: forward) else {
             return false
         }
-        return applyValidatedStoreSelection(fallbackId)
+        if applyValidatedStoreSelection(fallbackId) {
+            return true
+        }
+        layout.removeItemFromNavigation(fallbackId)
+        return false
     }
 
     @discardableResult
@@ -218,14 +260,32 @@ public struct WorkspaceCommandDispatcher {
         }
     }
 
+    private func isSelectableItem(_ itemId: String) -> Bool {
+        guard let existing = try? store.bridge.getItem(id: itemId) else {
+            return false
+        }
+        return existing.item.deletedAt == nil || store.trashOnlyFilter
+    }
+
+    private func pruneInvalidItem(_ itemId: String) {
+        layout.removeItemFromNavigation(itemId)
+        if layout.selectedItemId == itemId {
+            layout.withoutHistoryRecording {
+                layout.selectItem(nil)
+            }
+        }
+        if store.selectedItemId == itemId {
+            store.selectItem(nil)
+        }
+    }
+
     private func applyValidatedStoreSelection(_ itemId: String?) -> Bool {
         guard let itemId else {
             store.selectItem(nil)
             layout.applyItemDetail(nil)
             return true
         }
-        guard let existing = try? store.bridge.getItem(id: itemId),
-              existing.item.deletedAt == nil || store.trashOnlyFilter else {
+        guard isSelectableItem(itemId) else {
             return false
         }
         store.selectItem(itemId)
@@ -411,13 +471,7 @@ public struct WorkspaceCommandDispatcher {
             }
         case "item.delete":
             if let id = store.selectedItemId {
-                do {
-                    try store.deleteItem(id: id)
-                    layout.removeItemFromNavigation(id)
-                    layout.selectItem(nil)
-                } catch {
-                    store.lastError = error.localizedDescription
-                }
+                _ = deleteItem(id: id, permanent: false)
             }
         case "item.revisions":
             layout.isInspectorPresented = true

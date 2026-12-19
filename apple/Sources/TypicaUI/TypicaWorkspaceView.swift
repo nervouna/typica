@@ -927,11 +927,11 @@ public struct TypicaWorkspaceView: View {
                                         _ = dispatcher.restoreTrashedItem(id: item.id)
                                     }
                                     Button("Delete Permanently", role: .destructive) {
-                                        try? store.deleteItem(id: item.id, permanent: true)
+                                        _ = dispatcher.deleteItem(id: item.id, permanent: true)
                                     }
                                 } else {
                                     Button("Move to Trash", role: .destructive) {
-                                        try? store.deleteItem(id: item.id, permanent: false)
+                                        _ = dispatcher.deleteItem(id: item.id, permanent: false)
                                     }
                                 }
                             }
@@ -1052,7 +1052,7 @@ public struct TypicaWorkspaceView: View {
                         let isActive = layout.selectedItemId == tabId
                         HStack(spacing: 6) {
                             Button {
-                                selectItem(tabId)
+                                selectTab(tabId)
                             } label: {
                                 Text(tabTitle(for: tabId))
                                     .font(.caption.weight(isActive ? .semibold : .regular))
@@ -1095,20 +1095,8 @@ public struct TypicaWorkspaceView: View {
         }
     }
 
-    private func tabTitle(for itemId: String) -> String {
-        if store.selectedItemDetail?.item.id == itemId {
-            if layout.selectedItemId == itemId && !layout.editorDraftLocked {
-                let draftTitle = layout.editorTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                return draftTitle.isEmpty ? "Untitled" : draftTitle
-            }
-            let detailTitle = store.selectedItemDetail?.item.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return detailTitle.isEmpty ? "Untitled" : detailTitle
-        }
-        if let item = store.items.first(where: { $0.id == itemId }) {
-            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            return title.isEmpty ? "Untitled" : title
-        }
-        return "Item"
+    func tabTitle(for itemId: String) -> String {
+        layout.tabTitle(for: itemId, store: store)
     }
 
     private func detailErrorBanner(_ errorMessage: String) -> some View {
@@ -1165,8 +1153,7 @@ public struct TypicaWorkspaceView: View {
             .buttonStyle(.bordered)
             .font(.caption)
             Button("Delete Permanently", role: .destructive) {
-                try? store.deleteItem(id: detail.item.id, permanent: true)
-                layout.selectItem(nil)
+                _ = dispatcher.deleteItem(id: detail.item.id, permanent: true)
             }
             .buttonStyle(.borderedProminent)
             .font(.caption)
@@ -2371,6 +2358,10 @@ public struct TypicaWorkspaceView: View {
 
     private func selectItem(_ itemId: String) {
         _ = dispatcher.selectItem(itemId)
+    }
+
+    private func selectTab(_ itemId: String) {
+        _ = dispatcher.selectTab(itemId)
     }
 
     private func beginEditingFolder(_ folder: WorkspaceFolder) {

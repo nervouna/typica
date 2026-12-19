@@ -110,6 +110,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public private(set) var openTabItemIds: [String] = []
     public private(set) var navigationBackStack: [String] = []
     public private(set) var navigationForwardStack: [String] = []
+    public private(set) var tabTitlesByItemId: [String: String] = [:]
     public var lastDispatchedCommandId: String?
     public var compactPath: [CompactNavigationRoute] = []
 
@@ -163,6 +164,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         }
         selectedFolderId = store.selectedFolderId
         reconcile(with: store.selectedItemDetail)
+        workspaceStoreDidReloadItems(store)
     }
 
     public func updateContainerMetrics(width: Double, isCompactSizeClass: Bool = false) {
@@ -204,8 +206,13 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             navigationForwardStack.removeAll()
         }
         selectedItemId = itemId
-        if let itemId, !openTabItemIds.contains(itemId) {
-            openTabItemIds.append(itemId)
+        if let itemId {
+            if !openTabItemIds.contains(itemId) {
+                openTabItemIds.append(itemId)
+            }
+            if !isLocked && (!title.isEmpty || tabTitlesByItemId[itemId] == nil) {
+                tabTitlesByItemId[itemId] = title
+            }
         }
         if itemId == nil || isLocked {
             editorTitleDraft = ""
@@ -246,6 +253,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             selectItem(nil)
             return
         }
+        tabTitlesByItemId[detail.item.id] = detail.item.title
         selectItem(
             detail.item.id,
             title: detail.item.title,
@@ -292,6 +300,8 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             applyItemDetail(detail)
             return
         }
+
+        tabTitlesByItemId[detail.item.id] = detail.item.title
 
         if detail.item.decryptionLocked {
             if !editorDraftLocked
@@ -350,6 +360,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         _ store: TypicaWorkspaceStore,
         didCommitItem detail: WorkspaceItemDetail
     ) {
+        tabTitlesByItemId[detail.item.id] = detail.item.title
         if selectedItemId == detail.item.id {
             applyItemDetail(detail)
         }
@@ -381,6 +392,13 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     }
 
     public func workspaceStoreDidLockVault(_ store: TypicaWorkspaceStore) {
+        for tabId in openTabItemIds {
+            if let detail = try? store.bridge.getItem(id: tabId) {
+                tabTitlesByItemId[tabId] = detail.item.title
+            } else if store.isItemIdVaultIsolated(tabId) {
+                tabTitlesByItemId.removeValue(forKey: tabId)
+            }
+        }
         if let detail = store.selectedItemDetail {
             if detail.item.decryptionLocked || detail.item.encryptionMode == .e2eeV1 {
                 redactLockedDraft(baseRevision: detail.item.revision)
@@ -390,6 +408,61 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         } else {
             redactLockedDraft()
             editorDraftBaseRevision = nil
+        }
+    }
+
+    public func workspaceStore(
+        _ store: TypicaWorkspaceStore,
+        didDeleteItems itemIds: Set<String>,
+        permanent: Bool
+    ) {
+        for itemId in itemIds {
+            removeItemFromNavigation(itemId)
+            if selectedItemId == itemId {
+                withoutHistoryRecording {
+                    selectItem(nil)
+                }
+            }
+        }
+    }
+
+    public func workspaceStoreDidReloadItems(_ store: TypicaWorkspaceStore) {
+        let itemsById = Dictionary(uniqueKeysWithValues: store.items.map { ($0.id, $0) })
+        let trackedIds = Set(openTabItemIds).union(navigationBackStack).union(navigationForwardStack)
+        for itemId in trackedIds {
+            if let item = itemsById[itemId] {
+                if item.deletedAt != nil && !store.trashOnlyFilter {
+                    removeItemFromNavigation(itemId)
+                    if selectedItemId == itemId {
+                        withoutHistoryRecording {
+                            selectItem(nil)
+                        }
+                    }
+                } else {
+                    tabTitlesByItemId[itemId] = item.title
+                }
+            } else if let detail = try? store.bridge.getItem(id: itemId),
+                      detail.item.deletedAt == nil || store.trashOnlyFilter {
+                tabTitlesByItemId[itemId] = detail.item.title
+            } else {
+                removeItemFromNavigation(itemId)
+                if selectedItemId == itemId {
+                    withoutHistoryRecording {
+                        selectItem(nil)
+                    }
+                }
+            }
+        }
+        if let selectedId = selectedItemId,
+           !trackedIds.contains(selectedId) {
+            if let detail = try? store.bridge.getItem(id: selectedId),
+               detail.item.deletedAt == nil || store.trashOnlyFilter {
+                tabTitlesByItemId[selectedId] = detail.item.title
+            } else {
+                withoutHistoryRecording {
+                    selectItem(nil)
+                }
+            }
         }
     }
 
@@ -515,6 +588,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             var remaining = openTabItemIds
             remaining.remove(at: removedIndex)
             openTabItemIds = remaining
+            tabTitlesByItemId.removeValue(forKey: targetId)
             if targetId != selectedItemId {
                 return true
             }
@@ -535,6 +609,9 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
                 }
                 remaining.remove(at: fallbackIndex)
                 openTabItemIds = remaining
+                tabTitlesByItemId.removeValue(forKey: fallbackId)
+                navigationBackStack = Self.filteringHistory(navigationBackStack, removing: fallbackId)
+                navigationForwardStack = Self.filteringHistory(navigationForwardStack, removing: fallbackId)
                 searchIndex = fallbackIndex
             }
             return withoutHistoryRecording {
@@ -548,6 +625,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         guard targetId == selectedItemId else {
             return false
         }
+        tabTitlesByItemId.removeValue(forKey: targetId)
         return withoutHistoryRecording {
             if let selectHandler {
                 return selectHandler(nil)
@@ -557,8 +635,33 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         }
     }
 
+    public func tabTitle(for itemId: String, store: TypicaWorkspaceStore) -> String {
+        if store.selectedItemDetail?.item.id == itemId {
+            if selectedItemId == itemId && !editorDraftLocked {
+                let draftTitle = editorTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                return draftTitle.isEmpty ? "Untitled" : draftTitle
+            }
+            let detailTitle = store.selectedItemDetail?.item.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return detailTitle.isEmpty ? "Untitled" : detailTitle
+        }
+        if let item = store.items.first(where: { $0.id == itemId }) {
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? "Untitled" : title
+        }
+        if let cachedTitle = tabTitlesByItemId[itemId] {
+            let title = cachedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? "Untitled" : title
+        }
+        if let item = (try? store.bridge.getItem(id: itemId))?.item {
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? "Untitled" : title
+        }
+        return "Item"
+    }
+
     public func removeItemFromNavigation(_ itemId: String) {
         openTabItemIds.removeAll { $0 == itemId }
+        tabTitlesByItemId.removeValue(forKey: itemId)
         navigationBackStack = Self.filteringHistory(navigationBackStack, removing: itemId)
         navigationForwardStack = Self.filteringHistory(navigationForwardStack, removing: itemId)
         trimAdjacentTopHistoryMatchingCurrentSelection()
@@ -943,7 +1046,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
                 }
                 return true
             }
-            openTabItemIds.removeAll { $0 == candidate }
+            removeItemFromNavigation(candidate)
         }
         return false
     }
@@ -965,6 +1068,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         isEditorFocused = false
         isSearchFocused = false
         openTabItemIds = []
+        tabTitlesByItemId = [:]
         navigationBackStack = []
         navigationForwardStack = []
         compactPath = []
