@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use typica_crypto::{
     EncryptionMeta, KdfParams, VaultMasterKey, decrypt_item_blob, hash_pin,
-    setup_vault_credentials, unwrap_dek, unwrap_vmk_with_recovery_key, verify_pin,
-    verify_vault_key_check,
+    setup_vault_credentials, unwrap_conflict_copy_dek, unwrap_dek, unwrap_vmk_with_recovery_key,
+    verify_pin, verify_vault_key_check,
 };
 use typica_formats::{
     build_export_json_value, extension_for_item, is_text_item_kind, sanitize_filename_stem,
@@ -2364,9 +2364,21 @@ impl<'a> ExportBlobContext<'a> {
                     .ok_or_else(|| "missing encryption_meta".to_string())?;
                 let meta: EncryptionMeta =
                     serde_json::from_value(meta_val.clone()).map_err(|e| e.to_string())?;
-                let dek = unwrap_dek(master_key, &meta.wrapped_dek, &item.id)
-                    .map_err(|e| e.to_string())?;
-                return decrypt_item_blob(&dek, &item.id, &raw_bytes).map_err(|e| e.to_string());
+                let (dek, aad_item_id) = if let Some(src) =
+                    meta.source_item_id.as_deref().filter(|src| *src != item.id)
+                {
+                    self.storage
+                        .authorize_e2ee_source_item(item, src, None)
+                        .map_err(|e| e.to_string())?;
+                    let dek = unwrap_conflict_copy_dek(master_key, &item.id, src, &meta)
+                        .map_err(|e| e.to_string())?;
+                    (dek, src)
+                } else {
+                    let dek = unwrap_dek(master_key, &meta.wrapped_dek, &item.id)
+                        .map_err(|e| e.to_string())?;
+                    (dek, item.id.as_str())
+                };
+                return decrypt_item_blob(&dek, aad_item_id, &raw_bytes).map_err(|e| e.to_string());
             }
         }
 
