@@ -1,15 +1,49 @@
 import SwiftUI
 import TypicaCore
+import TypicaEditor
 import WebKit
 
 public struct HtmlViewerView: View {
+    let itemId: String?
     @Binding var sourceText: String
+    @Binding var selectionStart: Int
+    @Binding var selectionLength: Int
+    @Binding var scrollOffset: Double
+    @Binding var isFocused: Bool
+    let isFindPresented: Bool
+    let findRevealToken: Int
     let theme: WorkspaceTheme
+    let keymapMode: KeymapMode
+    let keymapOverridesJson: String?
+    let onCommand: (String) -> Void
     @State private var viewModel = HtmlViewerViewModel()
 
-    public init(sourceText: Binding<String>, theme: WorkspaceTheme) {
+    public init(
+        itemId: String? = nil,
+        sourceText: Binding<String>,
+        selectionStart: Binding<Int> = .constant(0),
+        selectionLength: Binding<Int> = .constant(0),
+        scrollOffset: Binding<Double> = .constant(0),
+        isFocused: Binding<Bool> = .constant(false),
+        isFindPresented: Bool = false,
+        findRevealToken: Int = 0,
+        theme: WorkspaceTheme,
+        keymapMode: KeymapMode = .default,
+        keymapOverridesJson: String? = nil,
+        onCommand: @escaping (String) -> Void = { _ in }
+    ) {
+        self.itemId = itemId
         self._sourceText = sourceText
+        self._selectionStart = selectionStart
+        self._selectionLength = selectionLength
+        self._scrollOffset = scrollOffset
+        self._isFocused = isFocused
+        self.isFindPresented = isFindPresented
+        self.findRevealToken = findRevealToken
         self.theme = theme
+        self.keymapMode = keymapMode
+        self.keymapOverridesJson = keymapOverridesJson
+        self.onCommand = onCommand
     }
 
     public var body: some View {
@@ -19,6 +53,22 @@ public struct HtmlViewerView: View {
             contentBody
         }
         .background(Color(viewerHex: theme.tokens.bgPrimary))
+        .onAppear {
+            if isFindPresented {
+                revealSourceForFind()
+            }
+        }
+        .onChange(of: findRevealToken) { _, newValue in
+            if newValue > 0 {
+                revealSourceForFind()
+            }
+        }
+    }
+
+    private func revealSourceForFind() {
+        if viewModel.mode == .preview {
+            viewModel.mode = .split
+        }
     }
 
     private var toolbarBar: some View {
@@ -67,11 +117,26 @@ public struct HtmlViewerView: View {
     }
 
     private var sourcePane: some View {
-        TextEditor(text: $sourceText)
-            .font(.system(size: CGFloat(theme.typography.fontSize), design: .monospaced))
-            .scrollContentBackground(.hidden)
-            .background(Color(viewerHex: theme.tokens.bgPrimary))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        TypicaTextKit2View(
+            itemId: itemId,
+            text: $sourceText,
+            selectionStart: $selectionStart,
+            selectionLength: $selectionLength,
+            scrollOffset: $scrollOffset,
+            isFocused: $isFocused,
+            theme: theme,
+            keymapMode: keymapMode,
+            keymapOverridesJson: keymapOverridesJson,
+            isLivePreviewEnabled: false,
+            isEditable: true,
+            revealActiveLineSyntax: false,
+            isMarkdown: false,
+            useReadableMeasure: false,
+            useMonospaceFont: true,
+            onCommand: onCommand
+        )
+        .background(Color(viewerHex: theme.tokens.bgPrimary))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var previewPane: some View {

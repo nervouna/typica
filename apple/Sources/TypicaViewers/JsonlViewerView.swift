@@ -1,11 +1,21 @@
 import SwiftUI
 import TypicaCore
+import TypicaEditor
 
 public struct JsonlViewerView: View {
     let item: WorkspaceItem
     @Binding var sourceText: String
+    @Binding var selectionStart: Int
+    @Binding var selectionLength: Int
+    @Binding var scrollOffset: Double
+    @Binding var isFocused: Bool
+    let isFindPresented: Bool
+    let findRevealToken: Int
     let bridge: TypicaWorkspaceBridge?
     let theme: WorkspaceTheme
+    let keymapMode: KeymapMode
+    let keymapOverridesJson: String?
+    let onCommand: (String) -> Void
     @State private var viewModel = JsonlViewerViewModel()
     @State private var filterFieldInput: String = ""
     @State private var filterOpInput: JsonlFilterOperator = .eq
@@ -15,13 +25,31 @@ public struct JsonlViewerView: View {
     public init(
         item: WorkspaceItem,
         sourceText: Binding<String>,
+        selectionStart: Binding<Int> = .constant(0),
+        selectionLength: Binding<Int> = .constant(0),
+        scrollOffset: Binding<Double> = .constant(0),
+        isFocused: Binding<Bool> = .constant(false),
+        isFindPresented: Bool = false,
+        findRevealToken: Int = 0,
         bridge: TypicaWorkspaceBridge?,
-        theme: WorkspaceTheme
+        theme: WorkspaceTheme,
+        keymapMode: KeymapMode = .default,
+        keymapOverridesJson: String? = nil,
+        onCommand: @escaping (String) -> Void = { _ in }
     ) {
         self.item = item
         self._sourceText = sourceText
+        self._selectionStart = selectionStart
+        self._selectionLength = selectionLength
+        self._scrollOffset = scrollOffset
+        self._isFocused = isFocused
+        self.isFindPresented = isFindPresented
+        self.findRevealToken = findRevealToken
         self.bridge = bridge
         self.theme = theme
+        self.keymapMode = keymapMode
+        self.keymapOverridesJson = keymapOverridesJson
+        self.onCommand = onCommand
     }
 
     public var body: some View {
@@ -37,6 +65,9 @@ public struct JsonlViewerView: View {
         .background(Color(viewerHex: theme.tokens.bgPrimary))
         .onAppear {
             loadInitialSource()
+            if isFindPresented {
+                revealSourceForFind()
+            }
         }
         .onChange(of: item.id) { _, _ in
             loadInitialSource()
@@ -48,6 +79,17 @@ public struct JsonlViewerView: View {
             if viewModel.isSourceEditable {
                 viewModel.updateInlineText(newValue)
             }
+        }
+        .onChange(of: findRevealToken) { _, newValue in
+            if newValue > 0 {
+                revealSourceForFind()
+            }
+        }
+    }
+
+    private func revealSourceForFind() {
+        if viewModel.mode == .table && viewModel.isSourceEditable {
+            viewModel.mode = .source
         }
     }
 
@@ -152,11 +194,26 @@ public struct JsonlViewerView: View {
             tablePane
         case .source:
             if viewModel.isSourceEditable {
-                TextEditor(text: $sourceText)
-                    .font(.system(size: CGFloat(theme.typography.fontSize), design: .monospaced))
-                    .scrollContentBackground(.hidden)
-                    .background(Color(viewerHex: theme.tokens.bgPrimary))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                TypicaTextKit2View(
+                    itemId: item.id,
+                    text: $sourceText,
+                    selectionStart: $selectionStart,
+                    selectionLength: $selectionLength,
+                    scrollOffset: $scrollOffset,
+                    isFocused: $isFocused,
+                    theme: theme,
+                    keymapMode: keymapMode,
+                    keymapOverridesJson: keymapOverridesJson,
+                    isLivePreviewEnabled: false,
+                    isEditable: true,
+                    revealActiveLineSyntax: false,
+                    isMarkdown: false,
+                    useReadableMeasure: false,
+                    useMonospaceFont: true,
+                    onCommand: onCommand
+                )
+                .background(Color(viewerHex: theme.tokens.bgPrimary))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 readOnlyBlobSourcePane
             }

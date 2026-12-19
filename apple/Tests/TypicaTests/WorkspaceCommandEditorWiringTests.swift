@@ -1,0 +1,647 @@
+import Foundation
+import SwiftUI
+import XCTest
+@testable import TypicaAuth
+@testable import TypicaCore
+@testable import TypicaEditor
+@testable import TypicaUI
+@testable import TypicaViewers
+
+@MainActor
+final class WorkspaceCommandEditorWiringTests: XCTestCase {
+    private func makeWorkspace() throws -> (
+        tempDir: URL,
+        bridge: TypicaWorkspaceBridge,
+        store: TypicaWorkspaceStore,
+        layout: WorkspaceLayoutState,
+        dispatcher: WorkspaceCommandDispatcher
+    ) {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("typica-cmd-wiring-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let dbURL = tempDir.appendingPathComponent("workspace.db", isDirectory: false)
+        let blobsURL = tempDir.appendingPathComponent("blobs", isDirectory: true)
+        let bridge = try TypicaWorkspaceBridge(databaseURL: dbURL, blobsDirectoryURL: blobsURL)
+        let store = TypicaWorkspaceStore(bridge: bridge)
+        try store.bootstrapColdStart()
+        let layout = WorkspaceLayoutState(initialWidth: 1200)
+        layout.bind(to: store)
+        let dispatcher = WorkspaceCommandDispatcher(store: store, layout: layout)
+        return (tempDir, bridge, store, layout, dispatcher)
+    }
+
+    func testItemRevisionsCommandOpensInspectorRefreshesRevisionsAndClosesPalette() async throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let created = try ctx.store.createItem(title: "Rev Note", content: "V1")
+        let updated = try ctx.store.updateSelectedItem(
+            title: "Rev Note V2",
+            content: "V2",
+            baseRevision: created.item.revision
+        )
+        XCTAssertEqual(updated?.item.revision, 2)
+        XCTAssertTrue(ctx.store.selectedItemRevisions.isEmpty)
+
+        ctx.layout.openCommandPalette()
+        XCTAssertTrue(ctx.layout.isCommandPalettePresented)
+        XCTAssertFalse(ctx.layout.isInspectorPresented)
+
+        ctx.dispatcher.execute(commandId: "item.revisions")
+
+        XCTAssertTrue(ctx.layout.isInspectorPresented)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+        XCTAssertEqual(ctx.layout.lastDispatchedCommandId, "item.revisions")
+
+        for _ in 0..<100 {
+            if !ctx.store.isLoadingItemRevisions && !ctx.store.selectedItemRevisions.isEmpty {
+                break
+            }
+            await Task.yield()
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+
+        XCTAssertEqual(ctx.store.selectedItemRevisions.map(\.revision), [2, 1])
+
+        ctx.dispatcher.execute(commandId: "item.revisions")
+        XCTAssertTrue(ctx.layout.isInspectorPresented)
+    }
+
+    func testItemRevisionsWithoutSelectedItemOpensInspectorWithoutError() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "item.revisions")
+
+        XCTAssertTrue(ctx.layout.isInspectorPresented)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+        XCTAssertTrue(ctx.store.selectedItemRevisions.isEmpty)
+        XCTAssertNil(ctx.store.lastError)
+    }
+
+    func testPreviewAndSplitToggleCommandsPreserveDraftAndSelection() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let note = try ctx.store.createItem(title: "Markdown Note", content: "# Heading\n\nSome **bold** text")
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        ctx.layout.editorContentDraft = "# Heading\n\nSome **edited** text"
+        ctx.layout.editorSelectionStart = 18
+        ctx.layout.editorSelectionLength = 6
+        XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .livePreview)
+
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "editor.toggle_preview")
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .source)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "# Heading\n\nSome **edited** text")
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 18)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 6)
+        XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+
+        ctx.dispatcher.execute(commandId: "editor.toggle_split")
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .split)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "# Heading\n\nSome **edited** text")
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 18)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 6)
+
+        ctx.dispatcher.execute(commandId: "editor.toggle_split")
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .source)
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 18)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 6)
+
+        ctx.dispatcher.execute(commandId: "emacs.toggle_preview")
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .livePreview)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "# Heading\n\nSome **edited** text")
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 18)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 6)
+
+        ctx.dispatcher.execute(commandId: "editor.toggle_split")
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .split)
+        ctx.dispatcher.execute(commandId: "editor.toggle_preview")
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .livePreview)
+    }
+
+    func testEditorFindFallsBackToWorkspaceSearchWhenNoEditableItemSelected() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        ctx.layout.openCommandPalette()
+        ctx.dispatcher.execute(commandId: "editor.find")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isCommandPalettePresented)
+
+        let imageItem = try ctx.store.createItem(title: "Photo", content: "", kind: .image)
+        XCTAssertTrue(ctx.dispatcher.selectItem(imageItem.item.id))
+        ctx.layout.isSearchFocused = false
+        ctx.dispatcher.execute(commandId: "editor.find")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isSearchFocused)
+    }
+
+    func testEditorFindNextPrevAndReplaceWithUtf16CjkAndCleanDraftGuards() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let note = try ctx.store.createItem(
+            title: "CJK Note",
+            content: "你好😀Typica世界typica结束",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+
+        ctx.dispatcher.execute(commandId: "editor.find")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+
+        ctx.layout.updateEditorFindQuery("Typica")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 2)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 4, length: 6))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 4)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 6)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+
+        ctx.dispatcher.execute(commandId: "editor.find_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 12, length: 6))
+        XCTAssertEqual(ctx.layout.editorSelectionStart, 12)
+        XCTAssertEqual(ctx.layout.editorSelectionLength, 6)
+
+        ctx.dispatcher.execute(commandId: "editor.find_next")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 4, length: 6))
+
+        ctx.dispatcher.execute(commandId: "editor.find_prev")
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 12, length: 6))
+
+        ctx.layout.setEditorFindCaseSensitive(true)
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 1)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 4, length: 6))
+
+        ctx.layout.updateEditorFindQuery("不存在")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 0)
+        XCTAssertNil(ctx.layout.editorFindActiveMatchRange)
+        XCTAssertFalse(ctx.layout.replaceCurrentEditorMatch())
+        XCTAssertEqual(ctx.layout.replaceAllEditorMatches(), 0)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+
+        ctx.layout.updateEditorFindQuery("世界")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 1)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 10, length: 2))
+
+        ctx.layout.editorReplaceQuery = "地球🌏"
+        ctx.dispatcher.execute(commandId: "editor.replace")
+        XCTAssertTrue(ctx.layout.isEditorReplacePresented)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "你好😀Typica地球🌏typica结束")
+        XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+
+        ctx.layout.setEditorFindCaseSensitive(false)
+        ctx.layout.updateEditorFindQuery("typica")
+        ctx.layout.editorReplaceQuery = "TypicaPro"
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 2)
+        let replacedCount = ctx.layout.replaceAllEditorMatches()
+        XCTAssertEqual(replacedCount, 2)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "你好😀TypicaPro地球🌏TypicaPro结束")
+        XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+    }
+
+    func testEditorReplaceOpensBarWhenClosedWithoutMutatingCleanDraft() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let note = try ctx.store.createItem(title: "Plain", content: "alpha beta alpha", kind: .plaintext)
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        ctx.layout.editorFindQuery = "alpha"
+        ctx.layout.editorReplaceQuery = "gamma"
+        ctx.layout.closeEditorFind()
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+
+        ctx.dispatcher.execute(commandId: "editor.replace")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertTrue(ctx.layout.isEditorReplacePresented)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "alpha beta alpha")
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+    }
+
+    func testLockedVaultAndAppLockGuardFindAndReplace() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        _ = try ctx.bridge.setupVault(passphrase: "correct horse battery staple")
+        let vaultFolder = try ctx.store.createFolder(name: "Vault", isVault: true)
+        let secret = try ctx.store.createItem(
+            title: "Secret",
+            content: "secret needle secret",
+            folderId: vaultFolder.id,
+            encrypt: true
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(secret.item.id))
+
+        ctx.dispatcher.execute(commandId: "editor.find")
+        ctx.layout.updateEditorFindQuery("needle")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 1)
+
+        ctx.dispatcher.execute(commandId: "app.lock_vault")
+        XCTAssertTrue(ctx.layout.editorDraftLocked)
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 0)
+        XCTAssertNil(ctx.layout.editorFindActiveMatchRange)
+
+        ctx.layout.editorReplaceQuery = "pin"
+        XCTAssertFalse(ctx.layout.replaceCurrentEditorMatch())
+        XCTAssertEqual(ctx.layout.replaceAllEditorMatches(), 0)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+        XCTAssertEqual(ctx.layout.editorContentDraft, "")
+
+        ctx.dispatcher.execute(commandId: "editor.find")
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        ctx.dispatcher.execute(commandId: "editor.replace")
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+    }
+
+    func testMarkdownLivePreviewAndSourceModeAttributeMapping() throws {
+        let mapper = MarkdownAttributeMapper()
+        let source = "# Heading\n\n**bold**"
+        let live = mapper.attributedString(
+            for: source,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: 12, length: 0),
+            isLivePreviewEnabled: true
+        )
+        XCTAssertEqual(live.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil) as? Bool, true)
+
+        let raw = mapper.attributedString(
+            for: source,
+            theme: .fallbackLight,
+            activeSelection: NSRange(location: 12, length: 0),
+            isLivePreviewEnabled: false
+        )
+        XCTAssertNil(raw.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil))
+        XCTAssertNil(raw.attribute(TypicaAttributedKeys.markdownRole, at: 0, effectiveRange: nil))
+    }
+
+    func testEditorFindSupportsCodeItemsAndUpdatesTextKit2SelectionAndPresentationMode() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let jsonItem = try ctx.store.createItem(
+            title: "Config",
+            content: "{\"key\":\"alpha\",\"next\":\"alpha\"}",
+            kind: .json
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(jsonItem.item.id))
+        ctx.dispatcher.execute(commandId: "editor.find")
+        XCTAssertTrue(ctx.layout.isEditorFindPresented)
+        ctx.layout.updateEditorFindQuery("alpha")
+        XCTAssertEqual(ctx.layout.editorFindMatchCount, 2)
+        XCTAssertEqual(ctx.layout.editorFindActiveMatchRange, NSRange(location: 8, length: 5))
+
+        let mdItem = try ctx.store.createItem(
+            title: "MD",
+            content: "# Title\n\nalpha beta alpha",
+            kind: .markdown
+        )
+        XCTAssertTrue(ctx.dispatcher.selectItem(mdItem.item.id))
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+
+        #if canImport(AppKit)
+        let container = TypicaTextKit2View.makePlatformContainer(
+            initialText: ctx.layout.editorContentDraft,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        container.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+        let coordinator = MacTextViewRepresentable.Coordinator(
+            itemId: mdItem.item.id,
+            initialText: ctx.layout.editorContentDraft,
+            theme: .fallbackLight,
+            isLivePreviewEnabled: true,
+            isEditable: true,
+            revealActiveLineSyntax: true,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { _ in },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        coordinator.attach(container: container)
+        coordinator.update(
+            itemId: mdItem.item.id,
+            text: ctx.layout.editorContentDraft,
+            selectionStart: 9,
+            selectionLength: 5,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: true,
+            revealActiveLineSyntax: true
+        )
+        XCTAssertEqual(container.textView.selectedRange(), NSRange(location: 9, length: 5))
+        XCTAssertEqual(
+            container.textView.textStorage?.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil) as? Bool,
+            true
+        )
+
+        coordinator.update(
+            itemId: mdItem.item.id,
+            text: ctx.layout.editorContentDraft,
+            selectionStart: 20,
+            selectionLength: 5,
+            scrollOffset: 0,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default,
+            isLivePreviewEnabled: false,
+            isEditable: true,
+            revealActiveLineSyntax: true
+        )
+        XCTAssertEqual(container.textView.selectedRange(), NSRange(location: 20, length: 5))
+        XCTAssertNil(container.textView.textStorage?.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil))
+        XCTAssertTrue(container.textView.isEditable)
+        #endif
+
+        for mode in EditorPresentationMode.allCases {
+            ctx.layout.editorPresentationMode = mode
+            ctx.layout.isEditorFindPresented = true
+            ctx.layout.isEditorReplacePresented = true
+            let workspaceView = TypicaWorkspaceView(
+                store: ctx.store,
+                layout: ctx.layout
+            )
+            _ = workspaceView.body
+        }
+    }
+
+    func testAppLockGuardsRevisionToggleAndFindReplaceCommands() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let note = try ctx.store.createItem(title: "Note", content: "hello hello", kind: .markdown)
+        XCTAssertTrue(ctx.dispatcher.selectItem(note.item.id))
+
+        try ctx.store.setLocalPin("1234")
+        ctx.dispatcher.execute(commandId: "app.lock_app")
+        XCTAssertTrue(ctx.store.isAppLocked)
+
+        for cmd in [
+            "item.revisions",
+            "editor.toggle_preview",
+            "emacs.toggle_preview",
+            "editor.toggle_split",
+            "editor.find",
+            "editor.find_next",
+            "editor.find_prev",
+            "editor.replace",
+        ] {
+            ctx.dispatcher.execute(commandId: cmd)
+        }
+
+        XCTAssertFalse(ctx.layout.isInspectorPresented)
+        XCTAssertEqual(ctx.layout.editorPresentationMode, .livePreview)
+        XCTAssertFalse(ctx.layout.isEditorFindPresented)
+        XCTAssertFalse(ctx.layout.isEditorReplacePresented)
+        XCTAssertFalse(ctx.layout.isSearchFocused)
+        XCTAssertFalse(ctx.layout.isEditorDraftDirty)
+    }
+
+    func testNonMarkdownItemsSupportSelectionWiringAndBlobJsonlGuard() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let blobJsonl = WorkspaceItem(
+            id: "jsonl-blob-guard",
+            kind: .jsonl,
+            mimeType: "application/x-ndjson",
+            title: "events.jsonl",
+            contentInline: "",
+            blobSha256: "abc123"
+        )
+        XCTAssertFalse(WorkspaceCommandDispatcher.supportsInEditorFind(blobJsonl))
+
+        let cases: [(kind: ItemKind, content: String, query: String, firstRange: NSRange, secondRange: NSRange, replacement: String)] = [
+            (.plaintext, "first needle and second needle", "needle", NSRange(location: 6, length: 6), NSRange(location: 24, length: 6), "pin"),
+            (.html, "<p>alpha</p><p>alpha</p>", "alpha", NSRange(location: 3, length: 5), NSRange(location: 15, length: 5), "beta"),
+            (.json, "{\"a\":\"target\",\"b\":\"target\"}", "target", NSRange(location: 6, length: 6), NSRange(location: 19, length: 6), "value"),
+            (.xml, "<root><a>token</a><b>token</b></root>", "token", NSRange(location: 9, length: 5), NSRange(location: 21, length: 5), "node"),
+            (.jsonl, "{\"k\":\"row\"}\n{\"k\":\"row\"}", "row", NSRange(location: 6, length: 3), NSRange(location: 18, length: 3), "item"),
+        ]
+
+        for entry in cases {
+            let created = try ctx.store.createItem(
+                title: "Item \(entry.kind.rawValue)",
+                content: entry.content,
+                kind: entry.kind
+            )
+            XCTAssertTrue(WorkspaceCommandDispatcher.supportsInEditorFind(created.item))
+            XCTAssertTrue(ctx.dispatcher.selectItem(created.item.id))
+
+            let tokenBefore = ctx.layout.editorFindRevealToken
+            ctx.dispatcher.execute(commandId: "editor.find")
+            XCTAssertTrue(ctx.layout.isEditorFindPresented)
+            XCTAssertGreaterThan(ctx.layout.editorFindRevealToken, tokenBefore)
+
+            ctx.layout.updateEditorFindQuery(entry.query)
+            XCTAssertEqual(ctx.layout.editorFindMatchCount, 2)
+            XCTAssertEqual(ctx.layout.editorSelectionStart, entry.firstRange.location)
+            XCTAssertEqual(ctx.layout.editorSelectionLength, entry.firstRange.length)
+
+            let tokenBeforeNext = ctx.layout.editorFindRevealToken
+            ctx.dispatcher.execute(commandId: "editor.find_next")
+            XCTAssertGreaterThan(ctx.layout.editorFindRevealToken, tokenBeforeNext)
+            XCTAssertEqual(ctx.layout.editorSelectionStart, entry.secondRange.location)
+            XCTAssertEqual(ctx.layout.editorSelectionLength, entry.secondRange.length)
+
+            ctx.dispatcher.execute(commandId: "editor.find_prev")
+            XCTAssertEqual(ctx.layout.editorSelectionStart, entry.firstRange.location)
+            XCTAssertEqual(ctx.layout.editorSelectionLength, entry.firstRange.length)
+
+            #if canImport(AppKit)
+            let isPlain = entry.kind == .plaintext
+            let container = TypicaTextKit2View.makePlatformContainer(
+                initialText: ctx.layout.editorContentDraft,
+                theme: .fallbackLight,
+                keymapMode: .default
+            )
+            container.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 320)
+            let coordinator = MacTextViewRepresentable.Coordinator(
+                itemId: created.item.id,
+                initialText: ctx.layout.editorContentDraft,
+                theme: .fallbackLight,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: isPlain,
+                useMonospaceFont: !isPlain,
+                keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+                onTextChange: { _ in },
+                onSelectionChange: { _, _ in },
+                onScrollChange: { _ in },
+                onFocusChange: { _ in },
+                onCommand: { _ in }
+            )
+            coordinator.attach(container: container)
+            coordinator.update(
+                itemId: created.item.id,
+                text: ctx.layout.editorContentDraft,
+                selectionStart: ctx.layout.editorSelectionStart,
+                selectionLength: ctx.layout.editorSelectionLength,
+                scrollOffset: 0,
+                isFocused: false,
+                theme: .fallbackLight,
+                keymapMode: .default,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: isPlain,
+                useMonospaceFont: !isPlain
+            )
+            XCTAssertEqual(container.textView.selectedRange(), entry.firstRange)
+            XCTAssertNil(container.textView.textStorage?.attribute(TypicaAttributedKeys.syntaxHidden, at: 0, effectiveRange: nil))
+
+            ctx.dispatcher.execute(commandId: "editor.find_next")
+            coordinator.update(
+                itemId: created.item.id,
+                text: ctx.layout.editorContentDraft,
+                selectionStart: ctx.layout.editorSelectionStart,
+                selectionLength: ctx.layout.editorSelectionLength,
+                scrollOffset: 0,
+                isFocused: false,
+                theme: .fallbackLight,
+                keymapMode: .default,
+                isLivePreviewEnabled: false,
+                isEditable: true,
+                revealActiveLineSyntax: false,
+                isMarkdown: false,
+                useReadableMeasure: isPlain,
+                useMonospaceFont: !isPlain
+            )
+            XCTAssertEqual(container.textView.selectedRange(), entry.secondRange)
+            #endif
+
+            if entry.kind != .plaintext {
+                let router = TypicaViewerRouterView(
+                    detail: created,
+                    contentDraft: Binding(
+                        get: { ctx.layout.editorContentDraft },
+                        set: { ctx.layout.editorContentDraft = $0 }
+                    ),
+                    selectionStart: Binding(
+                        get: { ctx.layout.editorSelectionStart },
+                        set: { ctx.layout.editorSelectionStart = $0 }
+                    ),
+                    selectionLength: Binding(
+                        get: { ctx.layout.editorSelectionLength },
+                        set: { ctx.layout.editorSelectionLength = $0 }
+                    ),
+                    scrollOffset: Binding(
+                        get: { ctx.layout.editorScrollOffset },
+                        set: { ctx.layout.editorScrollOffset = $0 }
+                    ),
+                    isFocused: Binding(
+                        get: { ctx.layout.isEditorFocused },
+                        set: { ctx.layout.isEditorFocused = $0 }
+                    ),
+                    isFindPresented: ctx.layout.isEditorFindPresented,
+                    findRevealToken: ctx.layout.editorFindRevealToken,
+                    bridge: ctx.bridge,
+                    theme: .fallbackLight
+                )
+                _ = router.body
+            }
+
+            ctx.layout.editorReplaceQuery = entry.replacement
+            ctx.dispatcher.execute(commandId: "editor.replace")
+            XCTAssertTrue(ctx.layout.editorContentDraft.contains(entry.replacement))
+            XCTAssertTrue(ctx.layout.isEditorDraftDirty)
+            XCTAssertTrue(ctx.dispatcher.saveCurrentDraft())
+        }
+    }
+
+    func testSplitPreviewPreservesScrollOffsetAcrossDraftEditsAndResetsOnItemSwitch() throws {
+        let ctx = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: ctx.tempDir) }
+
+        let longMarkdown = (1...80).map { "Line \($0): **Markdown** paragraph with enough height to scroll." }.joined(separator: "\n\n")
+        let noteA = try ctx.store.createItem(title: "Long Note A", content: longMarkdown, kind: .markdown)
+        let noteB = try ctx.store.createItem(title: "Note B", content: "# Short", kind: .markdown)
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(noteA.item.id))
+        ctx.layout.editorPresentationMode = .split
+        ctx.layout.editorSplitPreviewScrollOffset = 180
+
+        #if canImport(AppKit)
+        let previewContainer = TypicaTextKit2View.makePlatformContainer(
+            initialText: ctx.layout.editorContentDraft,
+            theme: .fallbackLight,
+            keymapMode: .default
+        )
+        previewContainer.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 240)
+        let previewCoordinator = MacTextViewRepresentable.Coordinator(
+            itemId: "\(noteA.item.id)-preview",
+            initialText: ctx.layout.editorContentDraft,
+            theme: .fallbackLight,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false,
+            keymapCoordinator: TypicaKeymapCoordinator(mode: .default),
+            onTextChange: { _ in },
+            onSelectionChange: { _, _ in },
+            onScrollChange: { offset in
+                ctx.layout.editorSplitPreviewScrollOffset = offset
+            },
+            onFocusChange: { _ in },
+            onCommand: { _ in }
+        )
+        previewCoordinator.attach(container: previewContainer)
+        previewCoordinator.update(
+            itemId: "\(noteA.item.id)-preview",
+            text: ctx.layout.editorContentDraft,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: ctx.layout.editorSplitPreviewScrollOffset,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false
+        )
+        let initialY = previewContainer.scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(initialY, 180, accuracy: 2)
+
+        ctx.layout.editorContentDraft = longMarkdown + "\n\nAppended **edit** line."
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 180, accuracy: 2)
+
+        previewCoordinator.update(
+            itemId: "\(noteA.item.id)-preview",
+            text: ctx.layout.editorContentDraft,
+            selectionStart: 0,
+            selectionLength: 0,
+            scrollOffset: ctx.layout.editorSplitPreviewScrollOffset,
+            isFocused: false,
+            theme: .fallbackLight,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false
+        )
+        let preservedY = previewContainer.scrollView.contentView.bounds.origin.y
+        XCTAssertEqual(preservedY, 180, accuracy: 2)
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 180, accuracy: 2)
+        #endif
+
+        XCTAssertTrue(ctx.dispatcher.selectItem(noteB.item.id))
+        XCTAssertEqual(ctx.layout.editorSplitPreviewScrollOffset, 0)
+    }
+}

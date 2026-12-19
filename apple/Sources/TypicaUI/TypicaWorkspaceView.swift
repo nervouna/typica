@@ -28,7 +28,8 @@ public struct TypicaWorkspaceView: View {
     @State private var configValueInput: String = "true"
     @State private var configBaseRevisionInput: String = ""
     private let shareFlushCoordinator: ShareBlobFlushCoordinator
-    @FocusState private var isDetailEditorFocused: Bool
+    @FocusState private var isEditorFindFieldFocused: Bool
+    @FocusState private var isWorkspaceSearchFocused: Bool
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
 
@@ -82,198 +83,262 @@ public struct TypicaWorkspaceView: View {
     }
 
     public var body: some View {
+        applyGlobalLifecycleObservers(to: rootGateView)
+    }
+
+    @ViewBuilder
+    private var rootGateView: some View {
+        if Self.shouldShowLockGate(for: store) {
+            DeviceLockGateView(workspaceStore: store, authStore: authStore)
+        } else {
+            unlockedWorkspaceView
+        }
+    }
+
+    private var unlockedWorkspaceView: some View {
+        let base = workspaceGeometryShell
+            .background(workspaceKeyboardShortcuts)
+        let withPrimarySheets = applyPrimaryWorkspaceSheets(to: base)
+        let withAllSheets = applySecondaryWorkspaceSheets(to: withPrimarySheets)
+        return applyWorkspaceAlerts(to: withAllSheets)
+    }
+
+    private var workspaceGeometryShell: some View {
+        GeometryReader { proxy in
+            applyGeometryObservers(to: modeShellView, proxy: proxy)
+        }
+    }
+
+    private var modeShellView: some View {
         Group {
-            if Self.shouldShowLockGate(for: store) {
-                DeviceLockGateView(workspaceStore: store, authStore: authStore)
-            } else {
-                GeometryReader { proxy in
-                    Group {
-                        switch layout.mode {
-                        case .compact:
-                            compactShell
-                        case .medium:
-                            mediumTwoPaneShell
-                        case .regular:
-                            regularThreeColumnShell
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                    .onAppear {
-                        layout.bind(to: store)
-                        layout.updateContainerMetrics(
-                            width: proxy.size.width,
-                            isCompactSizeClass: horizontalSizeClass == .compact
-                        )
-                    }
-                    .onChange(of: store.selectedItemDetail) { _, newDetail in
-                        layout.reconcile(with: newDetail)
-                    }
-                    .onChange(of: store.selectedItemId) { _, _ in
-                        shareModel.resetForItemChange()
-                        exportModel.resetForItemChange()
-                    }
-                    .onChange(of: store.vaultUnlocked) { _, unlocked in
-                        if !unlocked && store.selectedItemDetail == nil {
-                            layout.redactLockedDraft()
-                        } else {
-                            layout.reconcile(with: store.selectedItemDetail)
-                        }
-                    }
-                    .onChange(of: proxy.size.width) { _, newWidth in
-                        layout.updateContainerMetrics(
-                            width: newWidth,
-                            isCompactSizeClass: horizontalSizeClass == .compact
-                        )
-                    }
-                    .onChange(of: horizontalSizeClass) { _, newClass in
-                        layout.updateContainerMetrics(
-                            width: proxy.size.width,
-                            isCompactSizeClass: newClass == .compact
-                        )
-                    }
-                }
-                .sheet(isPresented: $layout.isCommandPalettePresented) {
-                    CommandPaletteView(
-                        layout: layout,
-                        commands: store.commands,
-                        theme: store.activeTheme,
-                        onSelectCommand: { commandId in
-                            dispatcher.execute(commandId: commandId)
-                        }
-                    )
-                }
-                .sheet(isPresented: $layout.isSettingsPresented) {
-                    ThemeStudioView(store: store)
-                }
-                .sheet(isPresented: $layout.isAuthPresented) {
-                    TypicaAuthView(workspaceStore: store, authStore: authStore)
-                }
-                .sheet(isPresented: $layout.isShareSheetPresented) {
-                    if let detail = store.selectedItemDetail {
-                        PublicShareSheetView(
-                            item: detail.item,
-                            theme: store.activeTheme,
-                            authStore: authStore,
-                            model: shareModel,
-                            layout: layout,
-                            shareFlushCoordinator: shareFlushCoordinator,
-                            onOpenAuth: {
-                                layout.isAuthPresented = true
-                            }
-                        )
-                    } else {
-                        ContentUnavailableView(
-                            "No Item Selected",
-                            systemImage: "square.and.arrow.up",
-                            description: Text("Select an item before managing public share links.")
-                        )
-                    }
-                }
-                .sheet(isPresented: $layout.isExportSheetPresented) {
-                    if let detail = store.selectedItemDetail {
-                        ItemExportSheetView(
-                            item: detail.item,
-                            store: store,
-                            model: exportModel,
-                            onOpenAuth: {
-                                layout.isAuthPresented = true
-                            }
-                        )
-                    } else {
-                        ContentUnavailableView(
-                            "No Item Selected",
-                            systemImage: "square.and.arrow.down",
-                            description: Text("Select an item before exporting.")
-                        )
-                    }
-                }
-                .sheet(isPresented: $layout.isGraphPresented) {
-                    KnowledgeGraphView(store: store) { selectedId in
-                        selectItem(selectedId)
-                    }
-                }
-                .sheet(isPresented: $layout.isConfigPresented) {
-                    workspaceConfigSheetView
-                }
-                .sheet(item: $editingFolder) { folder in
-                    folderEditorSheet(folder)
-                }
-                .background(
-                    Button("") {
-                        layout.openCommandPalette()
-                    }
-                    .keyboardShortcut("k", modifiers: .command)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
+            switch layout.mode {
+            case .compact:
+                compactShell
+            case .medium:
+                mediumTwoPaneShell
+            case .regular:
+                regularThreeColumnShell
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+    }
+
+    private func applyGeometryObservers<Content: View>(to content: Content, proxy: GeometryProxy) -> some View {
+        content
+            .onAppear {
+                layout.bind(to: store)
+                layout.updateContainerMetrics(
+                    width: proxy.size.width,
+                    isCompactSizeClass: horizontalSizeClass == .compact
                 )
-                .alert("New Folder", isPresented: $isCreatingFolder) {
-                    TextField("Folder name", text: $newFolderName)
-                    Button("Create") {
-                        let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty,
-                           let folder = try? store.createFolder(name: trimmed, parentId: newFolderParentId) {
-                            selectFolder(folder.id)
-                        }
-                        newFolderName = ""
-                        newFolderParentId = nil
-                    }
-                    Button("Cancel", role: .cancel) {
-                        newFolderName = ""
-                        newFolderParentId = nil
-                    }
-                }
-                .alert("New Tag", isPresented: $isCreatingTag) {
-                    TextField("Tag name (e.g. research/ml)", text: $newTagName)
-                    TextField("Hex color (optional, e.g. #2563EB)", text: $newTagColor)
-                    Button("Create") {
-                        let trimmedName = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let trimmedColor = newTagColor.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmedName.isEmpty {
-                            _ = try? store.createTag(
-                                name: trimmedName,
-                                color: trimmedColor.isEmpty ? nil : trimmedColor
-                            )
-                        }
-                        newTagName = ""
-                        newTagColor = ""
-                    }
-                    Button("Cancel", role: .cancel) {
-                        newTagName = ""
-                        newTagColor = ""
-                    }
+            }
+            .onChange(of: store.selectedItemDetail) { _, newDetail in
+                layout.reconcile(with: newDetail)
+            }
+            .onChange(of: store.selectedItemId) { _, _ in
+                shareModel.resetForItemChange()
+                exportModel.resetForItemChange()
+            }
+            .onChange(of: store.vaultUnlocked) { _, unlocked in
+                if !unlocked && store.selectedItemDetail == nil {
+                    layout.redactLockedDraft()
+                } else {
+                    layout.reconcile(with: store.selectedItemDetail)
                 }
             }
-        }
-        .onChange(of: store.isAppLocked) { wasLocked, locked in
-            if locked {
-                configKeyInput = ""
-                configValueInput = ""
-                configBaseRevisionInput = ""
+            .onChange(of: proxy.size.width) { _, newWidth in
+                layout.updateContainerMetrics(
+                    width: newWidth,
+                    isCompactSizeClass: horizontalSizeClass == .compact
+                )
             }
-            _ = shareFlushCoordinator.handleLockStateChange(
-                wasLocked: wasLocked,
-                isLocked: locked,
-                store: store,
+            .onChange(of: horizontalSizeClass) { _, newClass in
+                layout.updateContainerMetrics(
+                    width: proxy.size.width,
+                    isCompactSizeClass: newClass == .compact
+                )
+            }
+    }
+
+    private func applyPrimaryWorkspaceSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: $layout.isCommandPalettePresented) {
+                CommandPaletteView(
+                    layout: layout,
+                    commands: store.commands,
+                    theme: store.activeTheme,
+                    onSelectCommand: { commandId in
+                        dispatcher.execute(commandId: commandId)
+                    }
+                )
+            }
+            .sheet(isPresented: $layout.isSettingsPresented) {
+                ThemeStudioView(store: store)
+            }
+            .sheet(isPresented: $layout.isAuthPresented) {
+                TypicaAuthView(workspaceStore: store, authStore: authStore)
+            }
+            .sheet(isPresented: $layout.isShareSheetPresented) {
+                shareSheetContent
+            }
+    }
+
+    private func applySecondaryWorkspaceSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: $layout.isExportSheetPresented) {
+                exportSheetContent
+            }
+            .sheet(isPresented: $layout.isGraphPresented) {
+                KnowledgeGraphView(store: store) { selectedId in
+                    selectItem(selectedId)
+                }
+            }
+            .sheet(isPresented: $layout.isConfigPresented) {
+                workspaceConfigSheetView
+            }
+            .sheet(item: $editingFolder) { folder in
+                folderEditorSheet(folder)
+            }
+    }
+
+    @ViewBuilder
+    private var shareSheetContent: some View {
+        if let detail = store.selectedItemDetail {
+            PublicShareSheetView(
+                item: detail.item,
+                theme: store.activeTheme,
+                authStore: authStore,
+                model: shareModel,
                 layout: layout,
-                authStore: authStore
+                shareFlushCoordinator: shareFlushCoordinator,
+                onOpenAuth: {
+                    layout.isAuthPresented = true
+                }
+            )
+        } else {
+            ContentUnavailableView(
+                "No Item Selected",
+                systemImage: "square.and.arrow.up",
+                description: Text("Select an item before managing public share links.")
             )
         }
-        .onChange(of: store.inspectedConfigEntry) { _, entry in
-            guard !store.isAppLocked, let entry else {
-                return
-            }
-            configKeyInput = entry.key
-            configValueInput = entry.valueJson
-            configBaseRevisionInput = "\(entry.revision)"
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            _ = shareFlushCoordinator.handleScenePhaseActive(
-                isActive: newPhase == .active,
+    }
+
+    @ViewBuilder
+    private var exportSheetContent: some View {
+        if let detail = store.selectedItemDetail {
+            ItemExportSheetView(
+                item: detail.item,
                 store: store,
-                authStore: authStore
+                model: exportModel,
+                onOpenAuth: {
+                    layout.isAuthPresented = true
+                }
+            )
+        } else {
+            ContentUnavailableView(
+                "No Item Selected",
+                systemImage: "square.and.arrow.down",
+                description: Text("Select an item before exporting.")
             )
         }
+    }
+
+    private var workspaceKeyboardShortcuts: some View {
+        Group {
+            Button("") {
+                layout.openCommandPalette()
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            Button("") {
+                dispatcher.execute(commandId: "editor.find")
+            }
+            .keyboardShortcut("f", modifiers: .command)
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+    }
+
+    private func applyWorkspaceAlerts<Content: View>(to content: Content) -> some View {
+        content
+            .alert("New Folder", isPresented: $isCreatingFolder) {
+                TextField("Folder name", text: $newFolderName)
+                Button("Create") {
+                    createNewFolderFromAlert()
+                }
+                Button("Cancel", role: .cancel) {
+                    newFolderName = ""
+                    newFolderParentId = nil
+                }
+            }
+            .alert("New Tag", isPresented: $isCreatingTag) {
+                TextField("Tag name (e.g. research/ml)", text: $newTagName)
+                TextField("Hex color (optional, e.g. #2563EB)", text: $newTagColor)
+                Button("Create") {
+                    createNewTagFromAlert()
+                }
+                Button("Cancel", role: .cancel) {
+                    newTagName = ""
+                    newTagColor = ""
+                }
+            }
+    }
+
+    private func createNewFolderFromAlert() {
+        let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty,
+           let folder = try? store.createFolder(name: trimmed, parentId: newFolderParentId) {
+            selectFolder(folder.id)
+        }
+        newFolderName = ""
+        newFolderParentId = nil
+    }
+
+    private func createNewTagFromAlert() {
+        let trimmedName = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedColor = newTagColor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            _ = try? store.createTag(
+                name: trimmedName,
+                color: trimmedColor.isEmpty ? nil : trimmedColor
+            )
+        }
+        newTagName = ""
+        newTagColor = ""
+    }
+
+    private func applyGlobalLifecycleObservers<Content: View>(to content: Content) -> some View {
+        content
+            .onChange(of: store.isAppLocked) { wasLocked, locked in
+                if locked {
+                    configKeyInput = ""
+                    configValueInput = ""
+                    configBaseRevisionInput = ""
+                }
+                _ = shareFlushCoordinator.handleLockStateChange(
+                    wasLocked: wasLocked,
+                    isLocked: locked,
+                    store: store,
+                    layout: layout,
+                    authStore: authStore
+                )
+            }
+            .onChange(of: store.inspectedConfigEntry) { _, entry in
+                guard !store.isAppLocked, let entry else {
+                    return
+                }
+                configKeyInput = entry.key
+                configValueInput = entry.valueJson
+                configBaseRevisionInput = "\(entry.revision)"
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                _ = shareFlushCoordinator.handleScenePhaseActive(
+                    isActive: newPhase == .active,
+                    store: store,
+                    authStore: authStore
+                )
+            }
     }
 
     private var regularThreeColumnShell: some View {
@@ -700,6 +765,17 @@ public struct TypicaWorkspaceView: View {
                         )
                     )
                     .textFieldStyle(.plain)
+                    .focused($isWorkspaceSearchFocused)
+                    .onChange(of: layout.isSearchFocused) { _, focused in
+                        if focused {
+                            isWorkspaceSearchFocused = true
+                        }
+                    }
+                    .onChange(of: isWorkspaceSearchFocused) { _, focused in
+                        if layout.isSearchFocused != focused {
+                            layout.isSearchFocused = focused
+                        }
+                    }
                     if store.isSearching {
                         ProgressView()
                             .controlSize(.small)
@@ -918,173 +994,398 @@ public struct TypicaWorkspaceView: View {
     private var detailEditorView: some View {
         VStack(spacing: 0) {
             if let errorMessage = store.lastError {
-                HStack {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                    Text(errorMessage)
-                        .font(.caption)
-                    Spacer()
-                    Button("Dismiss") {
-                        store.lastError = nil
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color(typicaHex: store.activeTheme.tokens.error).opacity(0.12))
-                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                detailErrorBanner(errorMessage)
             }
-
             if let pending = store.pendingRemoteKeymapOverrides {
                 remoteKeymapApprovalBanner(pending)
             }
+            detailBodyContent
+        }
+        .toolbar {
+            detailToolbar
+        }
+    }
 
-            Group {
-                if let detail = store.selectedItemDetail {
-                    if detail.item.deletedAt != nil {
-                        HStack(spacing: 10) {
-                            Label("This item is in Trash.", systemImage: "trash")
-                                .font(.caption.weight(.medium))
-                            Spacer()
-                            Button("Restore") {
-                                _ = dispatcher.restoreTrashedItem(id: detail.item.id)
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption)
-                            Button("Delete Permanently", role: .destructive) {
-                                try? store.deleteItem(id: detail.item.id, permanent: true)
-                                layout.selectItem(nil)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .font(.caption)
+    private func detailErrorBanner(_ errorMessage: String) -> some View {
+        HStack {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(errorMessage)
+                .font(.caption)
+            Spacer()
+            Button("Dismiss") {
+                store.lastError = nil
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(typicaHex: store.activeTheme.tokens.error).opacity(0.12))
+        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+    }
+
+    @ViewBuilder
+    private var detailBodyContent: some View {
+        if let detail = store.selectedItemDetail {
+            if detail.item.deletedAt != nil {
+                trashedItemBanner(detail: detail)
+            }
+            if detail.item.decryptionLocked {
+                ContentUnavailableView(
+                    "Item Locked",
+                    systemImage: "lock.fill",
+                    description: Text("Unlock the vault to view and edit this encrypted item.")
+                )
+                .navigationTitle(detail.item.title)
+            } else {
+                selectedItemEditorContent(detail: detail)
+            }
+        } else {
+            ContentUnavailableView(
+                "No Item Selected",
+                systemImage: "doc.text",
+                description: Text("Select an item or press Cmd+K to open the Command Palette.")
+            )
+        }
+    }
+
+    private func trashedItemBanner(detail: WorkspaceItemDetail) -> some View {
+        HStack(spacing: 10) {
+            Label("This item is in Trash.", systemImage: "trash")
+                .font(.caption.weight(.medium))
+            Spacer()
+            Button("Restore") {
+                _ = dispatcher.restoreTrashedItem(id: detail.item.id)
+            }
+            .buttonStyle(.bordered)
+            .font(.caption)
+            Button("Delete Permanently", role: .destructive) {
+                try? store.deleteItem(id: detail.item.id, permanent: true)
+                layout.selectItem(nil)
+            }
+            .buttonStyle(.borderedProminent)
+            .font(.caption)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(typicaHex: store.activeTheme.tokens.warning).opacity(0.14))
+    }
+
+    private func selectedItemEditorContent(detail: WorkspaceItemDetail) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                TextField("Title", text: $layout.editorTitleDraft)
+                    .font(.title2.weight(.semibold))
+                    .textFieldStyle(.plain)
+
+                if detail.item.kind == .markdown {
+                    Picker("Editor Mode", selection: $layout.editorPresentationMode) {
+                        ForEach(EditorPresentationMode.allCases, id: \.self) { mode in
+                            Text(mode.displayTitle).tag(mode)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(Color(typicaHex: store.activeTheme.tokens.warning).opacity(0.14))
                     }
-                    if detail.item.decryptionLocked {
-                        ContentUnavailableView(
-                            "Item Locked",
-                            systemImage: "lock.fill",
-                            description: Text("Unlock the vault to view and edit this encrypted item.")
-                        )
-                        .navigationTitle(detail.item.title)
-                    } else {
-                        VStack(alignment: .leading, spacing: 12) {
-                            TextField("Title", text: $layout.editorTitleDraft)
-                                .font(.title2.weight(.semibold))
-                                .textFieldStyle(.plain)
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 210)
+                }
+            }
 
-                            Divider()
+            Divider()
 
-                            if detail.item.kind == .markdown {
-                                TypicaTextKit2View(
-                                    itemId: detail.item.id,
-                                    text: $layout.editorContentDraft,
-                                    selectionStart: $layout.editorSelectionStart,
-                                    selectionLength: $layout.editorSelectionLength,
-                                    scrollOffset: $layout.editorScrollOffset,
-                                    isFocused: $layout.isEditorFocused,
-                                    theme: store.activeTheme,
-                                    keymapMode: store.keymapMode,
-                                    keymapOverridesJson: store.keymapOverridesJson,
-                                    onCommand: { commandId in
-                                        dispatcher.execute(commandId: commandId)
-                                    }
-                                )
-                                .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else if detail.item.kind == .plaintext {
-                                TextEditor(text: $layout.editorContentDraft)
-                                    .font(.body)
-                                    .focused($isDetailEditorFocused)
-                                    .scrollContentBackground(.hidden)
-                                    .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    .onChange(of: isDetailEditorFocused) { _, focused in
-                                        layout.isEditorFocused = focused
-                                    }
-                                    .onChange(of: layout.mode) { _, _ in
-                                        if layout.isEditorFocused {
-                                            isDetailEditorFocused = true
-                                        }
-                                    }
-                            } else {
-                                TypicaViewerRouterView(
-                                    detail: detail,
-                                    contentDraft: $layout.editorContentDraft,
-                                    bridge: store.bridge,
-                                    theme: store.activeTheme,
-                                    onUpdateTags: { updatedTags in
-                                        let isDirty = layout.isEditorDraftDirty
-                                        if let updated = try? store.updateSelectedItem(
-                                            title: isDirty ? layout.editorTitleDraft : nil,
-                                            content: isDirty ? layout.editorContentDraft : nil,
-                                            tagNames: updatedTags,
-                                            baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
-                                        ) {
-                                            layout.applyItemDetail(updated)
-                                        }
-                                    },
-                                    onOpenLinkedItem: { targetItemId in
-                                        selectItem(targetItemId)
-                                    }
-                                )
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        }
-                        .padding(16)
-                        .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
-                    }
-                } else {
-                    ContentUnavailableView(
-                        "No Item Selected",
-                        systemImage: "doc.text",
-                        description: Text("Select an item or press Cmd+K to open the Command Palette.")
-                    )
+            if layout.isEditorFindPresented && WorkspaceCommandDispatcher.supportsInEditorFind(detail.item) {
+                editorFindAndReplaceBar
+            }
+
+            selectedItemBodyPane(detail: detail)
+        }
+        .padding(16)
+        .navigationTitle(detail.item.title.isEmpty ? "Untitled" : detail.item.title)
+    }
+
+    @ViewBuilder
+    private func selectedItemBodyPane(detail: WorkspaceItemDetail) -> some View {
+        if detail.item.kind == .markdown {
+            markdownDetailEditorView(detail: detail)
+        } else if detail.item.kind == .plaintext {
+            plaintextEditorView(detail: detail)
+        } else {
+            viewerRouterView(detail: detail)
+        }
+    }
+
+    private func plaintextEditorView(detail: WorkspaceItemDetail) -> some View {
+        TypicaTextKit2View(
+            itemId: detail.item.id,
+            text: $layout.editorContentDraft,
+            selectionStart: $layout.editorSelectionStart,
+            selectionLength: $layout.editorSelectionLength,
+            scrollOffset: $layout.editorScrollOffset,
+            isFocused: $layout.isEditorFocused,
+            theme: store.activeTheme,
+            keymapMode: store.keymapMode,
+            keymapOverridesJson: store.keymapOverridesJson,
+            isLivePreviewEnabled: false,
+            isEditable: true,
+            revealActiveLineSyntax: false,
+            isMarkdown: false,
+            useReadableMeasure: true,
+            useMonospaceFont: false,
+            onCommand: { commandId in
+                dispatcher.execute(commandId: commandId)
+            }
+        )
+        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func viewerRouterView(detail: WorkspaceItemDetail) -> some View {
+        TypicaViewerRouterView(
+            detail: detail,
+            contentDraft: $layout.editorContentDraft,
+            selectionStart: $layout.editorSelectionStart,
+            selectionLength: $layout.editorSelectionLength,
+            scrollOffset: $layout.editorScrollOffset,
+            isFocused: $layout.isEditorFocused,
+            isFindPresented: layout.isEditorFindPresented,
+            findRevealToken: layout.editorFindRevealToken,
+            bridge: store.bridge,
+            theme: store.activeTheme,
+            keymapMode: store.keymapMode,
+            keymapOverridesJson: store.keymapOverridesJson,
+            onUpdateTags: { updatedTags in
+                let isDirty = layout.isEditorDraftDirty
+                if let updated = try? store.updateSelectedItem(
+                    title: isDirty ? layout.editorTitleDraft : nil,
+                    content: isDirty ? layout.editorContentDraft : nil,
+                    tagNames: updatedTags,
+                    baseRevision: layout.editorDraftBaseRevision ?? detail.item.revision
+                ) {
+                    layout.applyItemDetail(updated)
+                }
+            },
+            onOpenLinkedItem: { targetItemId in
+                selectItem(targetItemId)
+            },
+            onCommand: { commandId in
+                dispatcher.execute(commandId: commandId)
+            }
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ToolbarContentBuilder
+    private var detailToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                dispatcher.execute(commandId: "item.save")
+            } label: {
+                Label("Save", systemImage: "checkmark.circle")
+            }
+            .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
+
+            Button {
+                dispatcher.execute(commandId: "item.share")
+            } label: {
+                Label("Share", systemImage: "square.and.arrow.up")
+            }
+            .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
+
+            Button {
+                dispatcher.execute(commandId: "item.export")
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.down")
+            }
+            .disabled(store.selectedItemDetail == nil || store.pendingRemoteKeymapOverrides != nil)
+
+            Button {
+                layout.isGraphPresented = true
+            } label: {
+                Label("Graph", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+
+            Button {
+                dispatcher.execute(commandId: "nav.toggle_inspector")
+            } label: {
+                Label("Inspector", systemImage: "sidebar.right")
+            }
+
+            Button {
+                layout.openCommandPalette()
+            } label: {
+                Label("Commands", systemImage: "command")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func markdownDetailEditorView(detail: WorkspaceItemDetail) -> some View {
+        switch layout.editorPresentationMode {
+        case .livePreview:
+            markdownEditorPane(detail: detail, isLivePreviewEnabled: true)
+        case .source:
+            markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+        case .split:
+            if layout.mode == .compact {
+                VStack(spacing: 0) {
+                    markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+                    Divider()
+                    markdownPreviewPane(detail: detail)
+                }
+            } else {
+                HStack(spacing: 0) {
+                    markdownEditorPane(detail: detail, isLivePreviewEnabled: false)
+                    Divider()
+                    markdownPreviewPane(detail: detail)
                 }
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    dispatcher.execute(commandId: "item.save")
-                } label: {
-                    Label("Save", systemImage: "checkmark.circle")
+    }
+
+    private func markdownEditorPane(detail: WorkspaceItemDetail, isLivePreviewEnabled: Bool) -> some View {
+        TypicaTextKit2View(
+            itemId: detail.item.id,
+            text: $layout.editorContentDraft,
+            selectionStart: $layout.editorSelectionStart,
+            selectionLength: $layout.editorSelectionLength,
+            scrollOffset: $layout.editorScrollOffset,
+            isFocused: $layout.isEditorFocused,
+            theme: store.activeTheme,
+            keymapMode: store.keymapMode,
+            keymapOverridesJson: store.keymapOverridesJson,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            isEditable: true,
+            revealActiveLineSyntax: true,
+            onCommand: { commandId in
+                dispatcher.execute(commandId: commandId)
+            }
+        )
+        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func markdownPreviewPane(detail: WorkspaceItemDetail) -> some View {
+        TypicaTextKit2View(
+            itemId: "\(detail.item.id)-preview",
+            text: .constant(layout.editorContentDraft),
+            scrollOffset: $layout.editorSplitPreviewScrollOffset,
+            theme: store.activeTheme,
+            keymapMode: .default,
+            isLivePreviewEnabled: true,
+            isEditable: false,
+            revealActiveLineSyntax: false
+        )
+        .background(Color(typicaHex: store.activeTheme.tokens.bgPrimary))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var editorFindMatchBadgeText: String {
+        if layout.editorFindQuery.isEmpty {
+            return "0"
+        }
+        if let active = layout.editorFindActiveMatchIndex {
+            return "\(active + 1)/\(layout.editorFindMatchCount)"
+        }
+        return "0/\(layout.editorFindMatchCount)"
+    }
+
+    private var editorFindAndReplaceBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                TextField(
+                    "Find in item...",
+                    text: Binding(
+                        get: { layout.editorFindQuery },
+                        set: { layout.updateEditorFindQuery($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .focused($isEditorFindFieldFocused)
+                .onSubmit {
+                    dispatcher.execute(commandId: "editor.find_next")
                 }
-                .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
+
+                Text(editorFindMatchBadgeText)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+
+                Toggle(
+                    "Aa",
+                    isOn: Binding(
+                        get: { layout.isEditorFindCaseSensitive },
+                        set: { layout.setEditorFindCaseSensitive($0) }
+                    )
+                )
+                .toggleStyle(.button)
+                .font(.caption.monospaced().weight(.semibold))
 
                 Button {
-                    dispatcher.execute(commandId: "item.share")
+                    dispatcher.execute(commandId: "editor.find_prev")
                 } label: {
-                    Label("Share", systemImage: "square.and.arrow.up")
+                    Image(systemName: "chevron.up")
                 }
-                .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
+                .buttonStyle(.bordered)
+                .disabled(layout.editorFindMatchCount == 0)
 
                 Button {
-                    dispatcher.execute(commandId: "item.export")
+                    dispatcher.execute(commandId: "editor.find_next")
                 } label: {
-                    Label("Export", systemImage: "square.and.arrow.down")
+                    Image(systemName: "chevron.down")
                 }
-                .disabled(store.selectedItemDetail == nil || store.pendingRemoteKeymapOverrides != nil)
+                .buttonStyle(.bordered)
+                .disabled(layout.editorFindMatchCount == 0)
 
                 Button {
-                    layout.isGraphPresented = true
+                    layout.isEditorReplacePresented.toggle()
                 } label: {
-                    Label("Graph", systemImage: "point.3.connected.trianglepath.dotted")
+                    Image(systemName: layout.isEditorReplacePresented ? "arrow.2.squarepath.circle.fill" : "arrow.2.squarepath")
                 }
+                .buttonStyle(.borderless)
 
                 Button {
-                    dispatcher.execute(commandId: "nav.toggle_inspector")
+                    layout.closeEditorFind()
                 } label: {
-                    Label("Inspector", systemImage: "sidebar.right")
+                    Image(systemName: "xmark")
                 }
+                .buttonStyle(.borderless)
+                .keyboardShortcut(.escape, modifiers: [])
+            }
 
-                Button {
-                    layout.openCommandPalette()
-                } label: {
-                    Label("Commands", systemImage: "command")
+            if layout.isEditorReplacePresented {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    TextField("Replace with...", text: $layout.editorReplaceQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            _ = layout.replaceCurrentEditorMatch()
+                        }
+
+                    Button("Replace") {
+                        _ = layout.replaceCurrentEditorMatch()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(layout.editorFindMatchCount == 0 || layout.editorDraftLocked)
+
+                    Button("All") {
+                        _ = layout.replaceAllEditorMatches()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(layout.editorFindMatchCount == 0 || layout.editorDraftLocked)
                 }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(typicaHex: store.activeTheme.tokens.bgSecondary))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .onAppear {
+            isEditorFindFieldFocused = true
+        }
+        .onChange(of: layout.isEditorFindPresented) { _, presented in
+            if presented {
+                isEditorFindFieldFocused = true
             }
         }
     }
@@ -1092,398 +1393,12 @@ public struct TypicaWorkspaceView: View {
     private var inspectorView: some View {
         List {
             if let detail = store.selectedItemDetail {
-                Section("Metadata") {
-                    LabeledContent("Kind", value: detail.item.kind.displayTitle)
-                    LabeledContent("Revision", value: "\(detail.item.revision)")
-                    LabeledContent("Mode", value: detail.item.encryptionMode.rawValue)
-                    Menu("Folder: \(folderDisplayName(for: detail.item.folderId))") {
-                        Button("Root (No Folder)") {
-                            moveSelectedItem(toFolderId: nil, detail: detail)
-                        }
-                        ForEach(store.folders) { folder in
-                            Button(folder.name) {
-                                moveSelectedItem(toFolderId: folder.id, detail: detail)
-                            }
-                        }
-                    }
-                    .disabled(store.isAppLocked || detail.item.decryptionLocked)
-                }
-                Section("Tags") {
-                    if detail.tags.isEmpty {
-                        Text("No tags")
-                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(detail.tags) { tag in
-                                    HStack(spacing: 4) {
-                                        Text("#\(tag.name)")
-                                            .font(.caption)
-                                        Button {
-                                            removeTagFromSelectedItem(tag.name, detail: detail)
-                                        } label: {
-                                            Image(systemName: "xmark.circle.fill")
-                                                .font(.caption2)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(store.isAppLocked || detail.item.decryptionLocked)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color(typicaHex: store.activeTheme.tokens.bgElevated))
-                                    .clipShape(Capsule())
-                                }
-                            }
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        TextField("Add tag...", text: $newItemTagName)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.caption)
-                            .onSubmit {
-                                addTagToSelectedItem(newItemTagName, detail: detail)
-                            }
-                        Button("Add") {
-                            addTagToSelectedItem(newItemTagName, detail: detail)
-                        }
-                        .buttonStyle(.bordered)
-                        .font(.caption)
-                        .disabled(
-                            store.isAppLocked
-                                || detail.item.decryptionLocked
-                                || newItemTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        )
-                    }
-                    let unassignedTags = store.tags.filter { workspaceTag in
-                        !detail.tags.contains(where: { $0.name.caseInsensitiveCompare(workspaceTag.name) == .orderedSame })
-                    }
-                    if !unassignedTags.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(unassignedTags) { tag in
-                                    Button("+ \(tag.name)") {
-                                        addTagToSelectedItem(tag.name, detail: detail)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .font(.caption2)
-                                    .disabled(store.isAppLocked || detail.item.decryptionLocked)
-                                }
-                            }
-                        }
-                    }
-                }
-                Section("Backlinks") {
-                    if detail.backlinks.isEmpty {
-                        Text("No backlinks")
-                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                    } else {
-                        ForEach(detail.backlinks, id: \.item.id) { link in
-                            Button(link.item.title) {
-                                selectItem(link.item.id)
-                            }
-                        }
-                    }
-                }
-                Section("Revisions") {
-                    let isVaultLockedForItem = detail.item.decryptionLocked
-                        || (store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked)
-                    if isVaultLockedForItem {
-                        Label(
-                            "Unlock the Privacy Vault to inspect and restore encrypted item revisions.",
-                            systemImage: "lock.shield"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
-                        HStack {
-                            Button("Unlock Privacy Vault...") {
-                                layout.isAuthPresented = true
-                            }
-                            .buttonStyle(.bordered)
-                            .font(.caption)
-                            Spacer()
-                            Button("Restore") {}
-                                .buttonStyle(.bordered)
-                                .font(.caption)
-                                .disabled(true)
-                        }
-                    } else {
-                        if store.isLoadingItemRevisions && store.selectedItemRevisions.isEmpty {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Loading revisions...")
-                                    .font(.caption)
-                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                            }
-                        } else if let revError = store.itemRevisionsError {
-                            Text(revError)
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
-                        } else if store.selectedItemRevisions.isEmpty {
-                            Text("No saved revisions.")
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                        } else {
-                            ForEach(store.selectedItemRevisions) { rev in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text("r\(rev.revision)")
-                                            .font(.caption.monospaced().weight(.semibold))
-                                        Text(rev.actor)
-                                            .font(.caption2)
-                                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                                        Spacer()
-                                        Text(
-                                            Date(timeIntervalSince1970: TimeInterval(rev.createdAt) / 1000.0)
-                                                .formatted(date: .abbreviated, time: .shortened)
-                                        )
-                                        .font(.caption2)
-                                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                                    }
-                                    if detail.item.encryptionMode == .e2eeV1 {
-                                        Text("Encrypted revision")
-                                            .font(.caption)
-                                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
-                                    } else {
-                                        Text(rev.title.isEmpty ? "Untitled" : rev.title)
-                                            .font(.caption.weight(.medium))
-                                            .lineLimit(1)
-                                        if let preview = rev.contentInline?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                           !preview.isEmpty {
-                                            Text(preview)
-                                                .font(.caption2)
-                                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
-                                                .lineLimit(2)
-                                        }
-                                    }
-                                    HStack {
-                                        if rev.revision == detail.item.revision {
-                                            Text("Current")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
-                                        }
-                                        Spacer()
-                                        Button("Restore") {
-                                            _ = dispatcher.restoreItemRevision(
-                                                itemId: detail.item.id,
-                                                revision: rev.revision
-                                            )
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .font(.caption)
-                                        .disabled(
-                                            store.isAppLocked
-                                                || isVaultLockedForItem
-                                                || store.isRestoringItemRevision
-                                        )
-                                    }
-                                }
-                                .padding(.vertical, 2)
-                            }
-                        }
-
-                        HStack {
-                            Spacer()
-                            Button {
-                                Task {
-                                    await store.refreshSelectedItemRevisions(for: detail.item.id)
-                                }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(
-                                store.isAppLocked
-                                    || store.isLoadingItemRevisions
-                                    || store.isRestoringItemRevision
-                            )
-                        }
-                    }
-                }
-                .task(id: "\(detail.item.id)-\(detail.item.revision)-\(layout.isInspectorPresented)-\(store.vaultUnlocked)") {
-                    if layout.isInspectorPresented && !store.isAppLocked {
-                        await store.refreshSelectedItemRevisions(for: detail.item.id)
-                    }
-                }
-                Section("AI Index") {
-                    if store.isItemVaultIsolated(detail.item) {
-                        Label(
-                            "AI indexing is disabled for Privacy Vault (e2ee_v1) items.",
-                            systemImage: "lock.shield"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
-                    } else {
-                        if !store.aiGlobalPolicy.enabled {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Label(
-                                    "AI indexing is disabled by workspace policy (ai.global_enabled = false).",
-                                    systemImage: "pause.circle.fill"
-                                )
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
-                                if store.aiGlobalPolicyIsCachedFallback {
-                                    Text("Using cached offline workspace policy.")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                                }
-                            }
-                        }
-                        if let status = store.aiIndexStatus, status.itemId == detail.item.id {
-                            HStack {
-                                Text("Status")
-                                Spacer()
-                                aiStatusBadge(status.status)
-                            }
-                            if let reason = status.policyReason, !reason.isEmpty {
-                                Text(reason)
-                                    .font(.caption)
-                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                            }
-                        } else if store.isLoadingAiStatus {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Checking AI index status...")
-                                    .font(.caption)
-                                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                            }
-                        } else if !store.syncStatus.isConfigured {
-                            Text("Configure sync to inspect or reindex AI vectors.")
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                        } else {
-                            Text("AI status unavailable.")
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                        }
-
-                        if let aiError = store.aiStatusError {
-                            Text(aiError)
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
-                        } else if let aiMessage = store.aiStatusMessage {
-                            Text(aiMessage)
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
-                        }
-
-                        HStack {
-                            Button {
-                                Task {
-                                    _ = await store.triggerAiReindex(for: detail.item.id)
-                                }
-                            } label: {
-                                if store.isReindexingAi {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Label("Reindex", systemImage: "sparkles")
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .disabled(
-                                !store.syncStatus.isConfigured
-                                    || !store.aiGlobalPolicy.enabled
-                                    || store.isLoadingAiStatus
-                                    || store.isReindexingAi
-                                    || detail.item.decryptionLocked
-                            )
-
-                            Spacer()
-
-                            Button {
-                                Task {
-                                    _ = await store.getAiGlobalEnabled()
-                                    await store.refreshAiIndexStatus(for: detail.item.id)
-                                }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(!store.syncStatus.isConfigured || store.isLoadingAiStatus || store.isReindexingAi)
-                        }
-                    }
-                }
-                .task(id: "\(detail.item.id)-\(layout.isInspectorPresented)-\(store.syncStatus.isConfigured)") {
-                    if layout.isInspectorPresented && !store.isItemVaultIsolated(detail.item) {
-                        _ = await store.getAiGlobalEnabled()
-                        await store.refreshAiIndexStatus(for: detail.item.id)
-                    }
-                }
-                Section("Public Share") {
-                    if detail.item.encryptionMode == .e2eeV1 {
-                        Label(
-                            "Encrypted Privacy Vault items (e2ee_v1) cannot be publicly shared.",
-                            systemImage: "lock.shield"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
-                    } else if !authStore.isSignedIn {
-                        Text("Sign in or configure a bearer token to manage public share links.")
-                            .font(.caption)
-                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                        Button("Open Auth & Sync Settings") {
-                            layout.isAuthPresented = true
-                        }
-                    } else {
-                        if let errorMessage = shareModel.errorMessage {
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
-                        } else if let statusMessage = shareModel.statusMessage {
-                            Text(statusMessage)
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.success))
-                        }
-                        if shareModel.activeShares.isEmpty {
-                            Text("No active share links loaded.")
-                                .font(.caption)
-                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
-                        } else {
-                            ForEach(shareModel.activeShares) { share in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(shareModel.resolvedURLString(for: share, authStore: authStore))
-                                        .font(.caption.monospaced())
-                                        .textSelection(.enabled)
-                                    HStack(spacing: 8) {
-                                        Button("Copy") {
-                                            shareModel.copyShareLink(share, authStore: authStore)
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .font(.caption)
-                                        Button("Revoke", role: .destructive) {
-                                            Task {
-                                                await shareModel.revokeShare(slug: share.slug, authStore: authStore)
-                                            }
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .font(.caption)
-                                    }
-                                }
-                            }
-                        }
-                        HStack {
-                            Button("Manage Share Links...") {
-                                dispatcher.execute(commandId: "item.share")
-                            }
-                            Spacer()
-                            Button {
-                                Task {
-                                    await shareModel.loadShares(for: detail.item, authStore: authStore)
-                                }
-                            } label: {
-                                Image(systemName: "arrow.clockwise")
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-                }
-                .task(id: "\(detail.item.id)-\(authStore.isSignedIn)-\(layout.isInspectorPresented)") {
-                    if layout.isInspectorPresented && authStore.isSignedIn && detail.item.encryptionMode != .e2eeV1 && !detail.item.decryptionLocked {
-                        await shareModel.loadShares(for: detail.item, authStore: authStore)
-                    }
-                }
+                inspectorMetadataSection(detail: detail)
+                inspectorTagsSection(detail: detail)
+                inspectorBacklinksSection(detail: detail)
+                inspectorRevisionsSection(detail: detail)
+                inspectorAiIndexSection(detail: detail)
+                inspectorShareSection(detail: detail)
             } else {
                 Text("Select an item to inspect.")
                     .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
@@ -1491,22 +1406,7 @@ public struct TypicaWorkspaceView: View {
 
             if let selectedFolderId = store.selectedFolderId,
                let activeFolder = store.folders.first(where: { $0.id == selectedFolderId }) {
-                Section("Selected Folder") {
-                    LabeledContent("Name", value: activeFolder.name)
-                    LabeledContent("AI Policy", value: activeFolder.aiIndexPolicy.displayTitle)
-                    HStack(spacing: 8) {
-                        Button("Edit Folder...") {
-                            beginEditingFolder(activeFolder)
-                        }
-                        .buttonStyle(.bordered)
-                        .font(.caption)
-                        Button("Trash Folder", role: .destructive) {
-                            try? store.deleteFolder(id: activeFolder.id, permanent: false)
-                        }
-                        .buttonStyle(.bordered)
-                        .font(.caption)
-                    }
-                }
+                inspectorSelectedFolderSection(activeFolder: activeFolder)
             }
 
             Section("Global AI & Remote Config") {
@@ -1520,6 +1420,448 @@ public struct TypicaWorkspaceView: View {
             }
         }
         .navigationTitle("Inspector")
+    }
+
+    private func inspectorMetadataSection(detail: WorkspaceItemDetail) -> some View {
+        Section("Metadata") {
+            LabeledContent("Kind", value: detail.item.kind.displayTitle)
+            LabeledContent("Revision", value: "\(detail.item.revision)")
+            LabeledContent("Mode", value: detail.item.encryptionMode.rawValue)
+            Menu("Folder: \(folderDisplayName(for: detail.item.folderId))") {
+                Button("Root (No Folder)") {
+                    moveSelectedItem(toFolderId: nil, detail: detail)
+                }
+                ForEach(store.folders) { folder in
+                    Button(folder.name) {
+                        moveSelectedItem(toFolderId: folder.id, detail: detail)
+                    }
+                }
+            }
+            .disabled(store.isAppLocked || detail.item.decryptionLocked)
+        }
+    }
+
+    private func inspectorTagsSection(detail: WorkspaceItemDetail) -> some View {
+        let unassignedTags = store.tags.filter { workspaceTag in
+            !detail.tags.contains(where: { $0.name.caseInsensitiveCompare(workspaceTag.name) == .orderedSame })
+        }
+        return Section("Tags") {
+            if detail.tags.isEmpty {
+                Text("No tags")
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(detail.tags) { tag in
+                            HStack(spacing: 4) {
+                                Text("#\(tag.name)")
+                                    .font(.caption)
+                                Button {
+                                    removeTagFromSelectedItem(tag.name, detail: detail)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption2)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.isAppLocked || detail.item.decryptionLocked)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color(typicaHex: store.activeTheme.tokens.bgElevated))
+                            .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 6) {
+                TextField("Add tag...", text: $newItemTagName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .onSubmit {
+                        addTagToSelectedItem(newItemTagName, detail: detail)
+                    }
+                Button("Add") {
+                    addTagToSelectedItem(newItemTagName, detail: detail)
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+                .disabled(
+                    store.isAppLocked
+                        || detail.item.decryptionLocked
+                        || newItemTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                )
+            }
+            if !unassignedTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(unassignedTags) { tag in
+                            Button("+ \(tag.name)") {
+                                addTagToSelectedItem(tag.name, detail: detail)
+                            }
+                            .buttonStyle(.bordered)
+                            .font(.caption2)
+                            .disabled(store.isAppLocked || detail.item.decryptionLocked)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func inspectorBacklinksSection(detail: WorkspaceItemDetail) -> some View {
+        Section("Backlinks") {
+            if detail.backlinks.isEmpty {
+                Text("No backlinks")
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            } else {
+                ForEach(detail.backlinks, id: \.item.id) { link in
+                    Button(link.item.title) {
+                        selectItem(link.item.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private func inspectorRevisionsSection(detail: WorkspaceItemDetail) -> some View {
+        let isVaultLockedForItem = detail.item.decryptionLocked
+            || (store.isItemVaultIsolated(detail.item) && !store.vaultUnlocked)
+        return Section("Revisions") {
+            if isVaultLockedForItem {
+                Label(
+                    "Unlock the Privacy Vault to inspect and restore encrypted item revisions.",
+                    systemImage: "lock.shield"
+                )
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                HStack {
+                    Button("Unlock Privacy Vault...") {
+                        layout.isAuthPresented = true
+                    }
+                    .buttonStyle(.bordered)
+                    .font(.caption)
+                    Spacer()
+                    Button("Restore") {}
+                        .buttonStyle(.bordered)
+                        .font(.caption)
+                        .disabled(true)
+                }
+            } else {
+                inspectorRevisionsListContent(detail: detail, isVaultLockedForItem: isVaultLockedForItem)
+            }
+        }
+        .task(id: "\(detail.item.id)-\(detail.item.revision)-\(layout.isInspectorPresented)-\(store.vaultUnlocked)") {
+            if layout.isInspectorPresented && !store.isAppLocked {
+                await store.refreshSelectedItemRevisions(for: detail.item.id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inspectorRevisionsListContent(detail: WorkspaceItemDetail, isVaultLockedForItem: Bool) -> some View {
+        if store.isLoadingItemRevisions && store.selectedItemRevisions.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading revisions...")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            }
+        } else if let revError = store.itemRevisionsError {
+            Text(revError)
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+        } else if store.selectedItemRevisions.isEmpty {
+            Text("No saved revisions.")
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+        } else {
+            ForEach(store.selectedItemRevisions) { rev in
+                inspectorRevisionRow(rev: rev, detail: detail, isVaultLockedForItem: isVaultLockedForItem)
+            }
+        }
+
+        HStack {
+            Spacer()
+            Button {
+                Task {
+                    await store.refreshSelectedItemRevisions(for: detail.item.id)
+                }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .disabled(
+                store.isAppLocked
+                    || store.isLoadingItemRevisions
+                    || store.isRestoringItemRevision
+            )
+        }
+    }
+
+    private func inspectorRevisionRow(
+        rev: WorkspaceItemRevision,
+        detail: WorkspaceItemDetail,
+        isVaultLockedForItem: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text("r\(rev.revision)")
+                    .font(.caption.monospaced().weight(.semibold))
+                Text(rev.actor)
+                    .font(.caption2)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                Spacer()
+                Text(
+                    Date(timeIntervalSince1970: TimeInterval(rev.createdAt) / 1000.0)
+                        .formatted(date: .abbreviated, time: .shortened)
+                )
+                .font(.caption2)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+            }
+            if detail.item.encryptionMode == .e2eeV1 {
+                Text("Encrypted revision")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+            } else {
+                Text(rev.title.isEmpty ? "Untitled" : rev.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                if let preview = rev.contentInline?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !preview.isEmpty {
+                    Text(preview)
+                        .font(.caption2)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                        .lineLimit(2)
+                }
+            }
+            HStack {
+                if rev.revision == detail.item.revision {
+                    Text("Current")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.accent))
+                }
+                Spacer()
+                Button("Restore") {
+                    _ = dispatcher.restoreItemRevision(
+                        itemId: detail.item.id,
+                        revision: rev.revision
+                    )
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+                .disabled(
+                    store.isAppLocked
+                        || isVaultLockedForItem
+                        || store.isRestoringItemRevision
+                )
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func inspectorAiIndexSection(detail: WorkspaceItemDetail) -> some View {
+        Section("AI Index") {
+            if store.isItemVaultIsolated(detail.item) {
+                Label(
+                    "AI indexing is disabled for Privacy Vault (e2ee_v1) items.",
+                    systemImage: "lock.shield"
+                )
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+            } else {
+                if !store.aiGlobalPolicy.enabled {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(
+                            "AI indexing is disabled by workspace policy (ai.global_enabled = false).",
+                            systemImage: "pause.circle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+                        if store.aiGlobalPolicyIsCachedFallback {
+                            Text("Using cached offline workspace policy.")
+                                .font(.caption2)
+                                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                        }
+                    }
+                }
+                if let status = store.aiIndexStatus, status.itemId == detail.item.id {
+                    HStack {
+                        Text("Status")
+                        Spacer()
+                        aiStatusBadge(status.status)
+                    }
+                    if let reason = status.policyReason, !reason.isEmpty {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    }
+                } else if store.isLoadingAiStatus {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Checking AI index status...")
+                            .font(.caption)
+                            .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                    }
+                } else if !store.syncStatus.isConfigured {
+                    Text("Configure sync to inspect or reindex AI vectors.")
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                } else {
+                    Text("AI status unavailable.")
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                }
+
+                if let aiError = store.aiStatusError {
+                    Text(aiError)
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                } else if let aiMessage = store.aiStatusMessage {
+                    Text(aiMessage)
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgSecondary))
+                }
+
+                HStack {
+                    Button {
+                        Task {
+                            _ = await store.triggerAiReindex(for: detail.item.id)
+                        }
+                    } label: {
+                        if store.isReindexingAi {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Label("Reindex", systemImage: "sparkles")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(
+                        !store.syncStatus.isConfigured
+                            || !store.aiGlobalPolicy.enabled
+                            || store.isLoadingAiStatus
+                            || store.isReindexingAi
+                            || detail.item.decryptionLocked
+                    )
+
+                    Spacer()
+
+                    Button {
+                        Task {
+                            _ = await store.getAiGlobalEnabled()
+                            await store.refreshAiIndexStatus(for: detail.item.id)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!store.syncStatus.isConfigured || store.isLoadingAiStatus || store.isReindexingAi)
+                }
+            }
+        }
+        .task(id: "\(detail.item.id)-\(layout.isInspectorPresented)-\(store.syncStatus.isConfigured)") {
+            if layout.isInspectorPresented && !store.isItemVaultIsolated(detail.item) {
+                _ = await store.getAiGlobalEnabled()
+                await store.refreshAiIndexStatus(for: detail.item.id)
+            }
+        }
+    }
+
+    private func inspectorShareSection(detail: WorkspaceItemDetail) -> some View {
+        Section("Public Share") {
+            if detail.item.encryptionMode == .e2eeV1 {
+                Label(
+                    "Encrypted Privacy Vault items (e2ee_v1) cannot be publicly shared.",
+                    systemImage: "lock.shield"
+                )
+                .font(.caption)
+                .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.warning))
+            } else if !authStore.isSignedIn {
+                Text("Sign in or configure a bearer token to manage public share links.")
+                    .font(.caption)
+                    .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                Button("Open Auth & Sync Settings") {
+                    layout.isAuthPresented = true
+                }
+            } else {
+                if let errorMessage = shareModel.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.error))
+                } else if let statusMessage = shareModel.statusMessage {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.success))
+                }
+                if shareModel.activeShares.isEmpty {
+                    Text("No active share links loaded.")
+                        .font(.caption)
+                        .foregroundStyle(Color(typicaHex: store.activeTheme.tokens.fgMuted))
+                } else {
+                    ForEach(shareModel.activeShares) { share in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(shareModel.resolvedURLString(for: share, authStore: authStore))
+                                .font(.caption.monospaced())
+                                .textSelection(.enabled)
+                            HStack(spacing: 8) {
+                                Button("Copy") {
+                                    shareModel.copyShareLink(share, authStore: authStore)
+                                }
+                                .buttonStyle(.bordered)
+                                .font(.caption)
+                                Button("Revoke", role: .destructive) {
+                                    Task {
+                                        await shareModel.revokeShare(slug: share.slug, authStore: authStore)
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .font(.caption)
+                            }
+                        }
+                    }
+                }
+                HStack {
+                    Button("Manage Share Links...") {
+                        dispatcher.execute(commandId: "item.share")
+                    }
+                    Spacer()
+                    Button {
+                        Task {
+                            await shareModel.loadShares(for: detail.item, authStore: authStore)
+                        }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+        }
+        .task(id: "\(detail.item.id)-\(authStore.isSignedIn)-\(layout.isInspectorPresented)") {
+            if layout.isInspectorPresented && authStore.isSignedIn && detail.item.encryptionMode != .e2eeV1 && !detail.item.decryptionLocked {
+                await shareModel.loadShares(for: detail.item, authStore: authStore)
+            }
+        }
+    }
+
+    private func inspectorSelectedFolderSection(activeFolder: WorkspaceFolder) -> some View {
+        Section("Selected Folder") {
+            LabeledContent("Name", value: activeFolder.name)
+            LabeledContent("AI Policy", value: activeFolder.aiIndexPolicy.displayTitle)
+            HStack(spacing: 8) {
+                Button("Edit Folder...") {
+                    beginEditingFolder(activeFolder)
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+                Button("Trash Folder", role: .destructive) {
+                    try? store.deleteFolder(id: activeFolder.id, permanent: false)
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+            }
+        }
     }
 
     private var globalAiEnabledBinding: Binding<Bool> {

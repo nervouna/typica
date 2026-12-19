@@ -204,6 +204,12 @@ struct MacTextViewRepresentable: NSViewRepresentable {
     let theme: WorkspaceTheme
     let keymapMode: KeymapMode
     let keymapOverridesJson: String?
+    let isLivePreviewEnabled: Bool
+    let isEditable: Bool
+    let revealActiveLineSyntax: Bool
+    let isMarkdown: Bool
+    let useReadableMeasure: Bool
+    let useMonospaceFont: Bool?
     let keymapCoordinator: TypicaKeymapCoordinator
     let onCommand: (String) -> Void
 
@@ -212,6 +218,12 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             itemId: itemId,
             initialText: text,
             theme: theme,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            isEditable: isEditable,
+            revealActiveLineSyntax: revealActiveLineSyntax,
+            isMarkdown: isMarkdown,
+            useReadableMeasure: useReadableMeasure,
+            useMonospaceFont: useMonospaceFont,
             keymapCoordinator: keymapCoordinator,
             onTextChange: { updated in
                 if text != updated {
@@ -264,7 +276,13 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             isFocused: isFocused,
             theme: theme,
             keymapMode: keymapMode,
-            keymapOverridesJson: keymapOverridesJson
+            keymapOverridesJson: keymapOverridesJson,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            isEditable: isEditable,
+            revealActiveLineSyntax: revealActiveLineSyntax,
+            isMarkdown: isMarkdown,
+            useReadableMeasure: useReadableMeasure,
+            useMonospaceFont: useMonospaceFont
         )
     }
 
@@ -276,6 +294,12 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         private let attributeMapper = MarkdownAttributeMapper()
         private let keymapCoordinator: TypicaKeymapCoordinator
         private var currentTheme: WorkspaceTheme
+        private var currentLivePreviewEnabled: Bool
+        private var currentIsEditable: Bool
+        private var currentRevealActiveLineSyntax: Bool
+        private var currentIsMarkdown: Bool
+        private var currentUseReadableMeasure: Bool
+        private var currentUseMonospaceFont: Bool?
         private weak var containerScrollView: NSScrollView?
         private weak var textView: TypicaMacTextView?
         private var selectionRestyleState = TypicaSelectionRestyleState()
@@ -285,6 +309,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         private var isSyncingFromSwiftUI = false
         private var isApplyingAttributes = false
         private var hasAppliedInitialState = false
+        private var pendingSelectionFromView: NSRange?
 
         private let onTextChange: (String) -> Void
         private let onSelectionChange: (Int, Int) -> Void
@@ -296,6 +321,12 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             itemId: String?,
             initialText: String,
             theme: WorkspaceTheme,
+            isLivePreviewEnabled: Bool = true,
+            isEditable: Bool = true,
+            revealActiveLineSyntax: Bool = true,
+            isMarkdown: Bool = true,
+            useReadableMeasure: Bool = true,
+            useMonospaceFont: Bool? = nil,
             keymapCoordinator: TypicaKeymapCoordinator,
             onTextChange: @escaping (String) -> Void,
             onSelectionChange: @escaping (Int, Int) -> Void,
@@ -304,7 +335,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             onCommand: @escaping (String) -> Void
         ) {
             self.currentItemId = itemId
-            if (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+            if isMarkdown && isLivePreviewEnabled && (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
                 self.parsedSource = initialText
             } else {
@@ -312,6 +343,12 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 self.parsedSource = nil
             }
             self.currentTheme = theme
+            self.currentLivePreviewEnabled = isLivePreviewEnabled
+            self.currentIsEditable = isEditable
+            self.currentRevealActiveLineSyntax = revealActiveLineSyntax
+            self.currentIsMarkdown = isMarkdown
+            self.currentUseReadableMeasure = useReadableMeasure
+            self.currentUseMonospaceFont = useMonospaceFont
             self.keymapCoordinator = keymapCoordinator
             self.onTextChange = onTextChange
             self.onSelectionChange = onSelectionChange
@@ -323,6 +360,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         func attach(container: TypicaMacEditorContainer) {
             containerScrollView = container.scrollView
             textView = container.textView
+            container.textView.isEditable = currentIsEditable
+            container.textView.isSelectable = true
             container.textView.delegate = self
             container.textView.textStorage?.delegate = self
             container.textView.onFocusChanged = { [weak self] focused in
@@ -355,7 +394,13 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             isFocused: Bool,
             theme: WorkspaceTheme,
             keymapMode: KeymapMode,
-            keymapOverridesJson: String? = nil
+            keymapOverridesJson: String? = nil,
+            isLivePreviewEnabled: Bool = true,
+            isEditable: Bool = true,
+            revealActiveLineSyntax: Bool = true,
+            isMarkdown: Bool = true,
+            useReadableMeasure: Bool = true,
+            useMonospaceFont: Bool? = nil
         ) {
             guard let textView else {
                 return
@@ -366,6 +411,11 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             if keymapCoordinator.overridesJson != keymapOverridesJson {
                 try? keymapCoordinator.applyOverridesJson(keymapOverridesJson)
             }
+            if currentIsEditable != isEditable {
+                currentIsEditable = isEditable
+                textView.isEditable = isEditable
+                textView.isSelectable = true
+            }
             if textView.hasMarkedText() {
                 return
             }
@@ -374,6 +424,24 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             let itemChanged = itemId != currentItemId
             let themeChanged = theme != currentTheme
             let textChanged = text != textView.string
+            let styleModeChanged = isLivePreviewEnabled != currentLivePreviewEnabled
+                || revealActiveLineSyntax != currentRevealActiveLineSyntax
+                || isMarkdown != currentIsMarkdown
+                || useReadableMeasure != currentUseReadableMeasure
+                || useMonospaceFont != currentUseMonospaceFont
+
+            if styleModeChanged {
+                currentLivePreviewEnabled = isLivePreviewEnabled
+                currentRevealActiveLineSyntax = revealActiveLineSyntax
+                currentIsMarkdown = isMarkdown
+                currentUseReadableMeasure = useReadableMeasure
+                currentUseMonospaceFont = useMonospaceFont
+                let usesMono = currentUseMonospaceFont ?? !(currentIsMarkdown && currentLivePreviewEnabled)
+                textView.font = usesMono
+                    ? attributeMapper.resolveMonoFont(typography: currentTheme.typography)
+                    : attributeMapper.resolveBaseProseFont(typography: currentTheme.typography)
+                applyReadableMeasureInset()
+            }
 
             if themeChanged {
                 currentTheme = theme
@@ -383,7 +451,13 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 applyReadableMeasureInset()
             }
 
+            let ns = text as NSString
+            let clampedLoc = max(0, min(selectionStart, ns.length))
+            let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
+            let desiredSelection = NSRange(location: clampedLoc, length: clampedLen)
+
             if needsInitialState || itemChanged || (textChanged && !isSyncingFromView) {
+                let previousSelection = textView.selectedRange()
                 hasAppliedInitialState = true
                 isSyncingFromSwiftUI = true
                 currentItemId = itemId
@@ -395,19 +469,42 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                     textView.string = text
                     updateParsedDocument(for: text)
                 }
-                let ns = text as NSString
-                let clampedLoc = max(0, min(selectionStart, ns.length))
-                let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
-                textView.setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
+                textView.setSelectedRange(desiredSelection)
                 selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
-                restoreScrollOffset(scrollOffset)
+                let selectionChangedForMatch = desiredSelection.length > 0 && (itemChanged || desiredSelection != previousSelection)
+                if selectionChangedForMatch && textChanged && !itemChanged {
+                    restoreScrollOffset(scrollOffset)
+                    textView.scrollRangeToVisible(desiredSelection)
+                } else if scrollOffset > 0 {
+                    restoreScrollOffset(scrollOffset)
+                } else if desiredSelection.length > 0 {
+                    textView.scrollRangeToVisible(desiredSelection)
+                } else {
+                    restoreScrollOffset(scrollOffset)
+                }
                 isSyncingFromSwiftUI = false
-            } else if themeChanged {
-                restyleDocument()
+            } else {
+                var needsRestyle = themeChanged || styleModeChanged
+                if !isSyncingFromView,
+                   pendingSelectionFromView == nil,
+                   textView.selectedRange() != desiredSelection {
+                    isSyncingFromSwiftUI = true
+                    textView.setSelectedRange(desiredSelection)
+                    if desiredSelection.length > 0 {
+                        textView.scrollRangeToVisible(desiredSelection)
+                    }
+                    if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: desiredSelection) {
+                        needsRestyle = true
+                    }
+                    isSyncingFromSwiftUI = false
+                }
+                if needsRestyle {
+                    restyleDocument()
+                }
             }
 
-            if isFocused, let window = textView.window, window.firstResponder !== textView {
+            if isFocused, isEditable, let window = textView.window, window.firstResponder !== textView {
                 window.makeFirstResponder(textView)
             }
         }
@@ -418,7 +515,11 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             range editedRange: NSRange,
             changeInLength delta: Int
         ) {
-            guard !isApplyingAttributes, !isSyncingFromSwiftUI, editedMask.contains(.editedCharacters) else {
+            guard currentIsMarkdown,
+                  currentLivePreviewEnabled,
+                  !isApplyingAttributes,
+                  !isSyncingFromSwiftUI,
+                  editedMask.contains(.editedCharacters) else {
                 return
             }
             let currentSource = textStorage.string
@@ -466,8 +567,13 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: sel) {
                 restyleDocument()
             }
+            pendingSelectionFromView = sel
             DispatchQueue.main.async { [weak self] in
-                self?.onSelectionChange(sel.location, sel.length)
+                guard let self else { return }
+                self.onSelectionChange(sel.location, sel.length)
+                if self.pendingSelectionFromView == sel {
+                    self.pendingSelectionFromView = nil
+                }
             }
         }
 
@@ -504,7 +610,10 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             textView.backgroundColor = bg
             textView.insertionPointColor = accent
             textView.textColor = TypicaColorParser.color(hex: currentTheme.tokens.fgPrimary)
-            textView.font = attributeMapper.resolveBaseProseFont(typography: currentTheme.typography)
+            let usesMono = currentUseMonospaceFont ?? !(currentIsMarkdown && currentLivePreviewEnabled)
+            textView.font = usesMono
+                ? attributeMapper.resolveMonoFont(typography: currentTheme.typography)
+                : attributeMapper.resolveBaseProseFont(typography: currentTheme.typography)
             applyReadableMeasureInset()
         }
 
@@ -514,17 +623,22 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             }
             let width = scrollView.contentView.bounds.width
             lastContainerWidth = width
-            let horizontalInset = width > 0
-                ? attributeMapper.horizontalContainerInset(
-                    containerWidth: width,
-                    typography: currentTheme.typography
-                )
-                : 24
+            let horizontalInset: CGFloat
+            if currentUseReadableMeasure {
+                horizontalInset = width > 0
+                    ? attributeMapper.horizontalContainerInset(
+                        containerWidth: width,
+                        typography: currentTheme.typography
+                    )
+                    : 24
+            } else {
+                horizontalInset = 16
+            }
             textView.textContainerInset = NSSize(width: horizontalInset, height: 20)
         }
 
         private func updateParsedDocument(for source: String) {
-            if (source as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+            if currentIsMarkdown && currentLivePreviewEnabled && (source as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 markdownDocument = FfiMarkdownDocument.parse(source: source)
                 parsedSource = source
             } else {
@@ -539,7 +653,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             }
             let currentText = textView.string
             let doc: FfiMarkdownDocument?
-            if (currentText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+            let effectiveLivePreview = currentIsMarkdown && currentLivePreviewEnabled
+            if effectiveLivePreview && (currentText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 if parsedSource != currentText || markdownDocument == nil {
                     let parsed = FfiMarkdownDocument.parse(source: currentText)
                     markdownDocument = parsed
@@ -561,7 +676,10 @@ struct MacTextViewRepresentable: NSViewRepresentable {
                 document: doc,
                 theme: currentTheme,
                 activeSelection: textView.selectedRange(),
-                preservingMarkedRange: marked
+                preservingMarkedRange: marked,
+                isLivePreviewEnabled: effectiveLivePreview,
+                revealActiveLineSyntax: currentRevealActiveLineSyntax,
+                useMonospaceFont: currentUseMonospaceFont
             )
             isApplyingAttributes = false
         }
@@ -731,6 +849,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
     let theme: WorkspaceTheme
     let keymapMode: KeymapMode
     let keymapOverridesJson: String?
+    let isLivePreviewEnabled: Bool
+    let isEditable: Bool
+    let revealActiveLineSyntax: Bool
+    let isMarkdown: Bool
+    let useReadableMeasure: Bool
+    let useMonospaceFont: Bool?
     let keymapCoordinator: TypicaKeymapCoordinator
     let onCommand: (String) -> Void
 
@@ -739,6 +863,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             itemId: itemId,
             initialText: text,
             theme: theme,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            isEditable: isEditable,
+            revealActiveLineSyntax: revealActiveLineSyntax,
+            isMarkdown: isMarkdown,
+            useReadableMeasure: useReadableMeasure,
+            useMonospaceFont: useMonospaceFont,
             keymapCoordinator: keymapCoordinator,
             onTextChange: { updated in
                 if text != updated {
@@ -790,7 +920,13 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             isFocused: isFocused,
             theme: theme,
             keymapMode: keymapMode,
-            keymapOverridesJson: keymapOverridesJson
+            keymapOverridesJson: keymapOverridesJson,
+            isLivePreviewEnabled: isLivePreviewEnabled,
+            isEditable: isEditable,
+            revealActiveLineSyntax: revealActiveLineSyntax,
+            isMarkdown: isMarkdown,
+            useReadableMeasure: useReadableMeasure,
+            useMonospaceFont: useMonospaceFont
         )
     }
 
@@ -802,6 +938,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         private let attributeMapper = MarkdownAttributeMapper()
         private let keymapCoordinator: TypicaKeymapCoordinator
         private var currentTheme: WorkspaceTheme
+        private var currentLivePreviewEnabled: Bool
+        private var currentIsEditable: Bool
+        private var currentRevealActiveLineSyntax: Bool
+        private var currentIsMarkdown: Bool
+        private var currentUseReadableMeasure: Bool
+        private var currentUseMonospaceFont: Bool?
         private weak var textView: TypicaIOSTextView?
         private var selectionRestyleState = TypicaSelectionRestyleState()
         private(set) var restyleCount = 0
@@ -810,6 +952,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         private var isSyncingFromSwiftUI = false
         private var isApplyingAttributes = false
         private var hasAppliedInitialState = false
+        private var pendingSelectionFromView: NSRange?
 
         private let onTextChange: (String) -> Void
         private let onSelectionChange: (Int, Int) -> Void
@@ -821,6 +964,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             itemId: String?,
             initialText: String,
             theme: WorkspaceTheme,
+            isLivePreviewEnabled: Bool = true,
+            isEditable: Bool = true,
+            revealActiveLineSyntax: Bool = true,
+            isMarkdown: Bool = true,
+            useReadableMeasure: Bool = true,
+            useMonospaceFont: Bool? = nil,
             keymapCoordinator: TypicaKeymapCoordinator,
             onTextChange: @escaping (String) -> Void,
             onSelectionChange: @escaping (Int, Int) -> Void,
@@ -829,7 +978,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             onCommand: @escaping (String) -> Void
         ) {
             self.currentItemId = itemId
-            if (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+            if isMarkdown && isLivePreviewEnabled && (initialText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 self.markdownDocument = FfiMarkdownDocument.parse(source: initialText)
                 self.parsedSource = initialText
             } else {
@@ -837,6 +986,12 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 self.parsedSource = nil
             }
             self.currentTheme = theme
+            self.currentLivePreviewEnabled = isLivePreviewEnabled
+            self.currentIsEditable = isEditable
+            self.currentRevealActiveLineSyntax = revealActiveLineSyntax
+            self.currentIsMarkdown = isMarkdown
+            self.currentUseReadableMeasure = useReadableMeasure
+            self.currentUseMonospaceFont = useMonospaceFont
             self.keymapCoordinator = keymapCoordinator
             self.onTextChange = onTextChange
             self.onSelectionChange = onSelectionChange
@@ -847,6 +1002,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
 
         func attach(container: TypicaIOSEditorContainer) {
             textView = container.textView
+            container.textView.isEditable = currentIsEditable
+            container.textView.isSelectable = true
             container.textView.delegate = self
             container.textView.textStorage.delegate = self
             container.textView.onFocusChanged = { [weak self] focused in
@@ -865,7 +1022,13 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             isFocused: Bool,
             theme: WorkspaceTheme,
             keymapMode: KeymapMode,
-            keymapOverridesJson: String? = nil
+            keymapOverridesJson: String? = nil,
+            isLivePreviewEnabled: Bool = true,
+            isEditable: Bool = true,
+            revealActiveLineSyntax: Bool = true,
+            isMarkdown: Bool = true,
+            useReadableMeasure: Bool = true,
+            useMonospaceFont: Bool? = nil
         ) {
             guard let textView else {
                 return
@@ -876,6 +1039,11 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             if keymapCoordinator.overridesJson != keymapOverridesJson {
                 try? keymapCoordinator.applyOverridesJson(keymapOverridesJson)
             }
+            if currentIsEditable != isEditable {
+                currentIsEditable = isEditable
+                textView.isEditable = isEditable
+                textView.isSelectable = true
+            }
             if textView.markedTextRange != nil {
                 return
             }
@@ -884,13 +1052,32 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             let itemChanged = itemId != currentItemId
             let themeChanged = theme != currentTheme
             let textChanged = text != (textView.text ?? "")
+            let styleModeChanged = isLivePreviewEnabled != currentLivePreviewEnabled
+                || revealActiveLineSyntax != currentRevealActiveLineSyntax
+                || isMarkdown != currentIsMarkdown
+                || useReadableMeasure != currentUseReadableMeasure
+                || useMonospaceFont != currentUseMonospaceFont
+
+            if styleModeChanged {
+                currentLivePreviewEnabled = isLivePreviewEnabled
+                currentRevealActiveLineSyntax = revealActiveLineSyntax
+                currentIsMarkdown = isMarkdown
+                currentUseReadableMeasure = useReadableMeasure
+                currentUseMonospaceFont = useMonospaceFont
+            }
 
             if themeChanged {
                 currentTheme = theme
             }
             applyThemeAndMeasure()
 
+            let ns = text as NSString
+            let clampedLoc = max(0, min(selectionStart, ns.length))
+            let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
+            let desiredSelection = NSRange(location: clampedLoc, length: clampedLen)
+
             if needsInitialState || itemChanged || (textChanged && !isSyncingFromView) {
+                let previousSelection = textView.selectedRange
                 hasAppliedInitialState = true
                 isSyncingFromSwiftUI = true
                 currentItemId = itemId
@@ -902,10 +1089,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                     textView.text = text
                     updateParsedDocument(for: text)
                 }
-                let ns = text as NSString
-                let clampedLoc = max(0, min(selectionStart, ns.length))
-                let clampedLen = max(0, min(selectionLength, ns.length - clampedLoc))
-                textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+                textView.selectedRange = desiredSelection
                 selectionRestyleState.lastActiveLineRange = ns.lineRange(for: NSRange(location: clampedLoc, length: 0))
                 restyleDocument()
                 if scrollOffset > 0 {
@@ -914,13 +1098,37 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                     }
                     textView.layoutIfNeeded()
                 }
-                textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
+                let selectionChangedForMatch = desiredSelection.length > 0 && (itemChanged || desiredSelection != previousSelection)
+                if selectionChangedForMatch && textChanged && !itemChanged {
+                    textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
+                    textView.scrollRangeToVisible(desiredSelection)
+                } else if scrollOffset <= 0 && desiredSelection.length > 0 {
+                    textView.scrollRangeToVisible(desiredSelection)
+                } else {
+                    textView.setContentOffset(CGPoint(x: 0, y: max(0, CGFloat(scrollOffset))), animated: false)
+                }
                 isSyncingFromSwiftUI = false
-            } else if themeChanged {
-                restyleDocument()
+            } else {
+                var needsRestyle = themeChanged || styleModeChanged
+                if !isSyncingFromView,
+                   pendingSelectionFromView == nil,
+                   textView.selectedRange != desiredSelection {
+                    isSyncingFromSwiftUI = true
+                    textView.selectedRange = desiredSelection
+                    if desiredSelection.length > 0 {
+                        textView.scrollRangeToVisible(desiredSelection)
+                    }
+                    if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: desiredSelection) {
+                        needsRestyle = true
+                    }
+                    isSyncingFromSwiftUI = false
+                }
+                if needsRestyle {
+                    restyleDocument()
+                }
             }
 
-            if isFocused && !textView.isFirstResponder {
+            if isFocused, isEditable, !textView.isFirstResponder {
                 _ = textView.becomeFirstResponder()
             }
         }
@@ -931,7 +1139,11 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             range editedRange: NSRange,
             changeInLength delta: Int
         ) {
-            guard !isApplyingAttributes, !isSyncingFromSwiftUI, editedMask.contains(.editedCharacters) else {
+            guard currentIsMarkdown,
+                  currentLivePreviewEnabled,
+                  !isApplyingAttributes,
+                  !isSyncingFromSwiftUI,
+                  editedMask.contains(.editedCharacters) else {
                 return
             }
             let currentSource = textStorage.string
@@ -979,8 +1191,13 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             if selectionRestyleState.shouldRestyleOnSelectionChange(in: ns, selection: sel) {
                 restyleDocument()
             }
+            pendingSelectionFromView = sel
             DispatchQueue.main.async { [weak self] in
-                self?.onSelectionChange(sel.location, sel.length)
+                guard let self else { return }
+                self.onSelectionChange(sel.location, sel.length)
+                if self.pendingSelectionFromView == sel {
+                    self.pendingSelectionFromView = nil
+                }
             }
         }
 
@@ -1000,14 +1217,22 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             textView.backgroundColor = bg
             textView.tintColor = accent
             textView.textColor = TypicaColorParser.color(hex: currentTheme.tokens.fgPrimary)
-            textView.font = attributeMapper.resolveBaseProseFont(typography: currentTheme.typography)
+            let usesMono = currentUseMonospaceFont ?? !(currentIsMarkdown && currentLivePreviewEnabled)
+            textView.font = usesMono
+                ? attributeMapper.resolveMonoFont(typography: currentTheme.typography)
+                : attributeMapper.resolveBaseProseFont(typography: currentTheme.typography)
             let width = textView.bounds.width
-            let horizontalInset = width > 0
-                ? attributeMapper.horizontalContainerInset(
-                    containerWidth: width,
-                    typography: currentTheme.typography
-                )
-                : 16
+            let horizontalInset: CGFloat
+            if currentUseReadableMeasure {
+                horizontalInset = width > 0
+                    ? attributeMapper.horizontalContainerInset(
+                        containerWidth: width,
+                        typography: currentTheme.typography
+                    )
+                    : 16
+            } else {
+                horizontalInset = 12
+            }
             textView.textContainerInset = UIEdgeInsets(
                 top: 16,
                 left: horizontalInset,
@@ -1017,7 +1242,7 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
         }
 
         private func updateParsedDocument(for source: String) {
-            if (source as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+            if currentIsMarkdown && currentLivePreviewEnabled && (source as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 markdownDocument = FfiMarkdownDocument.parse(source: source)
                 parsedSource = source
             } else {
@@ -1032,7 +1257,8 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
             }
             let currentText = textView.text ?? ""
             let doc: FfiMarkdownDocument?
-            if (currentText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
+            let effectiveLivePreview = currentIsMarkdown && currentLivePreviewEnabled
+            if effectiveLivePreview && (currentText as NSString).length <= MarkdownAttributeMapper.maxLivePreviewUTF16Length {
                 if parsedSource != currentText || markdownDocument == nil {
                     let parsed = FfiMarkdownDocument.parse(source: currentText)
                     markdownDocument = parsed
@@ -1053,7 +1279,10 @@ struct IOSTextViewRepresentable: UIViewRepresentable {
                 document: doc,
                 theme: currentTheme,
                 activeSelection: textView.selectedRange,
-                preservingMarkedRange: textView.markedNSRange()
+                preservingMarkedRange: textView.markedNSRange(),
+                isLivePreviewEnabled: effectiveLivePreview,
+                revealActiveLineSyntax: currentRevealActiveLineSyntax,
+                useMonospaceFont: currentUseMonospaceFont
             )
             isApplyingAttributes = false
         }
@@ -1071,6 +1300,12 @@ public struct TypicaTextKit2View: View {
     private let theme: WorkspaceTheme
     private let keymapMode: KeymapMode
     private let keymapOverridesJson: String?
+    private let isLivePreviewEnabled: Bool
+    private let isEditable: Bool
+    private let revealActiveLineSyntax: Bool
+    private let isMarkdown: Bool
+    private let useReadableMeasure: Bool
+    private let useMonospaceFont: Bool?
     private let onCommand: (String) -> Void
     @State private var keymapCoordinator: TypicaKeymapCoordinator
 
@@ -1084,6 +1319,12 @@ public struct TypicaTextKit2View: View {
         theme: WorkspaceTheme = .fallbackLight,
         keymapMode: KeymapMode = .default,
         keymapOverridesJson: String? = nil,
+        isLivePreviewEnabled: Bool = true,
+        isEditable: Bool = true,
+        revealActiveLineSyntax: Bool = true,
+        isMarkdown: Bool = true,
+        useReadableMeasure: Bool = true,
+        useMonospaceFont: Bool? = nil,
         onCommand: @escaping (String) -> Void = { _ in }
     ) {
         self.itemId = itemId
@@ -1095,6 +1336,12 @@ public struct TypicaTextKit2View: View {
         self.theme = theme
         self.keymapMode = keymapMode
         self.keymapOverridesJson = keymapOverridesJson
+        self.isLivePreviewEnabled = isLivePreviewEnabled
+        self.isEditable = isEditable
+        self.revealActiveLineSyntax = revealActiveLineSyntax
+        self.isMarkdown = isMarkdown
+        self.useReadableMeasure = useReadableMeasure
+        self.useMonospaceFont = useMonospaceFont
         self.onCommand = onCommand
         self._keymapCoordinator = State(
             initialValue: TypicaKeymapCoordinator(mode: keymapMode, overridesJson: keymapOverridesJson)
@@ -1114,6 +1361,12 @@ public struct TypicaTextKit2View: View {
                 theme: theme,
                 keymapMode: keymapMode,
                 keymapOverridesJson: keymapOverridesJson,
+                isLivePreviewEnabled: isLivePreviewEnabled,
+                isEditable: isEditable,
+                revealActiveLineSyntax: revealActiveLineSyntax,
+                isMarkdown: isMarkdown,
+                useReadableMeasure: useReadableMeasure,
+                useMonospaceFont: useMonospaceFont,
                 keymapCoordinator: keymapCoordinator,
                 onCommand: onCommand
             )
@@ -1128,12 +1381,18 @@ public struct TypicaTextKit2View: View {
                 theme: theme,
                 keymapMode: keymapMode,
                 keymapOverridesJson: keymapOverridesJson,
+                isLivePreviewEnabled: isLivePreviewEnabled,
+                isEditable: isEditable,
+                revealActiveLineSyntax: revealActiveLineSyntax,
+                isMarkdown: isMarkdown,
+                useReadableMeasure: useReadableMeasure,
+                useMonospaceFont: useMonospaceFont,
                 keymapCoordinator: keymapCoordinator,
                 onCommand: onCommand
             )
             #endif
 
-            if keymapMode != .default || keymapCoordinator.pendingHint != nil {
+            if isEditable && (keymapMode != .default || keymapCoordinator.pendingHint != nil) {
                 statusBar
             }
         }
