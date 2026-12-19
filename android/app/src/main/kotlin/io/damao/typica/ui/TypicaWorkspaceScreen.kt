@@ -367,8 +367,18 @@ fun TypicaWorkspaceScreen(
             }
         }
 
-        LaunchedEffect(state.isSearchFocused, state.isCommandPaletteVisible) {
-            if (!state.isAppLocked && !state.isCommandPaletteVisible && state.isSearchFocused) {
+        LaunchedEffect(
+            state.isSearchFocused,
+            state.searchFocusRequestToken,
+            state.isCommandPaletteVisible,
+            state.compactRoute,
+            state.layoutMode,
+        ) {
+            if (!state.isAppLocked &&
+                !state.isCommandPaletteVisible &&
+                state.isSearchFocused &&
+                (state.layoutMode != AdaptiveLayoutMode.COMPACT || state.compactRoute == CompactRoute.ITEM_LIST)
+            ) {
                 runCatching { searchFocusRequester.requestFocus() }
             }
         }

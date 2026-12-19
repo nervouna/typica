@@ -256,6 +256,7 @@ data class WorkspaceUiState(
     val authInitialTab: AuthSectionTab = AuthSectionTab.ACCOUNT,
     val commandPaletteQuery: String = "",
     val isSearchFocused: Boolean = false,
+    val searchFocusRequestToken: Long = 0L,
     val windowGeometry: WindowGeometry = WindowGeometry(),
     val layoutMode: AdaptiveLayoutMode = AdaptiveLayoutMode.COMPACT,
     val compactRoute: CompactRoute = CompactRoute.ITEM_LIST,
@@ -5467,9 +5468,7 @@ class TypicaWorkspaceState(
             "nav.focus_inspector" -> focusPane(WorkspacePaneFocus.INSPECTOR)
             "nav.back" -> navigateBack()
             "nav.forward" -> navigateForward()
-            "nav.quick_open", "nav.search" -> {
-                _uiState.update { it.copy(isSearchFocused = true) }
-            }
+            "nav.quick_open", "nav.search" -> focusWorkspaceSearch()
             "editor.toggle_bold",
             "editor.toggle_italic",
             "editor.toggle_code",
@@ -5483,7 +5482,7 @@ class TypicaWorkspaceState(
                     openEditorFind(includeReplace = false)
                 } else {
                     closeEditorFind()
-                    _uiState.update { it.copy(isSearchFocused = true) }
+                    focusWorkspaceSearch()
                 }
             }
             "editor.find_next" -> {
@@ -5545,6 +5544,19 @@ class TypicaWorkspaceState(
             "sync.trigger" -> triggerSyncAsync()
         }
         closeCommandPalette()
+    }
+
+    private fun focusWorkspaceSearch() {
+        _uiState.update { current ->
+            val isCompact = current.layoutMode == AdaptiveLayoutMode.COMPACT
+            current.copy(
+                isSearchFocused = true,
+                searchFocusRequestToken = current.searchFocusRequestToken + 1L,
+                compactRoute = if (isCompact) CompactRoute.ITEM_LIST else current.compactRoute,
+                isGraphVisible = if (isCompact) false else current.isGraphVisible,
+                editorDraft = current.editorDraft.copy(isFocused = false),
+            )
+        }
     }
 
     fun selectTheme(themeId: String) {

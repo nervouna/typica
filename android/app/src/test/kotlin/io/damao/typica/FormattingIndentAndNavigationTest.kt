@@ -490,4 +490,67 @@ class FormattingIndentAndNavigationTest {
             }
         }
     }
+
+    @Test
+    fun searchAndQuickOpenSwitchCompactRoutesToItemListAndFocusSearch() {
+        val blobsDir = tempFolder.newFolder("blobs-compact-search").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+                state.updateWindowGeometry(WindowGeometry(widthDp = 412, heightDp = 915))
+                assertEquals(AdaptiveLayoutMode.COMPACT, state.uiState.value.layoutMode)
+
+                val note = state.createNote(title = "Compact Search Note", content = "Body")
+                requireNotNull(note)
+                state.selectItem(note.item.id)
+                state.updateEditorFocus(true)
+                assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.editorDraft.isFocused)
+
+                val token0 = state.uiState.value.searchFocusRequestToken
+                state.dispatchCommand("nav.search")
+                assertEquals(CompactRoute.ITEM_LIST, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertFalse(state.uiState.value.editorDraft.isFocused)
+                assertFalse(state.uiState.value.isGraphVisible)
+                assertTrue(state.uiState.value.searchFocusRequestToken > token0)
+
+                val token1 = state.uiState.value.searchFocusRequestToken
+                state.navigateCompact(CompactRoute.FOLDERS)
+                assertEquals(CompactRoute.FOLDERS, state.uiState.value.compactRoute)
+                state.dispatchCommand("nav.quick_open")
+                assertEquals(CompactRoute.ITEM_LIST, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertFalse(state.uiState.value.isGraphVisible)
+                assertTrue(state.uiState.value.searchFocusRequestToken > token1)
+
+                val token2 = state.uiState.value.searchFocusRequestToken
+                state.openGraphView()
+                assertEquals(CompactRoute.GRAPH, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.isGraphVisible)
+                state.dispatchCommand("nav.search")
+                assertEquals(CompactRoute.ITEM_LIST, state.uiState.value.compactRoute)
+                assertFalse(state.uiState.value.isGraphVisible)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertTrue(state.uiState.value.searchFocusRequestToken > token2)
+
+                val sha = repo.registerLocalBlob("image/png", byteArrayOf(1, 2, 3), pinned = true)
+                val img = repo.createItemWithBlob(
+                    title = "Compact Image",
+                    content = "{\"caption\":\"img\"}",
+                    kind = FfiItemKind.IMAGE,
+                    blobSha256 = sha,
+                    mimeType = "image/png",
+                )
+                state.selectItem(img.item.id)
+                assertEquals(CompactRoute.EDITOR, state.uiState.value.compactRoute)
+                val token3 = state.uiState.value.searchFocusRequestToken
+                state.dispatchCommand("editor.find")
+                assertEquals(CompactRoute.ITEM_LIST, state.uiState.value.compactRoute)
+                assertTrue(state.uiState.value.isSearchFocused)
+                assertFalse(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.searchFocusRequestToken > token3)
+            }
+        }
+    }
 }

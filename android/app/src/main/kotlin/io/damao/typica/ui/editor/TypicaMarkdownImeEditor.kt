@@ -196,37 +196,37 @@ internal object KeymapInvocationDispatcher {
             "emacs.move_forward_char", "vim.move_right", "editor.move_right" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 ApplyOutcome(
-                    state.copy(cursor = advanceCodePoints(state.text, cursor, count, state.text.length)),
+                    state.collapseTo(advanceCodePoints(state.text, cursor, count, state.text.length)),
                     handled = true,
                 )
             }
             "emacs.move_backward_char", "vim.move_left", "editor.move_left" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 ApplyOutcome(
-                    state.copy(cursor = retreatCodePoints(state.text, cursor, count, 0)),
+                    state.collapseTo(retreatCodePoints(state.text, cursor, count, 0)),
                     handled = true,
                 )
             }
             "vim.move_first_non_blank" ->
-                ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
+                ApplyOutcome(state.collapseTo(firstNonBlankOnLine(state.text, state.cursor)), handled = true)
             "vim.move_line_number" -> {
                 val targetLine = ((invocation.target as? FfiCommandTarget.Motion)?.motion as? FfiVimMotion.LineNumber)
                     ?.line?.toInt() ?: count
-                ApplyOutcome(state.copy(cursor = moveToLineNumber(state.text, targetLine)), handled = true)
+                ApplyOutcome(state.collapseTo(moveToLineNumber(state.text, targetLine)), handled = true)
             }
             "vim.move_word_forward", "emacs.move_forward_word", "editor.move_word_forward" ->
                 ApplyOutcome(
-                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordForward(it.text, it.cursor)) },
+                    repeatBufferTransform(state, count) { it.collapseTo(moveWordForward(it.text, it.cursor)) },
                     handled = true,
                 )
             "vim.move_word_backward", "emacs.move_backward_word", "editor.move_word_backward" ->
                 ApplyOutcome(
-                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordBackward(it.text, it.cursor)) },
+                    repeatBufferTransform(state, count) { it.collapseTo(moveWordBackward(it.text, it.cursor)) },
                     handled = true,
                 )
             "vim.move_word_end" ->
                 ApplyOutcome(
-                    repeatBufferTransform(state, count) { it.copy(cursor = moveWordEnd(it.text, it.cursor)) },
+                    repeatBufferTransform(state, count) { it.collapseTo(moveWordEnd(it.text, it.cursor)) },
                     handled = true,
                 )
             "vim.delete_char" -> {
@@ -282,12 +282,12 @@ internal object KeymapInvocationDispatcher {
             "vim.enter_insert_after" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val lineEnd = lineEndIndex(state.text, cursor)
-                ApplyOutcome(state.copy(cursor = advanceCodePoints(state.text, cursor, 1, lineEnd)), handled = true)
+                ApplyOutcome(state.collapseTo(advanceCodePoints(state.text, cursor, 1, lineEnd)), handled = true)
             }
             "vim.enter_insert_line_start" ->
-                ApplyOutcome(state.copy(cursor = firstNonBlankOnLine(state.text, state.cursor)), handled = true)
+                ApplyOutcome(state.collapseTo(firstNonBlankOnLine(state.text, state.cursor)), handled = true)
             "vim.enter_insert_line_end" ->
-                ApplyOutcome(state.copy(cursor = lineEndIndex(state.text, state.cursor.coerceIn(0, state.text.length))), handled = true)
+                ApplyOutcome(state.collapseTo(lineEndIndex(state.text, state.cursor.coerceIn(0, state.text.length))), handled = true)
             "vim.open_line_below" -> {
                 val cursor = state.cursor.coerceIn(0, state.text.length)
                 val lineEnd = lineEndIndex(state.text, cursor)
