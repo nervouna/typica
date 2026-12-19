@@ -228,6 +228,16 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
         }
     }
 
+    public func exportItem(
+        id: String,
+        format: WorkspaceExportFormat
+    ) throws -> WorkspaceExportedItem {
+        let exported = try Self.mapFfiCall {
+            try workspace.exportItem(itemId: id, format: format.ffiValue)
+        }
+        return WorkspaceExportedItem(ffi: exported)
+    }
+
     public func listItemRevisions(itemId: String) throws -> [WorkspaceItemRevision] {
         let revisions = try Self.mapFfiCall {
             try workspace.listItemRevisions(itemId: itemId)
@@ -815,6 +825,15 @@ public final class TypicaWorkspaceBridge: @unchecked Sendable {
     public func listItemRevisionsAsync(itemId: String) async throws -> [WorkspaceItemRevision] {
         try await Task.detached(priority: .userInitiated) {
             try self.listItemRevisions(itemId: itemId)
+        }.value
+    }
+
+    public func exportItemAsync(
+        id: String,
+        format: WorkspaceExportFormat
+    ) async throws -> WorkspaceExportedItem {
+        try await Task.detached(priority: .userInitiated) {
+            try self.exportItem(id: id, format: format)
         }.value
     }
 

@@ -23,6 +23,7 @@ public struct TypicaWorkspaceView: View {
     @State private var folderEditAiPolicy: FolderAiPolicy = .inherit
     @State private var folderEditIcon: String = ""
     @State private var shareModel = PublicShareSheetModel()
+    @State private var exportModel = ItemExportSheetModel()
     @State private var configKeyInput: String = TypicaWorkspaceBridge.aiGlobalEnabledConfigKey
     @State private var configValueInput: String = "true"
     @State private var configBaseRevisionInput: String = ""
@@ -110,6 +111,7 @@ public struct TypicaWorkspaceView: View {
                     }
                     .onChange(of: store.selectedItemId) { _, _ in
                         shareModel.resetForItemChange()
+                        exportModel.resetForItemChange()
                     }
                     .onChange(of: store.vaultUnlocked) { _, unlocked in
                         if !unlocked && store.selectedItemDetail == nil {
@@ -165,6 +167,24 @@ public struct TypicaWorkspaceView: View {
                             "No Item Selected",
                             systemImage: "square.and.arrow.up",
                             description: Text("Select an item before managing public share links.")
+                        )
+                    }
+                }
+                .sheet(isPresented: $layout.isExportSheetPresented) {
+                    if let detail = store.selectedItemDetail {
+                        ItemExportSheetView(
+                            item: detail.item,
+                            store: store,
+                            model: exportModel,
+                            onOpenAuth: {
+                                layout.isAuthPresented = true
+                            }
+                        )
+                    } else {
+                        ContentUnavailableView(
+                            "No Item Selected",
+                            systemImage: "square.and.arrow.down",
+                            description: Text("Select an item before exporting.")
                         )
                     }
                 }
@@ -1040,6 +1060,13 @@ public struct TypicaWorkspaceView: View {
                     Label("Share", systemImage: "square.and.arrow.up")
                 }
                 .disabled(store.selectedItemDetail == nil || store.selectedItemDetail?.item.decryptionLocked == true)
+
+                Button {
+                    dispatcher.execute(commandId: "item.export")
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.down")
+                }
+                .disabled(store.selectedItemDetail == nil || store.pendingRemoteKeymapOverrides != nil)
 
                 Button {
                     layout.isGraphPresented = true

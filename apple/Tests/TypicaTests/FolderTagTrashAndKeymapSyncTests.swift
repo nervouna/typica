@@ -483,7 +483,7 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
                 try await Task.sleep(nanoseconds: 20_000_000)
             }
             server.setConfig(key: "keymap.mode", value: "vim", revision: 1, updatedAt: 10_000)
-            server.setConfig(
+            let overridesSeq = server.setConfig(
                 key: "keymap.overrides",
                 value: [
                     "version": 1,
@@ -501,7 +501,7 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
                 revision: 1,
                 updatedAt: 10_001
             )
-            server.broadcastWsConfigUpsert(seq: 2, key: "keymap.overrides")
+            server.broadcastWsConfigUpsert(seq: overridesSeq, key: "keymap.overrides")
         }
 
         let report = await ctx.store.watchSyncOnce(maxEvents: 1, timeoutSecs: 5, pullOnly: true)
@@ -770,7 +770,7 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
                 }
                 try await Task.sleep(nanoseconds: 20_000_000)
             }
-            server.setConfig(
+            let watchSeq = server.setConfig(
                 key: "keymap.overrides",
                 value: [
                     "version": 1,
@@ -784,7 +784,7 @@ final class FolderTagTrashAndKeymapSyncTests: XCTestCase {
                 revision: 7,
                 updatedAt: 7_000
             )
-            server.broadcastWsConfigUpsert(seq: 3, key: "keymap.overrides")
+            server.broadcastWsConfigUpsert(seq: watchSeq, key: "keymap.overrides")
         }
         let watchReport = await persistedStore.watchSyncOnce(maxEvents: 1, timeoutSecs: 5, pullOnly: true)
         _ = try await watchTrigger.value

@@ -41,6 +41,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
     public var isSettingsPresented: Bool = false
     public var isAuthPresented: Bool = false
     public var isShareSheetPresented: Bool = false
+    public var isExportSheetPresented: Bool = false
     public var isGraphPresented: Bool = false
     public var isConfigPresented: Bool = false
     public var commandPaletteQuery: String = ""
@@ -73,6 +74,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
             isSettingsPresented = false
             isAuthPresented = false
             isShareSheetPresented = false
+            isExportSheetPresented = false
             isGraphPresented = false
             isConfigPresented = false
             return
@@ -301,6 +303,7 @@ public final class WorkspaceLayoutState: TypicaWorkspaceStoreObserver {
         isSettingsPresented = false
         isAuthPresented = false
         isShareSheetPresented = false
+        isExportSheetPresented = false
         isGraphPresented = false
         isConfigPresented = false
     }
