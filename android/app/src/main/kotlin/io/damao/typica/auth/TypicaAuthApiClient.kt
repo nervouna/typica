@@ -10,6 +10,7 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
+import java.util.Locale
 
 sealed class AuthFlowException(message: String) : Exception(message) {
     class InvalidEndpoint :
@@ -17,8 +18,13 @@ sealed class AuthFlowException(message: String) : Exception(message) {
 
     class InvalidInput(message: String) : AuthFlowException(message)
 
-    class HttpError(val status: Int, message: String) :
-        AuthFlowException("Server returned HTTP $status: $message")
+    class HttpError(
+        val status: Int,
+        message: String,
+        val retryAfterSeconds: Int? = null,
+    ) : AuthFlowException("Server returned HTTP $status: $message") {
+        val detailMessage: String = message
+    }
 
     class DecodingFailed : AuthFlowException("Unable to decode server response.")
 
@@ -88,7 +94,13 @@ class HttpUrlConnectionAuthTransport : AuthHttpTransport {
                 input.copyTo(out)
                 out.toByteArray()
             } ?: ByteArray(0)
-            HttpTransportResponse(statusCode = code, body = bytes)
+            val responseHeaders = linkedMapOf<String, String>()
+            conn.headerFields?.forEach { (key, values) ->
+                if (key != null && !values.isNullOrEmpty()) {
+                    responseHeaders[key.lowercase(Locale.US)] = values.last()
+                }
+            }
+            HttpTransportResponse(statusCode = code, body = bytes, headers = responseHeaders)
         } finally {
             conn.disconnect()
         }
@@ -176,6 +188,26 @@ data class PasskeyLoginVerifyResponse(
     val tokenType: String,
     val scopes: List<String>,
     val expiresAt: Long?,
+)
+
+data class PasskeyRecord(
+    val credentialId: String,
+    val deviceName: String,
+    val transports: List<String>,
+    val createdAt: Long,
+    val lastUsedAt: Long?,
+)
+
+data class RevokePasskeyResponse(
+    val ok: Boolean,
+    val credentialId: String,
+    val deleted: Boolean,
+)
+
+data class ChangePasswordResponse(
+    val ok: Boolean,
+    val updatedAt: Long,
+    val revokedSessions: Int,
 )
 
 class TypicaAuthApiClient(
@@ -322,6 +354,53 @@ class TypicaAuthApiClient(
             tokenType = tokenType,
             scopes = scopes,
             expiresAt = TypicaJsonCodec.asLong(obj["expires_at"]),
+        )
+    }
+
+    suspend fun listPasskeys(endpoint: URI, token: String): List<PasskeyRecord> {
+        val obj = sendJsonObject(endpoint, "/v1/auth/passkeys", "GET", token, null)
+        val list = (obj["passkeys"] as? JsonValue.Array)?.elements ?: throw AuthFlowException.DecodingFailed()
+        return list.map { elem ->
+            val map = (elem as? JsonValue.Object)?.entries ?: throw AuthFlowException.DecodingFailed()
+            PasskeyRecord(
+                credentialId = TypicaJsonCodec.asString(map["credential_id"]) ?: throw AuthFlowException.DecodingFailed(),
+                deviceName = TypicaJsonCodec.asString(map["device_name"]) ?: "",
+                transports = (map["transports"] as? JsonValue.Array)?.elements?.mapNotNull {
+                    TypicaJsonCodec.asString(it)
+                } ?: emptyList(),
+                createdAt = TypicaJsonCodec.asLong(map["created_at"]) ?: 0L,
+                lastUsedAt = TypicaJsonCodec.asLong(map["last_used_at"]),
+            )
+        }
+    }
+
+    suspend fun revokePasskey(endpoint: URI, token: String, id: String): RevokePasskeyResponse {
+        val encodedId = java.net.URLEncoder.encode(id, Charsets.UTF_8.name()).replace("+", "%20")
+        val obj = sendJsonObject(endpoint, "/v1/auth/passkeys/$encodedId", "DELETE", token, null)
+        return RevokePasskeyResponse(
+            ok = TypicaJsonCodec.asBoolean(obj["ok"]) ?: true,
+            credentialId = TypicaJsonCodec.asString(obj["credential_id"]) ?: id,
+            deleted = TypicaJsonCodec.asBoolean(obj["deleted"]) ?: true,
+        )
+    }
+
+    suspend fun changePassword(
+        endpoint: URI,
+        token: String,
+        currentPassword: String,
+        newPassword: String,
+        revokeOtherSessions: Boolean = true,
+    ): ChangePasswordResponse {
+        val body = linkedMapOf<String, Any?>(
+            "current_password" to currentPassword,
+            "new_password" to newPassword,
+            "revoke_other_sessions" to revokeOtherSessions,
+        )
+        val obj = sendJsonObject(endpoint, "/v1/auth/password", "PUT", token, body)
+        return ChangePasswordResponse(
+            ok = TypicaJsonCodec.asBoolean(obj["ok"]) ?: true,
+            updatedAt = TypicaJsonCodec.asLong(obj["updated_at"]) ?: 0L,
+            revokedSessions = TypicaJsonCodec.asLong(obj["revoked_sessions"])?.toInt() ?: 0,
         )
     }
 
@@ -481,21 +560,41 @@ class TypicaAuthApiClient(
             body = bodyBytes,
         )
         if (response.statusCode !in 200..299) {
-            throw decodeHttpError(response.statusCode, response.body)
+            throw decodeHttpError(response.statusCode, response.body, response.headers)
         }
         val text = response.body.toString(Charsets.UTF_8)
         return TypicaJsonCodec.parseObjectOrNull(text) ?: throw AuthFlowException.DecodingFailed()
     }
 
-    private fun decodeHttpError(status: Int, body: ByteArray): AuthFlowException.HttpError {
+    private fun decodeHttpError(
+        status: Int,
+        body: ByteArray,
+        headers: Map<String, String> = emptyMap(),
+    ): AuthFlowException.HttpError {
         val text = body.toString(Charsets.UTF_8).trim()
         val obj = TypicaJsonCodec.parseObjectOrNull(text)
-        val msg = obj?.let {
-            TypicaJsonCodec.asString(it["error"]) ?: TypicaJsonCodec.asString(it["message"])
-        }?.takeIf { it.isNotBlank() }
+        val baseMessage = obj?.let {
+            TypicaJsonCodec.asString(it["message"])?.takeIf { s -> s.isNotBlank() }
+                ?: TypicaJsonCodec.asString(it["error"])?.takeIf { s -> s.isNotBlank() }
+        } ?: text.ifBlank { "Request failed" }
+        val retryAfterSeconds = if (status == 429) {
+            val bodyRetry = obj?.let { TypicaJsonCodec.asLong(it["retry_after_seconds"])?.toInt() }
+            val headerRetry = headers.entries.firstOrNull {
+                it.key.equals("Retry-After", ignoreCase = true)
+            }?.value?.trim()?.toIntOrNull()
+            (bodyRetry ?: headerRetry)?.takeIf { it > 0 }
+        } else {
+            null
+        }
+        val finalMessage = if (status == 429 && retryAfterSeconds != null && !baseMessage.contains(retryAfterSeconds.toString())) {
+            "$baseMessage (retry after ${retryAfterSeconds}s)"
+        } else {
+            baseMessage
+        }
         return AuthFlowException.HttpError(
             status = status,
-            message = msg ?: text.ifBlank { "Request failed" },
+            message = finalMessage,
+            retryAfterSeconds = retryAfterSeconds,
         )
     }
 }
