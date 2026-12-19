@@ -565,6 +565,18 @@ pub enum AuthCommand {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    Passkeys {
+        #[command(subcommand)]
+        command: PasskeyCommand,
+    },
+    ChangePassword {
+        #[arg(long)]
+        current_password: String,
+        #[arg(long)]
+        new_password: String,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        revoke_other_sessions: bool,
+    },
     VaultSetup {
         #[arg(long)]
         passphrase: String,
@@ -626,7 +638,7 @@ pub enum TokenCommand {
     Create {
         #[arg(long)]
         name: String,
-        #[arg(long = "type", default_value = "pat")]
+        #[arg(long = "type", alias = "token-type", default_value = "pat")]
         token_type: String,
         #[arg(long = "scope", default_value = "items:read")]
         scopes: Vec<String>,
@@ -636,6 +648,15 @@ pub enum TokenCommand {
         expires_in: Option<u64>,
     },
     Revoke {
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PasskeyCommand {
+    List,
+    Revoke {
+        #[arg(long)]
         id: String,
     },
 }
@@ -2598,16 +2619,43 @@ fn authed_http_client(
     Ok((client, base))
 }
 
+fn encode_path_segment(raw: &str) -> String {
+    if raw == "." || raw == ".." {
+        return raw.replace('.', "%2E");
+    }
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 async fn parse_json_response(resp: reqwest::Response) -> Result<Value, CliError> {
     let status = resp.status();
     let text = resp.text().await?;
     let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| json!({ "raw": text }));
     if !status.is_success() {
-        let msg = parsed
+        let err_str = parsed
             .get("error")
             .and_then(Value::as_str)
-            .unwrap_or(&text)
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg_str = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let msg = match (err_str, msg_str) {
+            (Some(e), Some(m)) if e != m => format!("{e}: {m}"),
+            (Some(_), Some(m)) => m.to_string(),
+            (None, Some(m)) => m.to_string(),
+            (Some(e), None) => e.to_string(),
+            (None, None) => text.clone(),
+        };
         return Err(CliError::Http(format!("HTTP {}: {msg}", status.as_u16())));
     }
     Ok(parsed)
@@ -2842,6 +2890,7 @@ async fn cmd_auth(
                     folder_scope,
                     expires_in,
                 } => {
+                    let is_session = token_type.trim().eq_ignore_ascii_case("session");
                     let mut token_body = json!({
                         "name": name,
                         "token_type": token_type,
@@ -2858,6 +2907,16 @@ async fn cmd_auth(
                         .json(&token_body)
                         .send()
                         .await?;
+                    if is_session && resp.status() == reqwest::StatusCode::FORBIDDEN {
+                        let err = parse_json_response(resp).await.unwrap_err();
+                        let msg = err.to_string();
+                        if msg.to_ascii_lowercase().contains("owner session") {
+                            return Err(err);
+                        }
+                        return Err(CliError::Http(format!(
+                            "{msg}: issuing session tokens requires an owner session"
+                        )));
+                    }
                     parse_json_response(resp).await
                 }
                 TokenCommand::Revoke { id } => {
@@ -2868,6 +2927,63 @@ async fn cmd_auth(
                     parse_json_response(resp).await
                 }
             }
+        }
+        AuthCommand::Passkeys { command } => match command {
+            PasskeyCommand::List => {
+                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
+                let resp = client
+                    .get(format!("{base}/v1/auth/passkeys"))
+                    .send()
+                    .await?;
+                parse_json_response(resp).await
+            }
+            PasskeyCommand::Revoke { id } => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::InvalidInput(
+                        "passkey --id cannot be empty".to_string(),
+                    ));
+                }
+                if trimmed == "." || trimmed == ".." {
+                    return Err(CliError::InvalidInput(
+                        "passkey --id cannot be '.' or '..'".to_string(),
+                    ));
+                }
+                let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
+                let encoded_id = encode_path_segment(trimmed);
+                let resp = client
+                    .delete(format!("{base}/v1/auth/passkeys/{encoded_id}"))
+                    .send()
+                    .await?;
+                parse_json_response(resp).await
+            }
+        },
+        AuthCommand::ChangePassword {
+            current_password,
+            new_password,
+            revoke_other_sessions,
+        } => {
+            if current_password.trim().is_empty() {
+                return Err(CliError::InvalidInput(
+                    "--current-password cannot be empty".to_string(),
+                ));
+            }
+            if new_password.chars().count() < 8 {
+                return Err(CliError::InvalidInput(
+                    "--new-password must be at least 8 characters".to_string(),
+                ));
+            }
+            let (client, base) = authed_http_client(server.as_deref(), token.as_deref())?;
+            let resp = client
+                .put(format!("{base}/v1/auth/password"))
+                .json(&json!({
+                    "current_password": current_password,
+                    "new_password": new_password,
+                    "revoke_other_sessions": revoke_other_sessions
+                }))
+                .send()
+                .await?;
+            parse_json_response(resp).await
         }
         AuthCommand::VaultSetup {
             passphrase,
