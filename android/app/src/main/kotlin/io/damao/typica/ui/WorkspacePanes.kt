@@ -80,6 +80,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -1873,6 +1875,12 @@ private fun EditorFindReplaceBar(
     onClose: () -> Unit,
 ) {
     val colors = LocalTypicaColors.current
+    val findFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(state.editorFindFocusNonce) {
+        if (state.isEditorFindVisible && state.editorFindFocusNonce > 0L) {
+            findFocusRequester.requestFocus()
+        }
+    }
     val matchSummary = when {
         state.editorFindQuery.isEmpty() -> ""
         state.editorFindMatchCount == 0 -> "0/0"
@@ -1899,7 +1907,9 @@ private fun EditorFindReplaceBar(
                     onValueChange = onQueryChange,
                     label = { Text("Find") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(findFocusRequester),
                 )
                 if (matchSummary.isNotEmpty()) {
                     Text(

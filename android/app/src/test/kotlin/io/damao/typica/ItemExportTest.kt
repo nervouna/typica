@@ -15,7 +15,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1045,6 +1047,117 @@ class ItemExportTest {
 
                 val parsed = TypicaJsonCodec.parse(output.toByteArray().toString(Charsets.UTF_8)) as JsonValue.Object
                 assertEquals(note.item.id, TypicaJsonCodec.asString(parsed.entries["id"]))
+            }
+        }
+    }
+
+    @Test
+    fun cancellingCallerWaitingOnConflictingUriExportPropagatesCancellation() = runBlocking {
+        val blobsDir = tempFolder.newFolder("blobs-export-conflict-cancel").absolutePath
+        TypicaRepository.openInMemory(blobsDir).use { repo ->
+            TypicaWorkspaceState(repo).use { state ->
+                state.bootstrapColdStart()
+
+                val noteA = state.createNote(
+                    title = "Conflict First",
+                    content = "First note body",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                val noteB = state.createNote(
+                    title = "Conflict Second",
+                    content = "Second note body",
+                    kind = FfiItemKind.MARKDOWN,
+                )
+                requireNotNull(noteA)
+                requireNotNull(noteB)
+
+                val sharedUri = "content://saf/export/shared-conflict-uri"
+                val requestA = PendingExportRequest(
+                    itemId = noteA.item.id,
+                    format = ExportFormat.RAW,
+                    destinationUri = sharedUri,
+                    destinationLabel = "First.md",
+                )
+                val requestB = PendingExportRequest(
+                    itemId = noteB.item.id,
+                    format = ExportFormat.RAW,
+                    destinationUri = sharedUri,
+                    destinationLabel = "Second.md",
+                )
+
+                val writeAStarted = CompletableDeferred<Unit>()
+                val writeAGate = CompletableDeferred<Unit>()
+                val outA = ByteArrayOutputStream()
+                val exportA = async {
+                    state.writePendingExport(requestA) { bytes ->
+                        writeAStarted.complete(Unit)
+                        writeAGate.await()
+                        outA.write(bytes)
+                    }
+                }
+                writeAStarted.await()
+
+                val callerBStarted = CompletableDeferred<Unit>()
+                val callerBCaughtCancellation = AtomicBoolean(false)
+                val callerBWriteCount = AtomicInteger(0)
+                val callerB = launch(Dispatchers.Default) {
+                    try {
+                        callerBStarted.complete(Unit)
+                        state.writePendingExport(requestB) {
+                            callerBWriteCount.incrementAndGet()
+                        }
+                    } catch (err: CancellationException) {
+                        callerBCaughtCancellation.set(true)
+                        throw err
+                    }
+                }
+                callerBStarted.await()
+                delay(50L)
+
+                callerB.cancel()
+                withTimeout(1_000L) {
+                    callerB.join()
+                }
+                assertTrue(callerB.isCancelled)
+                assertTrue(callerBCaughtCancellation.get())
+                assertEquals(0, callerBWriteCount.get())
+
+                writeAGate.complete(Unit)
+                assertTrue(exportA.await())
+                assertEquals("First note body", outA.toByteArray().toString(Charsets.UTF_8))
+
+                val sharedUri2 = "content://saf/export/shared-conflict-uri-2"
+                val failingAStarted = CompletableDeferred<Unit>()
+                val failingAGate = CompletableDeferred<Unit>()
+                val failingA = async {
+                    try {
+                        state.writePendingExport(requestA.copy(destinationUri = sharedUri2)) {
+                            failingAStarted.complete(Unit)
+                            failingAGate.await()
+                            throw CancellationException("Primary write cancelled")
+                        }
+                        false
+                    } catch (_: CancellationException) {
+                        true
+                    }
+                }
+                failingAStarted.await()
+
+                val outC = ByteArrayOutputStream()
+                val waiterCStarted = CompletableDeferred<Unit>()
+                val waiterC = async(Dispatchers.Default) {
+                    waiterCStarted.complete(Unit)
+                    state.writePendingExport(requestB.copy(destinationUri = sharedUri2)) { bytes ->
+                        outC.write(bytes)
+                    }
+                }
+                waiterCStarted.await()
+                delay(50L)
+
+                failingAGate.complete(Unit)
+                assertTrue(failingA.await())
+                assertTrue(withTimeout(1_000L) { waiterC.await() })
+                assertEquals("Second note body", outC.toByteArray().toString(Charsets.UTF_8))
             }
         }
     }

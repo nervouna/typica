@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -233,6 +235,7 @@ data class WorkspaceUiState(
     val editorFindActiveMatchIndex: Int? = null,
     val editorFindMatchCount: Int = 0,
     val editorFindRevealToken: Long = 0L,
+    val editorFindFocusNonce: Long = 0L,
     val isCommandPaletteVisible: Boolean = false,
     val isThemeStudioVisible: Boolean = false,
     val isAuthVisible: Boolean = false,
@@ -3379,6 +3382,7 @@ class TypicaWorkspaceState(
                     isEditorFindVisible = true,
                     isEditorReplaceVisible = (includeReplace || state.isEditorReplaceVisible) && canReplace,
                     editorFindRevealToken = state.editorFindRevealToken + 1L,
+                    editorFindFocusNonce = state.editorFindFocusNonce + 1L,
                 )
                 refreshEditorFindMatchesInState(
                     state = opened,
@@ -4326,6 +4330,7 @@ class TypicaWorkspaceState(
             }
             if (waitConflictingUri != null) {
                 runCatching { waitConflictingUri!!.await() }
+                currentCoroutineContext().ensureActive()
                 continue
             }
             return startedEntry!!.deferred.await()

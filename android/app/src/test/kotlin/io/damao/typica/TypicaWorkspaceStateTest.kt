@@ -472,6 +472,7 @@ class TypicaWorkspaceStateTest {
                 state.dispatchCommand("editor.find")
                 assertFalse(state.uiState.value.isEditorFindVisible)
                 assertTrue(state.uiState.value.isSearchFocused)
+                assertEquals(0L, state.uiState.value.editorFindFocusNonce)
 
                 val note = state.createNote(
                     title = "Find Spec",
@@ -484,42 +485,53 @@ class TypicaWorkspaceStateTest {
                 assertTrue(state.uiState.value.isEditorFindVisible)
                 assertFalse(state.uiState.value.isEditorReplaceVisible)
                 assertFalse(state.uiState.value.isSearchFocused)
+                val openFindNonce = state.uiState.value.editorFindFocusNonce
+                assertTrue(openFindNonce > 0L)
 
                 state.updateEditorFindQuery("alpha")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(3, state.uiState.value.editorFindMatchCount)
                 assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
                 assertEquals(0, state.uiState.value.editorDraft.selectionStart)
                 assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
 
                 state.dispatchCommand("editor.find_next")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
                 assertEquals(11, state.uiState.value.editorDraft.selectionStart)
                 assertEquals(16, state.uiState.value.editorDraft.selectionEnd)
 
                 state.dispatchCommand("editor.find_next")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
                 assertEquals(22, state.uiState.value.editorDraft.selectionStart)
                 assertEquals(27, state.uiState.value.editorDraft.selectionEnd)
 
                 state.dispatchCommand("editor.find_next")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(0, state.uiState.value.editorFindActiveMatchIndex)
                 assertEquals(0, state.uiState.value.editorDraft.selectionStart)
                 assertEquals(5, state.uiState.value.editorDraft.selectionEnd)
 
                 state.dispatchCommand("editor.find_prev")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(2, state.uiState.value.editorFindActiveMatchIndex)
                 assertEquals(22, state.uiState.value.editorDraft.selectionStart)
                 assertEquals(27, state.uiState.value.editorDraft.selectionEnd)
 
                 state.setEditorFindCaseSensitive(true)
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(2, state.uiState.value.editorFindMatchCount)
                 assertEquals(1, state.uiState.value.editorFindActiveMatchIndex)
 
                 state.setEditorFindCaseSensitive(false)
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertEquals(3, state.uiState.value.editorFindMatchCount)
 
                 state.updateEditorReplaceQuery("gamma")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 state.dispatchCommand("editor.replace")
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
                 assertTrue(state.uiState.value.isEditorReplaceVisible)
                 assertEquals("Alpha beta alpha BETA\ngamma end", state.uiState.value.editorDraft.content)
                 assertTrue(state.uiState.value.editorDraft.isDirty)
@@ -534,6 +546,20 @@ class TypicaWorkspaceStateTest {
                 state.closeEditorFind()
                 assertFalse(state.uiState.value.isEditorFindVisible)
                 assertFalse(state.uiState.value.isEditorReplaceVisible)
+                assertEquals(openFindNonce, state.uiState.value.editorFindFocusNonce)
+
+                state.dispatchCommand("editor.replace")
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isEditorReplaceVisible)
+                val reopenReplaceNonce = state.uiState.value.editorFindFocusNonce
+                assertTrue(reopenReplaceNonce > openFindNonce)
+
+                state.dispatchCommand("editor.find")
+                val refocusFindNonce = state.uiState.value.editorFindFocusNonce
+                assertTrue(refocusFindNonce > reopenReplaceNonce)
+
+                state.closeEditorFind()
+                assertFalse(state.uiState.value.isEditorFindVisible)
 
                 state.setLocalPin("4321")
                 state.lockApp()
@@ -541,6 +567,7 @@ class TypicaWorkspaceStateTest {
                 assertFalse(state.uiState.value.isInspectorVisible)
                 state.dispatchCommand("editor.find")
                 assertFalse(state.uiState.value.isEditorFindVisible)
+                assertEquals(refocusFindNonce, state.uiState.value.editorFindFocusNonce)
                 state.dispatchCommand("editor.toggle_preview")
                 assertEquals(EditorPresentationMode.LIVE_PREVIEW, state.uiState.value.editorPresentationMode)
             }
