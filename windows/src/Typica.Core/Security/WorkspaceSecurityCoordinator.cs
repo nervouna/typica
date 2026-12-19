@@ -272,7 +272,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
     public PrivacyVaultCoordinator PrivacyVault => _privacyVault;
     public VaultBiometricProtector BiometricProtector => _biometricProtector;
 
-    private bool IsLoggingOut
+    public bool IsLoggingOut
     {
         get
         {
@@ -357,7 +357,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             _logoutInFlightCount++;
             _sessionEpoch++;
         }
-        OnPropertyChanged(nameof(IsSignedIn));
+        OnPropertyChanged(nameof(IsLoggingOut));
 
         try
         {
@@ -391,6 +391,7 @@ public sealed class WorkspaceSecurityCoordinator : INotifyPropertyChanged, IDisp
             {
                 _logoutInFlightCount = Math.Max(0, _logoutInFlightCount - 1);
             }
+            OnPropertyChanged(nameof(IsLoggingOut));
             RaiseSessionChanged();
         }
     }

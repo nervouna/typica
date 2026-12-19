@@ -521,10 +521,13 @@ public sealed class AuthAndWebAuthnTests : IDisposable
         Assert.Equal("cred-secondary", coordinator.Passkeys[0].CredentialId);
         Assert.Single(server.CurrentPasskeys());
 
-        var deleteReq = Assert.Single(
-            server.RecordedHttpRequests(),
-            r => r.Method == "DELETE" && r.Path.StartsWith("/v1/auth/passkeys/", StringComparison.Ordinal));
-        Assert.Equal("/v1/auth/passkeys/cred%2Babc%2F123%3Dxyz", deleteReq.Path);
+        var deletePaths = server.RecordedHttpRequests()
+            .Where(r => r.Method == "DELETE" && r.Path.StartsWith("/v1/auth/passkeys/", StringComparison.Ordinal))
+            .Select(r => r.Path)
+            .ToArray();
+        Assert.Equal(
+            ["/v1/auth/passkeys/cred-secondary", "/v1/auth/passkeys/cred%2Babc%2F123%3Dxyz"],
+            deletePaths);
 
         var notFoundEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RevokePasskeyAsync("missing-cred"));
         Assert.Equal(AuthErrorKind.HttpError, notFoundEx.Kind);
@@ -751,6 +754,10 @@ public sealed class AuthAndWebAuthnTests : IDisposable
 
         coordinator.ConfigureManualPat(server.BaseUrl, "owner_logout_race");
 
+        var propertyEvents = new List<(string? PropertyName, bool IsSignedIn, bool IsLoggingOut)>();
+        coordinator.PropertyChanged += (_, e) =>
+            propertyEvents.Add((e.PropertyName, coordinator.IsSignedIn, coordinator.IsLoggingOut));
+
         var logoutArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var logoutRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         server.SetRequestGate("POST /v1/auth/logout", logoutArrival, logoutRelease);
@@ -758,14 +765,59 @@ public sealed class AuthAndWebAuthnTests : IDisposable
         var logoutTask = coordinator.LogoutAsync();
         await logoutArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
+        Assert.True(coordinator.IsLoggingOut);
         Assert.False(coordinator.IsSignedIn);
+        Assert.Contains(propertyEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsLoggingOut) && e.IsLoggingOut);
+        Assert.DoesNotContain(propertyEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn));
+
         var duringLogoutEx = await Assert.ThrowsAsync<AuthFlowException>(() => coordinator.RefreshPasskeysAsync());
         Assert.Equal(AuthErrorKind.NotSignedIn, duringLogoutEx.Kind);
 
         logoutRelease.SetResult();
         await logoutTask;
         Assert.Empty(coordinator.Passkeys);
+        Assert.False(coordinator.IsLoggingOut);
         Assert.False(coordinator.IsSignedIn);
+        Assert.Contains(propertyEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn) && !e.IsSignedIn);
+
+        var failLogoutArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failLogoutRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failingLogoutTransport = new MockAuthTransport(async req =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/auth/logout")
+            {
+                failLogoutArrival.TrySetResult();
+                await failLogoutRelease.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                return (HttpStatusCode.InternalServerError, "{\"error\":\"logout failed\"}", new Dictionary<string, string>());
+            }
+            return (HttpStatusCode.NotFound, "{}", new Dictionary<string, string>());
+        });
+
+        var failCoordinator = new WorkspaceSecurityCoordinator(
+            _bridge,
+            secretStore: new InMemorySecretStore(),
+            authClient: new TypicaAuthApiClient(failingLogoutTransport));
+        failCoordinator.ConfigureManualPat("https://notes.example.com", "owner-fail-logout-tok");
+
+        var failEvents = new List<(string? PropertyName, bool IsSignedIn, bool IsLoggingOut)>();
+        failCoordinator.PropertyChanged += (_, e) =>
+            failEvents.Add((e.PropertyName, failCoordinator.IsSignedIn, failCoordinator.IsLoggingOut));
+
+        var failingLogoutTask = failCoordinator.LogoutAsync();
+        await failLogoutArrival.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(failCoordinator.IsLoggingOut);
+        Assert.False(failCoordinator.IsSignedIn);
+        Assert.Contains(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsLoggingOut) && e.IsLoggingOut);
+        Assert.DoesNotContain(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn));
+
+        failLogoutRelease.SetResult();
+        var logoutFailEx = await Assert.ThrowsAsync<AuthFlowException>(() => failingLogoutTask);
+        Assert.Equal(500, logoutFailEx.StatusCode);
+        Assert.False(failCoordinator.IsLoggingOut);
+        Assert.True(failCoordinator.IsSignedIn);
+        Assert.DoesNotContain(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn) && !e.IsSignedIn);
+        Assert.Contains(failEvents, e => e.PropertyName == nameof(WorkspaceSecurityCoordinator.IsSignedIn) && e.IsSignedIn);
 
         var refreshArrival = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var refreshRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
