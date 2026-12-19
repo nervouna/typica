@@ -776,3 +776,18 @@ impl From<AiGlobalPolicy> for FfiAiGlobalPolicy {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiExportFormat {
+    Markdown,
+    Raw,
+    Json,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiExportedItem {
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    pub text_preview: Option<String>,
+}
