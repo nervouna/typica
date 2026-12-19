@@ -507,7 +507,7 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
 
     private void ApplyDecorationsIfIdle()
     {
-        if (!_livePreviewEnabled || _keymap.Ime.HasActivePreedit || _markdownSession is null)
+        if (_keymap.Ime.HasActivePreedit || _markdownSession is null)
         {
             return;
         }
@@ -515,6 +515,32 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         var source = _buffer.BufferText;
         if (string.IsNullOrEmpty(source))
         {
+            return;
+        }
+
+        if (!_livePreviewEnabled)
+        {
+            _isApplyingFormatting = true;
+            try
+            {
+                var doc = _richEditBox.Document;
+                var fullRange = doc.GetRange(0, source.Length);
+                var sourceFmt = fullRange.CharacterFormat;
+                sourceFmt.Name = Typica.Core.Theme.CustomThemeDraft.ResolveWindowsFontFamilyName(_theme.Typography.MonoFont, "Cascadia Mono");
+                sourceFmt.Size = (float)_theme.Typography.FontSize;
+                sourceFmt.Bold = FormatEffect.Off;
+                sourceFmt.Italic = FormatEffect.Off;
+                sourceFmt.Strikethrough = FormatEffect.Off;
+                sourceFmt.Underline = UnderlineType.None;
+                sourceFmt.ForegroundColor = ParseHexColor(_theme.Tokens.FgPrimary);
+                sourceFmt.BackgroundColor = ParseHexColor(_theme.Tokens.BgPrimary);
+                sourceFmt.Spacing = 0f;
+                fullRange.CharacterFormat = sourceFmt;
+            }
+            finally
+            {
+                _isApplyingFormatting = false;
+            }
             return;
         }
 

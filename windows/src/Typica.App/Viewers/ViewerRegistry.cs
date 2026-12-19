@@ -17,7 +17,9 @@ public interface ITypicaItemViewerControl
         Func<IntPtr>? hwndProvider,
         FfiKeymapMode keymapMode = FfiKeymapMode.Default,
         string? keymapOverridesJson = null,
-        bool keymapOverridesLocallyApproved = true)
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null)
     {
     }
 
@@ -26,6 +28,14 @@ public interface ITypicaItemViewerControl
     }
 
     void SetKeymapConfig(FfiKeymapMode mode, string? overridesJson, bool locallyApproved = false)
+    {
+    }
+
+    void SetPresentationMode(EditorPresentationMode mode)
+    {
+    }
+
+    void RevealSelection(int start, int length)
     {
     }
 }
@@ -76,6 +86,8 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
     private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
     private string? _keymapOverridesJson;
     private bool _keymapOverridesLocallyApproved = true;
+    private EditorPresentationMode _presentationMode = EditorPresentationMode.LivePreview;
+    private Action<EditorPresentationMode>? _onPresentationModeChanged;
     private Action<string>? _onDraftChanged;
 
     public MarkdownViewerAdapterControl()
@@ -89,7 +101,9 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         Func<IntPtr>? hwndProvider,
         FfiKeymapMode keymapMode = FfiKeymapMode.Default,
         string? keymapOverridesJson = null,
-        bool keymapOverridesLocallyApproved = true)
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode presentationMode = EditorPresentationMode.LivePreview,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null)
     {
         if (theme is not null)
         {
@@ -100,6 +114,8 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         _keymapMode = keymapMode;
         _keymapOverridesJson = keymapOverridesJson;
         _keymapOverridesLocallyApproved = keymapOverridesLocallyApproved;
+        _presentationMode = presentationMode;
+        _onPresentationModeChanged = onPresentationModeChanged;
 
         if (_attached)
         {
@@ -108,6 +124,7 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
                 _editor.UpdateTheme(theme);
             }
             _editor.UpdateKeymapConfig(keymapMode, keymapOverridesJson, keymapOverridesLocallyApproved);
+            _editor.SetPresentationMode(presentationMode);
         }
     }
 
@@ -131,6 +148,20 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
         }
     }
 
+    public void SetPresentationMode(EditorPresentationMode mode)
+    {
+        _presentationMode = mode;
+        if (_attached)
+        {
+            _editor.SetPresentationMode(mode);
+        }
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        _editor.RevealSelection(start, length);
+    }
+
     public void BindItem(FfiItemDetail detail, string draftContent, TypicaWorkspaceBridge bridge, Action<string>? onDraftChanged)
     {
         _onDraftChanged = onDraftChanged;
@@ -144,7 +175,13 @@ public sealed class MarkdownViewerAdapterControl : UserControl, ITypicaItemViewe
                 OnEditorTextCommitted,
                 ResolveHwnd,
                 _keymapOverridesJson,
-                _keymapOverridesLocallyApproved);
+                _keymapOverridesLocallyApproved,
+                _presentationMode,
+                mode =>
+                {
+                    _presentationMode = mode;
+                    _onPresentationModeChanged?.Invoke(mode);
+                });
             _attached = true;
         }
         else if (_editor.HasActivePreedit)
@@ -303,6 +340,8 @@ public sealed class ViewerHostControl : UserControl
     private FfiKeymapMode _keymapMode = FfiKeymapMode.Default;
     private string? _keymapOverridesJson;
     private bool _keymapOverridesLocallyApproved = true;
+    private EditorPresentationMode _presentationMode = EditorPresentationMode.LivePreview;
+    private Action<EditorPresentationMode>? _onPresentationModeChanged;
     private Action<string>? _onDraftChanged;
 
     public ViewerHostControl()
@@ -329,7 +368,9 @@ public sealed class ViewerHostControl : UserControl
         Func<IntPtr>? hwndProvider = null,
         FfiKeymapMode keymapMode = FfiKeymapMode.Default,
         string? keymapOverridesJson = null,
-        bool keymapOverridesLocallyApproved = true)
+        bool keymapOverridesLocallyApproved = true,
+        EditorPresentationMode? presentationMode = null,
+        Action<EditorPresentationMode>? onPresentationModeChanged = null)
     {
         if (theme is not null)
         {
@@ -340,13 +381,23 @@ public sealed class ViewerHostControl : UserControl
         _keymapMode = keymapMode;
         _keymapOverridesJson = keymapOverridesJson;
         _keymapOverridesLocallyApproved = keymapOverridesLocallyApproved;
+        if (presentationMode.HasValue)
+        {
+            _presentationMode = presentationMode.Value;
+        }
+        if (onPresentationModeChanged is not null)
+        {
+            _onPresentationModeChanged = onPresentationModeChanged;
+        }
         _activeViewer?.ConfigureEditorHost(
             _activeTheme,
             _onWorkspaceCommand,
             _hwndProvider,
             _keymapMode,
             _keymapOverridesJson,
-            _keymapOverridesLocallyApproved);
+            _keymapOverridesLocallyApproved,
+            _presentationMode,
+            _onPresentationModeChanged);
     }
 
     public void SetTheme(FfiResolvedTheme theme)
@@ -361,6 +412,17 @@ public sealed class ViewerHostControl : UserControl
         _keymapOverridesJson = overridesJson;
         _keymapOverridesLocallyApproved = locallyApproved;
         _activeViewer?.SetKeymapConfig(mode, overridesJson, locallyApproved);
+    }
+
+    public void SetMarkdownPresentationMode(EditorPresentationMode mode)
+    {
+        _presentationMode = mode;
+        _activeViewer?.SetPresentationMode(mode);
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        _activeViewer?.RevealSelection(start, length);
     }
 
     public void DisplayItem(
@@ -395,7 +457,9 @@ public sealed class ViewerHostControl : UserControl
             _hwndProvider,
             _keymapMode,
             _keymapOverridesJson,
-            _keymapOverridesLocallyApproved);
+            _keymapOverridesLocallyApproved,
+            _presentationMode,
+            _onPresentationModeChanged);
         _activeViewer = viewer;
         _activeItemId = detail.Item.Id;
         _activeItemKind = detail.Item.Kind;

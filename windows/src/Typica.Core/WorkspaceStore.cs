@@ -191,6 +191,46 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
         LastError = message;
     }
 
+    public IReadOnlyList<FfiItemRevision> RefreshSelectedItemRevisions(string? itemId = null)
+    {
+        if (_disposed || IsVaultLockedScreenActive || IsAppLocked)
+        {
+            SelectedRevisions = [];
+            return SelectedRevisions;
+        }
+
+        var targetId = string.IsNullOrWhiteSpace(itemId)
+            ? SelectedItemDetail?.Item.Id
+            : itemId.Trim();
+
+        if (string.IsNullOrWhiteSpace(targetId))
+        {
+            SelectedRevisions = [];
+            return SelectedRevisions;
+        }
+
+        if (SelectedItemDetail is { } detail
+            && string.Equals(detail.Item.Id, targetId, StringComparison.Ordinal)
+            && (detail.Item.DecryptionLocked || (IsVaultProtectedItem(detail.Item) && !IsVaultCurrentlyUnlocked)))
+        {
+            SelectedRevisions = [];
+            return SelectedRevisions;
+        }
+
+        try
+        {
+            var revisions = _bridge.ListItemRevisions(targetId);
+            SelectedRevisions = revisions;
+            LastError = null;
+            return revisions;
+        }
+        catch (Exception ex)
+        {
+            LastError = ex.Message;
+            return SelectedRevisions;
+        }
+    }
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public event Action? FilterUpdated;

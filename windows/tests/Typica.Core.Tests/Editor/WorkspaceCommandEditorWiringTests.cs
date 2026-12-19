@@ -1,0 +1,379 @@
+using Typica.Core;
+using Typica.Core.Editor;
+using Typica.Core.Ffi;
+using Xunit;
+
+namespace Typica.Core.Tests.Editor;
+
+public sealed class WorkspaceCommandEditorWiringTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public WorkspaceCommandEditorWiringTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"typica-cmd-wiring-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempRoot))
+        {
+            Directory.Delete(_tempRoot, recursive: true);
+        }
+    }
+
+    private (
+        TypicaWorkspaceBridge Bridge,
+        WorkspaceStore Store,
+        WorkspaceLayoutState Layout,
+        WorkspaceCommandDispatcher Dispatcher,
+        List<string> SearchFocusCalls) CreateWorkspace(
+        string name = "main",
+        Func<bool>? isAppLocked = null)
+    {
+        var root = Path.Combine(_tempRoot, name);
+        var locations = TypicaWorkspaceBridge.DefaultStorageLocations(root);
+        var bridge = TypicaWorkspaceBridge.Open(locations);
+        var store = new WorkspaceStore(bridge, isAppLocked: isAppLocked);
+        store.BootstrapColdStart();
+        var layout = new WorkspaceLayoutState(1280);
+        var focusCalls = new List<string>();
+        var dispatcher = new WorkspaceCommandDispatcher(
+            store,
+            layout,
+            onFocusSearch: () => focusCalls.Add("search"),
+            isAppLocked: isAppLocked);
+        return (bridge, store, layout, dispatcher, focusCalls);
+    }
+
+    [Fact]
+    public void CommandPaletteCatalogIncludesRevisionsPreviewSplitFindAndReplace()
+    {
+        var catalog = CommandPaletteEngine.BuildCatalog();
+        var ids = catalog.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+
+        Assert.Contains("item.revisions", ids);
+        Assert.Contains("editor.toggle_preview", ids);
+        Assert.Contains("editor.toggle_split", ids);
+        Assert.Contains("editor.find", ids);
+        Assert.Contains("editor.replace", ids);
+
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "revisions"), c => c.Id == "item.revisions");
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "preview"), c => c.Id == "editor.toggle_preview");
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "split"), c => c.Id == "editor.toggle_split");
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "find"), c => c.Id == "editor.find");
+        Assert.Contains(CommandPaletteEngine.Filter(catalog, "replace"), c => c.Id == "editor.replace");
+    }
+
+    [Fact]
+    public void ItemRevisionsCommandOpensInspectorRefreshesRevisionsAndClosesPalette()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("revisions");
+        using var _ = bridge;
+
+        var created = store.CreateItem("Rev Note", "V1");
+        Assert.NotNull(created);
+
+        bridge.PatchItem(
+            created.Item.Id,
+            new FfiItemPatch(
+                Title: "Rev Note V2",
+                ContentInline: "V2",
+                ClearContent: false,
+                FolderId: null,
+                ClearFolder: false,
+                Pinned: null,
+                Archived: null,
+                TagNames: null,
+                BaseRevision: created.Item.Revision));
+
+        Assert.Single(store.SelectedRevisions);
+
+        layout.IsInspectorVisible = false;
+        layout.OpenCommandPalette("revisions");
+        Assert.True(layout.IsCommandPaletteOpen);
+
+        Assert.True(dispatcher.Execute("item.revisions"));
+
+        Assert.True(layout.IsInspectorVisible);
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.Equal(new ulong[] { 2, 1 }, store.SelectedRevisions.Select(r => r.Revision).ToArray());
+
+        Assert.True(dispatcher.Execute("item.revisions"));
+        Assert.True(layout.IsInspectorVisible);
+    }
+
+    [Fact]
+    public void ItemRevisionsWithoutSelectedItemOpensInspectorWithoutError()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("revisions-empty");
+        using var _ = bridge;
+
+        store.SelectItem(null);
+        layout.IsInspectorVisible = false;
+        layout.OpenCommandPalette();
+
+        Assert.True(dispatcher.Execute("item.revisions"));
+        Assert.True(layout.IsInspectorVisible);
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.Empty(store.SelectedRevisions);
+        Assert.Null(store.LastError);
+    }
+
+    [Fact]
+    public void PreviewAndSplitToggleCommandsPreserveDraftAndSelection()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("preview-split");
+        using var _ = bridge;
+
+        var note = store.CreateItem("Markdown Note", "# Heading\n\nSome **bold** text", FfiItemKind.Markdown);
+        Assert.NotNull(note);
+
+        store.UpdateDraft("Markdown Note", "# Heading\n\nSome **edited** text");
+        layout.EditorSelectionStart = 18;
+        layout.EditorSelectionLength = 6;
+        Assert.True(store.HasUnsavedChanges);
+        Assert.Equal(EditorPresentationMode.LivePreview, layout.EditorPresentationMode);
+
+        layout.OpenCommandPalette();
+        Assert.True(dispatcher.Execute("editor.toggle_preview"));
+        Assert.Equal(EditorPresentationMode.Source, layout.EditorPresentationMode);
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.Equal("# Heading\n\nSome **edited** text", store.DraftContent);
+        Assert.Equal(18, layout.EditorSelectionStart);
+        Assert.Equal(6, layout.EditorSelectionLength);
+        Assert.True(store.HasUnsavedChanges);
+
+        Assert.True(dispatcher.Execute("editor.toggle_split"));
+        Assert.Equal(EditorPresentationMode.Split, layout.EditorPresentationMode);
+        Assert.Equal("# Heading\n\nSome **edited** text", store.DraftContent);
+        Assert.Equal(18, layout.EditorSelectionStart);
+        Assert.Equal(6, layout.EditorSelectionLength);
+
+        Assert.True(dispatcher.Execute("editor.toggle_split"));
+        Assert.Equal(EditorPresentationMode.Source, layout.EditorPresentationMode);
+        Assert.Equal(18, layout.EditorSelectionStart);
+        Assert.Equal(6, layout.EditorSelectionLength);
+
+        Assert.True(dispatcher.Execute("emacs.toggle_preview"));
+        Assert.Equal(EditorPresentationMode.LivePreview, layout.EditorPresentationMode);
+        Assert.Equal("# Heading\n\nSome **edited** text", store.DraftContent);
+        Assert.Equal(18, layout.EditorSelectionStart);
+        Assert.Equal(6, layout.EditorSelectionLength);
+
+        Assert.True(dispatcher.Execute("editor.toggle_split"));
+        Assert.Equal(EditorPresentationMode.Split, layout.EditorPresentationMode);
+        Assert.True(dispatcher.Execute("editor.toggle_preview"));
+        Assert.Equal(EditorPresentationMode.LivePreview, layout.EditorPresentationMode);
+    }
+
+    [Fact]
+    public void EditorFindFallsBackToWorkspaceSearchWhenNoEditableItemSelected()
+    {
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("find-fallback");
+        using var _ = bridge;
+
+        layout.OpenCommandPalette();
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(layout.IsCommandPaletteOpen);
+        Assert.Single(focusCalls);
+
+        var imageItem = store.CreateItem("Photo", string.Empty, FfiItemKind.Image);
+        Assert.NotNull(imageItem);
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(2, focusCalls.Count);
+
+        var linkItem = store.CreateItem("Reference", "{\"url\":\"https://example.com\"}", FfiItemKind.Link);
+        Assert.NotNull(linkItem);
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(3, focusCalls.Count);
+    }
+
+    [Fact]
+    public void EditorFindNextPrevAndReplaceWithUtf16CjkAndCleanDraftGuards()
+    {
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("find-replace-cjk");
+        using var _ = bridge;
+
+        var note = store.CreateItem(
+            "CJK Note",
+            "你好😀Typica世界typica结束",
+            FfiItemKind.Markdown);
+        Assert.NotNull(note);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.Empty(focusCalls);
+        Assert.False(store.HasUnsavedChanges);
+
+        layout.FindReplace.SetFindText("Typica");
+        Assert.Equal(2, layout.FindReplace.MatchCount);
+        Assert.Equal(new Utf16Range(4, 6), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(4, layout.EditorSelectionStart);
+        Assert.Equal(6, layout.EditorSelectionLength);
+        Assert.Equal("1/2", layout.FindReplace.MatchBadgeText);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.Equal(new Utf16Range(12, 6), layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(12, layout.EditorSelectionStart);
+        Assert.Equal(6, layout.EditorSelectionLength);
+        Assert.Equal("2/2", layout.FindReplace.MatchBadgeText);
+
+        Assert.True(dispatcher.Execute("editor.find_next"));
+        Assert.Equal(new Utf16Range(4, 6), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(dispatcher.Execute("editor.find_prev"));
+        Assert.Equal(new Utf16Range(12, 6), layout.FindReplace.ActiveMatchRange);
+
+        layout.FindReplace.SetCaseSensitive(true);
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+        Assert.Equal(new Utf16Range(4, 6), layout.FindReplace.ActiveMatchRange);
+
+        layout.FindReplace.SetFindText("不存在");
+        Assert.Equal(0, layout.FindReplace.MatchCount);
+        Assert.Null(layout.FindReplace.ActiveMatchRange);
+        Assert.False(layout.FindReplace.ReplaceCurrent());
+        Assert.Equal(0, layout.FindReplace.ReplaceAll());
+        Assert.False(store.HasUnsavedChanges);
+
+        layout.FindReplace.SetFindText("世界");
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+        Assert.Equal(new Utf16Range(10, 2), layout.FindReplace.ActiveMatchRange);
+
+        layout.FindReplace.SetReplaceText("地球🌏");
+        Assert.True(dispatcher.Execute("editor.replace"));
+        Assert.True(layout.FindReplace.IsReplaceVisible);
+        Assert.Equal("你好😀Typica地球🌏typica结束", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+
+        layout.FindReplace.SetCaseSensitive(false);
+        layout.FindReplace.SetFindText("typica");
+        layout.FindReplace.SetReplaceText("TypicaPro");
+        Assert.Equal(2, layout.FindReplace.MatchCount);
+        var replacedCount = layout.FindReplace.ReplaceAll();
+        Assert.Equal(2, replacedCount);
+        Assert.Equal("你好😀TypicaPro地球🌏TypicaPro结束", store.DraftContent);
+        Assert.True(store.HasUnsavedChanges);
+    }
+
+    [Fact]
+    public void EditorReplaceOpensBarWhenClosedWithoutMutatingCleanDraft()
+    {
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("replace-open-clean");
+        using var _ = bridge;
+
+        var note = store.CreateItem("Plain", "alpha beta alpha", FfiItemKind.Plaintext);
+        Assert.NotNull(note);
+
+        layout.FindReplace.SetFindText("alpha");
+        layout.FindReplace.SetReplaceText("gamma");
+        layout.FindReplace.Close();
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(dispatcher.Execute("editor.replace"));
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.True(layout.FindReplace.IsReplaceVisible);
+        Assert.Equal("alpha beta alpha", store.DraftContent);
+        Assert.False(store.HasUnsavedChanges);
+    }
+
+    [Fact]
+    public void LockedVaultAndAppLockGuardFindAndReplace()
+    {
+        var appLocked = false;
+        var (bridge, store, layout, dispatcher, _) = CreateWorkspace("locked-guards", () => appLocked);
+        using var _ = bridge;
+
+        bridge.SetupVault("correct horse battery staple");
+        var vaultFolder = store.CreateFolder("Vault", isVault: true);
+        Assert.NotNull(vaultFolder);
+        var secret = store.CreateItem(
+            "Secret",
+            "secret needle secret",
+            FfiItemKind.Markdown,
+            folderId: vaultFolder.Id,
+            encrypt: true);
+        Assert.NotNull(secret);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        layout.FindReplace.SetFindText("needle");
+        Assert.True(layout.FindReplace.IsVisible);
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+
+        Assert.True(dispatcher.Execute("app.lock_vault"));
+        Assert.True(store.IsVaultLockedScreenActive);
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Equal(0, layout.FindReplace.MatchCount);
+        Assert.Null(layout.FindReplace.ActiveMatchRange);
+        Assert.Equal(string.Empty, store.DraftContent);
+
+        layout.FindReplace.SetReplaceText("pin");
+        Assert.False(layout.FindReplace.ReplaceCurrent());
+        Assert.Equal(0, layout.FindReplace.ReplaceAll());
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.False(dispatcher.Execute("editor.find"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(dispatcher.Execute("editor.replace"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(store.HasUnsavedChanges);
+
+        Assert.True(store.UnlockVault("correct horse battery staple"));
+        var plain = store.CreateItem("Plain", "needle here", FfiItemKind.Plaintext);
+        Assert.NotNull(plain);
+        Assert.True(dispatcher.Execute("editor.find"));
+        layout.FindReplace.SetFindText("needle");
+        Assert.Equal(1, layout.FindReplace.MatchCount);
+
+        appLocked = true;
+        Assert.False(dispatcher.Execute("editor.find"));
+        Assert.False(dispatcher.Execute("editor.find_next"));
+        Assert.False(dispatcher.Execute("editor.find_prev"));
+        Assert.False(dispatcher.Execute("editor.replace"));
+        Assert.False(dispatcher.Execute("item.revisions"));
+        Assert.False(dispatcher.Execute("editor.toggle_preview"));
+        Assert.False(dispatcher.Execute("editor.toggle_split"));
+        layout.FindReplace.SetReplaceText("blocked");
+        Assert.False(layout.FindReplace.ReplaceCurrent());
+        Assert.Equal(0, layout.FindReplace.ReplaceAll());
+        Assert.Equal("needle here", store.DraftContent);
+        Assert.False(store.HasUnsavedChanges);
+    }
+
+    [Fact]
+    public void EditorFindSupportsCodeItemsAndBlocksTrashedItems()
+    {
+        var (bridge, store, layout, dispatcher, focusCalls) = CreateWorkspace("code-and-trash");
+        using var _ = bridge;
+
+        var jsonItem = store.CreateItem(
+            "Config",
+            "{\"key\":\"alpha\",\"next\":\"alpha\"}",
+            FfiItemKind.Json);
+        Assert.NotNull(jsonItem);
+
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.True(layout.FindReplace.IsVisible);
+        layout.FindReplace.SetFindText("alpha");
+        Assert.Equal(2, layout.FindReplace.MatchCount);
+        Assert.Equal(new Utf16Range(8, 5), layout.FindReplace.ActiveMatchRange);
+
+        Assert.True(store.DeleteSelectedItem());
+        store.SelectTrashFilter();
+        store.SelectItem(jsonItem.Item.Id);
+        Assert.NotNull(store.SelectedItemDetail?.Item.DeletedAt);
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.False(layout.FindReplace.ReplaceCurrent());
+        Assert.Equal(0, layout.FindReplace.ReplaceAll());
+        Assert.True(dispatcher.Execute("editor.find"));
+        Assert.False(layout.FindReplace.IsVisible);
+        Assert.Single(focusCalls);
+    }
+}

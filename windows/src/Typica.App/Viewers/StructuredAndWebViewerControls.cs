@@ -53,6 +53,14 @@ public sealed class PlaintextViewerControl : UserControl, ITypicaItemViewerContr
             _syncing = false;
         }
     }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = _editor.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _editor.Select(safeStart, safeLength);
+    }
 }
 
 public sealed class LinkViewerControl : UserControl, ITypicaItemViewerControl
@@ -236,6 +244,18 @@ public sealed class HtmlViewerControl : UserControl, ITypicaItemViewerControl
         _sourceBox.Visibility = idx == 0 ? Visibility.Collapsed : Visibility.Visible;
         _webView.Visibility = idx == 1 ? Visibility.Collapsed : Visibility.Visible;
     }
+
+    public void RevealSelection(int start, int length)
+    {
+        if (_modeCombo.SelectedIndex == 0)
+        {
+            _modeCombo.SelectedIndex = 2;
+        }
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _sourceBox.Select(safeStart, safeLength);
+    }
 }
 
 public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
@@ -343,6 +363,14 @@ public sealed class JsonViewerControl : UserControl, ITypicaItemViewerControl
             winNode.Children.Add(BuildWinUiNode(child));
         }
         return winNode;
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _sourceBox.Select(safeStart, safeLength);
     }
 }
 
@@ -552,5 +580,13 @@ public sealed class XmlViewerControl : UserControl, ITypicaItemViewerControl
         catch
         {
         }
+    }
+
+    public void RevealSelection(int start, int length)
+    {
+        var text = _sourceBox.Text ?? string.Empty;
+        var safeStart = Math.Clamp(start, 0, text.Length);
+        var safeLength = Math.Clamp(length, 0, text.Length - safeStart);
+        _sourceBox.Select(safeStart, safeLength);
     }
 }
