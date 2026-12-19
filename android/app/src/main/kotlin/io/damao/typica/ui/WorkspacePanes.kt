@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,6 +23,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Info
@@ -44,12 +47,14 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,10 +62,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,10 +78,15 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import io.damao.typica.data.BlobThumbnailLoadResult
+import io.damao.typica.data.ExportFormat
+import io.damao.typica.data.ExportedItem
 import io.damao.typica.data.SearchMode
 import io.damao.typica.state.WorkspaceUiState
 import io.damao.typica.ui.theme.LocalTypicaColors
@@ -87,6 +99,7 @@ import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiFolder
 import uniffi.typica_ffi.FfiFolderAiPolicy
 import uniffi.typica_ffi.FfiFolderPatch
+import uniffi.typica_ffi.FfiItem
 import uniffi.typica_ffi.FfiItemKind
 import uniffi.typica_ffi.FfiKeymapMode
 import java.text.SimpleDateFormat
@@ -1397,6 +1410,7 @@ fun EditorPane(
     onSelectLinkedItem: (String) -> Unit,
     onSave: () -> Unit,
     onTogglePin: () -> Unit,
+    onExport: () -> Unit = {},
     onShare: () -> Unit = {},
     onDelete: () -> Unit,
     onToggleInspector: () -> Unit,
@@ -1455,39 +1469,98 @@ fun EditorPane(
             return
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = buildString {
-                    append(state.selectedItemDetail?.item?.kind?.name?.lowercase() ?: "note")
-                    draft.baseRevision?.let { append(" · r$it") }
-                    if (draft.isDirty) append(" · unsaved")
-                },
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.fgMuted,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = onSave, enabled = draft.isDirty && detail?.item?.deletedAt == null) {
-                    Icon(Icons.Default.Check, contentDescription = "Save")
-                }
-                IconButton(onClick = onTogglePin, enabled = detail?.item?.deletedAt == null) {
-                    Icon(
-                        Icons.Default.Star,
-                        contentDescription = "Pin",
-                        tint = if (state.selectedItemDetail?.item?.pinned == true) colors.accent else colors.fgMuted,
-                    )
-                }
-                IconButton(onClick = onShare, enabled = detail?.item?.deletedAt == null) {
-                    Icon(Icons.Default.Share, contentDescription = "Share")
-                }
-                IconButton(onClick = onToggleInspector) {
-                    Icon(Icons.Default.Info, contentDescription = "Inspector")
-                }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Default.Delete, contentDescription = "Delete", tint = colors.error)
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactToolbar = maxWidth < 400.dp
+            val canMutateActiveItem = detail?.item?.deletedAt == null
+            var actionsMenuExpanded by remember(draft.itemId, compactToolbar) { mutableStateOf(false) }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = buildString {
+                        append(state.selectedItemDetail?.item?.kind?.name?.lowercase() ?: "note")
+                        draft.baseRevision?.let { append(" · r$it") }
+                        if (draft.isDirty) append(" · unsaved")
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fgMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(onClick = onSave, enabled = draft.isDirty && canMutateActiveItem) {
+                        Icon(Icons.Default.Check, contentDescription = "Save")
+                    }
+                    IconButton(onClick = onTogglePin, enabled = canMutateActiveItem) {
+                        Icon(
+                            Icons.Default.Star,
+                            contentDescription = "Pin",
+                            tint = if (state.selectedItemDetail?.item?.pinned == true) colors.accent else colors.fgMuted,
+                        )
+                    }
+                    if (compactToolbar) {
+                        IconButton(onClick = onToggleInspector) {
+                            Icon(Icons.Default.Info, contentDescription = "Inspector")
+                        }
+                        Box {
+                            IconButton(onClick = { actionsMenuExpanded = true }) {
+                                Icon(Icons.Default.MoreVert, contentDescription = "More actions")
+                            }
+                            DropdownMenu(
+                                expanded = actionsMenuExpanded,
+                                onDismissRequest = { actionsMenuExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Export") },
+                                    leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                    enabled = canMutateActiveItem,
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onExport()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Share") },
+                                    leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                    enabled = canMutateActiveItem,
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onShare()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete", color = colors.error) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Delete,
+                                            contentDescription = null,
+                                            tint = colors.error,
+                                        )
+                                    },
+                                    onClick = {
+                                        actionsMenuExpanded = false
+                                        onDelete()
+                                    },
+                                )
+                            }
+                        }
+                    } else {
+                        IconButton(onClick = onExport, enabled = canMutateActiveItem) {
+                            Icon(Icons.Default.Download, contentDescription = "Export")
+                        }
+                        IconButton(onClick = onShare, enabled = canMutateActiveItem) {
+                            Icon(Icons.Default.Share, contentDescription = "Share")
+                        }
+                        IconButton(onClick = onToggleInspector) {
+                            Icon(Icons.Default.Info, contentDescription = "Inspector")
+                        }
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = colors.error)
+                        }
+                    }
                 }
             }
         }
@@ -2304,4 +2377,322 @@ private fun formatRevisionTimestamp(epochMs: Long): String {
         return "Unknown time"
     }
     return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(epochMs))
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ExportItemDialog(
+    item: FfiItem,
+    state: WorkspaceUiState,
+    onSelectFormat: (ExportFormat) -> Unit,
+    onRetry: () -> Unit,
+    onOpenVaultUnlock: () -> Unit,
+    onLaunchSaveDocument: (ExportedItem) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalTypicaColors.current
+    val isVaultItem = item.encryptionMode == FfiEncryptionMode.E2EE_V1
+    val prepared = state.preparedExport
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(colors.bgPrimary),
+            containerColor = colors.bgPrimary,
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text(
+                                text = "Export Item",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = item.title.ifBlank { "Untitled" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.fgMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close Export Dialog")
+                        }
+                    },
+                    actions = {
+                        Button(
+                            onClick = {
+                                if (prepared != null) {
+                                    onLaunchSaveDocument(prepared)
+                                }
+                            },
+                            enabled = !state.isAppLocked &&
+                                !state.isPreparingExport &&
+                                !state.isWritingExport &&
+                                !state.exportVaultLockedError &&
+                                prepared != null,
+                        ) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (state.isWritingExport) "Saving..." else "Export...")
+                        }
+                    },
+                )
+            },
+        ) { paddingValues ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(paddingValues)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Surface(
+                    color = colors.bgSecondary,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, tint = colors.accent)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = item.title.ifBlank { "Untitled" },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.fgPrimary,
+                            )
+                            Text(
+                                text = "${item.kind.name.lowercase()} · ${if (isVaultItem) "e2ee_v1" else "standard"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.fgMuted,
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Format",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.fgSecondary,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ExportFormat.entries.forEach { format ->
+                            FilterChip(
+                                selected = state.exportFormat == format,
+                                onClick = { onSelectFormat(format) },
+                                label = { Text(format.displayTitle) },
+                            )
+                        }
+                    }
+                }
+
+                if (state.isPreparingExport || state.isWritingExport) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                        )
+                        Text(
+                            text = if (state.isWritingExport) "Writing exported file..." else "Preparing export...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
+                    }
+                }
+
+                state.exportError?.let { error ->
+                    Surface(
+                        color = colors.error.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (state.exportVaultLockedError) Icons.Default.Lock else Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = colors.error,
+                                )
+                                Text(
+                                    text = error,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (state.exportVaultLockedError) {
+                                OutlinedButton(onClick = onOpenVaultUnlock) {
+                                    Icon(
+                                        Icons.Default.LockOpen,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Unlock Privacy Vault...")
+                                }
+                            } else {
+                                TextButton(onClick = onRetry) {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Retry")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                state.exportStatusMessage?.let { status ->
+                    Surface(
+                        color = colors.success.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.success,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
+
+                if (prepared != null) {
+                    Surface(
+                        color = colors.bgSecondary,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Export Details",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.fgPrimary,
+                            )
+                            ExportMetadataRow("Filename", prepared.filename, colors.fgMuted, colors.fgPrimary)
+                            ExportMetadataRow("MIME Type", prepared.mimeType, colors.fgMuted, colors.fgPrimary)
+                            ExportMetadataRow(
+                                "Size",
+                                formatExportByteCount(prepared.bytes.size),
+                                colors.fgMuted,
+                                colors.fgPrimary,
+                            )
+                            val preview = prepared.textPreview
+                            if (preview != null) {
+                                HorizontalDivider(color = colors.border)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(220.dp)
+                                        .background(colors.bgPrimary, RoundedCornerShape(8.dp))
+                                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(10.dp),
+                                ) {
+                                    SelectionContainer {
+                                        Text(
+                                            text = preview,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                            color = colors.fgPrimary,
+                                        )
+                                    }
+                                }
+                            } else {
+                                HorizontalDivider(color = colors.border)
+                                Text(
+                                    text = "Binary payload (${formatExportByteCount(prepared.bytes.size)}) ready to save.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fgSecondary,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportMetadataRow(
+    label: String,
+    value: String,
+    labelColor: androidx.compose.ui.graphics.Color,
+    valueColor: androidx.compose.ui.graphics.Color,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = labelColor,
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun formatExportByteCount(byteCount: Int): String {
+    if (byteCount < 1024) {
+        return "$byteCount B"
+    }
+    val kb = byteCount / 1024.0
+    if (kb < 1024.0) {
+        return String.format(Locale.US, "%.1f KB", kb)
+    }
+    val mb = kb / 1024.0
+    return String.format(Locale.US, "%.2f MB", mb)
 }

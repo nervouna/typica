@@ -10,6 +10,8 @@ import uniffi.typica_ffi.FfiCommandDescriptor
 import uniffi.typica_ffi.FfiConfigEntry
 import uniffi.typica_ffi.FfiEncryptionMode
 import uniffi.typica_ffi.FfiException
+import uniffi.typica_ffi.FfiExportFormat
+import uniffi.typica_ffi.FfiExportedItem
 import uniffi.typica_ffi.FfiFolder
 import uniffi.typica_ffi.FfiFolderPatch
 import uniffi.typica_ffi.FfiGraphSnapshot
@@ -76,6 +78,39 @@ data class BlobThumbnailLoadResult(
     override fun hashCode(): Int {
         var result = bytes.contentHashCode()
         result = 31 * result + fromCache.hashCode()
+        return result
+    }
+}
+
+enum class ExportFormat(
+    val displayTitle: String,
+    val ffiValue: FfiExportFormat,
+) {
+    MARKDOWN("Markdown", FfiExportFormat.MARKDOWN),
+    RAW("Original File", FfiExportFormat.RAW),
+    JSON("JSON", FfiExportFormat.JSON),
+}
+
+data class ExportedItem(
+    val filename: String,
+    val mimeType: String,
+    val bytes: ByteArray,
+    val textPreview: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ExportedItem) return false
+        return filename == other.filename &&
+            mimeType == other.mimeType &&
+            bytes.contentEquals(other.bytes) &&
+            textPreview == other.textPreview
+    }
+
+    override fun hashCode(): Int {
+        var result = filename.hashCode()
+        result = 31 * result + mimeType.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        result = 31 * result + (textPreview?.hashCode() ?: 0)
         return result
     }
 }
@@ -569,6 +604,26 @@ class TypicaRepository(
         actor: String = "android",
     ) {
         workspace.deleteItem(id, permanent, actor)
+    }
+
+    fun exportItem(
+        itemId: String,
+        format: ExportFormat,
+    ): ExportedItem {
+        val exported = workspace.exportItem(itemId, format.ffiValue)
+        return ExportedItem(
+            filename = exported.filename,
+            mimeType = exported.mimeType,
+            bytes = exported.bytes,
+            textPreview = exported.textPreview,
+        )
+    }
+
+    fun exportItem(
+        itemId: String,
+        format: FfiExportFormat,
+    ): FfiExportedItem {
+        return workspace.exportItem(itemId, format)
     }
 
     fun listItemRevisions(itemId: String): List<FfiItemRevision> {

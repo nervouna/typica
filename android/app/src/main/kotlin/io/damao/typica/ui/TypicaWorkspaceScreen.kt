@@ -3,6 +3,12 @@ package io.damao.typica.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -113,6 +119,27 @@ fun TypicaWorkspaceScreen(
         )
     }
     val scope = rememberCoroutineScope()
+    val exportDocumentLauncher = rememberLauncherForActivityResult(
+        contract = remember { ExportCreateDocumentContract() },
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                workspaceState.writePreparedExport(
+                    destinationLabel = resolveSafDisplayName(context, uri),
+                    writeBytes = { bytes ->
+                        val stream = runCatching {
+                            context.contentResolver.openOutputStream(uri, "wt")
+                        }.getOrNull() ?: context.contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Unable to open destination output stream.")
+                        stream.use { out ->
+                            out.write(bytes)
+                            out.flush()
+                        }
+                    },
+                )
+            }
+        }
+    }
     val shareController = remember(workspaceState, context) {
         PublicShareController(
             clipboardWriter = ShareClipboardWriter { url ->
@@ -209,6 +236,7 @@ fun TypicaWorkspaceScreen(
                     onSelectLinkedItem = workspaceState::selectItem,
                     onSave = { workspaceState.saveCurrentDraft() },
                     onTogglePin = workspaceState::togglePinSelectedItem,
+                    onExport = { workspaceState.dispatchCommand("item.export") },
                     onShare = workspaceState::openShareSheet,
                     onDelete = workspaceState::deleteSelectedItem,
                     onToggleInspector = workspaceState::toggleInspector,
@@ -605,7 +633,62 @@ fun TypicaWorkspaceScreen(
                 onDismiss = workspaceState::closeShareSheet,
             )
         }
+
+        val activeExportItem = state.selectedItemDetail?.item
+        if (state.isExportSheetVisible && activeExportItem != null) {
+            ExportItemDialog(
+                item = activeExportItem,
+                state = state,
+                onSelectFormat = workspaceState::selectExportFormat,
+                onRetry = workspaceState::retryExportPreparation,
+                onOpenVaultUnlock = {
+                    workspaceState.closeExportSheet()
+                    workspaceState.openAuthSheet(AuthSectionTab.VAULT)
+                },
+                onLaunchSaveDocument = { exported ->
+                    exportDocumentLauncher.launch(
+                        ExportDocumentRequest(
+                            filename = exported.filename,
+                            mimeType = exported.mimeType,
+                        ),
+                    )
+                },
+                onDismiss = workspaceState::closeExportSheet,
+            )
+        }
     }
+}
+
+private data class ExportDocumentRequest(
+    val filename: String,
+    val mimeType: String,
+)
+
+private class ExportCreateDocumentContract : ActivityResultContract<ExportDocumentRequest, Uri?>() {
+    override fun createIntent(context: Context, input: ExportDocumentRequest): Intent {
+        return ActivityResultContracts.CreateDocument(input.mimeType)
+            .createIntent(context, input.filename)
+    }
+
+    override fun parseResult(resultCode: Int, intent: Intent?): Uri? {
+        return ActivityResultContracts.CreateDocument("*/*")
+            .parseResult(resultCode, intent)
+    }
+}
+
+private fun resolveSafDisplayName(context: Context, uri: Uri): String? {
+    val queried = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) {
+                cursor.getString(idx)
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+    return queried?.takeIf { it.isNotBlank() }
+        ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
 }
 
 @Composable
