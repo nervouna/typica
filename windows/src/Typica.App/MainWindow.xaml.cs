@@ -93,7 +93,8 @@ public sealed partial class MainWindow : Window
             onWorkspaceCommand: commandId => _ = _dispatcher.Execute(commandId),
             hwndProvider: () => _isClosed ? IntPtr.Zero : WindowNative.GetWindowHandle(this),
             keymapMode: _store.KeymapMode,
-            keymapOverridesJson: _store.KeymapOverridesJson);
+            keymapOverridesJson: _store.KeymapOverridesJson,
+            keymapOverridesLocallyApproved: _store.IsActiveKeymapOverridesLocallyApproved);
 
         RefreshAllViews();
         ApplyLayoutVisibility();
@@ -274,7 +275,8 @@ public sealed partial class MainWindow : Window
 
     private void OnStoreKeymapChanged(FfiKeymapMode mode, string? overridesJson)
     {
-        DispatchToUiThread(() => ContentViewerHost.SetKeymapConfig(mode, overridesJson));
+        var locallyApproved = _store.IsActiveKeymapOverridesLocallyApproved;
+        DispatchToUiThread(() => ContentViewerHost.SetKeymapConfig(mode, overridesJson, locallyApproved));
     }
 
     private void HandleStorePropertyChanged(string? propertyName)
@@ -352,6 +354,12 @@ public sealed partial class MainWindow : Window
         if (propertyName == nameof(WorkspaceStore.LastError))
         {
             RefreshErrorBanner();
+            return;
+        }
+
+        if (propertyName == nameof(WorkspaceStore.PendingRemoteKeymapOverrides))
+        {
+            RefreshRemoteKeymapApprovalBanner();
             return;
         }
 
@@ -652,6 +660,7 @@ public sealed partial class MainWindow : Window
             InspectorOutboxText.Text = "Outbox pending: --";
             ConflictInfoBar.IsOpen = false;
             StatusErrorInfoBar.IsOpen = false;
+            RemoteKeymapApprovalBanner.Visibility = Visibility.Collapsed;
             BacklinksRevisionsPanel.Clear();
             BacklinksRevisionsPanel.Visibility = Visibility.Collapsed;
             RefreshAiInspector();
@@ -715,6 +724,7 @@ public sealed partial class MainWindow : Window
         InspectorOutboxText.Text = $"Outbox pending: {_store.OutboxPendingCount}";
         RefreshAiInspector();
         RefreshErrorBanner();
+        RefreshRemoteKeymapApprovalBanner();
         MaybeAutoRefreshAiStatus();
 
         if (_store.ActiveConflict is { } conflict)
@@ -1134,6 +1144,44 @@ public sealed partial class MainWindow : Window
         {
             StatusErrorInfoBar.IsOpen = false;
         }
+    }
+
+    private void RefreshRemoteKeymapApprovalBanner()
+    {
+        if (!IsContentProtected && _store.PendingRemoteKeymapOverrides is { } pending)
+        {
+            RemoteKeymapApprovalTitleText.Text = $"Remote keymap.overrides requires approval (rev {pending.Revision})";
+            RemoteKeymapApprovalCommandsText.Text = pending.SensitiveCommands.Count > 0
+                ? $"Sensitive commands: {string.Join(", ", pending.SensitiveCommands)}"
+                : "This synced keymap update binds sensitive commands and is held pending approval.";
+            RemoteKeymapApprovalBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            RemoteKeymapApprovalBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void OnApproveRemoteKeymapClick(object sender, RoutedEventArgs e)
+    {
+        if (IsContentProtected)
+        {
+            return;
+        }
+        _ = _store.ApprovePendingRemoteKeymapOverrides();
+        RefreshRemoteKeymapApprovalBanner();
+        RefreshErrorBanner();
+    }
+
+    private void OnRejectRemoteKeymapClick(object sender, RoutedEventArgs e)
+    {
+        if (IsContentProtected)
+        {
+            return;
+        }
+        _ = _store.RejectPendingRemoteKeymapOverrides();
+        RefreshRemoteKeymapApprovalBanner();
+        RefreshErrorBanner();
     }
 
     private void RefreshAiInspectorSafe()

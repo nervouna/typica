@@ -259,7 +259,8 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         Action<string>? onWorkspaceCommand = null,
         Action<string>? onTextCommitted = null,
         Func<IntPtr>? hwndProvider = null,
-        string? keymapOverridesJson = null)
+        string? keymapOverridesJson = null,
+        bool keymapOverridesLocallyApproved = true)
     {
         _richEditBox = richEditBox ?? throw new ArgumentNullException(nameof(richEditBox));
         _theme = theme ?? throw new ArgumentNullException(nameof(theme));
@@ -269,7 +270,8 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         _keymap = new TypicaKeymapController(
             keymapMode,
             new TsfImeCoordinator(new Win32TsfInputProfileSwitcher()),
-            keymapOverridesJson);
+            keymapOverridesJson,
+            keymapOverridesLocallyApproved);
         _executor = new TypicaEditingCommandExecutor(onWorkspaceCommand);
         _buffer = new RichEditBoxTextBufferAdapter(_richEditBox);
         _markdownSession = new MarkdownEditorDocumentSession(string.Empty);
@@ -316,22 +318,15 @@ public sealed class TsfRichEditBoxCoordinator : IDisposable
         StateChanged?.Invoke();
     }
 
-    public void SetKeymapConfig(FfiKeymapMode mode, string? overridesJson)
+    public void SetKeymapConfig(FfiKeymapMode mode, string? overridesJson, bool locallyApproved = false)
     {
         try
         {
-            _keymap.ApplySyncedConfig(mode, overridesJson);
+            _keymap.ApplySyncedConfig(mode, overridesJson, locallyApproved);
         }
         catch
         {
             _keymap.SetMode(mode);
-            try
-            {
-                _keymap.ResetOverrides();
-            }
-            catch
-            {
-            }
         }
         StateChanged?.Invoke();
     }

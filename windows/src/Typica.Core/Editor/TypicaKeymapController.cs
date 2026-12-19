@@ -29,18 +29,20 @@ public sealed class TypicaKeymapController : IDisposable
     private readonly TsfImeCoordinator _ime;
     private WorkspaceStore? _boundStore;
     private string? _overridesJson;
+    private bool _overridesAreLocallyApproved;
     private bool _disposed;
 
     public TypicaKeymapController(
         FfiKeymapMode mode,
         TsfImeCoordinator? ime = null,
-        string? overridesJson = null)
+        string? overridesJson = null,
+        bool overridesLocallyApproved = true)
     {
         _engine = TypicaWorkspaceBridge.CreateKeymapEngine(mode);
         _ime = ime ?? new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher());
         if (!string.IsNullOrWhiteSpace(overridesJson))
         {
-            SetOverridesJson(overridesJson);
+            SetRemoteOverridesJson(overridesJson, overridesLocallyApproved);
         }
     }
 
@@ -49,6 +51,8 @@ public sealed class TypicaKeymapController : IDisposable
     public FfiKeymapMode Mode => _engine.Mode();
 
     public string? OverridesJson => _overridesJson;
+
+    public bool OverridesAreLocallyApproved => _overridesAreLocallyApproved;
 
     public FfiVimMode VimMode => _engine.VimMode();
 
@@ -67,15 +71,25 @@ public sealed class TypicaKeymapController : IDisposable
     {
         _engine.SetOverridesJson(json);
         _overridesJson = json;
+        _overridesAreLocallyApproved = true;
+    }
+
+    public void SetRemoteOverridesJson(string json, bool locallyApproved)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        _engine.SetRemoteOverridesJson(json, locallyApproved);
+        _overridesJson = json;
+        _overridesAreLocallyApproved = locallyApproved;
     }
 
     public void ResetOverrides()
     {
         _engine.SetOverridesJson("{\"version\":1}");
         _overridesJson = null;
+        _overridesAreLocallyApproved = false;
     }
 
-    public void ApplySyncedConfig(FfiKeymapMode mode, string? overridesJson)
+    public void ApplySyncedConfig(FfiKeymapMode mode, string? overridesJson, bool locallyApproved = false)
     {
         SetMode(mode);
         var trimmed = overridesJson?.Trim();
@@ -84,7 +98,7 @@ public sealed class TypicaKeymapController : IDisposable
             ResetOverrides();
             return;
         }
-        SetOverridesJson(trimmed);
+        SetRemoteOverridesJson(trimmed, locallyApproved);
     }
 
     public void BindToStore(WorkspaceStore store)
@@ -96,7 +110,7 @@ public sealed class TypicaKeymapController : IDisposable
         }
         _boundStore = store;
         store.KeymapChanged += OnStoreKeymapChanged;
-        ApplyFromStoreSafely(store.KeymapMode, store.KeymapOverridesJson);
+        ApplyFromStoreSafely(store.KeymapMode, store.KeymapOverridesJson, store.IsActiveKeymapOverridesLocallyApproved);
     }
 
     private void OnStoreKeymapChanged(FfiKeymapMode mode, string? overridesJson)
@@ -105,25 +119,19 @@ public sealed class TypicaKeymapController : IDisposable
         {
             return;
         }
-        ApplyFromStoreSafely(mode, overridesJson);
+        var locallyApproved = _boundStore?.IsActiveKeymapOverridesLocallyApproved ?? false;
+        ApplyFromStoreSafely(mode, overridesJson, locallyApproved);
     }
 
-    private void ApplyFromStoreSafely(FfiKeymapMode mode, string? overridesJson)
+    private void ApplyFromStoreSafely(FfiKeymapMode mode, string? overridesJson, bool locallyApproved)
     {
         try
         {
-            ApplySyncedConfig(mode, overridesJson);
+            ApplySyncedConfig(mode, overridesJson, locallyApproved);
         }
         catch
         {
             SetMode(mode);
-            try
-            {
-                ResetOverrides();
-            }
-            catch
-            {
-            }
         }
     }
 

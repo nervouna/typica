@@ -48,16 +48,23 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         }
     }
 
-    private TypicaWorkspaceBridge(TypicaWorkspace workspace, string workspaceIdentifier, string blobsDirectory)
+    private TypicaWorkspaceBridge(
+        TypicaWorkspace workspace,
+        string workspaceIdentifier,
+        string blobsDirectory,
+        string configDirectory)
     {
         _workspace = workspace;
         WorkspaceIdentifier = workspaceIdentifier;
         BlobsDirectory = blobsDirectory;
+        ConfigDirectory = configDirectory;
     }
 
     public string WorkspaceIdentifier { get; }
 
     public string BlobsDirectory { get; }
+
+    public string ConfigDirectory { get; }
 
     public string ThumbnailsDirectory => Path.Combine(BlobsDirectory, "thumbs");
 
@@ -97,7 +104,8 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         return new TypicaWorkspaceBridge(
             workspace,
             Path.GetFullPath(locations.DatabasePath),
-            Path.GetFullPath(locations.BlobsDirectory));
+            Path.GetFullPath(locations.BlobsDirectory),
+            Path.GetFullPath(locations.ConfigDirectory));
     }
 
     public static TypicaWorkspaceBridge Open(
@@ -118,7 +126,11 @@ public sealed class TypicaWorkspaceBridge : IDisposable
         Directory.CreateDirectory(blobsDirectory);
         var fullBlobs = Path.GetFullPath(blobsDirectory);
         var workspace = TypicaWorkspace.OpenInMemory(fullBlobs);
-        return new TypicaWorkspaceBridge(workspace, $"memory:{fullBlobs}", fullBlobs);
+        return new TypicaWorkspaceBridge(
+            workspace,
+            $"memory:{fullBlobs}",
+            fullBlobs,
+            Path.Combine(fullBlobs, "config"));
     }
 
     public static (TypicaWorkspaceBridge Bridge, FfiColdStartSnapshot Snapshot, double ElapsedMs) OpenAndColdStart(
@@ -1198,6 +1210,18 @@ public sealed class TypicaWorkspaceBridge : IDisposable
     {
         ArgumentNullException.ThrowIfNull(json);
         TypicaFfiMethods.ValidateKeymapOverridesJson(json);
+    }
+
+    public static void ValidateRemoteKeymapOverridesJson(string json, bool locallyApproved)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        TypicaFfiMethods.ValidateRemoteKeymapOverridesJson(json, locallyApproved);
+    }
+
+    public static IReadOnlyList<string> ListSensitiveRemoteKeymapCommands(string json)
+    {
+        ArgumentNullException.ThrowIfNull(json);
+        return TypicaFfiMethods.ListSensitiveRemoteKeymapCommands(json);
     }
 
     public static FfiKeymapMode? ParseKeymapModeJson(string? valueJson)

@@ -181,4 +181,60 @@ public sealed class KeymapParityAndEditingTests
         executor.HandleKey(new KeyInputEvent("y", Alt: true), controller, buffer);
         Assert.Equal("first!", buffer.BufferText);
     }
+
+    [Fact]
+    public void RemoteKeymapOverridesRejectsUnapprovedSensitiveCommandsAndPreservesPriorOverrides()
+    {
+        const string safeOverrides =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+p\",\"command\":\"editor.insert_link\",\"args\":{\"text\":\"Prior\",\"url\":\"https://prior.example\"}}]}";
+        const string sensitiveOverrides =
+            "{\"version\":1,\"global\":[{\"keys\":\"Ctrl+Alt+d\",\"command\":\"item.delete\"},{\"keys\":\"Ctrl+Alt+l\",\"command\":\"app.lock_vault\"}]}";
+
+        Assert.Empty(TypicaWorkspaceBridge.ListSensitiveRemoteKeymapCommands(safeOverrides));
+        Assert.Equal(
+            new[] { "item.delete", "app.lock_vault" },
+            TypicaWorkspaceBridge.ListSensitiveRemoteKeymapCommands(sensitiveOverrides));
+
+        TypicaWorkspaceBridge.ValidateRemoteKeymapOverridesJson(safeOverrides, locallyApproved: false);
+        Assert.Throws<FfiException.InvalidInput>(() =>
+            TypicaWorkspaceBridge.ValidateRemoteKeymapOverridesJson(sensitiveOverrides, locallyApproved: false));
+        TypicaWorkspaceBridge.ValidateRemoteKeymapOverridesJson(sensitiveOverrides, locallyApproved: true);
+
+        var workspaceCommands = new List<string>();
+        var executor = new TypicaEditingCommandExecutor(cmd => workspaceCommands.Add(cmd));
+        var buffer = new TestableTextBuffer(string.Empty);
+        using var controller = new TypicaKeymapController(
+            FfiKeymapMode.Default,
+            new TsfImeCoordinator(new NoOpTsfInputMethodSwitcher()));
+
+        controller.SetRemoteOverridesJson(safeOverrides, locallyApproved: false);
+        Assert.Equal(safeOverrides, controller.OverridesJson);
+        Assert.False(controller.OverridesAreLocallyApproved);
+
+        var priorResult = executor.HandleKey(new KeyInputEvent("p", Ctrl: true, Alt: true), controller, buffer);
+        Assert.True(priorResult.Consumed);
+        Assert.Equal("[Prior](https://prior.example)", buffer.BufferText);
+
+        Assert.Throws<FfiException.InvalidInput>(() =>
+            controller.SetRemoteOverridesJson(sensitiveOverrides, locallyApproved: false));
+        Assert.Equal(safeOverrides, controller.OverridesJson);
+        Assert.False(controller.OverridesAreLocallyApproved);
+
+        buffer.Reset(string.Empty);
+        var priorStillActive = executor.HandleKey(new KeyInputEvent("p", Ctrl: true, Alt: true), controller, buffer);
+        Assert.True(priorStillActive.Consumed);
+        Assert.Equal("[Prior](https://prior.example)", buffer.BufferText);
+
+        var blockedDelete = executor.HandleKey(new KeyInputEvent("d", Ctrl: true, Alt: true), controller, buffer);
+        Assert.DoesNotContain("item.delete", blockedDelete.Commands);
+        Assert.DoesNotContain("item.delete", workspaceCommands);
+
+        controller.SetRemoteOverridesJson(sensitiveOverrides, locallyApproved: true);
+        Assert.Equal(sensitiveOverrides, controller.OverridesJson);
+        Assert.True(controller.OverridesAreLocallyApproved);
+
+        var approvedDelete = executor.HandleKey(new KeyInputEvent("d", Ctrl: true, Alt: true), controller, buffer);
+        Assert.Contains("item.delete", approvedDelete.Commands);
+        Assert.Contains("item.delete", workspaceCommands);
+    }
 }

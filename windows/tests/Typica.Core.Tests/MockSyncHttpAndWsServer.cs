@@ -118,6 +118,7 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
     private readonly Dictionary<string, (string Status, bool AiEnabled, string? PolicyReason, long Revision, long UpdatedAt)> _aiStatuses = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (bool Queued, string Status, string? Reason)> _aiReindexOverrides = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (string ValueJson, long Revision, long UpdatedAt)> _configs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Queue<(string ValueJson, long? RevisionOverride)>> _queuedConfigPutOverrides = new(StringComparer.Ordinal);
     private readonly List<SeededConfigDelta> _configDeltas = [];
     private readonly HashSet<string> _folderScopedTokens = new(StringComparer.Ordinal);
     private readonly List<RecordedConfigCall> _recordedConfigCalls = [];
@@ -251,6 +252,19 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
         lock (_syncGate)
         {
             _configs.Remove(key);
+        }
+    }
+
+    public void QueueConfigPutResponseOverride(string key, string valueJson, long? revision = null)
+    {
+        lock (_syncGate)
+        {
+            if (!_queuedConfigPutOverrides.TryGetValue(key, out var queue))
+            {
+                queue = new Queue<(string ValueJson, long? RevisionOverride)>();
+                _queuedConfigPutOverrides[key] = queue;
+            }
+            queue.Enqueue((valueJson, revision));
         }
     }
 
@@ -1648,13 +1662,25 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                         }
                         else
                         {
-                            _configs[key] = (normalizedValueJson, 1L, updatedAt);
+                            var respValueJson = normalizedValueJson;
+                            var respRev = 1L;
+                            if (_queuedConfigPutOverrides.TryGetValue(key, out var putQueue) && putQueue.Count > 0)
+                            {
+                                var ov = putQueue.Dequeue();
+                                respValueJson = ov.ValueJson;
+                                if (ov.RevisionOverride.HasValue)
+                                {
+                                    respRev = ov.RevisionOverride.Value;
+                                }
+                            }
+                            using var respDoc = JsonDocument.Parse(respValueJson);
+                            _configs[key] = (respValueJson, respRev, updatedAt);
                             statusCode = 200;
                             respJson = JsonSerializer.Serialize(new
                             {
                                 key,
-                                value = valueEl,
-                                revision = 1L,
+                                value = respDoc.RootElement.Clone(),
+                                revision = respRev,
                                 updated_at = updatedAt
                             });
                         }
@@ -1672,12 +1698,23 @@ internal sealed class MockSyncHttpAndWsServer : IDisposable
                     else
                     {
                         var nextRev = existing.Revision + 1L;
-                        _configs[key] = (normalizedValueJson, nextRev, updatedAt);
+                        var respValueJson = normalizedValueJson;
+                        if (_queuedConfigPutOverrides.TryGetValue(key, out var putQueue) && putQueue.Count > 0)
+                        {
+                            var ov = putQueue.Dequeue();
+                            respValueJson = ov.ValueJson;
+                            if (ov.RevisionOverride.HasValue)
+                            {
+                                nextRev = ov.RevisionOverride.Value;
+                            }
+                        }
+                        using var respDoc = JsonDocument.Parse(respValueJson);
+                        _configs[key] = (respValueJson, nextRev, updatedAt);
                         statusCode = 200;
                         respJson = JsonSerializer.Serialize(new
                         {
                             key,
-                            value = valueEl,
+                            value = respDoc.RootElement.Clone(),
                             revision = nextRev,
                             updated_at = updatedAt
                         });

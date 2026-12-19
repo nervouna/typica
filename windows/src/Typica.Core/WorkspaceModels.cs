@@ -60,6 +60,14 @@ public sealed record ConfigConflictNotice(
     DateTimeOffset DetectedAt
 );
 
+public sealed record PendingRemoteKeymapOverrides(
+    string ValueJson,
+    ulong Revision,
+    long UpdatedAt,
+    string PayloadDigest,
+    IReadOnlyList<string> SensitiveCommands
+);
+
 public sealed record PaletteCommandEntry(
     string Id,
     string Title,
