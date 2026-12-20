@@ -175,12 +175,24 @@ internal class KeymapInvocationSession(
         val till: Boolean,
     )
 
+    private enum class VisualRepeatMode {
+        CHARWISE,
+        LINEWISE,
+    }
+
+    private data class VisualRepeatSelection(
+        val mode: VisualRepeatMode,
+        val spanCount: Int,
+        val crossesLines: Boolean = false,
+    )
+
     private data class InsertRecordingSession(
         val entryInvocation: FfiCommandInvocation,
         val isMutatingEntry: Boolean,
         val startBuffer: String,
         val startCursor: Int,
         var didRecordUndo: Boolean,
+        val visualSelection: VisualRepeatSelection? = null,
     )
 
     private data class RepeatableEdit(
@@ -188,6 +200,7 @@ internal class KeymapInvocationSession(
         val deletedBeforeInsert: Int,
         val deletedAfterInsert: Int,
         val insertedText: String?,
+        val visualSelection: VisualRepeatSelection? = null,
     )
 
     private val registers = mutableMapOf<String, RegisterEntry>()
@@ -308,6 +321,27 @@ internal class KeymapInvocationSession(
         retreatOnLeaveInsert: Boolean = true,
         onExecuteCommand: (String) -> Unit = {},
     ): KeymapInvocationDispatcher.ApplyOutcome {
+        return applyInvocationWithRepeat(
+            state = state,
+            invocation = invocation,
+            previousVimMode = previousVimMode,
+            vimMode = vimMode,
+            keymapMode = keymapMode,
+            retreatOnLeaveInsert = retreatOnLeaveInsert,
+            onExecuteCommand = onExecuteCommand,
+        )
+    }
+
+    private fun applyInvocationWithRepeat(
+        state: TextBufferState,
+        invocation: FfiCommandInvocation,
+        previousVimMode: FfiVimMode = FfiVimMode.NORMAL,
+        vimMode: FfiVimMode = FfiVimMode.NORMAL,
+        keymapMode: FfiKeymapMode = FfiKeymapMode.VIM,
+        retreatOnLeaveInsert: Boolean = true,
+        onExecuteCommand: (String) -> Unit = {},
+        visualRepeatOverride: VisualRepeatSelection? = null,
+    ): KeymapInvocationDispatcher.ApplyOutcome {
         val count = invocation.count.toInt().coerceAtLeast(1)
         val cmdId = invocation.commandId
 
@@ -378,6 +412,7 @@ internal class KeymapInvocationSession(
                 count = count,
                 previousVimMode = previousVimMode,
                 keymapMode = keymapMode,
+                visualRepeatOverride = visualRepeatOverride,
             )
             clearVisualSelection()
             return opOutcome
@@ -820,32 +855,35 @@ internal class KeymapInvocationSession(
         count: Int,
         previousVimMode: FfiVimMode,
         keymapMode: FfiKeymapMode,
+        visualRepeatOverride: VisualRepeatSelection? = null,
     ): KeymapInvocationDispatcher.ApplyOutcome {
         val text = state.text
         val len = text.length
         val selStart = minOf(state.cursor, state.selectionEnd).coerceIn(0, len)
         val selEnd = maxOf(state.cursor, state.selectionEnd).coerceIn(selStart, len)
         val cmdId = invocation.commandId
+        val target = invocation.target
         val fromVisual = (previousVimMode == FfiVimMode.VISUAL || previousVimMode == FfiVimMode.VISUAL_LINE) &&
             selEnd > selStart &&
-            (invocation.target == null || invocation.target == FfiCommandTarget.Line)
+            (target == null || target == FfiCommandTarget.Line)
 
         val resolved: Triple<Int, Int, Boolean>? = when {
             fromVisual -> Triple(selStart, selEnd, previousVimMode == FfiVimMode.VISUAL_LINE)
-            invocation.target is FfiCommandTarget.Line ||
+            visualRepeatOverride != null -> resolveVisualRepeatRange(text, selStart, visualRepeatOverride)
+            target is FfiCommandTarget.Line ||
                 cmdId in setOf("vim.delete_line", "vim.change_line", "vim.yank_line", "vim.indent_line", "vim.outdent_line") -> {
                 val (lineStart, lineEnd) = lineSpanRange(text, selStart, count)
                 Triple(lineStart, lineEnd, true)
             }
-            invocation.target is FfiCommandTarget.TextObject -> {
-                val textObj = invocation.target.textObject
+            target is FfiCommandTarget.TextObject -> {
+                val textObj = target.textObject
                 val range = resolveTextObjectRange(textObj, text, selStart, count)
                 range?.let {
                     Triple(it.first, it.second, textObj.kind == FfiTextObjectKind.PARAGRAPH)
                 }
             }
-            invocation.target is FfiCommandTarget.Motion -> {
-                resolveOperatorMotionRange(text, selStart, invocation.target.motion, count, op == FfiVimOperator.CHANGE)
+            target is FfiCommandTarget.Motion -> {
+                resolveOperatorMotionRange(text, selStart, target.motion, count, op == FfiVimOperator.CHANGE)
             }
             else -> null
         }
@@ -853,6 +891,23 @@ internal class KeymapInvocationSession(
         val (start, end, linewise) = resolved ?: return KeymapInvocationDispatcher.ApplyOutcome(state, handled = true)
         if (end <= start && op != FfiVimOperator.INDENT && op != FfiVimOperator.OUTDENT) {
             return KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(selStart), handled = true)
+        }
+
+        val visualRepeat = if (fromVisual) {
+            if (previousVimMode == FfiVimMode.VISUAL_LINE) {
+                VisualRepeatSelection(
+                    mode = VisualRepeatMode.LINEWISE,
+                    spanCount = countLinesInRange(text, start, end),
+                )
+            } else {
+                VisualRepeatSelection(
+                    mode = VisualRepeatMode.CHARWISE,
+                    spanCount = codePointCount(text, start, end).coerceAtLeast(1),
+                    crossesLines = text.substring(start, end).contains('\n'),
+                )
+            }
+        } else {
+            null
         }
 
         return when (op) {
@@ -874,6 +929,7 @@ internal class KeymapInvocationSession(
                         deletedBeforeInsert = 0,
                         deletedAfterInsert = 0,
                         insertedText = if (op == FfiVimOperator.CHANGE) "" else null,
+                        visualSelection = visualRepeat,
                     )
                     if (op == FfiVimOperator.CHANGE) {
                         beginInsertRecording(
@@ -882,6 +938,7 @@ internal class KeymapInvocationSession(
                             state = next,
                             keymapMode = keymapMode,
                             didRecordUndo = true,
+                            visualSelection = visualRepeat,
                         )
                     }
                 }
@@ -893,7 +950,7 @@ internal class KeymapInvocationSession(
             }
             FfiVimOperator.INDENT, FfiVimOperator.OUTDENT -> {
                 val indentCmd = if (op == FfiVimOperator.INDENT) "editor.indent" else "editor.outdent"
-                val indentSteps = if (fromVisual) count else 1
+                val indentSteps = if (fromVisual || visualRepeatOverride != null) count else 1
                 val transformed = EditorFormattingCommands.applyCommand(
                     commandId = indentCmd,
                     text = text,
@@ -904,7 +961,7 @@ internal class KeymapInvocationSession(
                 if (transformed.text != text) {
                     pushUndoIfNotReplaying(state)
                     if (!isReplayingRepeat) {
-                        recordNonInsertRepeatable(invocation)
+                        recordNonInsertRepeatable(invocation, visualRepeat)
                     }
                 }
                 val collapsedCursor = transformed.selectionStart.coerceIn(0, transformed.text.length)
@@ -1262,6 +1319,9 @@ internal class KeymapInvocationSession(
     }
 
     private fun storeRegister(name: String?, entry: RegisterEntry, isYank: Boolean) {
+        if (name == "_") {
+            return
+        }
         registers["\""] = entry
         if (isYank) {
             registers["0"] = entry
@@ -1281,9 +1341,10 @@ internal class KeymapInvocationSession(
         count: Int,
     ): KeymapInvocationDispatcher.ApplyOutcome {
         val regName = invocation.register
+        val textArg = invocation.textArg
         val entry = when {
-            !invocation.textArg.isNullOrEmpty() ->
-                RegisterEntry(invocation.textArg, linewise = invocation.textArg.endsWith('\n'))
+            !textArg.isNullOrEmpty() ->
+                RegisterEntry(textArg, linewise = textArg.endsWith('\n'))
             regName == "+" || regName == "*" ->
                 host.pasteFromClipboard()?.takeIf { it.isNotEmpty() }
                     ?.let { RegisterEntry(it, linewise = it.endsWith('\n')) }
@@ -1301,25 +1362,24 @@ internal class KeymapInvocationSession(
 
         val text = state.text
         val cursor = minOf(state.cursor, state.selectionEnd).coerceIn(0, text.length)
-        val payload = entry.text.repeat(count)
 
         return if (entry.linewise) {
+            val lineUnit = if (entry.text.endsWith('\n')) entry.text else "${entry.text}\n"
+            val payload = lineUnit.repeat(count)
             if (after) {
                 val lineEnd = lineEndIndex(text, cursor)
                 if (lineEnd < text.length) {
                     val insertAt = lineEnd + 1
-                    val normalized = if (payload.endsWith('\n')) payload else "$payload\n"
-                    val updated = StringBuilder(text).insert(insertAt, normalized).toString()
+                    val updated = StringBuilder(text).insert(insertAt, payload).toString()
                     val nextCursor = firstNonBlankOnLine(updated, insertAt)
                     KeymapInvocationDispatcher.ApplyOutcome(
                         TextBufferState(updated, nextCursor),
                         handled = true,
-                        patches = listOf(EditorTextPatch(insertAt, insertAt, normalized)),
+                        patches = listOf(EditorTextPatch(insertAt, insertAt, payload)),
                     )
                 } else {
                     val insertAt = text.length
-                    val trimmed = payload.trimEnd('\n')
-                    val normalized = if (text.isEmpty()) payload else "\n$trimmed"
+                    val normalized = if (text.isEmpty()) payload else "\n${payload.removeSuffix("\n")}"
                     val updated = text + normalized
                     val probe = if (text.isEmpty()) 0 else insertAt + 1
                     val nextCursor = firstNonBlankOnLine(updated, probe.coerceIn(0, updated.length))
@@ -1331,16 +1391,16 @@ internal class KeymapInvocationSession(
                 }
             } else {
                 val insertAt = lineStartIndex(text, cursor)
-                val normalized = if (payload.endsWith('\n')) payload else "$payload\n"
-                val updated = StringBuilder(text).insert(insertAt, normalized).toString()
+                val updated = StringBuilder(text).insert(insertAt, payload).toString()
                 val nextCursor = firstNonBlankOnLine(updated, insertAt)
                 KeymapInvocationDispatcher.ApplyOutcome(
                     TextBufferState(updated, nextCursor),
                     handled = true,
-                    patches = listOf(EditorTextPatch(insertAt, insertAt, normalized)),
+                    patches = listOf(EditorTextPatch(insertAt, insertAt, payload)),
                 )
             }
         } else {
+            val payload = entry.text.repeat(count)
             val lineEnd = lineEndIndex(text, cursor)
             val insertAt = if (after && cursor < lineEnd) {
                 advanceCodePoints(text, cursor, 1, lineEnd)
@@ -1398,13 +1458,17 @@ internal class KeymapInvocationSession(
         return KeymapInvocationDispatcher.ApplyOutcome(current, handled = true)
     }
 
-    private fun recordNonInsertRepeatable(invocation: FfiCommandInvocation) {
+    private fun recordNonInsertRepeatable(
+        invocation: FfiCommandInvocation,
+        visualSelection: VisualRepeatSelection? = null,
+    ) {
         if (!isReplayingRepeat) {
             lastRepeatableEdit = RepeatableEdit(
                 invocation = invocation,
                 deletedBeforeInsert = 0,
                 deletedAfterInsert = 0,
                 insertedText = null,
+                visualSelection = visualSelection,
             )
         }
     }
@@ -1415,6 +1479,7 @@ internal class KeymapInvocationSession(
         state: TextBufferState,
         keymapMode: FfiKeymapMode,
         didRecordUndo: Boolean = false,
+        visualSelection: VisualRepeatSelection? = null,
     ) {
         if (keymapMode != FfiKeymapMode.VIM || isReplayingRepeat) {
             return
@@ -1425,6 +1490,7 @@ internal class KeymapInvocationSession(
             startBuffer = state.text,
             startCursor = state.cursor.coerceIn(0, state.text.length),
             didRecordUndo = didRecordUndo,
+            visualSelection = visualSelection,
         )
     }
 
@@ -1446,6 +1512,7 @@ internal class KeymapInvocationSession(
                 deletedBeforeInsert = deletedBefore,
                 deletedAfterInsert = deletedAfter,
                 insertedText = insertedText,
+                visualSelection = session.visualSelection,
             )
         }
     }
@@ -1465,14 +1532,21 @@ internal class KeymapInvocationSession(
         pushUndoSnapshot(state)
         isReplayingRepeat = true
         try {
-            val replayed = if (hasExplicitCount) {
+            val visualOverride = last.visualSelection?.let { recorded ->
+                if (hasExplicitCount) {
+                    recorded.copy(spanCount = repeatCount)
+                } else {
+                    recorded
+                }
+            }
+            val replayed = if (hasExplicitCount && visualOverride == null) {
                 last.invocation.copy(count = repeatCount.toUInt())
             } else {
                 last.invocation
             }
             val inserted = last.insertedText
             if (inserted == null) {
-                val outcome = applyInvocation(
+                val outcome = applyInvocationWithRepeat(
                     state = state,
                     invocation = replayed,
                     previousVimMode = previousVimMode,
@@ -1480,6 +1554,7 @@ internal class KeymapInvocationSession(
                     keymapMode = keymapMode,
                     retreatOnLeaveInsert = retreatOnLeaveInsert,
                     onExecuteCommand = onExecuteCommand,
+                    visualRepeatOverride = visualOverride,
                 )
                 if (outcome.state.text == state.text && undoStack.size > undoDepthBefore) {
                     undoStack.removeLast()
@@ -1490,7 +1565,7 @@ internal class KeymapInvocationSession(
             if (replayed.operator != null ||
                 replayed.commandId in setOf("vim.delete_line", "vim.change_line", "vim.yank_line", "vim.indent_line", "vim.outdent_line")
             ) {
-                val opOutcome = applyInvocation(
+                val opOutcome = applyInvocationWithRepeat(
                     state = state,
                     invocation = replayed,
                     previousVimMode = previousVimMode,
@@ -1498,6 +1573,7 @@ internal class KeymapInvocationSession(
                     keymapMode = keymapMode,
                     retreatOnLeaveInsert = retreatOnLeaveInsert,
                     onExecuteCommand = onExecuteCommand,
+                    visualRepeatOverride = visualOverride,
                 )
                 clearVisualSelection()
                 var current = applyRecordedInsert(
@@ -1707,6 +1783,38 @@ internal class KeymapInvocationSession(
         val hiEnd = lineEndIndex(text, hi)
         val end = if (hiEnd < len && text[hiEnd] == '\n') hiEnd + 1 else hiEnd
         return start to end
+    }
+
+    private fun countLinesInRange(text: String, start: Int, end: Int): Int {
+        if (end <= start) return 1
+        var lines = 1
+        val limit = if (text[end - 1] == '\n') end - 1 else end
+        for (i in start until limit) {
+            if (text[i] == '\n') {
+                lines += 1
+            }
+        }
+        return lines
+    }
+
+    private fun resolveVisualRepeatRange(
+        text: String,
+        cursor: Int,
+        visual: VisualRepeatSelection,
+    ): Triple<Int, Int, Boolean>? {
+        val clamped = cursor.coerceIn(0, text.length)
+        return when (visual.mode) {
+            VisualRepeatMode.LINEWISE -> {
+                if (text.isEmpty()) return null
+                val (lineStart, lineEnd) = lineSpanRange(text, clamped, visual.spanCount.coerceAtLeast(1))
+                Triple(lineStart, lineEnd, true)
+            }
+            VisualRepeatMode.CHARWISE -> {
+                val ceiling = if (visual.crossesLines) text.length else lineEndIndex(text, clamped)
+                val end = advanceCodePoints(text, clamped, visual.spanCount.coerceAtLeast(1), ceiling)
+                if (end <= clamped) null else Triple(clamped, end, false)
+            }
+        }
     }
 
     private fun lineSpanRange(text: String, cursor: Int, lineCount: Int): Pair<Int, Int> {

@@ -556,4 +556,150 @@ class VimVisualOperatorsAndExCommandTest {
         assertEquals(listOf(1, -1), host.scrollEvents)
         assertEquals(0, paged.cursor)
     }
+
+    @Test
+    fun vimDotRepeatPreservesVisualCharwiseAndLinewiseDimensions() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        val session = KeymapInvocationSession()
+        try {
+            var buffer = TextBufferState(text = "abcdef\nghijkl", cursor = 0)
+
+            fun sendKeys(vararg keys: HardwareKeyInput) {
+                for (key in keys) {
+                    val prevMode = bridge.vimMode
+                    val res = bridge.processKey(key, hasActiveComposition = false)
+                    if (!res.consumed && bridge.vimMode == FfiVimMode.INSERT && key.key.length == 1 && !key.ctrl && !key.alt && !key.meta) {
+                        val before = buffer
+                        val selStart = minOf(buffer.cursor, buffer.selectionEnd).coerceIn(0, buffer.text.length)
+                        val selEnd = maxOf(buffer.cursor, buffer.selectionEnd).coerceIn(selStart, buffer.text.length)
+                        val updated = buffer.text.replaceRange(selStart, selEnd, key.key)
+                        buffer = TextBufferState(updated, selStart + key.key.length)
+                        session.recordExternalEdit(before, buffer)
+                    } else {
+                        buffer = session.dispatch(
+                            initialState = buffer,
+                            result = res,
+                            previousVimMode = prevMode,
+                            keymapMode = bridge.keymapMode,
+                        )
+                    }
+                }
+            }
+
+            sendKeys(HardwareKeyInput("v"), HardwareKeyInput("l"), HardwareKeyInput("d"))
+            assertEquals("cdef\nghijkl", buffer.text)
+            assertEquals(0, buffer.cursor)
+
+            sendKeys(HardwareKeyInput("j"), HardwareKeyInput("."))
+            assertEquals("cdef\nijkl", buffer.text)
+
+            buffer = TextBufferState(text = "alpha beta", cursor = 0)
+            sendKeys(
+                HardwareKeyInput("v"),
+                HardwareKeyInput("l"),
+                HardwareKeyInput("c"),
+                HardwareKeyInput("X", shift = true),
+                HardwareKeyInput("Y", shift = true),
+                HardwareKeyInput("escape"),
+            )
+            assertEquals("XYpha beta", buffer.text)
+            assertEquals(1, buffer.cursor)
+
+            sendKeys(HardwareKeyInput("w"), HardwareKeyInput("."))
+            assertEquals("XYpha XYta", buffer.text)
+
+            buffer = TextBufferState(text = "l1\nl2\nl3\nl4\nl5", cursor = 0)
+            sendKeys(HardwareKeyInput("V", shift = true), HardwareKeyInput("j"), HardwareKeyInput("d"))
+            assertEquals("l3\nl4\nl5", buffer.text)
+            assertEquals(0, buffer.cursor)
+
+            sendKeys(HardwareKeyInput("."))
+            assertEquals("l5", buffer.text)
+
+            buffer = TextBufferState(text = "a\nb\nc\nd", cursor = 0)
+            sendKeys(HardwareKeyInput("V", shift = true), HardwareKeyInput("j"), HardwareKeyInput(">", shift = true))
+            assertEquals("  a\n  b\nc\nd", buffer.text)
+
+            sendKeys(HardwareKeyInput("j"), HardwareKeyInput("j"), HardwareKeyInput("."))
+            assertEquals("  a\n  b\n  c\n  d", buffer.text)
+
+            buffer = TextBufferState(text = "one\ntwo\nthree\nfour\nfive", cursor = 0)
+            sendKeys(
+                HardwareKeyInput("V", shift = true),
+                HardwareKeyInput("j"),
+                HardwareKeyInput("c"),
+                HardwareKeyInput("A", shift = true),
+                HardwareKeyInput("escape"),
+            )
+            assertEquals("A\nthree\nfour\nfive", buffer.text)
+
+            sendKeys(HardwareKeyInput("j"), HardwareKeyInput("."))
+            assertEquals("A\nA\nfive", buffer.text)
+        } finally {
+            bridge.close()
+        }
+    }
+
+    @Test
+    fun vimLinewisePutRepeatsLastLineWithoutTrailingNewlineAndBlackHolePreservesRegisters() {
+        val bridge = AndroidKeymapBridge(FfiKeymapMode.VIM)
+        val session = KeymapInvocationSession()
+        try {
+            var buffer = TextBufferState(text = "one\ntwo", cursor = 4)
+
+            fun sendKeys(vararg keys: HardwareKeyInput) {
+                for (key in keys) {
+                    val prevMode = bridge.vimMode
+                    val res = bridge.processKey(key, hasActiveComposition = false)
+                    buffer = session.dispatch(
+                        initialState = buffer,
+                        result = res,
+                        previousVimMode = prevMode,
+                        keymapMode = bridge.keymapMode,
+                    )
+                }
+            }
+
+            sendKeys(HardwareKeyInput("y"), HardwareKeyInput("y"))
+            assertEquals("two", session.registerText("\""))
+            assertEquals("two", session.registerText("0"))
+
+            sendKeys(HardwareKeyInput("2"), HardwareKeyInput("p"))
+            assertEquals("one\ntwo\ntwo\ntwo", buffer.text)
+
+            buffer = TextBufferState(text = "one\ntwo", cursor = 4)
+            sendKeys(HardwareKeyInput("y"), HardwareKeyInput("y"))
+            sendKeys(HardwareKeyInput("2"), HardwareKeyInput("P", shift = true))
+            assertEquals("one\ntwo\ntwo\ntwo", buffer.text)
+
+            buffer = TextBufferState(text = "keep\ndrop\nlast", cursor = 0)
+            sendKeys(HardwareKeyInput("y"), HardwareKeyInput("y"))
+            assertEquals("keep\n", session.registerText("\""))
+            assertEquals("keep\n", session.registerText("0"))
+
+            sendKeys(
+                HardwareKeyInput("j"),
+                HardwareKeyInput("\"", shift = true),
+                HardwareKeyInput("_", shift = true),
+                HardwareKeyInput("y"),
+                HardwareKeyInput("y"),
+            )
+            assertEquals("keep\n", session.registerText("\""))
+            assertEquals("keep\n", session.registerText("0"))
+            assertNull(session.registerText("_"))
+
+            sendKeys(
+                HardwareKeyInput("\"", shift = true),
+                HardwareKeyInput("_", shift = true),
+                HardwareKeyInput("d"),
+                HardwareKeyInput("d"),
+            )
+            assertEquals("keep\nlast", buffer.text)
+            assertEquals("keep\n", session.registerText("\""))
+            assertEquals("keep\n", session.registerText("0"))
+            assertNull(session.registerText("_"))
+        } finally {
+            bridge.close()
+        }
+    }
 }
