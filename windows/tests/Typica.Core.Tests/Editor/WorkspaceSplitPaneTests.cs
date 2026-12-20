@@ -104,13 +104,14 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         var itemB = store.CreateItem("Beta", "Body B")!;
         Assert.True(dispatcher.SelectItem(itemA.Item.Id));
 
+        layout.SetEditorSelection(2, 3);
         Assert.True(dispatcher.Execute("emacs.split_window_right"));
         Assert.Equal(WorkspaceSplitOrientation.Right, layout.SplitOrientation);
         Assert.Equal(0, layout.ActiveSplitPaneIndex);
         Assert.Equal(itemA.Item.Id, layout.PrimaryPaneItemId);
         Assert.Equal(itemA.Item.Id, layout.SecondaryPaneItemId);
 
-        layout.SetEditorSelection(2, 3);
+        layout.SetEditorSelection(4, 1);
         Assert.True(dispatcher.Execute("emacs.other_window"));
         Assert.Equal(1, layout.ActiveSplitPaneIndex);
         Assert.Equal(itemA.Item.Id, layout.SelectedItemId);
@@ -135,6 +136,8 @@ public sealed class WorkspaceSplitPaneTests : IDisposable
         Assert.Equal(itemA.Item.Id, store.SelectedItemDetail?.Item.Id);
         Assert.Equal(itemA.Item.Id, layout.PrimaryPaneItemId);
         Assert.Equal(itemB.Item.Id, layout.SecondaryPaneItemId);
+        Assert.Equal(4, layout.EditorSelectionStart);
+        Assert.Equal(1, layout.EditorSelectionLength);
         Assert.Equal("Body B edited in secondary pane", bridge.GetItem(itemB.Item.Id)?.Item.ContentInline);
         Assert.Equal(backBefore, layout.NavigationBackStack);
         Assert.Equal(forwardBefore, layout.NavigationForwardStack);

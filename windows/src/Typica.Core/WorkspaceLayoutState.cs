@@ -895,6 +895,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             _attachedStore.FilterUpdated -= OnAttachedStoreFilterUpdated;
             _attachedStore.ItemsReplaced -= OnAttachedStoreItemsReplaced;
             _attachedStore.Items.CollectionChanged -= OnAttachedStoreItemsCollectionChanged;
+            _attachedStore.SuppressAutoSelectOnDelete = null;
         }
         if (!ReferenceEquals(_attachedStore, store))
         {
@@ -903,6 +904,7 @@ public sealed class WorkspaceLayoutState : INotifyPropertyChanged
             _attachedStore.FilterUpdated += OnAttachedStoreFilterUpdated;
             _attachedStore.ItemsReplaced += OnAttachedStoreItemsReplaced;
             _attachedStore.Items.CollectionChanged += OnAttachedStoreItemsCollectionChanged;
+            _attachedStore.SuppressAutoSelectOnDelete = () => IsSplitActive;
         }
         _isAppLocked = isAppLocked;
         ReconcileNavigationWithStore();

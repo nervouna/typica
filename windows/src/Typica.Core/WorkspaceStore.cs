@@ -193,6 +193,8 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
 
     internal bool IsReplacingItems => _itemsReplacementDepth > 0;
 
+    internal Func<bool>? SuppressAutoSelectOnDelete { get; set; }
+
     internal int ItemDetailLookupCount => Volatile.Read(ref _itemDetailLookupCount);
 
     internal FfiItemDetail? TryGetItemDetail(string itemId)
@@ -1601,7 +1603,9 @@ public sealed class WorkspaceStore : INotifyPropertyChanged, IDisposable, IAsync
             ReloadMetadataAndItems();
             if (isSelected)
             {
-                var next = Items.Count > 0 ? _bridge.GetItem(Items[0].Id) : null;
+                var next = SuppressAutoSelectOnDelete?.Invoke() == true
+                    ? null
+                    : (Items.Count > 0 ? _bridge.GetItem(Items[0].Id) : null);
                 ApplySelectedDetail(next, forceResetDraft: true);
                 _bridge.SetLastOpenItemId(next?.Item.DeletedAt is null ? next?.Item.Id : null);
             }

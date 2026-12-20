@@ -386,8 +386,11 @@ public sealed class WorkspaceCommandDispatcher
         {
             return true;
         }
-        if (_store.ActiveConflict is not null)
+        if (_store.ActiveConflict is { } conflict)
         {
+            _store.SetLastError(string.IsNullOrWhiteSpace(conflict.Message)
+                ? "Resolve the active conflict before continuing."
+                : conflict.Message);
             return false;
         }
         if (!_store.HasUnsavedChanges)
