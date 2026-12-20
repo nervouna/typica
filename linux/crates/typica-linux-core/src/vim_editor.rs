@@ -370,17 +370,25 @@ impl VimEditorState {
             CommandId::VimEnterVisual => {
                 let chars: Vec<char> = text.chars().collect();
                 let pos = cursor_char.min(chars.len());
-                if let Some(CommandTarget::TextObject(obj)) = invocation.target
-                    && let Some((start, end)) = resolve_text_object_range(obj, &chars, pos, count)
-                {
-                    self.visual_anchor = Some(start);
-                    let head = if end > start { end - 1 } else { start };
-                    self.visual_head = Some(head);
-                    return VimEditorOutcome {
-                        handled: true,
-                        selection: Some((start, end.saturating_sub(start))),
-                        ..Default::default()
-                    };
+                if let Some(CommandTarget::TextObject(obj)) = invocation.target {
+                    let obj_pos =
+                        if matches!(previous_vim_mode, VimMode::Visual | VimMode::VisualLine) {
+                            self.visual_head.unwrap_or(pos).min(chars.len())
+                        } else {
+                            pos
+                        };
+                    if let Some((start, end)) =
+                        resolve_text_object_range(obj, &chars, obj_pos, count)
+                    {
+                        self.visual_anchor = Some(start);
+                        let head = if end > start { end - 1 } else { start };
+                        self.visual_head = Some(head);
+                        return VimEditorOutcome {
+                            handled: true,
+                            selection: Some((start, end.saturating_sub(start))),
+                            ..Default::default()
+                        };
+                    }
                 }
                 if matches!(previous_vim_mode, VimMode::Visual | VimMode::VisualLine)
                     && let (Some(anchor), Some(head)) = (self.visual_anchor, self.visual_head)
@@ -2189,6 +2197,16 @@ fn enclosing_delimiter_range(
     None
 }
 
+fn has_odd_preceding_backslashes(chars: &[char], line_start: usize, idx: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut j = idx;
+    while j > line_start && chars[j - 1] == '\\' {
+        backslashes += 1;
+        j -= 1;
+    }
+    backslashes % 2 == 1
+}
+
 fn enclosing_quote_range(
     chars: &[char],
     loc: usize,
@@ -2198,7 +2216,7 @@ fn enclosing_quote_range(
     let line_start = line_start_at(chars, loc);
     let line_end = line_content_end_at(chars, loc);
     let quote_positions: Vec<usize> = (line_start..line_end)
-        .filter(|&i| chars[i] == quote)
+        .filter(|&i| chars[i] == quote && !has_odd_preceding_backslashes(chars, line_start, i))
         .collect();
     let mut idx = 0usize;
     while idx + 1 < quote_positions.len() {
