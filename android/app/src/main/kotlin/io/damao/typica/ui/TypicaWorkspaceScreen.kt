@@ -63,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
@@ -463,27 +464,7 @@ fun TypicaWorkspaceScreen(
                 .fillMaxSize()
                 .background(colors.bgPrimary)
                 .onPreviewKeyEvent { keyEvent ->
-                    if (keyEvent.type == KeyEventType.KeyDown &&
-                        (keyEvent.isCtrlPressed || keyEvent.isMetaPressed)
-                    ) {
-                        when (keyEvent.key) {
-                            Key.K -> {
-                                workspaceState.openCommandPalette()
-                                true
-                            }
-                            Key.F -> {
-                                workspaceState.dispatchCommand("editor.find")
-                                true
-                            }
-                            Key.H -> {
-                                workspaceState.dispatchCommand("editor.replace")
-                                true
-                            }
-                            else -> false
-                        }
-                    } else {
-                        false
-                    }
+                    handleWorkspaceShortcutKeyEvent(keyEvent, workspaceState)
                 },
             topBar = {
                 TopAppBar(
@@ -836,7 +817,10 @@ fun TypicaWorkspaceScreen(
                     inspectorFocusRequester = inspectorFocusRequester,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .fillMaxHeight(0.85f),
+                        .fillMaxHeight(0.85f)
+                        .onPreviewKeyEvent { keyEvent ->
+                            handleWorkspaceShortcutKeyEvent(keyEvent, workspaceState)
+                        },
                     onClose = workspaceState::closeInspector,
                 )
             }
@@ -938,6 +922,42 @@ fun TypicaWorkspaceScreen(
         }
     }
 }
+
+internal fun handleWorkspaceShortcutKey(
+    key: Key,
+    isKeyDown: Boolean,
+    isShortcutModifierPressed: Boolean,
+    workspaceState: TypicaWorkspaceState,
+): Boolean {
+    if (!isKeyDown || !isShortcutModifierPressed) {
+        return false
+    }
+    return when (key) {
+        Key.K -> {
+            workspaceState.openCommandPalette()
+            true
+        }
+        Key.F -> {
+            workspaceState.dispatchCommand("editor.find")
+            true
+        }
+        Key.H -> {
+            workspaceState.dispatchCommand("editor.replace")
+            true
+        }
+        else -> false
+    }
+}
+
+internal fun handleWorkspaceShortcutKeyEvent(
+    keyEvent: KeyEvent,
+    workspaceState: TypicaWorkspaceState,
+): Boolean = handleWorkspaceShortcutKey(
+    key = keyEvent.key,
+    isKeyDown = keyEvent.type == KeyEventType.KeyDown,
+    isShortcutModifierPressed = keyEvent.isCtrlPressed || keyEvent.isMetaPressed,
+    workspaceState = workspaceState,
+)
 
 enum class InspectorPresentationMode {
     NONE,

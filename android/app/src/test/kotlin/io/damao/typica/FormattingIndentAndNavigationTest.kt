@@ -1,5 +1,6 @@
 package io.damao.typica
 
+import androidx.compose.ui.input.key.Key
 import io.damao.typica.data.TypicaRepository
 import io.damao.typica.editor.AndroidKeymapBridge
 import io.damao.typica.editor.EditorFormattingCommands
@@ -13,6 +14,7 @@ import io.damao.typica.state.WindowGeometry
 import io.damao.typica.state.WorkspacePaneFocus
 import io.damao.typica.ui.InspectorPresentationMode
 import io.damao.typica.ui.editor.KeymapInvocationDispatcher
+import io.damao.typica.ui.handleWorkspaceShortcutKey
 import io.damao.typica.ui.resolveInspectorPresentation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -523,6 +525,93 @@ class FormattingIndentAndNavigationTest {
                     resolveInspectorPresentation(state.uiState.value),
                 )
 
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.K,
+                        isKeyDown = false,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                    ),
+                )
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.K,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = false,
+                        workspaceState = state,
+                    ),
+                )
+                assertFalse(
+                    handleWorkspaceShortcutKey(
+                        key = Key.A,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                    ),
+                )
+                assertTrue(
+                    handleWorkspaceShortcutKey(
+                        key = Key.K,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                    ),
+                )
+                assertTrue(state.uiState.value.isCommandPaletteVisible)
+                state.closeCommandPalette()
+                assertFalse(state.uiState.value.isCommandPaletteVisible)
+
+                state.selectItem(normalNote.item.id)
+                state.dispatchCommand("nav.focus_inspector")
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+                assertTrue(
+                    handleWorkspaceShortcutKey(
+                        key = Key.F,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                    ),
+                )
+                assertFalse(state.uiState.value.isInspectorVisible)
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertFalse(state.uiState.value.isEditorReplaceVisible)
+                assertEquals(WorkspacePaneFocus.EDITOR, state.uiState.value.focusedPane)
+
+                state.dispatchCommand("nav.focus_inspector")
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+                assertTrue(
+                    handleWorkspaceShortcutKey(
+                        key = Key.H,
+                        isKeyDown = true,
+                        isShortcutModifierPressed = true,
+                        workspaceState = state,
+                    ),
+                )
+                assertFalse(state.uiState.value.isInspectorVisible)
+                assertEquals(
+                    InspectorPresentationMode.NONE,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
+                assertTrue(state.uiState.value.isEditorFindVisible)
+                assertTrue(state.uiState.value.isEditorReplaceVisible)
+
+                state.closeEditorFind()
+                state.selectItem(secretNote.item.id)
+                state.dispatchCommand("nav.focus_inspector")
+                assertEquals(
+                    InspectorPresentationMode.MODAL_SHEET,
+                    resolveInspectorPresentation(state.uiState.value),
+                )
                 state.dispatchCommand("nav.search")
                 assertFalse(state.uiState.value.isInspectorVisible)
                 assertTrue(state.uiState.value.isSearchFocused)

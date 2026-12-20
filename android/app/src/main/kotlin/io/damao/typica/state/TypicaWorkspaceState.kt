@@ -3759,10 +3759,16 @@ class TypicaWorkspaceState(
                 closeEditorFind()
                 return
             }
+            if (current.layoutMode != AdaptiveLayoutMode.EXPANDED && current.isInspectorVisible) {
+                setInspectorVisible(visible = false, forceRefreshRevisions = false)
+            }
             val canReplace = !current.editorDraft.isReadOnly && detail.item.deletedAt == null
             _uiState.update { state ->
+                val isCompact = state.layoutMode == AdaptiveLayoutMode.COMPACT
                 val opened = state.copy(
                     isSearchFocused = false,
+                    compactRoute = if (isCompact) CompactRoute.EDITOR else state.compactRoute,
+                    isGraphVisible = if (isCompact) false else state.isGraphVisible,
                     isEditorFindVisible = true,
                     isEditorReplaceVisible = (includeReplace || state.isEditorReplaceVisible) && canReplace,
                     editorFindRevealToken = state.editorFindRevealToken + 1L,
@@ -5531,7 +5537,17 @@ class TypicaWorkspaceState(
                     if (!current.isEditorFindVisible) {
                         openEditorFind(includeReplace = true)
                     } else {
-                        _uiState.update { it.copy(isEditorReplaceVisible = true) }
+                        if (current.layoutMode != AdaptiveLayoutMode.EXPANDED && current.isInspectorVisible) {
+                            setInspectorVisible(visible = false, forceRefreshRevisions = false)
+                        }
+                        _uiState.update {
+                            val isCompact = it.layoutMode == AdaptiveLayoutMode.COMPACT
+                            it.copy(
+                                isEditorReplaceVisible = true,
+                                compactRoute = if (isCompact) CompactRoute.EDITOR else it.compactRoute,
+                                isGraphVisible = if (isCompact) false else it.isGraphVisible,
+                            )
+                        }
                         if (current.editorFindQuery.isNotEmpty()) {
                             replaceCurrentEditorMatch()
                         }
