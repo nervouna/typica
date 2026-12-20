@@ -268,17 +268,33 @@ internal class KeymapInvocationSession(
 
     fun applyKeyboardQuit(state: TextBufferState): KeymapInvocationDispatcher.ApplyOutcome {
         isEmacsMarkActive = false
+        lastEmacsYank = null
         clearVisualSelection()
         val selStart = minOf(state.cursor, state.selectionEnd).coerceIn(0, state.text.length)
         return KeymapInvocationDispatcher.ApplyOutcome(state.collapseTo(selStart), handled = true)
     }
 
-    fun recordExternalEdit(before: TextBufferState, after: TextBufferState) {
+    fun recordExternalEdit(
+        before: TextBufferState,
+        after: TextBufferState,
+        editStart: Int? = null,
+        deletedLength: Int? = null,
+        insertedLength: Int? = null,
+    ) {
         if (before.text == after.text) {
             return
         }
         lastEmacsYank = null
-        adjustEmacsMarksForTextChange(before.text, after.text)
+        if (
+            editStart != null &&
+            deletedLength != null &&
+            insertedLength != null &&
+            isValidEditCoordinates(before.text, after.text, editStart, deletedLength, insertedLength)
+        ) {
+            adjustEmacsMarksForEdit(editStart, deletedLength, insertedLength)
+        } else {
+            adjustEmacsMarksForTextChange(before.text, after.text)
+        }
         val activeInsert = pendingInsertSession
         if (activeInsert != null) {
             if (!activeInsert.didRecordUndo) {
@@ -1999,6 +2015,30 @@ internal class KeymapInvocationSession(
         adjustEmacsMarksForEdit(prefix, deleted, inserted)
     }
 
+    private fun isValidEditCoordinates(
+        beforeText: String,
+        afterText: String,
+        editStart: Int,
+        deletedLength: Int,
+        insertedLength: Int,
+    ): Boolean {
+        if (editStart < 0 || deletedLength < 0 || insertedLength < 0) {
+            return false
+        }
+        if (editStart > beforeText.length || deletedLength > beforeText.length - editStart) {
+            return false
+        }
+        if (editStart > afterText.length || insertedLength > afterText.length - editStart) {
+            return false
+        }
+        if (afterText.length != beforeText.length - deletedLength + insertedLength) {
+            return false
+        }
+        val suffixLength = beforeText.length - editStart - deletedLength
+        return beforeText.regionMatches(0, afterText, 0, editStart) &&
+            beforeText.regionMatches(editStart + deletedLength, afterText, editStart + insertedLength, suffixLength)
+    }
+
     private fun adjustEmacsMarksForEdit(editStart: Int, deleted: Int, inserted: Int) {
         if ((deleted == 0 && inserted == 0) || markRing.isEmpty()) {
             return
@@ -2894,6 +2934,81 @@ internal class KeyboardQuitSignalTracker(
     }
 }
 
+internal data class ExternalEditCoordinates(
+    val editStart: Int,
+    val deletedLength: Int,
+    val insertedLength: Int,
+)
+
+internal data class PendingExternalEdit(
+    val before: TextBufferState,
+    val coordinates: ExternalEditCoordinates,
+)
+
+internal class ExternalEditTracker {
+    private var pendingBefore: TextBufferState? = null
+    private var pendingCoordinates: ExternalEditCoordinates? = null
+
+    fun onBeforeTextChanged(
+        text: CharSequence?,
+        selectionStart: Int,
+        selectionEnd: Int,
+        start: Int,
+        count: Int,
+        after: Int,
+        isBlocked: Boolean,
+    ) {
+        if (!isBlocked && text != null) {
+            val selA = selectionStart.coerceIn(0, text.length)
+            val selB = selectionEnd.coerceIn(0, text.length)
+            pendingBefore = TextBufferState(
+                text = text.toString(),
+                cursor = minOf(selA, selB),
+                selectionEnd = maxOf(selA, selB),
+            )
+            pendingCoordinates = ExternalEditCoordinates(
+                editStart = start,
+                deletedLength = count,
+                insertedLength = after,
+            )
+        } else {
+            clear()
+        }
+    }
+
+    fun onTextChanged(
+        start: Int,
+        before: Int,
+        count: Int,
+        isBlocked: Boolean,
+    ) {
+        if (!isBlocked && pendingBefore != null) {
+            pendingCoordinates = ExternalEditCoordinates(
+                editStart = start,
+                deletedLength = before,
+                insertedLength = count,
+            )
+        } else {
+            pendingCoordinates = null
+        }
+    }
+
+    fun consumePendingEdit(): PendingExternalEdit? {
+        val before = pendingBefore
+        val coordinates = pendingCoordinates
+        clear()
+        if (before == null || coordinates == null) {
+            return null
+        }
+        return PendingExternalEdit(before = before, coordinates = coordinates)
+    }
+
+    fun clear() {
+        pendingBefore = null
+        pendingCoordinates = null
+    }
+}
+
 private class TypicaImeEditText(context: Context) : EditText(context) {
     val imeGuard = ImeComposingGuard()
     private val decorationMapper = MarkdownDecorationMapper()
@@ -2912,11 +3027,11 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
     private val editableKeyListener = keyListener
 
     var onDraftChange: ((String, Int, Int, Int?, Int?) -> Unit)? = null
-    var onUserBufferEdit: ((TextBufferState, TextBufferState) -> Unit)? = null
+    var onUserBufferEdit: ((TextBufferState, TextBufferState, Int, Int, Int) -> Unit)? = null
     var onSelectionUpdate: ((Int, Int) -> Unit)? = null
     var onScrollUpdate: ((Int) -> Unit)? = null
     var onHardwareKey: ((HardwareKeyInput, Boolean) -> Boolean)? = null
-    private var pendingBeforeEdit: TextBufferState? = null
+    private val externalEditTracker = ExternalEditTracker()
 
     init {
         background = null
@@ -2931,25 +3046,29 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
 
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
-                if (!isApplyingExternalState && !isReadOnlyMode && s != null) {
-                    val selA = selectionStart.coerceIn(0, s.length)
-                    val selB = selectionEnd.coerceIn(0, s.length)
-                    pendingBeforeEdit = TextBufferState(
-                        text = s.toString(),
-                        cursor = minOf(selA, selB),
-                        selectionEnd = maxOf(selA, selB),
-                    )
-                } else {
-                    pendingBeforeEdit = null
-                }
+                externalEditTracker.onBeforeTextChanged(
+                    text = s,
+                    selectionStart = selectionStart,
+                    selectionEnd = selectionEnd,
+                    start = start,
+                    count = count,
+                    after = after,
+                    isBlocked = isApplyingExternalState || isReadOnlyMode,
+                )
             }
 
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                externalEditTracker.onTextChanged(
+                    start = start,
+                    before = before,
+                    count = count,
+                    isBlocked = isApplyingExternalState || isReadOnlyMode,
+                )
+            }
 
             override fun afterTextChanged(s: Editable?) {
                 val editable = s ?: return
-                val prev = pendingBeforeEdit
-                pendingBeforeEdit = null
+                val pending = externalEditTracker.consumePendingEdit()
                 val comp = readComposingRange(editable)
                 imeGuard.updateObservedComposition(comp?.first, comp?.second, editable.length)
                 if (!isApplyingExternalState) {
@@ -2959,14 +3078,17 @@ private class TypicaImeEditText(context: Context) : EditText(context) {
                     val selStart = selectionStart.coerceIn(0, editable.length)
                     val selEnd = selectionEnd.coerceIn(0, editable.length)
                     val currentText = editable.toString()
-                    if (prev != null && prev.text != currentText) {
+                    if (pending != null && pending.before.text != currentText) {
                         onUserBufferEdit?.invoke(
-                            prev,
+                            pending.before,
                             TextBufferState(
                                 text = currentText,
                                 cursor = minOf(selStart, selEnd),
                                 selectionEnd = maxOf(selStart, selEnd),
                             ),
+                            pending.coordinates.editStart,
+                            pending.coordinates.deletedLength,
+                            pending.coordinates.insertedLength,
                         )
                     }
                     onDraftChange?.invoke(
@@ -3672,8 +3794,14 @@ fun TypicaMarkdownImeEditor(
                     editTextRef = view
                     view.hint = if (isMarkdown) "Write Markdown..." else "Write text..."
                     view.onDraftChange = if (draft.isReadOnly) null else onContentChange
-                    view.onUserBufferEdit = if (draft.isReadOnly) null else { before, after ->
-                        session.recordExternalEdit(before, after)
+                    view.onUserBufferEdit = if (draft.isReadOnly) null else { before, after, editStart, deletedLength, insertedLength ->
+                        session.recordExternalEdit(
+                            before = before,
+                            after = after,
+                            editStart = editStart,
+                            deletedLength = deletedLength,
+                            insertedLength = insertedLength,
+                        )
                     }
                     view.onSelectionUpdate = onSelectionChange
                     view.onScrollUpdate = onScrollChanged
