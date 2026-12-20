@@ -2013,6 +2013,7 @@ fun InspectorPane(
     onMoveToFolder: (String?) -> Unit = {},
     onAddTag: (String) -> Unit = {},
     onRemoveTag: (String) -> Unit = {},
+    onClose: (() -> Unit)? = null,
 ) {
     val colors = LocalTypicaColors.current
     val detail = state.selectedItemDetail
@@ -2026,12 +2027,23 @@ fun InspectorPane(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(
-            text = "Inspector",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
-            color = colors.fgPrimary,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Inspector",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.fgPrimary,
+            )
+            if (onClose != null) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Default.Close, contentDescription = "Close Inspector")
+                }
+            }
+        }
         if (detail == null) {
             Text("No item selected", style = MaterialTheme.typography.bodySmall, color = colors.fgMuted)
             return

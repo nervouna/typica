@@ -3394,6 +3394,10 @@ class TypicaWorkspaceState(
         setInspectorVisible(!_uiState.value.isInspectorVisible, forceRefreshRevisions = false)
     }
 
+    fun closeInspector() {
+        setInspectorVisible(visible = false, forceRefreshRevisions = false)
+    }
+
     fun openInspectorForRevisions() {
         setInspectorVisible(visible = true, forceRefreshRevisions = true)
     }
@@ -3438,8 +3442,12 @@ class TypicaWorkspaceState(
             if (isClosed.get() || _uiState.value.isAppLocked) {
                 return
             }
+            val dismissModalInspector =
+                pane != WorkspacePaneFocus.INSPECTOR && _uiState.value.layoutMode != AdaptiveLayoutMode.EXPANDED
             if (pane == WorkspacePaneFocus.INSPECTOR) {
                 setInspectorVisible(visible = true, forceRefreshRevisions = false)
+            } else if (dismissModalInspector && _uiState.value.isInspectorVisible) {
+                setInspectorVisible(visible = false, forceRefreshRevisions = false)
             }
             _uiState.update { current ->
                 val nextCompactRoute = when (pane) {
@@ -3484,7 +3492,11 @@ class TypicaWorkspaceState(
                     isSearchFocused = false,
                     isCommandPaletteVisible = false,
                     isSidebarVisible = nextSidebarVisible,
-                    isInspectorVisible = if (pane == WorkspacePaneFocus.INSPECTOR) true else current.isInspectorVisible,
+                    isInspectorVisible = when {
+                        pane == WorkspacePaneFocus.INSPECTOR -> true
+                        current.layoutMode != AdaptiveLayoutMode.EXPANDED -> false
+                        else -> current.isInspectorVisible
+                    },
                     isGraphVisible = nextGraphVisible,
                     compactRoute = nextCompactRoute,
                     editorDraft = current.editorDraft.copy(isFocused = canFocusEditor),
@@ -3747,10 +3759,16 @@ class TypicaWorkspaceState(
                 closeEditorFind()
                 return
             }
+            if (current.layoutMode != AdaptiveLayoutMode.EXPANDED && current.isInspectorVisible) {
+                setInspectorVisible(visible = false, forceRefreshRevisions = false)
+            }
             val canReplace = !current.editorDraft.isReadOnly && detail.item.deletedAt == null
             _uiState.update { state ->
+                val isCompact = state.layoutMode == AdaptiveLayoutMode.COMPACT
                 val opened = state.copy(
                     isSearchFocused = false,
+                    compactRoute = if (isCompact) CompactRoute.EDITOR else state.compactRoute,
+                    isGraphVisible = if (isCompact) false else state.isGraphVisible,
                     isEditorFindVisible = true,
                     isEditorReplaceVisible = (includeReplace || state.isEditorReplaceVisible) && canReplace,
                     editorFindRevealToken = state.editorFindRevealToken + 1L,
@@ -5519,7 +5537,17 @@ class TypicaWorkspaceState(
                     if (!current.isEditorFindVisible) {
                         openEditorFind(includeReplace = true)
                     } else {
-                        _uiState.update { it.copy(isEditorReplaceVisible = true) }
+                        if (current.layoutMode != AdaptiveLayoutMode.EXPANDED && current.isInspectorVisible) {
+                            setInspectorVisible(visible = false, forceRefreshRevisions = false)
+                        }
+                        _uiState.update {
+                            val isCompact = it.layoutMode == AdaptiveLayoutMode.COMPACT
+                            it.copy(
+                                isEditorReplaceVisible = true,
+                                compactRoute = if (isCompact) CompactRoute.EDITOR else it.compactRoute,
+                                isGraphVisible = if (isCompact) false else it.isGraphVisible,
+                            )
+                        }
                         if (current.editorFindQuery.isNotEmpty()) {
                             replaceCurrentEditorMatch()
                         }
@@ -5549,11 +5577,18 @@ class TypicaWorkspaceState(
     private fun focusWorkspaceSearch() {
         _uiState.update { current ->
             val isCompact = current.layoutMode == AdaptiveLayoutMode.COMPACT
+            val isExpanded = current.layoutMode == AdaptiveLayoutMode.EXPANDED
             current.copy(
                 isSearchFocused = true,
                 searchFocusRequestToken = current.searchFocusRequestToken + 1L,
                 compactRoute = if (isCompact) CompactRoute.ITEM_LIST else current.compactRoute,
                 isGraphVisible = if (isCompact) false else current.isGraphVisible,
+                isInspectorVisible = if (isExpanded) current.isInspectorVisible else false,
+                focusedPane = if (!isExpanded && current.focusedPane == WorkspacePaneFocus.INSPECTOR) {
+                    null
+                } else {
+                    current.focusedPane
+                },
                 editorDraft = current.editorDraft.copy(isFocused = false),
             )
         }

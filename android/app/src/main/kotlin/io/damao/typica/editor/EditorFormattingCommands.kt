@@ -205,8 +205,10 @@ object EditorFormattingCommands {
             )
         }
 
+        val resolvedUrl = linkUrl ?: "url"
+
         return if (safeStart == safeEnd) {
-            val snippet = "[](url)"
+            val snippet = "[]($resolvedUrl)"
             val patches = listOf(EditorTextPatch(safeStart, safeStart, snippet))
             val updated = EditorPendingEditApplier.applyPatchesToText(text, patches)
                 ?: StringBuilder(text).insert(safeStart, snippet).toString()
@@ -218,12 +220,13 @@ object EditorFormattingCommands {
                 patches = patches,
             )
         } else {
+            val suffix = "]($resolvedUrl)"
             val patches = listOf(
                 EditorTextPatch(safeStart, safeStart, "["),
-                EditorTextPatch(safeEnd, safeEnd, "](url)"),
+                EditorTextPatch(safeEnd, safeEnd, suffix),
             )
             val updated = EditorPendingEditApplier.applyPatchesToText(text, patches)
-                ?: text.replaceRange(safeStart, safeEnd, "[${text.substring(safeStart, safeEnd)}](url)")
+                ?: text.replaceRange(safeStart, safeEnd, "[${text.substring(safeStart, safeEnd)}$suffix")
             EditorTextTransformResult(
                 text = updated,
                 selectionStart = safeStart + 1,
