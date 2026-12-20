@@ -40,7 +40,7 @@ pub use ime::{
 };
 pub use keymap::{
     CommandMatch, KeyController, KeyDispatchOutcome, KeyModifiers, LinuxKeymapController,
-    default_keymap_overrides_pretty_json, keymap_mode_as_str,
+    OverrideSequenceResolution, default_keymap_overrides_pretty_json, keymap_mode_as_str,
     list_sensitive_remote_keymap_commands, lookup_command, parse_keymap_mode_str, rank_commands,
     rank_commands_from, resolve_tab_navigation_shortcut, translate_gdk_keyval,
     validate_keymap_overrides_json, validate_remote_keymap_overrides_json,

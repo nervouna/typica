@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 use typica_keymap::{
-    CommandDescriptor, CommandId, CommandInvocation, CommandRegistry, KeyCode, KeyEvent,
-    KeyResolution, KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, RegisterContentKind,
-    RegisterEntry, VimMode,
+    CommandDescriptor, CommandId, CommandInvocation, CommandRegistry, KeyBindingOverride, KeyCode,
+    KeyContext, KeyEvent, KeyResolution, KeymapEngine, KeymapMode, KeymapOverrides, Modifiers,
+    RegisterContentKind, RegisterEntry, VimMode, parse_sequence,
 };
 
 use crate::error::LinuxCoreError;
@@ -190,6 +190,14 @@ fn subsequence_score(needle: &str, haystack: &str) -> Option<i32> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum OverrideSequenceResolution {
+    None,
+    PrefixPending,
+    Disabled,
+    Command(CommandInvocation),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeyDispatchOutcome {
     pub commands: Vec<CommandInvocation>,
     pub consumed: bool,
@@ -350,6 +358,130 @@ impl KeyController {
 
     pub fn ime_mut(&mut self) -> &mut ImeCoordinator {
         &mut self.ime
+    }
+
+    fn active_contexts(&self, editor_focused: bool) -> Vec<KeyContext> {
+        match (self.mode(), editor_focused) {
+            (KeymapMode::Default, true) => vec![KeyContext::Editor, KeyContext::Global],
+            (KeymapMode::Default, false) => vec![KeyContext::Global],
+            (KeymapMode::Vim, true) => {
+                let vim_ctx = match self.vim_mode() {
+                    VimMode::Normal => KeyContext::VimNormal,
+                    VimMode::Insert => KeyContext::VimInsert,
+                    VimMode::Visual => KeyContext::VimVisual,
+                    VimMode::VisualLine => KeyContext::VimVisualLine,
+                    VimMode::Command => KeyContext::VimCommand,
+                };
+                vec![vim_ctx, KeyContext::Editor, KeyContext::Global]
+            }
+            (KeymapMode::Vim, false) => vec![KeyContext::Global],
+            (KeymapMode::Emacs, true) => {
+                vec![KeyContext::Emacs, KeyContext::Editor, KeyContext::Global]
+            }
+            (KeymapMode::Emacs, false) => vec![KeyContext::Emacs, KeyContext::Global],
+        }
+    }
+
+    pub fn is_sequence_disabled(&self, seq: &[KeyEvent], editor_focused: bool) -> bool {
+        let norm_seq: Vec<KeyEvent> = seq.iter().map(|ev| ev.normalized()).collect();
+        if norm_seq.is_empty() {
+            return false;
+        }
+        let contexts = self.active_contexts(editor_focused);
+        self.overrides().disabled.iter().any(|entry| {
+            entry.when.is_none_or(|ctx| contexts.contains(&ctx))
+                && parse_sequence(&entry.keys).is_ok_and(|parsed| parsed == norm_seq)
+        })
+    }
+
+    pub fn resolve_override_sequence(
+        &self,
+        seq: &[KeyEvent],
+        editor_focused: bool,
+    ) -> OverrideSequenceResolution {
+        let norm_seq: Vec<KeyEvent> = seq.iter().map(|ev| ev.normalized()).collect();
+        if norm_seq.is_empty() {
+            return OverrideSequenceResolution::None;
+        }
+        let contexts = self.active_contexts(editor_focused);
+        let overrides = self.overrides();
+        let layers: Vec<(&[KeyBindingOverride], Option<KeyContext>)> = match self.mode() {
+            KeymapMode::Default => vec![
+                (overrides.presets.default.bindings.as_slice(), None),
+                (overrides.global.as_slice(), None),
+            ],
+            KeymapMode::Vim => {
+                let mut layers = Vec::new();
+                if editor_focused {
+                    let (mode_slice, mode_ctx) = match self.vim_mode() {
+                        VimMode::Normal => (
+                            overrides.presets.vim.normal.as_slice(),
+                            KeyContext::VimNormal,
+                        ),
+                        VimMode::Insert => (
+                            overrides.presets.vim.insert.as_slice(),
+                            KeyContext::VimInsert,
+                        ),
+                        VimMode::Visual => (
+                            overrides.presets.vim.visual.as_slice(),
+                            KeyContext::VimVisual,
+                        ),
+                        VimMode::VisualLine => (
+                            overrides.presets.vim.visual_line.as_slice(),
+                            KeyContext::VimVisualLine,
+                        ),
+                        VimMode::Command => (
+                            overrides.presets.vim.command.as_slice(),
+                            KeyContext::VimCommand,
+                        ),
+                    };
+                    layers.push((mode_slice, Some(mode_ctx)));
+                }
+                layers.push((overrides.presets.vim.bindings.as_slice(), None));
+                layers.push((overrides.global.as_slice(), None));
+                layers
+            }
+            KeymapMode::Emacs => vec![
+                (
+                    overrides.presets.emacs.bindings.as_slice(),
+                    Some(KeyContext::Emacs),
+                ),
+                (overrides.global.as_slice(), None),
+            ],
+        };
+
+        let mut exact_match: Option<CommandInvocation> = None;
+        let mut has_prefix_match = false;
+        for (entries, default_when) in layers {
+            for binding in entries {
+                let when = binding.when.or(default_when);
+                if !when.is_none_or(|ctx| contexts.contains(&ctx)) {
+                    continue;
+                }
+                let Ok(parsed) = parse_sequence(&binding.keys) else {
+                    continue;
+                };
+                if parsed == norm_seq {
+                    if exact_match.is_none() {
+                        let mut inv = CommandInvocation::simple(binding.command);
+                        inv.args = binding.args.clone();
+                        exact_match = Some(inv);
+                    }
+                } else if parsed.len() > norm_seq.len() && parsed.starts_with(&norm_seq) {
+                    has_prefix_match = true;
+                }
+            }
+        }
+        if has_prefix_match && exact_match.is_none() {
+            return OverrideSequenceResolution::PrefixPending;
+        }
+        if let Some(inv) = exact_match {
+            return OverrideSequenceResolution::Command(inv);
+        }
+        if self.is_sequence_disabled(&norm_seq, editor_focused) {
+            return OverrideSequenceResolution::Disabled;
+        }
+        OverrideSequenceResolution::None
     }
 
     pub fn handle_gdk_key(&mut self, keyval: u32, modifiers: KeyModifiers) -> KeyDispatchOutcome {

@@ -859,3 +859,198 @@ fn ctrl_tab_and_ctrl_shift_tab_route_to_nav_next_and_prev_tab() {
         assert!(out_prev.commands.is_empty());
     }
 }
+
+#[test]
+fn nav_search_focuses_search_reveals_collapsed_list_and_enforces_lock_guards() {
+    use typica_keymap::{KeyCode, KeyEvent, KeymapMode, Modifiers};
+    use typica_linux_core::{
+        ImeCoordinator, InMemoryImeSwitcher, KeyController, LayoutMode, SplitVisibility,
+        lookup_command, rank_commands,
+    };
+
+    assert_eq!(
+        lookup_command("nav.search").map(|d| d.id),
+        Some(CommandId::NavSearch)
+    );
+    assert_eq!(
+        "nav.search".parse::<CommandId>().ok(),
+        Some(CommandId::NavSearch)
+    );
+    assert!(
+        rank_commands("workspace search")
+            .iter()
+            .any(|m| m.descriptor.id == CommandId::NavSearch)
+    );
+
+    let switcher = Arc::new(InMemoryImeSwitcher::ascii_only("keyboard-us"));
+    let mut default_kc =
+        KeyController::new(KeymapMode::Default, ImeCoordinator::new(switcher.clone()));
+    let meta_shift = Modifiers {
+        shift: true,
+        meta: true,
+        ..Default::default()
+    };
+    let default_out = default_kc.handle_key(KeyEvent::new(KeyCode::Char('f'), meta_shift));
+    assert_eq!(default_out.commands.len(), 1);
+    assert_eq!(default_out.commands[0].command, CommandId::NavSearch);
+
+    let mut emacs_kc = KeyController::new(KeymapMode::Emacs, ImeCoordinator::new(switcher.clone()));
+    let cc = emacs_kc.handle_key(KeyEvent::new(KeyCode::Char('c'), Modifiers::CTRL));
+    assert!(cc.consumed);
+    let ccs = emacs_kc.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::NONE));
+    assert_eq!(ccs.commands.len(), 1);
+    assert_eq!(ccs.commands[0].command, CommandId::NavSearch);
+
+    let mut custom_kc = KeyController::new(KeymapMode::Vim, ImeCoordinator::new(switcher));
+    custom_kc
+        .set_overrides_json(
+            r#"{"version":1,"imeAutoSwitch":true,"disabled":[],"global":[{"keys":"Alt+s","command":"nav.search"}],"presets":{}}"#,
+        )
+        .expect("set overrides");
+    let custom_out = custom_kc.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::ALT));
+    assert_eq!(custom_out.commands.len(), 1);
+    assert_eq!(custom_out.commands[0].command, CommandId::NavSearch);
+
+    let (_dir, mut ws) = make_workspace();
+    assert!(!ws.layout().is_search_focused);
+    assert_eq!(ws.layout().focused_pane, FocusPane::Editor);
+
+    ws.layout_mut().open_command_palette();
+    ws.layout_mut().open_share_sheet();
+    ws.layout_mut().open_export_sheet();
+    ws.layout_mut().open_graph_dialog();
+    ws.dispatch_command(CommandId::NavToggleSidebar)
+        .expect("collapse sidebar");
+    assert!(!ws.layout().is_sidebar_visible);
+    assert_eq!(ws.layout().split_visibility, SplitVisibility::DetailOnly);
+
+    assert!(
+        ws.dispatch_command(CommandId::NavSearch)
+            .expect("nav.search succeeds")
+    );
+    assert!(ws.layout().is_search_focused);
+    assert!(ws.layout().is_sidebar_visible);
+    assert_eq!(ws.layout().split_visibility, SplitVisibility::All);
+    assert_eq!(ws.layout().focused_pane, FocusPane::List);
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(!ws.layout().is_share_sheet_open);
+    assert!(!ws.layout().is_export_sheet_open);
+    assert!(!ws.layout().is_graph_open);
+
+    ws.layout_mut().is_search_focused = false;
+    ws.layout_mut().update_window_width(720.0);
+    assert_eq!(ws.layout().mode, LayoutMode::Medium);
+    ws.dispatch_command(CommandId::NavToggleSidebar)
+        .expect("collapse sidebar in medium");
+    assert!(!ws.layout().is_sidebar_visible);
+    assert!(
+        ws.dispatch_command(CommandId::NavSearch)
+            .expect("nav.search in medium")
+    );
+    assert!(ws.layout().is_search_focused);
+    assert!(ws.layout().is_sidebar_visible);
+    assert_eq!(ws.layout().split_visibility, SplitVisibility::DoubleColumn);
+    assert_eq!(ws.layout().focused_pane, FocusPane::List);
+
+    ws.layout_mut().is_search_focused = false;
+    ws.setup_vault("correct horse battery staple")
+        .expect("setup vault");
+    ws.lock_vault().expect("lock vault");
+    assert!(
+        ws.dispatch_command(CommandId::NavSearch)
+            .expect("nav.search allowed while vault locked")
+    );
+    assert!(ws.layout().is_search_focused);
+
+    ws.layout_mut().is_search_focused = false;
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(matches!(
+        ws.dispatch_command(CommandId::NavSearch),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(!ws.layout().is_search_focused);
+}
+
+#[test]
+fn key_controller_override_and_disabled_sequence_queries_honor_context() {
+    use typica_keymap::{CommandInvocation, KeyCode, KeyEvent, KeymapMode, Modifiers};
+    use typica_linux_core::{
+        ImeCoordinator, InMemoryImeSwitcher, KeyController, OverrideSequenceResolution,
+    };
+
+    let switcher = Arc::new(InMemoryImeSwitcher::ascii_only("keyboard-us"));
+    let mut kc = KeyController::new(KeymapMode::Default, ImeCoordinator::new(switcher));
+    let meta_shift_f = KeyEvent::new(
+        KeyCode::Char('F'),
+        Modifiers {
+            shift: true,
+            meta: true,
+            ..Default::default()
+        },
+    );
+    let ctrl_shift_f = KeyEvent::new(
+        KeyCode::Char('F'),
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        },
+    );
+    let alt_s = KeyEvent::new(KeyCode::Char('s'), Modifiers::ALT);
+
+    assert_eq!(
+        kc.resolve_override_sequence(&[meta_shift_f], true),
+        OverrideSequenceResolution::None
+    );
+    assert!(!kc.is_sequence_disabled(&[meta_shift_f], true));
+
+    kc.set_overrides_json(
+        r#"{"version":1,"imeAutoSwitch":true,"disabled":[{"keys":"Cmd+Shift+F","when":"editor"},{"keys":"Ctrl+Shift+F","when":"global"}],"global":[{"keys":"Alt+s","command":"nav.search"}],"presets":{}}"#,
+    )
+    .expect("valid overrides");
+
+    assert!(kc.is_sequence_disabled(&[meta_shift_f], true));
+    assert!(!kc.is_sequence_disabled(&[meta_shift_f], false));
+    assert_eq!(
+        kc.resolve_override_sequence(&[meta_shift_f], true),
+        OverrideSequenceResolution::Disabled
+    );
+    assert_eq!(
+        kc.resolve_override_sequence(&[meta_shift_f], false),
+        OverrideSequenceResolution::None
+    );
+
+    assert_eq!(
+        kc.resolve_override_sequence(&[ctrl_shift_f], true),
+        OverrideSequenceResolution::Disabled
+    );
+    assert_eq!(
+        kc.resolve_override_sequence(&[ctrl_shift_f], false),
+        OverrideSequenceResolution::Disabled
+    );
+
+    assert_eq!(
+        kc.resolve_override_sequence(&[alt_s], false),
+        OverrideSequenceResolution::Command(CommandInvocation::simple(CommandId::NavSearch))
+    );
+
+    kc.set_mode(KeymapMode::Emacs);
+    kc.set_overrides_json(
+        r#"{"version":1,"imeAutoSwitch":true,"disabled":[{"keys":"C-c s","when":"emacs"}],"global":[],"presets":{}}"#,
+    )
+    .expect("valid emacs overrides");
+    assert_eq!(
+        kc.resolve_override_sequence(&[KeyEvent::ctrl('c')], false),
+        OverrideSequenceResolution::None
+    );
+    assert_eq!(
+        kc.resolve_override_sequence(&[KeyEvent::ctrl('c'), KeyEvent::char('s')], false),
+        OverrideSequenceResolution::Disabled
+    );
+    kc.set_mode(KeymapMode::Default);
+    assert_eq!(
+        kc.resolve_override_sequence(&[KeyEvent::ctrl('c'), KeyEvent::char('s')], false),
+        OverrideSequenceResolution::None
+    );
+}

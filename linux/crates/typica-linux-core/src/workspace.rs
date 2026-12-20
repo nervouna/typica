@@ -5623,6 +5623,12 @@ impl LinuxWorkspaceState {
                 self.layout.open_command_palette();
                 return Ok(true);
             }
+            CommandId::NavSearch => {
+                self.layout.close_transient_overlays();
+                self.layout.ensure_list_visible();
+                self.layout.is_search_focused = true;
+                true
+            }
             CommandId::NavFocusSidebar => {
                 self.layout.focus_pane(FocusPane::Sidebar);
                 true

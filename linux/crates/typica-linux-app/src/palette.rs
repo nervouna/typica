@@ -50,7 +50,10 @@ pub fn rank_palette_entries(query: &str) -> Vec<PaletteEntry> {
         out.push(PaletteEntry {
             title: m.descriptor.title,
             canonical_id: m.descriptor.canonical_id,
-            hint: "",
+            hint: match m.descriptor.id {
+                CommandId::NavSearch => "Ctrl+Shift+F",
+                _ => "",
+            },
             selection: PaletteSelection::Command(m.descriptor.id),
         });
     }
@@ -311,6 +314,7 @@ mod tests {
                 "emacs.execute_extended_command",
                 CommandId::EmacsExecuteExtendedCommand,
             ),
+            ("workspace search", "nav.search", CommandId::NavSearch),
         ];
         for (query, canonical_id, expected_cmd) in cases {
             let ranked = rank_palette_entries(query);

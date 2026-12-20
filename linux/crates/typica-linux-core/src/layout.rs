@@ -1081,6 +1081,22 @@ impl AdaptiveLayoutState {
         self.is_graph_open = false;
     }
 
+    pub fn close_transient_overlays(&mut self) {
+        self.close_command_palette();
+        self.close_share_sheet();
+        self.close_export_sheet();
+        self.close_graph_dialog();
+    }
+
+    pub fn ensure_list_visible(&mut self) {
+        if self.split_visibility == SplitVisibility::DetailOnly || !self.is_sidebar_visible {
+            self.user_hid_sidebar = false;
+            self.split_visibility = Self::default_visibility(self.mode);
+            self.is_sidebar_visible = true;
+        }
+        self.focused_pane = FocusPane::List;
+    }
+
     pub fn reset_cursor_tracking(&mut self) {
         self.editor_scroll_offset = 0.0;
         self.editor_cursor_offset = 0;
