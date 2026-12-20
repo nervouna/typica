@@ -600,6 +600,23 @@ fn transform_line_indentation(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VimSearchDirection {
+    #[default]
+    Forward,
+    Backward,
+}
+
+impl VimSearchDirection {
+    pub fn inverted(self) -> Self {
+        match self {
+            Self::Forward => Self::Backward,
+            Self::Backward => Self::Forward,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditorFindReplaceState {
     pub visible: bool,
@@ -607,6 +624,7 @@ pub struct EditorFindReplaceState {
     pub query: String,
     pub replacement: String,
     pub case_sensitive: bool,
+    pub vim_search_direction: VimSearchDirection,
     pub matches: Vec<EditorMatchRange>,
     pub active_match_index: Option<usize>,
     pub active_match_range: Option<EditorMatchRange>,
@@ -622,6 +640,7 @@ impl EditorFindReplaceState {
         if clear_queries {
             self.query.zeroize();
             self.replacement.zeroize();
+            self.vim_search_direction = VimSearchDirection::Forward;
         }
         self.matches.clear();
         self.active_match_index = None;
@@ -1246,6 +1265,32 @@ impl AdaptiveLayoutState {
         self.editor_cursor_offset = range.char_start;
         self.editor_selection_len = range.char_end - range.char_start;
         self.find_replace.reveal_token = self.find_replace.reveal_token.wrapping_add(1);
+        true
+    }
+
+    pub fn find_editor_match_steps(&mut self, direction: VimSearchDirection, count: u32) -> bool {
+        let steps = count.max(1) as usize;
+        let first_ok = match direction {
+            VimSearchDirection::Forward => self.find_next_editor_match(),
+            VimSearchDirection::Backward => self.find_prev_editor_match(),
+        };
+        if !first_ok {
+            return false;
+        }
+        let len = self.find_replace.matches.len();
+        if len > 1 {
+            let extra = (steps - 1) % len;
+            for _ in 0..extra {
+                match direction {
+                    VimSearchDirection::Forward => {
+                        self.find_next_editor_match();
+                    }
+                    VimSearchDirection::Backward => {
+                        self.find_prev_editor_match();
+                    }
+                }
+            }
+        }
         true
     }
 

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use typica_keymap::{CommandId, KeyCode, KeyEvent, KeymapMode, Modifiers};
+use typica_keymap::{CommandId, CommandInvocation, KeyCode, KeyEvent, KeymapMode, Modifiers};
 use typica_linux_core::{
     EditorMatchRange, EditorPresentationMode, ImeCoordinator, InMemoryImeSwitcher, InMemoryKeyring,
     KeyController, LinuxCoreError, LinuxItemCreate, LinuxWorkspaceState, SaveDraftOutcome,
-    SecretKeyring, TextBufferEdit, lookup_command, rank_commands,
+    SecretKeyring, TextBufferEdit, VimSearchDirection, lookup_command, rank_commands,
 };
 use typica_model::ItemKind;
 
@@ -918,6 +918,433 @@ fn emacs_isearch_non_findable_fallback_and_lock_guards() {
     ));
     assert!(matches!(
         ws.dispatch_command(CommandId::EmacsIsearchBackward),
+        Err(LinuxCoreError::Auth(_))
+    ));
+}
+
+#[test]
+fn vim_search_direction_tracking_next_prev_inversion_count_and_discovery() {
+    for (id, expected) in [
+        ("vim.search_forward", CommandId::VimSearchForward),
+        ("vim.search_backward", CommandId::VimSearchBackward),
+        ("vim.search_next", CommandId::VimSearchNext),
+        ("vim.search_prev", CommandId::VimSearchPrev),
+    ] {
+        assert_eq!(lookup_command(id).map(|d| d.id), Some(expected));
+        assert_eq!(id.parse::<CommandId>().ok(), Some(expected));
+        assert!(
+            rank_commands(id)
+                .iter()
+                .any(|m| m.descriptor.id == expected)
+        );
+    }
+
+    let switcher = Arc::new(InMemoryImeSwitcher::ascii_only("keyboard-us"));
+    let mut kc = KeyController::new(KeymapMode::Vim, ImeCoordinator::new(switcher));
+    let slash_ev = kc.handle_key(KeyEvent::char('/'));
+    assert_eq!(slash_ev.commands.len(), 1);
+    assert_eq!(slash_ev.commands[0].command, CommandId::VimSearchForward);
+
+    let question_ev = kc.handle_key(KeyEvent::char('?'));
+    assert_eq!(question_ev.commands.len(), 1);
+    assert_eq!(
+        question_ev.commands[0].command,
+        CommandId::VimSearchBackward
+    );
+
+    assert!(kc.handle_key(KeyEvent::char('3')).consumed);
+    let next_3 = kc.handle_key(KeyEvent::char('n'));
+    assert_eq!(next_3.commands.len(), 1);
+    assert_eq!(next_3.commands[0].command, CommandId::VimSearchNext);
+    assert_eq!(next_3.commands[0].count, 3);
+
+    assert!(kc.handle_key(KeyEvent::char('2')).consumed);
+    let prev_2 = kc.handle_key(KeyEvent::char('N'));
+    assert_eq!(prev_2.commands.len(), 1);
+    assert_eq!(prev_2.commands[0].command, CommandId::VimSearchPrev);
+    assert_eq!(prev_2.commands[0].count, 2);
+
+    let (_dir, mut ws) = make_workspace();
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Forward
+    );
+
+    let note = ws
+        .create_item(LinuxItemCreate {
+            title: "Vim Search Note".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("alpha beta alpha gamma alpha delta alpha".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create note");
+    ws.select_item(Some(&note.item.id)).expect("select note");
+    assert!(!ws.layout().find_replace.visible);
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n with empty query opens find bar")
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(ws.layout().find_replace.query.is_empty());
+
+    ws.layout_mut().close_editor_find();
+    assert!(!ws.layout().find_replace.visible);
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchPrev)
+            .expect("N with empty query opens find bar")
+    );
+    assert!(ws.layout().find_replace.visible);
+
+    ws.layout_mut().close_editor_find();
+    ws.layout_mut().open_command_palette();
+    let token_before = ws.layout().find_replace.reveal_token;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchForward)
+            .expect("vim search forward")
+    );
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Forward
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(!ws.layout().find_replace.replace_visible);
+    assert!(!ws.layout().is_search_focused);
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(ws.layout().find_replace.reveal_token > token_before);
+
+    ws.layout_mut().update_editor_find_query("alpha");
+    assert_eq!(ws.layout().find_replace.matches.len(), 4);
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n forward 1")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+
+    assert!(
+        ws.dispatch_command_invocation(&CommandInvocation::with_count(CommandId::VimSearchNext, 2))
+            .expect("2n forward")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(3));
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchPrev)
+            .expect("N forward 1")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(2));
+
+    assert!(
+        ws.dispatch_command_invocation(&CommandInvocation::with_count(CommandId::VimSearchPrev, 2))
+            .expect("2N forward")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("vim search backward")
+    );
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Backward
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n after ? moves backward")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(3));
+
+    assert!(
+        ws.dispatch_command_invocation(&CommandInvocation::with_count(CommandId::VimSearchNext, 2))
+            .expect("2n after ? moves backward 2")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(1));
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchPrev)
+            .expect("N after ? moves forward")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(2));
+
+    assert!(
+        ws.dispatch_command_invocation(&CommandInvocation::with_count(CommandId::VimSearchPrev, 2))
+            .expect("2N after ? moves forward 2")
+    );
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(0));
+
+    ws.layout_mut().close_editor_find();
+    assert!(!ws.layout().find_replace.visible);
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n while closed navigates backward")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.active_match_index, Some(3));
+
+    ws.layout_mut().update_editor_find_query("missing");
+    assert!(ws.layout().find_replace.matches.is_empty());
+    assert!(
+        ws.dispatch_command_invocation(&CommandInvocation::with_count(CommandId::VimSearchNext, 5))
+            .expect("n on zero matches")
+    );
+    assert!(
+        ws.dispatch_command_invocation(&CommandInvocation::with_count(CommandId::VimSearchPrev, 5))
+            .expect("N on zero matches")
+    );
+    assert!(ws.layout().find_replace.active_match_index.is_none());
+    assert!(!ws.layout().draft.is_dirty());
+}
+
+#[test]
+fn vim_search_non_findable_fallback_and_lock_guards() {
+    let (_dir, mut ws) = make_workspace();
+
+    ws.layout_mut().open_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("? with no selection")
+    );
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Backward
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(
+        !ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n with no selection")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::VimSearchPrev)
+            .expect("N with no selection")
+    );
+
+    let image_item = ws
+        .create_item(LinuxItemCreate {
+            title: "Diagram".to_string(),
+            kind: ItemKind::Image,
+            content_inline: Some("diagram caption".to_string()),
+            folder_id: None,
+            pinned: false,
+            tag_names: vec![],
+            encrypt: false,
+        })
+        .expect("create image");
+    ws.select_item(Some(&image_item.item.id))
+        .expect("select image");
+
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchForward)
+            .expect("/ on image")
+    );
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Forward
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(
+        !ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n on image")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::VimSearchPrev)
+            .expect("N on image")
+    );
+
+    ws.setup_vault("correct horse battery staple")
+        .expect("setup vault");
+    let vault_folder = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Vault Vim Search".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("secret needle secret".to_string()),
+            folder_id: Some(vault_folder.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create secret");
+    ws.select_item(Some(&secret.item.id))
+        .expect("select secret");
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("? on unlocked vault item")
+    );
+    ws.layout_mut().update_editor_find_query("needle");
+    assert!(ws.layout().find_replace.visible);
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+
+    ws.lock_vault().expect("lock vault");
+    assert!(ws.layout().draft.locked);
+    assert!(!ws.layout().find_replace.visible);
+    ws.layout_mut().is_search_focused = false;
+
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchForward)
+            .expect("/ guarded while vault locked")
+    );
+    assert!(!ws.layout().find_replace.visible);
+    assert!(ws.layout().is_search_focused);
+    assert!(ws.layout().find_replace.matches.is_empty());
+    assert!(
+        !ws.dispatch_command(CommandId::VimSearchNext)
+            .expect("n guarded while vault locked")
+    );
+    assert!(
+        !ws.dispatch_command(CommandId::VimSearchPrev)
+            .expect("N guarded while vault locked")
+    );
+
+    ws.unlock_vault("correct horse battery staple")
+        .expect("unlock vault");
+    ws.layout_mut().is_search_focused = false;
+    assert!(
+        ws.dispatch_command(CommandId::VimSearchBackward)
+            .expect("? after vault unlock")
+    );
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Backward
+    );
+    assert!(ws.layout().find_replace.visible);
+    assert!(!ws.layout().is_search_focused);
+    assert_eq!(ws.layout().find_replace.matches.len(), 1);
+
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert_eq!(
+        ws.layout().find_replace.vim_search_direction,
+        VimSearchDirection::Forward
+    );
+    assert!(matches!(
+        ws.dispatch_command(CommandId::VimSearchForward),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::VimSearchBackward),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::VimSearchNext),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::VimSearchPrev),
+        Err(LinuxCoreError::Auth(_))
+    ));
+}
+
+#[test]
+fn emacs_find_file_and_execute_extended_command_dispatch_discovery_and_locks() {
+    for (id, expected) in [
+        ("emacs.find_file", CommandId::EmacsFindFile),
+        (
+            "emacs.execute_extended_command",
+            CommandId::EmacsExecuteExtendedCommand,
+        ),
+    ] {
+        assert_eq!(lookup_command(id).map(|d| d.id), Some(expected));
+        assert_eq!(id.parse::<CommandId>().ok(), Some(expected));
+        assert!(
+            rank_commands(id)
+                .iter()
+                .any(|m| m.descriptor.id == expected)
+        );
+    }
+
+    let switcher = Arc::new(InMemoryImeSwitcher::ascii_only("keyboard-us"));
+    let mut kc = KeyController::new(KeymapMode::Emacs, ImeCoordinator::new(switcher));
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let alt = Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let cx = kc.handle_key(KeyEvent::new(KeyCode::Char('x'), ctrl));
+    assert!(cx.consumed);
+    let cf = kc.handle_key(KeyEvent::new(KeyCode::Char('f'), ctrl));
+    assert_eq!(cf.commands.len(), 1);
+    assert_eq!(cf.commands[0].command, CommandId::EmacsFindFile);
+
+    let mx = kc.handle_key(KeyEvent::new(KeyCode::Char('x'), alt));
+    assert_eq!(mx.commands.len(), 1);
+    assert_eq!(
+        mx.commands[0].command,
+        CommandId::EmacsExecuteExtendedCommand
+    );
+
+    let (_dir, mut ws) = make_workspace();
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(
+        ws.dispatch_command(CommandId::EmacsFindFile)
+            .expect("emacs.find_file opens palette")
+    );
+    assert!(ws.layout().is_command_palette_open);
+
+    ws.layout_mut().close_command_palette();
+    assert!(!ws.layout().is_command_palette_open);
+    assert!(
+        ws.dispatch_command(CommandId::EmacsExecuteExtendedCommand)
+            .expect("emacs.execute_extended_command opens palette")
+    );
+    assert!(ws.layout().is_command_palette_open);
+
+    ws.setup_vault("correct horse battery staple")
+        .expect("setup vault");
+    let vault_folder = ws.create_folder("Vault", None, true).expect("vault folder");
+    let secret = ws
+        .create_item(LinuxItemCreate {
+            title: "Vault Secret".to_string(),
+            kind: ItemKind::Markdown,
+            content_inline: Some("secret body".to_string()),
+            folder_id: Some(vault_folder.id),
+            pinned: false,
+            tag_names: vec![],
+            encrypt: true,
+        })
+        .expect("create secret");
+    ws.select_item(Some(&secret.item.id))
+        .expect("select secret");
+    ws.lock_vault().expect("lock vault");
+    assert!(ws.layout().draft.locked);
+
+    ws.layout_mut().close_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::EmacsFindFile)
+            .expect("emacs.find_file allowed while vault locked")
+    );
+    assert!(ws.layout().is_command_palette_open);
+    assert!(ws.layout().draft.locked);
+
+    ws.layout_mut().close_command_palette();
+    assert!(
+        ws.dispatch_command(CommandId::EmacsExecuteExtendedCommand)
+            .expect("emacs.execute_extended_command allowed while vault locked")
+    );
+    assert!(ws.layout().is_command_palette_open);
+    assert!(ws.layout().draft.locked);
+
+    ws.set_local_pin("4321").expect("set pin");
+    ws.lock_app().expect("lock app");
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EmacsFindFile),
+        Err(LinuxCoreError::Auth(_))
+    ));
+    assert!(matches!(
+        ws.dispatch_command(CommandId::EmacsExecuteExtendedCommand),
         Err(LinuxCoreError::Auth(_))
     ));
 }
