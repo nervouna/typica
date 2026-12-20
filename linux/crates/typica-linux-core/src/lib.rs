@@ -52,9 +52,10 @@ pub use keyring::{
 pub use layout::{
     AdaptiveLayoutState, DraftConflict, DraftResolution, DraftState, EditorFindReplaceState,
     EditorMatchRange, EditorPresentationMode, FocusPane, LayoutMode, SplitOrientation,
-    SplitVisibility, TextBufferEdit, TextBufferTransform, compute_editor_find_matches,
-    indent_text_lines, insert_markdown_link, outdent_text_lines, toggle_markdown_bold,
-    toggle_markdown_code, toggle_markdown_inline_format, toggle_markdown_italic,
+    SplitVisibility, TextBufferEdit, TextBufferTransform, VimSearchDirection,
+    compute_editor_find_matches, indent_text_lines, insert_markdown_link, outdent_text_lines,
+    toggle_markdown_bold, toggle_markdown_code, toggle_markdown_inline_format,
+    toggle_markdown_italic,
 };
 pub use markdown_tags::{
     MAX_CJK_AUTO_SPACING_BOUNDARIES, MAX_DECORATOR_TAGS, MAX_LIVE_PREVIEW_BYTES,
