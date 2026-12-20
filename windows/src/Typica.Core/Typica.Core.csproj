@@ -16,6 +16,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Typica.Core.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="..\..\Generated\native\typica_ffi.dll"
           Link="typica_ffi.dll"
           CopyToOutputDirectory="PreserveNewest"
