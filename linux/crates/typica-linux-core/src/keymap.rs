@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
 use typica_keymap::{
     CommandDescriptor, CommandId, CommandInvocation, CommandRegistry, KeyCode, KeyEvent,
-    KeyResolution, KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, VimMode,
+    KeyResolution, KeymapEngine, KeymapMode, KeymapOverrides, Modifiers, RegisterContentKind,
+    RegisterEntry, VimMode,
 };
 
 use crate::error::LinuxCoreError;
@@ -324,6 +325,23 @@ impl KeyController {
 
     pub fn command_buffer(&self) -> &str {
         self.engine.vim().command_buffer()
+    }
+
+    pub fn vim_register(&self, name: char) -> Option<&RegisterEntry> {
+        self.engine.vim().register(name)
+    }
+
+    pub fn set_vim_register(&mut self, name: char, entry: RegisterEntry) {
+        self.engine.vim_mut().set_register(name, entry);
+    }
+
+    pub fn store_vim_yank(
+        &mut self,
+        register: Option<char>,
+        content: String,
+        kind: RegisterContentKind,
+    ) {
+        self.engine.vim_mut().store_yank(register, content, kind);
     }
 
     pub fn ime(&self) -> &ImeCoordinator {
